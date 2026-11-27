@@ -27,4 +27,11 @@ void fault_remove_handler(void* token);
 // (thread_create calls it for its threads; call it on threads created otherwise, including main). Windows: no-op.
 void fault_thread_init();
 
+// Added for code that reads memory the game may have unmapped (texture storage hashing and preparation). Runs fn(arg) and returns true
+// when it finished; returns false when a memory fault inside it was left unhandled by every registered handler (the lowest-priority
+// outcome: lazy commit, write watches and the like still get the fault first). Windows: __try / __except (EXCEPTION_EXECUTE_HANDLER: any
+// structured exception, as the call sites did). POSIX: sigsetjmp, and the signal handler siglongjmps back, so fn must hold no object whose
+// destructor matters (nothing is unwound). Calls nest, per thread.
+bool fault_guarded(void (*fn)(void*), void* arg);
+
 }  // namespace nxrt::os

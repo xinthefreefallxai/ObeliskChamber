@@ -59,4 +59,13 @@ void fault_remove_handler(void* token) {
 }
 void fault_thread_init() {}
 
+bool fault_guarded(void (*fn)(void*), void* arg) {
+    __try {
+        fn(arg);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 }  // namespace nxrt::os

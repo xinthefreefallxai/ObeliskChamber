@@ -5,6 +5,7 @@
 // faulting instruction when the signal handler returns. When none does, the previously installed action gets the signal (a chained handler
 // is called, SIG_DFL is restored and the access retried so the process dies with the usual signal). A fault inside a handler that itself
 // faults, three deep, also falls to the default action instead of recursing forever.
+#include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <ucontext.h>
@@ -33,6 +34,12 @@ bool g_installed = false;
 struct sigaction g_prev_segv, g_prev_bus;
 constexpr size_t kAltStack = 256 * 1024;
 thread_local int t_depth = 0;
+// fault_guarded: the innermost active guard of this thread; a fault no handler fixed jumps back to it
+struct Guard {
+    sigjmp_buf jb;
+    Guard* prev;
+};
+thread_local Guard* t_guard = nullptr;
 
 struct AltStack {
     void* mem = nullptr;
@@ -85,6 +92,10 @@ void on_signal(int sig, siginfo_t* si, void* uc) {
         }
     }
     t_depth--;
+    if (Guard* g = t_guard) {   // no handler fixed it: leave the guarded call (the mask is restored by siglongjmp)
+        errno = saved_errno;
+        siglongjmp(g->jb, 1);
+    }
     chain(sig, si, uc);
     errno = saved_errno;
 }
@@ -119,6 +130,29 @@ void fault_thread_init() {
         return;
     }
     alt.mem = mem;
+}
+
+bool fault_guarded(void (*fn)(void*), void* arg) {
+    // the handler must be installed before the first fault, and this thread needs its alternate stack
+    static const bool installed = [] {
+        std::lock_guard lk(g_mu);
+        return install_locked();
+    }();
+    if (!installed) {
+        fn(arg);
+        return true;
+    }
+    fault_thread_init();
+    Guard g;
+    g.prev = t_guard;
+    if (sigsetjmp(g.jb, 1) == 0) {
+        t_guard = &g;
+        fn(arg);
+        t_guard = g.prev;
+        return true;
+    }
+    t_guard = g.prev;
+    return false;
 }
 
 void* fault_add_handler(int priority, FaultHandler fn, void* user) {

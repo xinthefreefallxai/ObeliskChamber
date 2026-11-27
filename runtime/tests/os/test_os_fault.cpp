@@ -113,3 +113,34 @@ NXTEST(priority_order_and_chaining) {
     fault_remove_handler(t_low);
     vm_release(reinterpret_cast<void*>(base), page_size());
 }
+
+NXTEST(guarded_call_survives_an_unhandled_fault) {
+    fault_thread_init();
+    const uintptr_t base = 0x60'4200'0000ull;
+    REQUIRE(vm_reserve(base, 2 * page_size()) != nullptr);   // reserved, no access
+    volatile char* p = reinterpret_cast<volatile char*>(base);
+    struct Arg { volatile char* p; int out; } a{p, 0};
+    // nothing handles the fault: the guarded call ends and reports it
+    CHECK(!fault_guarded([](void* x) { auto* g = static_cast<Arg*>(x); g->out = *g->p; }, &a));
+    // a call that does not fault finishes
+    CHECK(fault_guarded([](void* x) { static_cast<Arg*>(x)->out = 7; }, &a));
+    CHECK_EQ(a.out, 7);
+    // nesting: the inner guard takes its own fault, the outer call goes on
+    struct Nest { Arg* a; bool inner_ok; } n{&a, true};
+    CHECK(fault_guarded([](void* x) {
+        auto* nn = static_cast<Nest*>(x);
+        nn->inner_ok = fault_guarded([](void* y) { auto* g = static_cast<Arg*>(y); g->out = *g->p; }, nn->a);
+    }, &n));
+    CHECK(!n.inner_ok);
+    // a registered handler that fixes the fault wins over the guard
+    Lazy lz;
+    lz.lo = base;
+    lz.hi = base + 2 * page_size();
+    void* tok = fault_add_handler(10, commit_on_touch, &lz);
+    REQUIRE(tok != nullptr);
+    CHECK(fault_guarded([](void* x) { auto* g = static_cast<Arg*>(x); g->out = *g->p + 3; }, &a));
+    CHECK_EQ(a.out, 3);
+    CHECK_EQ(lz.faults.load(), 1);
+    fault_remove_handler(tok);
+    vm_release(reinterpret_cast<void*>(base), 2 * page_size());
+}
