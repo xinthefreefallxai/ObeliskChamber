@@ -4,6 +4,7 @@
 // suspended waits on a futex-style gate until thread_start. The handle is shared between the creator and the thread (last one frees it).
 // Suspend / get-context are unsupported (return false): the samplers need a signal-based scheme that a later slice adds.
 #include <pthread.h>
+#include <setjmp.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -52,6 +53,8 @@ int nice_of(Priority p) {
 pid_t gettid_() { return static_cast<pid_t>(syscall(SYS_gettid)); }
 bool set_nice(pid_t tid, Priority p) { return setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_of(p)) == 0; }
 
+thread_local jmp_buf* t_exit_jmp = nullptr;   // thread_exit_current's target: this thread's start routine
+
 void* thread_main(void* p) {
     Thread* t = static_cast<Thread*>(p);
     fault_thread_init();
@@ -60,7 +63,10 @@ void* thread_main(void* p) {
     if (!t->name.empty()) thread_set_name(t->name.c_str());
     while (t->go.load(std::memory_order_acquire) == 0) futex_wait(&t->go, 0, UINT32_MAX);
     if (t->prio != Priority::Normal) set_nice(gettid_(), t->prio);
-    t->fn(t->arg);
+    jmp_buf jb;
+    t_exit_jmp = &jb;
+    if (setjmp(jb) == 0) t->fn(t->arg);   // thread_exit_current lands here too
+    t_exit_jmp = nullptr;
     release(t);
     return nullptr;
 }
@@ -119,6 +125,10 @@ bool thread_set_priority(Thread* t, Priority p) { return set_nice(static_cast<pi
 bool thread_set_affinity(uint64_t mask) { return set_affinity_tid(gettid_(), mask); }
 bool thread_set_affinity(Thread* t, uint64_t mask) { return set_affinity_tid(static_cast<pid_t>(t->tid.load()), mask); }
 void thread_yield() { sched_yield(); }
+[[noreturn]] void thread_exit_current() {
+    if (t_exit_jmp) longjmp(*t_exit_jmp, 1);
+    pthread_exit(nullptr);
+}
 
 bool thread_suspend(Thread*) { return false; }
 bool thread_resume(Thread*) { return false; }

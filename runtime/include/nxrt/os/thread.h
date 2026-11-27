@@ -31,6 +31,10 @@ bool thread_set_priority(Thread*, Priority p);
 bool thread_set_affinity(uint64_t cpu_mask);          // the calling thread; mask bit n = logical CPU n
 bool thread_set_affinity(Thread*, uint64_t cpu_mask);
 void thread_yield();
+// Ends the calling thread at once, without running the destructors of the frames below (ExitThread). For a thread made by thread_create it
+// also gives up the thread's share of its handle, as the entry function returning would. POSIX: jumps (longjmp) back to the thread's start
+// routine and returns from it, so lifted code with no unwind tables can sit in between; on a thread thread_create did not make, pthread_exit.
+[[noreturn]] void thread_exit_current();
 
 // Read another thread's position without keeping it stopped (samplers, watchdog). Windows: SuspendThread + GetThreadContext +
 // ResumeThread. POSIX: a real-time signal (SIGRTMIN+1) sent to the thread whose handler copies RIP/RSP/RBP out of the interrupted

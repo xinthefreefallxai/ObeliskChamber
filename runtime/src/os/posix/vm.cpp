@@ -74,7 +74,7 @@ bool vm_query(const void* addr, VmInfo* out) {
     FILE* f = std::fopen("/proc/self/maps", "r");
     if (!f) return false;
     const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
-    uintptr_t run_lo = 0, run_hi = 0;
+    uintptr_t run_lo = 0, run_hi = 0, prev_hi = 0;   // prev_hi: end of the run before the current one (the hole starts there)
     char run_perm[5] = {};
     bool have_run = false, found = false;
     char line[512];
@@ -90,6 +90,7 @@ bool vm_query(const void* addr, VmInfo* out) {
             found = true;
             break;
         }
+        prev_hi = have_run ? run_hi : 0;
         run_lo = lo;
         run_hi = hi;
         std::memcpy(run_perm, perm, 5);
@@ -98,9 +99,12 @@ bool vm_query(const void* addr, VmInfo* out) {
     }
     std::fclose(f);
     if (!found && have_run && a >= run_lo && a < run_hi) found = true;
-    if (!found) {   // unmapped address space
-        out->base = const_cast<void*>(addr);
-        out->size = page_size();
+    if (!found) {   // unmapped address space: the whole hole around the address, as VirtualQuery reports a free region
+        constexpr uintptr_t kUserEnd = 0x800000000000ull;
+        const uintptr_t hole_lo = have_run && a >= run_hi ? run_hi : prev_hi;
+        const uintptr_t hole_hi = have_run && a < run_lo ? run_lo : kUserEnd;
+        out->base = reinterpret_cast<void*>(hole_lo);
+        out->size = hole_hi > hole_lo ? hole_hi - hole_lo : page_size();
         out->reserved = out->committed = false;
         out->prot = Prot::None;
         return true;

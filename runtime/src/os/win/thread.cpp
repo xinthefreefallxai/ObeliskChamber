@@ -35,8 +35,11 @@ int win_priority(Priority p) {
     }
     return THREAD_PRIORITY_NORMAL;
 }
+thread_local Thread* t_current = nullptr;   // the Thread this thread runs (null on threads thread_create did not make)
+
 DWORD WINAPI thread_main(void* p) {
     Thread* t = static_cast<Thread*>(p);
+    t_current = t;
     t->fn(t->arg);
     release(t);
     return 0;
@@ -82,6 +85,11 @@ bool thread_set_priority(Thread* t, Priority p) { return SetThreadPriority(t->h,
 bool thread_set_affinity(uint64_t mask) { return SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(mask)) != 0; }
 bool thread_set_affinity(Thread* t, uint64_t mask) { return SetThreadAffinityMask(t->h, static_cast<DWORD_PTR>(mask)) != 0; }
 void thread_yield() { SwitchToThread(); }
+[[noreturn]] void thread_exit_current() {
+    if (t_current) release(t_current);   // the thread's own share of the handle, which returning from thread_main would have given up
+    ExitThread(0);
+    for (;;) {}
+}
 
 bool thread_suspend(Thread* t) { return SuspendThread(t->h) != static_cast<DWORD>(-1); }
 bool thread_resume(Thread* t) { return ResumeThread(t->h) != static_cast<DWORD>(-1); }

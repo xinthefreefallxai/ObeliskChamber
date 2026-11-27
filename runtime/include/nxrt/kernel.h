@@ -116,8 +116,6 @@ struct KThread : KObject {
     uint32_t wait_result = 0;
     uint64_t wait_mutex = 0, wait_key = 0, wait_addr = 0;
     uint32_t wait_tag = 0;
-    const void* const* sync_keys = nullptr;   // in WaitSynchronization: the wait_key() of each object it waits on
-    int sync_nkeys = 0;
     void* cv_storage[1] = {nullptr};    // this thread's own wake-up, a std::condition_variable made on first use (kernel_internal.h)
     std::weak_ptr<KThread> self;
     // [kernel] spin_threads / lock_spin_threads (kernel_sync.cpp): this thread spins on its wake flag before it sleeps / polls a held mutex
@@ -169,7 +167,7 @@ struct SchedInfo {
     int slot = -1;                       // processor slot taken (-1: shared / explicit mask)
 };
 SchedInfo sched_info();                  // initialises on first use
-int sched_host_priority(int hos_prio);   // THREAD_PRIORITY_* for a HOS priority under the model (nn::os prio = hos - 28)
+int sched_host_priority(int hos_prio);   // os::Priority (= the Win32 THREAD_PRIORITY_* levels) for a HOS priority under the model (nn::os prio = hos - 28)
 // Which console core the calling thread is on right now: the core of its host processor (strict), or its ideal core (soft, or off-model processor).
 int sched_current_core();
 // Process priority class. [sched] priority_class = auto | high | above_normal | normal (default auto: high when `interactive`, i.e. a person

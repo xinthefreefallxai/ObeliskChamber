@@ -131,3 +131,33 @@ NXTEST(cpu_time_of_another_thread) {
     futex_wake_all(reinterpret_cast<std::atomic<uint32_t>*>(&s.go));
     thread_join(t);
 }
+
+// thread_exit_current ends the thread from inside nested calls, without unwinding, and the creator can still join it.
+namespace {
+struct ExitProbe {
+    std::atomic<int> before{0}, after{0}, dtor{0};
+};
+struct Dtor {
+    ExitProbe* p;
+    ~Dtor() { p->dtor.fetch_add(1); }
+};
+[[gnu::noinline]] void leave_from_depth(ExitProbe* p, int depth) {
+    Dtor d{p};
+    if (depth > 0) {
+        leave_from_depth(p, depth - 1);
+        p->after.fetch_add(1);
+        return;
+    }
+    p->before.fetch_add(1);
+    thread_exit_current();
+}
+}  // namespace
+
+NXTEST(exit_current_leaves_nested_frames) {
+    ExitProbe probe;
+    Thread* t = thread_create(ThreadDesc{}, [](void* a) { leave_from_depth(static_cast<ExitProbe*>(a), 5); }, &probe);
+    REQUIRE(t != nullptr);
+    thread_join(t);
+    CHECK_EQ(probe.before.load(), 1);
+    CHECK_EQ(probe.after.load(), 0);   // nothing returned through the frames
+}
