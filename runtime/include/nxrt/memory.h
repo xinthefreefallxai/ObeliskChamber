@@ -67,8 +67,8 @@ void unmapped_set_eden_for_test(bool on);   // [memory] unmapped_eden after unma
 bool unmapped_knows_lifted_for_test(uint64_t host_fn);   // the fault handler's list of lifted functions holds it (tests)
 
 // ---- heap section ---------------------------------------------------------------------------------------------------
-// One pagefile-backed section (SEC_RESERVE, nothing is charged until committed) with a primary view at kHeapBase. Under Wine
-// ([memory] heap_section = auto) it is plain private memory instead: Wine backs sections with shared files, and Linux GPU drivers
+// One pagefile-backed section (SEC_RESERVE, nothing is charged until committed) with a primary view at kHeapBase. Under Wine and on
+// native Linux ([memory] heap_section = auto) it is plain private memory instead: Wine backs sections with shared files, and Linux GPU drivers
 // import only anonymous memory (VK_EXT_external_memory_host through amdgpu userptr is anonymous-only), so no pool could reach the GPU.
 // Without a section there are no alias or private views (heap_alias / heap_private_view return 0 / nullptr).
 bool heap_create(uint64_t reserve_bytes);       // 0 = use the configured size; a second call is ignored

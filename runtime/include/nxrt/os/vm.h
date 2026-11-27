@@ -42,6 +42,8 @@ struct Section;
 Section* section_create(uint64_t size);
 void section_close(Section*);  // views stay mapped until unmapped
 // Maps [offset, offset+size) of the section at `addr` (0: anywhere); fails when the range is taken. Returns the view base or nullptr.
+// Prot::None maps the view without access (POSIX: PROT_NONE until vm_commit; Windows: the pages of a SEC_RESERVE section are uncommitted
+// until vm_commit anyway, and the view itself gets full access): commit them to use them, as memory.cpp's heap does.
 void* section_map(Section*, uint64_t offset, size_t size, uintptr_t addr, Prot prot);
 bool section_unmap(void* view, size_t size);
 
@@ -54,6 +56,12 @@ void* section_map_over(Section*, uint64_t offset, size_t size, void* addr, Prot 
 // The reverse: a view made by section_map or section_map_over becomes a reservation again (POSIX: MAP_FIXED PROT_NONE anonymous over it;
 // Windows: unmap then vm_reserve at the same address). The range is then free to be committed or mapped over again.
 bool section_unmap_to_reserved(void* view, size_t size);
+
+// The platform's error code of the last failed vm_* / section_* call on this thread (GetLastError / errno), for log lines, and whether
+// it means the system has no memory left to commit (Windows: ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_COMMITMENT_MINIMUM;
+// POSIX: ENOMEM).
+uint32_t vm_last_error();
+bool vm_error_is_out_of_memory(uint32_t err);
 
 // Async-signal-safe protection lookup for fault handlers (no allocation, no stdio, no locks): the protection of the page holding addr
 // (Prot::None when it is not accessible or not mapped). POSIX: parses /proc/self/maps with raw system calls, so it costs a read of the

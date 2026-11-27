@@ -38,9 +38,6 @@ set(NXRT_LINUX_PENDING
     src/kernel/time.cpp
     src/media/movie_mf.cpp
     src/media/movie_vdec.cpp
-    src/mem/memory.cpp
-    src/mem/unmapped.cpp
-    src/mem/write_watch.cpp
     src/services/album.cpp
     src/services/audio.cpp
     src/services/audio_devices.cpp

@@ -92,4 +92,17 @@ void named_lock_release(void* handle) {
     if (handle) CloseHandle(static_cast<HANDLE>(handle));
 }
 
+Host host_kind() {
+    static const Host h = [] {
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll && GetProcAddress(ntdll, "wine_get_version") ? Host::Wine : Host::Windows;
+    }();
+    return h;
+}
+uint64_t physical_memory_bytes() {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    return GlobalMemoryStatusEx(&ms) ? static_cast<uint64_t>(ms.ullTotalPhys) : uint64_t{0};
+}
+
 }  // namespace nxrt::os

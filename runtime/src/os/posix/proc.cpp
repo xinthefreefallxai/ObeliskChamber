@@ -184,4 +184,10 @@ void named_lock_release(void* handle) {
     delete static_cast<NamedLock*>(handle);
 }
 
+Host host_kind() { return Host::Linux; }
+uint64_t physical_memory_bytes() {
+    const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    return pages > 0 && size > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(size) : 0;
+}
+
 }  // namespace nxrt::os

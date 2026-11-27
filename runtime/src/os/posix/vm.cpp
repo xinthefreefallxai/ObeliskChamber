@@ -211,4 +211,7 @@ bool vm_readable(const void* p, size_t n) {
     return true;
 }
 
+uint32_t vm_last_error() { return static_cast<uint32_t>(errno); }
+bool vm_error_is_out_of_memory(uint32_t err) { return err == ENOMEM; }
+
 }  // namespace nxrt::os
