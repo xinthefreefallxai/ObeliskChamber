@@ -22,10 +22,6 @@ set(NXRT_LINUX_PENDING
     src/mem/unmapped.cpp
     src/mem/write_watch.cpp
     src/os/sync.cpp
-    src/services/album.cpp
-    src/services/common.cpp
-    src/services/logfault.cpp
-    src/services/misc.cpp
     src/services/mods_dll.cpp
     src/testtools/tt_core.cpp
     src/testtools/tt_game.cpp
