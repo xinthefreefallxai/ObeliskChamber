@@ -397,7 +397,7 @@ uint32_t throw_fatal(uint64_t code, uint32_t policy, uint64_t pid, const uint8_t
         g.fatal_event.signal();
     }
     log_flush();
-    if (config_get_bool("fatal", "terminate", true)) os::terminate_process(5);
+    if (config_get_bool("fatal", "terminate", true)) os::process_terminate(5);
     return 0;
 }
 

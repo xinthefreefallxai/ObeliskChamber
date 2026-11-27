@@ -9,6 +9,8 @@
 
 namespace nxrt::os {
 
+uintptr_t exe_image_base() { return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)); }
+
 std::string exe_path() {
     std::wstring w(1024, L'\0');
     for (;;) {
@@ -26,6 +28,26 @@ bool mem_use(MemUse* out) {
     out->peak_resident = pm.PeakWorkingSetSize;
     out->page_faults = pm.PageFaultCount;
     return true;
+}
+uint64_t private_bytes() {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof pmc;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc)) return 0;
+    return pmc.PrivateUsage ? pmc.PrivateUsage : pmc.PagefileUsage;   // memguard_commit_bytes
+}
+bool system_memory(SystemMem* out) {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return false;
+    out->ram_total = ms.ullTotalPhys;
+    out->ram_avail = ms.ullAvailPhys;
+    out->commit_total = ms.ullTotalPageFile;
+    out->commit_avail = ms.ullAvailPageFile;
+    return true;
+}
+[[noreturn]] void process_terminate(int code) {
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+    for (;;) Sleep(1000);
 }
 uint32_t cpu_count() { return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS); }
 uint32_t process_id() { return GetCurrentProcessId(); }
@@ -53,10 +75,6 @@ std::string temp_dir() {
     }
     return n ? win::narrow(w.data(), n) : std::string();
 }
-void exit_now(int code) {
-    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
-    for (;;) Sleep(INFINITE);   // not reached
-}
 void random_bytes(void* out, size_t n) {
     using Fn = BOOLEAN(WINAPI*)(PVOID, ULONG);   // RtlGenRandom
     static Fn fn = reinterpret_cast<Fn>(GetProcAddress(LoadLibraryA("advapi32.dll"), "SystemFunction036"));
@@ -67,6 +85,33 @@ void random_bytes(void* out, size_t n) {
         for (size_t i = 0; i < n; i++) b[i] = static_cast<uint8_t>(rand());
     }
 }
+
+bool process_alive(uint32_t pid) {
+    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!p) return GetLastError() == ERROR_ACCESS_DENIED;
+    const bool alive = WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
+    CloseHandle(p);
+    return alive;
+}
+
+struct NamedLock {
+    HANDLE m;
+};
+// A named mutex "nxrt_<name>" shared by every process that asks for the same name.
+NamedLock* named_lock_acquire(const std::string& name) {
+    const std::wstring w = win::widen("nxrt_" + name);
+    HANDLE m = CreateMutexW(nullptr, FALSE, w.c_str());
+    if (!m) return nullptr;
+    WaitForSingleObject(m, INFINITE);
+    return new NamedLock{m};
+}
+void named_lock_release(NamedLock* l) {
+    if (!l) return;
+    ReleaseMutex(l->m);
+    CloseHandle(l->m);
+    delete l;
+}
+
 
 // ---- CPU topology and process-wide scheduling ----
 std::vector<CpuCore> cpu_cores(int* other_groups) {
@@ -101,7 +146,7 @@ bool process_set_priority(ProcessPriority p) {
     const DWORD cls = p == ProcessPriority::High ? HIGH_PRIORITY_CLASS : p == ProcessPriority::AboveNormal ? ABOVE_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS;
     return SetPriorityClass(GetCurrentProcess(), cls) != 0;
 }
-int named_lock_acquire(const char* name, void** handle) {
+int slot_lock_try_acquire(const char* name, void** handle) {
     const std::string full = std::string("Local\\") + name;
     HANDLE m = CreateMutexA(nullptr, FALSE, full.c_str());
     if (!m) return -1;
@@ -112,7 +157,7 @@ int named_lock_acquire(const char* name, void** handle) {
     *handle = m;
     return 1;
 }
-void named_lock_release(void* handle) {
+void slot_lock_release(void* handle) {
     if (handle) CloseHandle(static_cast<HANDLE>(handle));
 }
 
@@ -127,6 +172,11 @@ uint64_t physical_memory_bytes() {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
     return GlobalMemoryStatusEx(&ms) ? static_cast<uint64_t>(ms.ullTotalPhys) : uint64_t{0};
+}
+
+[[noreturn]] void exit_process(int code) {
+    ExitProcess(static_cast<UINT>(code));
+    for (;;) {}
 }
 
 }  // namespace nxrt::os

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_framework.h"
 #include "project_root.h"
+#include "nxrt/log.h"
 #include "nxrt/os/os.h"
 
 #include <cstdlib>
@@ -116,6 +117,11 @@ int main(int argc, char** argv) {
         return 99;
     }
     nxrt::os::thread_join(t);
-    return a.rc;
+    // End the process without static destructors, as the runtime itself does at exit (os::exit_process): background threads of the
+    // runtime (log writer, monitors, kernel timers) are still parked on condition variables, and glibc's pthread_cond_destroy of a
+    // static condition variable waits for its waiters, so a normal return from main hangs when the process is started without a tty.
+    nxrt::log_flush();
+    std::fflush(nullptr);
+    nxrt::os::process_terminate(a.rc);
 }
 #endif
