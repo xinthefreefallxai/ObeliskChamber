@@ -32,6 +32,7 @@
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
 #include "nxrt/config.h"
+#include "nxrt/extras.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn_backend.h"
 #include "nxrt/render_status.h"
@@ -69,7 +70,8 @@ bool parse_upscaler(std::string u, Upscaler* out) {
 const Settings& settings() {
     static const Settings s = [] {
         Settings r;
-        const std::string u = config_get_str("dlss", "upscaler", "taau");
+        // a build without the vendor upscalers (Linux) runs the built-in TAAU for a vendor word (one log line from upscaler_word_for_build)
+        const std::string u = extras::upscaler_word_for_build(config_get_str("dlss", "upscaler", "taau"));
         if (!parse_upscaler(u, &r.upscaler)) NXLOG_W(kTag, "[dlss] upscaler = %s is not known: taau", u.c_str());
         r.jitter_sign = static_cast<int>(config_get_int("dlss", "jitter_sign", 0));
         r.mv_sign = static_cast<int>(config_get_int("dlss", "mv_sign", 0));
