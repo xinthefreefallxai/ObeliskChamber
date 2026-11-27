@@ -2,7 +2,9 @@
 // Play mode self-test driver, see play_selftest.h.
 #include "play_selftest.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <SDL3/SDL.h>
 

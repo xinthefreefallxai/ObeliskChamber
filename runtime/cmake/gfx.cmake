@@ -3,6 +3,17 @@
 # Built as the static library nxrt_gfx (links nxrt) and the test executable nxrt_gfx_tests (CTest groups gfx_*).
 include(${CMAKE_CURRENT_LIST_DIR}/gfx_deps.cmake)
 
+# Vendor upscalers and frame generation: AMD FSR 3 / FSR 4 (temporal_ffx.cpp, framegen_ffx.cpp, ffx_files.cpp), Intel XeSS (temporal_xess.cpp),
+# NVIDIA DLSS / DLAA and DLSS frame generation through Streamline (temporal_dlss.cpp). All of them load the vendor's Windows DLLs at run time, so
+# they are on by default on Windows and off on Linux, where src/gfx/extras/vendor_stubs.cpp stands in for them (a selection of one of them falls
+# back to the built-in TAAU with one log line, and the menus do not offer them). FSR 1, NIS, TAAU and the other built-in paths stay either way.
+if(WIN32)
+    set(_nxrt_vendor_default ON)
+else()
+    set(_nxrt_vendor_default OFF)
+endif()
+option(NXRT_VENDOR_UPSCALERS "Compile in the vendor upscalers (FSR 3/4, XeSS, DLSS/Streamline) and FSR 3 frame generation" ${_nxrt_vendor_default})
+
 # The offline tiling library of the tools repository is compiled in as source (tools/tiling, tegra_tiling.h): found at
 # ../tools or, from a worktree under runtime-wt/<name>, at ../../tools.
 set(NXRT_TOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tools" CACHE PATH "The tools repository (tools/tiling is used)")
@@ -37,6 +48,13 @@ if(NXRT_ASTC2BC7)
     elseif(_nxrt_a2b_src)
         message(STATUS "nxrt: ASTC transcoder built from source (bc7e in C++; no ISPC build in ${NXRT_A2B_DIR})")
         a2b_add_cpp_library(nxrt_astc2bc7)
+    elseif(NXRT_LINUX)
+        # Linux: the third-party sources of tools/textures are fetched by a PowerShell script, so a plain checkout has none. Build without the
+        # transcoder (ASTC textures are not prepared) instead of failing to configure; the ISPC .lib build is Windows only.
+        message(STATUS "nxrt: no ASTC transcoder sources (tools/textures/third_party): building without it (NXRT_ASTC2BC7=OFF behaviour)")
+        set(NXRT_ASTC2BC7 OFF)
+        add_library(nxrt_astc2bc7 STATIC "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/nvn/nvn_a2b_off.cpp")
+        target_include_directories(nxrt_astc2bc7 PUBLIC "${NXRT_TOOLS_DIR}/textures/include")
     else()
         message(FATAL_ERROR "no ASTC transcoder: neither the ISPC build of tools/textures in ${NXRT_A2B_DIR} nor its sources (tools/textures/scripts/fetch_third_party.ps1); set NXRT_A2B_DIR, or configure with -DNXRT_ASTC2BC7=OFF")
     endif()
@@ -51,7 +69,23 @@ set(NXRT_A2B_DLLS "${NXRT_A2B_DLLS}" CACHE INTERNAL "astcdec DLLs of the prebuil
 file(GLOB_RECURSE NXRT_GFX_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/*.cpp")
 list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "nvn_gpu_stub[.]cpp$")   # unit-test stand-in of the GPU boundary (scripts/nvn_unit.ps1)
 list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "nvn_a2b_off[.]cpp$")    # the transcoder's stand-in (NXRT_ASTC2BC7=OFF above)
+if(NXRT_VENDOR_UPSCALERS)
+    list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "vendor_stubs[.]cpp$")
+else()
+    list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "/extras/(temporal_ffx|framegen_ffx|ffx_files|temporal_xess|temporal_dlss)[.]cpp$")
+endif()
+if(NXRT_LINUX)
+    # Windows-only display code (DXGI) has an SDL3 twin on Linux (win_display_sdl.cpp, the same header)
+    list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "/extras/win_display[.]cpp$")
+    include(${CMAKE_CURRENT_LIST_DIR}/linux_pending_gfx.cmake)   # NXRT_LINUX_GFX_PENDING: gfx sources not yet ported (the NVN slice's files)
+    foreach(_p ${NXRT_LINUX_GFX_PENDING})
+        list(REMOVE_ITEM NXRT_GFX_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${_p}")
+    endforeach()
+else()
+    list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "/extras/win_display_sdl[.]cpp$")
+endif()
 add_library(nxrt_gfx STATIC ${NXRT_GFX_SOURCES})
+target_compile_definitions(nxrt_gfx PUBLIC NXRT_VENDOR_UPSCALERS=$<BOOL:${NXRT_VENDOR_UPSCALERS}>)
 # The About page of the F1 menu shows the commit this build was made from (read when CMake configures; absent without git).
 find_package(Git QUIET)
 if(GIT_FOUND)
@@ -79,7 +113,9 @@ target_compile_definitions(nxrt_gfx PUBLIC VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYN
 
 add_executable(nxrt_gfx_demo apps/gfx_demo.cpp)
 target_link_libraries(nxrt_gfx_demo PRIVATE nxrt_gfx)
-target_link_options(nxrt_gfx_demo PRIVATE /MAP /DEBUG /STACK:8388608)
+if(WIN32)
+    target_link_options(nxrt_gfx_demo PRIVATE /MAP /DEBUG /STACK:8388608)
+endif()
 foreach(dll ${NXRT_A2B_DLLS})
     add_custom_command(TARGET nxrt_gfx_demo POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:nxrt_gfx_demo>")
 endforeach()
@@ -115,7 +151,9 @@ if(NXRT_BUILD_TESTS)
         target_include_directories(nxrt_gfx_tests PRIVATE "${NXRT_BC7_REF_DIR}")
         target_compile_definitions(nxrt_gfx_tests PRIVATE NXRT_HAVE_BC7_REF=1)
     endif()
-    target_link_options(nxrt_gfx_tests PRIVATE /MAP /STACK:8388608 /DEBUG)
+    if(WIN32)
+        target_link_options(nxrt_gfx_tests PRIVATE /MAP /STACK:8388608 /DEBUG)
+    endif()
     foreach(dll ${NXRT_A2B_DLLS})
         add_custom_command(TARGET nxrt_gfx_tests POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:nxrt_gfx_tests>")
     endforeach()
@@ -145,5 +183,7 @@ if(NXRT_BUILD_TESTS)
     message(STATUS "nxrt gfx test groups: ${NXRT_GFX_GROUPS}")
 endif()
 
-# The launcher (apps/launcher).
-include(${CMAKE_CURRENT_LIST_DIR}/launcher.cmake)
+# The launcher (apps/launcher): plain Win32, Windows only.
+if(WIN32)
+    include(${CMAKE_CURRENT_LIST_DIR}/launcher.cmake)
+endif()

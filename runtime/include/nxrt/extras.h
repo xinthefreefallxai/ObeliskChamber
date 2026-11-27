@@ -17,6 +17,10 @@
 #include <cstdint>
 #include <string>
 
+#ifndef NXRT_VENDOR_UPSCALERS
+#define NXRT_VENDOR_UPSCALERS 1   // a build that does not set it (cmake/gfx.cmake does) has the vendor upscalers, as Windows always had
+#endif
+
 namespace nxrt::extras {
 
 // ---- settings --------------------------------------------------------------------------------------------------------------------
@@ -130,6 +134,14 @@ Settings settings();
 void set_settings(const Settings& s);
 // Lock-free reads of the live upscale fields (the render thread asks every frame).
 UpscaleMode upscale_mode();
+
+// The vendor upscalers (FSR 3/4, XeSS, DLSS/DLAA) and FSR 3 / DLSS frame generation exist only in a build with NXRT_VENDOR_UPSCALERS (Windows
+// default; off on Linux). Without them every use of one falls back to the built-in TAAU.
+constexpr bool vendor_upscalers_built() { return NXRT_VENDOR_UPSCALERS != 0; }
+// An upscaler word of [dlss] upscaler ("taau", "bilinear", "fsr3", "dlss", "xess", "auto", ...) as this build can run it: unchanged when the
+// vendor upscalers are built or the word is a built-in one; otherwise "taau" for a vendor word and for "auto" (which would pick a vendor
+// one), with one log line per word. The back end (nvn) reads [dlss] upscaler through this.
+std::string upscaler_word_for_build(const std::string& word);
 float upscale_sharpness();
 int dlss_preset();                 // the DLSS model preset in use (0 = default): a game's own choice ([dlss] preset, set_dlss_preset_override) or [upscale] dlss_preset
 void set_dlss_preset_override(int preset);   // -1: none

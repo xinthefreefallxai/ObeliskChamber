@@ -27,6 +27,13 @@ bool temporal_mode(UpscaleMode m) { return m == UpscaleMode::Fsr3 || m == Upscal
 // The mode that runs: a game that upscales its own scene (game::Info::own_upscaler) takes no temporal [upscale] mode on top of it (the
 // settings keep the word, so the file is written back unchanged). Logged once per mode.
 UpscaleMode effective_mode(UpscaleMode m) {
+    if (!vendor_upscalers_built() && temporal_mode(m)) {   // Linux build: no vendor upscaler exists, the built-in TAAU is what runs
+        static std::atomic<int> logged_vendor{-1};
+        if (logged_vendor.exchange(static_cast<int>(m)) != static_cast<int>(m))
+            NXLOG_I("extras", "[upscale] mode %s is not in this build (no vendor upscalers, NXRT_VENDOR_UPSCALERS=OFF): the built-in TAAU is used",
+                    m == UpscaleMode::Fsr3 ? "fsr3" : m == UpscaleMode::Dlss ? "dlss" : m == UpscaleMode::Dlaa ? "dlaa" : "xess");
+        return UpscaleMode::Off;
+    }
     if (!temporal_mode(m) || !game::info().own_upscaler) return m;
     static std::atomic<int> logged{-1};
     if (logged.exchange(static_cast<int>(m)) != static_cast<int>(m))
@@ -343,6 +350,24 @@ void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_pe
     pk = std::max(pk, pw);
     if (paper) *paper = pw;
     if (peak) *peak = pk;
+}
+
+std::string upscaler_word_for_build(const std::string& word) {
+    if (vendor_upscalers_built()) return word;
+    const std::string w = lower(word);
+    const bool vendor = w == "fsr3" || w == "fsr" || w == "dlss" || w == "dlaa" || w == "xess" || w == "auto";
+    if (!vendor) return word;
+    static std::mutex mu;
+    static std::string logged;   // the words already reported, '|'-separated
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (logged.find("|" + w + "|") == std::string::npos) {
+            logged += "|" + w + "|";
+            NXLOG_I("extras", "upscaler \"%s\" is not in this build (no vendor upscalers, NXRT_VENDOR_UPSCALERS=OFF): the built-in TAAU is used",
+                    word.c_str());
+        }
+    }
+    return "taau";
 }
 
 }  // namespace nxrt::extras

@@ -576,6 +576,7 @@ bool upscale_available(extras::UpscaleMode m) {
         case extras::UpscaleMode::Off:
         case extras::UpscaleMode::Fsr1:
         case extras::UpscaleMode::Nis: return true;
+        // (without the vendor upscalers the four below answer false from vendor_stubs.cpp and the list does not show them)
         case extras::UpscaleMode::Fsr3: return extras::temporal_ffx_available();
         case extras::UpscaleMode::Dlss:
         case extras::UpscaleMode::Dlaa: return extras::temporal_dlss_available();
@@ -670,6 +671,9 @@ void upscale_group(Page& p) {
         for (extras::UpscaleMode m : kUpscaleOrder) {
             const int i = static_cast<int>(m);
             const bool ok = upscale_available(m);
+            if (!extras::vendor_upscalers_built() && (m == extras::UpscaleMode::Fsr3 || m == extras::UpscaleMode::Dlss ||
+                                                     m == extras::UpscaleMode::Dlaa || m == extras::UpscaleMode::Xess))
+                continue;   // not in this build: not offered (the Windows build lists them, greyed out when their files are missing)
             if (!ok) ImGui::BeginDisabled();
             if (ImGui::Selectable(kUpscaleNames[i], i == mode) && i != mode && ok) {
                 u.mode = m;

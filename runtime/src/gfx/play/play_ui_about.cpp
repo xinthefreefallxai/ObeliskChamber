@@ -4,7 +4,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h>
+#include "nxrt/os/proc.h"
 
 #include <cctype>
 #include <cfloat>
@@ -35,10 +35,9 @@ std::string absolute(const std::string& path) {
 }
 
 std::string exe_folder() {
-    char buf[MAX_PATH * 2] = {};
-    const DWORD n = GetModuleFileNameA(nullptr, buf, static_cast<DWORD>(sizeof buf));
-    if (n == 0 || n >= sizeof buf) return {};
-    return fs::path(buf).parent_path().string();
+    const std::string exe = os::exe_path();
+    if (exe.empty()) return {};
+    return fs::path(exe).parent_path().string();
 }
 
 bool exists(const std::string& path) {
