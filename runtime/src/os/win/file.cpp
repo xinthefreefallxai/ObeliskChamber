@@ -69,4 +69,32 @@ bool file_resize(File* f, uint64_t size) {
     return SetFilePointerEx(f->h, l, nullptr, FILE_BEGIN) && SetEndOfFile(f->h);
 }
 
+// The disposition is the only difference between the three read/write opens (what services/fs_volume.cpp's open_host did).
+static File* open_rw(const std::string& path, DWORD disposition) {
+    std::wstring w = win::widen(path);
+    HANDLE h = CreateFileW(w.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    return h == INVALID_HANDLE_VALUE ? nullptr : new File{h};
+}
+File* file_open_rw_existing(const std::string& path) { return open_rw(path, OPEN_EXISTING); }
+File* file_open_rw_new(const std::string& path) { return open_rw(path, CREATE_NEW); }
+bool file_flush(File* f) { return FlushFileBuffers(f->h) != 0; }
+bool file_replace(const std::string& from, const std::string& to) {
+    const std::wstring a = win::widen(from), b = win::widen(to);
+    return MoveFileExW(a.c_str(), b.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+bool file_times(const std::string& path, int64_t* created, int64_t* modified, int64_t* accessed) {
+    const std::wstring w = win::widen(path);
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(w.c_str(), GetFileExInfoStandard, &d)) return false;
+    auto posix = [](const FILETIME& ft) {
+        const uint64_t t = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        return static_cast<int64_t>(t / 10000000ull) - 11644473600ll;
+    };
+    *created = posix(d.ftCreationTime);
+    *modified = posix(d.ftLastWriteTime);
+    *accessed = posix(d.ftLastAccessTime);
+    return true;
+}
+
 }  // namespace nxrt::os

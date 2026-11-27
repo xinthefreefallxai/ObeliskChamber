@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// nxrt::os files on Linux: open(2) with O_CLOEXEC, pread/pwrite looped over short transfers and EINTR.
+// nxrt::os files on Linux: open(2) with O_CLOEXEC, pread/pwrite looped over short transfers and EINTR, fsync, statx for the times.
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <string>
 
 #include "nxrt/os/file.h"
 
@@ -54,5 +55,39 @@ bool file_size(File* f, uint64_t* out) {
     return true;
 }
 bool file_resize(File* f, uint64_t size) { return ftruncate(f->fd, static_cast<off_t>(size)) == 0; }
+
+File* file_open_rw_existing(const std::string& path) {
+    int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+    return fd < 0 ? nullptr : new File{fd};
+}
+File* file_open_rw_new(const std::string& path) {
+    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    return fd < 0 ? nullptr : new File{fd};
+}
+bool file_flush(File* f) {
+    while (fsync(f->fd) != 0)
+        if (errno != EINTR) return false;
+    return true;
+}
+bool file_replace(const std::string& from, const std::string& to) {
+    if (rename(from.c_str(), to.c_str()) != 0) return false;
+    // the rename is in the folder's data: sync the folder so that it survives a power loss (the WRITE_THROUGH of Windows)
+    const size_t slash = to.rfind('/');
+    const std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : to.substr(0, slash));
+    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        fsync(fd);
+        close(fd);
+    }
+    return true;
+}
+bool file_times(const std::string& path, int64_t* created, int64_t* modified, int64_t* accessed) {
+    struct statx sx;
+    if (statx(AT_FDCWD, path.c_str(), 0, STATX_BASIC_STATS | STATX_BTIME, &sx) != 0) return false;
+    *modified = sx.stx_mtime.tv_sec;
+    *accessed = sx.stx_atime.tv_sec;
+    *created = (sx.stx_mask & STATX_BTIME) ? sx.stx_btime.tv_sec : sx.stx_mtime.tv_sec;
+    return true;
+}
 
 }  // namespace nxrt::os

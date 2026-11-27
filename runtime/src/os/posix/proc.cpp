@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nxrt::os process facts on Linux: /proc/self/exe, /proc/self/status (VmRSS, VmHWM) and getrusage for page faults, sched_getaffinity
-// for the CPU count (honours taskset / cgroup cpusets), setenv/getenv.
-#include <link.h>
+// for the CPU count (honours taskset / cgroup cpusets), setenv/getenv, kill(pid, 0) and flock for the save-data volumes.
+#include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -14,23 +17,6 @@
 #include "nxrt/os/proc.h"
 
 namespace nxrt::os {
-
-uintptr_t exe_image_base() {
-    static const uintptr_t base = [] {
-        uintptr_t r = 0;
-        dl_iterate_phdr(
-            [](dl_phdr_info* i, size_t, void* user) {
-                uint64_t lo = ~0ull;
-                for (int k = 0; k < i->dlpi_phnum; ++k)
-                    if (i->dlpi_phdr[k].p_type == PT_LOAD && i->dlpi_phdr[k].p_vaddr < lo) lo = i->dlpi_phdr[k].p_vaddr;
-                *static_cast<uintptr_t*>(user) = static_cast<uintptr_t>(i->dlpi_addr + (lo == ~0ull ? 0 : lo));
-                return 1;   // the first entry is the main program
-            },
-            &r);
-        return r;
-    }();
-    return base;
-}
 
 std::string exe_path() {
     char buf[PATH_MAX];
@@ -55,40 +41,6 @@ bool mem_use(MemUse* out) {
     out->page_faults = static_cast<uint64_t>(ru.ru_minflt + ru.ru_majflt);
     return rss != 0;
 }
-uint64_t private_bytes() {
-    FILE* f = std::fopen("/proc/self/status", "r");
-    if (!f) return 0;
-    uint64_t kb_total = 0;
-    char line[256];
-    while (std::fgets(line, sizeof line, f)) {
-        unsigned long long kb;
-        if (std::sscanf(line, "RssAnon: %llu kB", &kb) == 1 || std::sscanf(line, "RssShmem: %llu kB", &kb) == 1) kb_total += kb;
-    }
-    std::fclose(f);
-    return kb_total * 1024;
-}
-bool system_memory(SystemMem* out) {
-    FILE* f = std::fopen("/proc/meminfo", "r");
-    if (!f) return false;
-    uint64_t total = 0, avail = 0, swap_total = 0, swap_free = 0;
-    bool have_avail = false;
-    char line[256];
-    while (std::fgets(line, sizeof line, f)) {
-        unsigned long long kb;
-        if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) total = kb * 1024;
-        else if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) avail = kb * 1024, have_avail = true;
-        else if (std::sscanf(line, "SwapTotal: %llu kB", &kb) == 1) swap_total = kb * 1024;
-        else if (std::sscanf(line, "SwapFree: %llu kB", &kb) == 1) swap_free = kb * 1024;
-    }
-    std::fclose(f);
-    if (!total || !have_avail) return false;
-    out->ram_total = total;
-    out->ram_avail = avail;
-    out->commit_total = total + swap_total;
-    out->commit_avail = avail + swap_free;
-    return true;
-}
-[[noreturn]] void process_terminate(int code) { _exit(code); }
 uint32_t cpu_count() {
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -107,5 +59,34 @@ bool getenv_utf8(const char* name, std::string* out) {
     return true;
 }
 bool setenv_utf8(const char* name, const char* value) { return setenv(name, value, 1) == 0; }
+
+bool process_alive(uint32_t pid) {
+    if (kill(static_cast<pid_t>(pid), 0) == 0) return true;
+    return errno == EPERM;   // exists, but belongs to someone else (Windows: ERROR_ACCESS_DENIED counts as alive too)
+}
+
+struct NamedLock {
+    int fd;
+};
+// flock(2) on /tmp/nxrt_<name>.lock (or $TMPDIR): the kernel drops it when the process dies, as it does a Windows mutex.
+NamedLock* named_lock_acquire(const std::string& name) {
+    const char* tmp = std::getenv("TMPDIR");
+    std::string path = std::string(tmp && *tmp ? tmp : "/tmp") + "/nxrt_" + name + ".lock";
+    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (fd < 0) return nullptr;
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno != EINTR) {
+            close(fd);
+            return nullptr;
+        }
+    }
+    return new NamedLock{fd};
+}
+void named_lock_release(NamedLock* l) {
+    if (!l) return;
+    flock(l->fd, LOCK_UN);   // the lock file stays: removing it would let two processes lock two different files
+    close(l->fd);
+    delete l;
+}
 
 }  // namespace nxrt::os

@@ -17,4 +17,15 @@ size_t file_write_at(File*, uint64_t offset, const void* buf, size_t size);
 bool file_size(File*, uint64_t* out);
 bool file_resize(File*, uint64_t size);
 
+
+// Added for the host-folder file systems (services/fs_volume.cpp). All paths UTF-8.
+File* file_open_rw_existing(const std::string& utf8_path);  // read/write, an existing file only (OPEN_EXISTING); nullptr when absent
+File* file_open_rw_new(const std::string& utf8_path);       // read/write, created now, fails when it already exists (CREATE_NEW)
+bool file_flush(File*);                                     // writes the file's data to the device (FlushFileBuffers / fsync)
+// Renames `from` over `to` (replacing it) and returns once the rename is durable (MoveFileExW with REPLACE_EXISTING | WRITE_THROUGH;
+// rename(2) and fsync of the folder). False on failure.
+bool file_replace(const std::string& from_utf8, const std::string& to_utf8);
+// Creation, modification and access time of a file or folder, in seconds since 1970. On Linux the creation time is the birth time when the
+// file system reports it (statx), else the modification time.
+bool file_times(const std::string& utf8_path, int64_t* created, int64_t* modified, int64_t* accessed);
 }  // namespace nxrt::os

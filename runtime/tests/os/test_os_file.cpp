@@ -65,3 +65,41 @@ NXTEST(utf8_path) {
     CHECK(std::filesystem::exists(p));
     std::filesystem::remove(p);
 }
+
+NXTEST(open_modes_flush_replace_times) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("nxrt_os_file_modes_" + std::to_string(process_id()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string a = utf8_of(dir / "a.bin"), b = utf8_of(dir / "b.bin");
+    CHECK(file_open_rw_existing(a) == nullptr);             // not there yet
+    File* f = file_open_rw_new(a);
+    REQUIRE(f != nullptr);
+    CHECK(file_open_rw_new(a) == nullptr);                  // CREATE_NEW / O_EXCL: it exists now
+    CHECK_EQ(file_write_at(f, 0, "abc", 3), size_t(3));
+    CHECK(file_flush(f));
+    file_close(f);
+    f = file_open_rw_existing(a);
+    REQUIRE(f != nullptr);
+    char buf[4] = {};
+    CHECK_EQ(file_read_at(f, 0, buf, 3), size_t(3));
+    CHECK(std::memcmp(buf, "abc", 3) == 0);
+    file_close(f);
+
+    int64_t created = 0, modified = 0, accessed = 0;
+    REQUIRE(file_times(a, &created, &modified, &accessed));
+    CHECK(modified > 1600000000 && created > 1600000000 && accessed > 1600000000);
+    CHECK(!file_times(b, &created, &modified, &accessed));
+
+    f = file_open_rw_create(b);                             // replaced below
+    REQUIRE(f != nullptr);
+    file_close(f);
+    CHECK(file_replace(a, b));
+    CHECK(!fs::exists(dir / "a.bin"));
+    f = file_open_read(b);
+    REQUIRE(f != nullptr);
+    CHECK_EQ(file_read_at(f, 0, buf, 3), size_t(3));
+    CHECK(std::memcmp(buf, "abc", 3) == 0);
+    file_close(f);
+    fs::remove_all(dir);
+}
