@@ -224,6 +224,12 @@ endif()
 if(NXRT_BUILD_TESTS)
     enable_testing()
     file(GLOB NXRT_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp")
+    if(NXRT_LINUX)
+        include(cmake/linux_pending_tests.cmake)   # NXRT_LINUX_TESTS_PENDING: test sources that wait for another slice's headers
+        foreach(_p ${NXRT_LINUX_TESTS_PENDING})
+            list(REMOVE_ITEM NXRT_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${_p}")
+        endforeach()
+    endif()
     # The tests of the test game's own runtime-side code (games/<id>/tests/core) run in the same executable.
     if(NXRT_TEST_GAME)
         file(GLOB NXRT_GAME_CORE_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/games/${NXRT_TEST_GAME}/tests/core/*.cpp")
@@ -238,6 +244,11 @@ if(NXRT_BUILD_TESTS)
     # (HIGHENTROPYVA:NO) so the guest ranges at 0x71_0000_0000 and up are free; a 64 MiB main stack.
     if(WIN32)
         target_link_options(nxrt_tests PRIVATE /MAP /STACK:67108864 /HIGHENTROPYVA:NO /DEBUG)
+    else()
+        # Linux: the 64 MiB stack is the test thread's (tests/test_main.cpp creates it), so no stack option; the guest ranges at 0x71_0000_0000
+        # and up are free in a Linux process without a high-entropy switch. --export-dynamic keeps the executable's symbols in the dynamic
+        # table, so dladdr (the crash handler, the watchdog dump) names host code the way the linker map does on Windows.
+        target_link_options(nxrt_tests PRIVATE -rdynamic)
     endif()
 
     # One CTest entry per test group; the group names are listed by `nxrt_tests --list`. The list is read at configure

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_framework.h"
 #include "project_root.h"
-#include "nxrt/os/proc.h"
+#include "nxrt/os/os.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -33,7 +33,7 @@ void skip(const char* why) {
 }
 }  // namespace nxtest
 
-int main(int argc, char** argv) {
+static int run_tests(int argc, char** argv) {
     using namespace nxtest;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     // The write-watch tests count faults page by page: no [memory] write_watch_coalesce unless a test turns it on.
@@ -89,3 +89,33 @@ int main(int argc, char** argv) {
     std::printf("SUMMARY %s: %d passed, %d failed, %d skipped (of %d)\n", want, passed, failed, skipped, ran);
     return failed ? 1 : 0;
 }
+
+// Windows links the test executable with a 64 MiB main stack (/STACK in CMakeLists.txt): several cases run deep guest call chains on the host
+// stack. Linux has no link-time stack size for the main thread (it is the shell's `ulimit -s`, 8 MiB), so the tests run on a thread whose stack
+// is 64 MiB; main only waits for it and returns its status.
+#ifdef _WIN32
+int main(int argc, char** argv) { return run_tests(argc, argv); }
+#else
+namespace {
+struct MainArgs {
+    int argc;
+    char** argv;
+    int rc;
+};
+}  // namespace
+
+int main(int argc, char** argv) {
+    MainArgs a{argc, argv, 1};
+    nxrt::os::fault_thread_init();       // the main thread too: a fault here must still reach the handlers
+    nxrt::os::ThreadDesc d;
+    d.stack_size = 64u << 20;
+    d.name = "nxrt_tests";
+    nxrt::os::Thread* t = nxrt::os::thread_create(d, [](void* p) { auto* m = static_cast<MainArgs*>(p); m->rc = run_tests(m->argc, m->argv); }, &a);
+    if (!t) {
+        std::fprintf(stderr, "cannot create the 64 MiB test thread\n");
+        return 99;
+    }
+    nxrt::os::thread_join(t);
+    return a.rc;
+}
+#endif
