@@ -50,8 +50,5 @@ set(NXRT_LINUX_PENDING
     src/services/logfault.cpp
     src/services/misc.cpp
     src/services/mods_dll.cpp
-    src/testtools/tt_core.cpp
-    src/testtools/tt_game.cpp
-    src/testtools/tt_runner.cpp
     src/timestep/timestep.cpp
 )
