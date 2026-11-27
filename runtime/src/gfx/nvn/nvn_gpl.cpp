@@ -51,6 +51,7 @@
 #include "nxrt/config.h"
 #include "nxrt/cpu_limit.h"
 #include "nxrt/ftrace.h"
+#include "nxrt/os/os.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nxrt/overlay.h"
@@ -728,7 +729,7 @@ void pace_shader_work() {
         return;
     }
     const int64_t ms = std::min<int64_t>(cap, 1 + static_cast<int64_t>(late / 2));
-    Sleep(static_cast<DWORD>(ms));
+    os::sleep_for_ms(static_cast<uint32_t>(ms));
     const uint64_t n = g_paced_n.fetch_add(1, std::memory_order_relaxed) + 1;
     g_paced_ms.fetch_add(static_cast<uint64_t>(ms), std::memory_order_relaxed);
     if (n == 1) NXLOG_I(kTag, "compile threads step aside for late frames: up to %lld ms after a frame over %.0f ms ([nvn] compile_pace_ms)", static_cast<long long>(cap), after);
@@ -762,6 +763,8 @@ void set_compile_thread_priority(bool background) {
         SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &st, sizeof st);
     }
 #else
+    // Linux: no change. Compile threads keep the normal priority: a nice value lowered here could not be raised again (priority
+    // inheritance, boost_thread) and EcoQoS has no equivalent, so the builds simply share the cores with the game.
     (void)background;
 #endif
 }
