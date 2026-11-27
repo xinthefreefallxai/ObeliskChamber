@@ -7,6 +7,7 @@
 #include "nxrt/os/file.h"
 #include "nxrt/os/futex.h"
 #include "nxrt/os/proc.h"
+#include "nxrt/os/spawn.h"
 #include "nxrt/os/thread.h"
 #include "nxrt/os/time.h"
 #include "nxrt/os/vm.h"

@@ -43,6 +43,30 @@ bool setenv_utf8(const char* name, const char* value) {
     std::wstring wn = win::widen(name), wv = win::widen(value);
     return _wputenv_s(wn.c_str(), wv.c_str()) == 0;
 }
+bool unsetenv_utf8(const char* name) { return _wputenv_s(win::widen(name).c_str(), L"") == 0; }   // an empty value removes it
+std::string temp_dir() {
+    std::wstring w(MAX_PATH + 1, L'\0');
+    DWORD n = GetTempPathW(static_cast<DWORD>(w.size()), w.data());
+    if (n >= w.size()) {
+        w.resize(n + 1);
+        n = GetTempPathW(static_cast<DWORD>(w.size()), w.data());
+    }
+    return n ? win::narrow(w.data(), n) : std::string();
+}
+void exit_now(int code) {
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+    for (;;) Sleep(INFINITE);   // not reached
+}
+void random_bytes(void* out, size_t n) {
+    using Fn = BOOLEAN(WINAPI*)(PVOID, ULONG);   // RtlGenRandom
+    static Fn fn = reinterpret_cast<Fn>(GetProcAddress(LoadLibraryA("advapi32.dll"), "SystemFunction036"));
+    if (fn) {
+        fn(out, static_cast<ULONG>(n));
+    } else {
+        uint8_t* b = static_cast<uint8_t*>(out);
+        for (size_t i = 0; i < n; i++) b[i] = static_cast<uint8_t>(rand());
+    }
+}
 
 // ---- CPU topology and process-wide scheduling ----
 std::vector<CpuCore> cpu_cores(int* other_groups) {

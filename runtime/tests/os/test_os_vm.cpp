@@ -84,73 +84,20 @@ NXTEST(section_two_views_share_bytes) {
     CHECK(section_unmap(c, 4 * ps));
 }
 
-// A section view mapped over the caller's own reservation, then handed back as a reservation; two views see the same bytes.
-NXTEST(section_view_over_own_reservation_and_back) {
+NXTEST(guarded_copy_survives_bad_addresses) {
     const size_t ps = page_size();
-    constexpr uintptr_t kOwn = kBase + 0x3000'0000ull;
-    void* res = vm_reserve(kOwn, 16 * ps);
-    REQUIRE(res == reinterpret_cast<void*>(kOwn));
-    Section* s = section_create(16 * ps);
-    REQUIRE(s != nullptr);
-    // section_map refuses the range (taken by our reservation); section_map_over takes it
-    CHECK(section_map(s, 0, 8 * ps, kOwn, Prot::RW) == nullptr);
-    char* a = static_cast<char*>(section_map_over(s, 0, 16 * ps, res, Prot::RW));
-    REQUIRE(a == res);
-    char* b = static_cast<char*>(section_map(s, 0, 16 * ps, kBase + 0x3800'0000ull, Prot::RW));   // a second view
-    REQUIRE(b != nullptr);
-    std::strcpy(a + ps, "through a");
-    CHECK(std::strcmp(b + ps, "through a") == 0);
-    b[5 * ps] = 7;
-    CHECK_EQ(a[5 * ps], char(7));
-    // the second view is a partial one of the section too
-    VmInfo vi{};
-    REQUIRE(vm_query(a, &vi));
-    CHECK(vi.committed);
-    CHECK(vi.prot == Prot::RW);
-
-    // back to a reservation: nothing accessible, the address space is still ours (nobody else can take it)
-    REQUIRE(section_unmap_to_reserved(a, 16 * ps));
-    REQUIRE(vm_query(a, &vi));
-    CHECK(vi.reserved);
-    CHECK(!vi.committed);
-    CHECK(vm_reserve(kOwn, ps) == nullptr);
-    CHECK(std::strcmp(b + ps, "through a") == 0);   // the other view keeps the section's pages
-    // and it can be committed as private memory (zero filled), then released
-    REQUIRE(vm_commit(a, ps, Prot::RW));
-    CHECK_EQ(a[ps - 1], char(0));
-    // a view of the second half over part of the reservation: offsets and sizes are independent of the reservation's
-    REQUIRE(vm_decommit(a, ps));
-    char* c = static_cast<char*>(section_map_over(s, 8 * ps, 4 * ps, a + 4 * ps, Prot::R));
-    REQUIRE(c == a + 4 * ps);
-    CHECK_EQ(c[0], char(0));   // section byte 8*ps: untouched
-    b[8 * ps + 1] = 9;
-    CHECK_EQ(c[1], char(9));
-    REQUIRE(section_unmap_to_reserved(c, 4 * ps));
-    CHECK(section_unmap(b, 16 * ps));
-    section_close(s);
-    CHECK(vm_release(res, 16 * ps));
-}
-
-NXTEST(prot_at_and_readable) {
-    const size_t ps = page_size();
-    constexpr uintptr_t kP = kBase + 0x4000'0000ull;
-    char* p = static_cast<char*>(vm_reserve(kP, 8 * ps));
-    REQUIRE(p != nullptr);
-    REQUIRE(vm_commit(p + ps, ps, Prot::R));
-    REQUIRE(vm_commit(p + 2 * ps, ps, Prot::RW));
-    Prot pr = Prot::RWX;
-    REQUIRE(vm_prot_at(p, &pr));
-    CHECK(pr == Prot::None);
-    REQUIRE(vm_prot_at(p + ps + 5, &pr));
-    CHECK(pr == Prot::R);
-    REQUIRE(vm_prot_at(p + 2 * ps, &pr));
-    CHECK(pr == Prot::RW);
-    REQUIRE(vm_prot_at(reinterpret_cast<void*>(kP + 0x1000'0000ull), &pr));   // not mapped
-    CHECK(pr == Prot::None);
-    CHECK(vm_readable(p + ps, ps));
-    CHECK(vm_readable(p + 2 * ps, 100));
-    CHECK(!vm_readable(p, 16));
-    CHECK(vm_readable(p + ps, 2 * ps));
-    CHECK(!vm_readable(p + ps, 3 * ps));
-    CHECK(vm_release(p, 8 * ps));
+    char* base = static_cast<char*>(vm_reserve(0, 4 * ps));
+    REQUIRE(base != nullptr);
+    REQUIRE(vm_commit(base, ps, Prot::RW));
+    REQUIRE(vm_commit(base + ps, ps, Prot::R));
+    std::strcpy(base, "guarded");
+    char out[16] = {};
+    CHECK(vm_read_guarded(base, out, 8));
+    CHECK(std::strcmp(out, "guarded") == 0);
+    CHECK(vm_write_guarded(base, "GUARDED", 8));
+    CHECK(std::strcmp(base, "GUARDED") == 0);
+    CHECK(!vm_read_guarded(base + 2 * ps, out, 8));        // reserved, no access
+    CHECK(!vm_write_guarded(base + 2 * ps, "x", 1));
+    CHECK(!vm_read_guarded(nullptr, out, 8));
+    vm_release(base, 4 * ps);
 }

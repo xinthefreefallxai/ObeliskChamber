@@ -6,6 +6,8 @@
 #   scripts/linux_check.sh [files...]      check the given files (paths relative to the current directory or to runtime/);
 #                                          default: every file of cmake/linux_pending.cmake
 #   scripts/linux_check.sh --all           check every nxrt source (src/**/*.cpp except src/gfx and src/os/win)
+#   scripts/linux_check.sh --tests         check src/testtools, games/*/*.cpp and tests/*.cpp (not tests/{gfx,launcher,lift,os}) and print a
+#                                          fresh cmake/linux_pending_tests.cmake on stdout
 #   scripts/linux_check.sh --regen         like --all, then print a fresh linux_pending.cmake on stdout (the file is not rewritten)
 #   CXX=clang++ JOBS=8 VERBOSE=1 scripts/linux_check.sh ...   (VERBOSE=1 prints the compiler errors of failing files)
 #
@@ -21,6 +23,7 @@ for a in "$@"; do
     case "$a" in
         --all) mode=all ;;
         --regen) mode=regen ;;
+        --tests) mode=tests ;;
         *) files+=("$a") ;;
     esac
 done
@@ -39,14 +42,11 @@ flags=(-std=c++20 -fsyntax-only -fPIC -pthread -Wall -Wno-unused-parameter -Wno-
        -DNXRT_HAVE_LIBVPX=0 -DNXRT_HAVE_DAV1D=0 -DNXRT_DAV1D_ASM_BUILT=0
        -I"$rt/include" -I"$rt/../recomp/include" -I"$gen" -I"$rt/third_party/dav1d/include")
 
-# FFmpeg headers for src/media/movie_ffmpeg*.cpp (Fedora keeps them under /usr/include/ffmpeg): from pkg-config when it knows them
-if ffcf="$(pkg-config --cflags libavformat libavcodec libavutil libswresample libswscale 2>/dev/null)" && [ -n "$ffcf" ]; then
-    read -r -a ffflags <<<"$ffcf"
-    flags+=("${ffflags[@]}")
-fi
-
-if [ "$mode" != files ]; then
-    mapfile -t files < <(cd "$rt" && find src -name '*.cpp' -not -path 'src/gfx/*' -not -path 'src/os/win/*' -not -name movie_mf.cpp | sort)
+if [ "$mode" = tests ]; then
+    mapfile -t files < <(cd "$rt" && { find src/testtools games -maxdepth 3 -name '*.cpp' -not -path 'games/*/tests/gfx/*' ; ls tests/*.cpp; \
+                                       find tests/data tests/fixture tests/sites tests/tools games/*/tests -name '*.cpp' 2>/dev/null; } | sort -u)
+elif [ "$mode" != files ]; then
+    mapfile -t files < <(cd "$rt" && find src -name '*.cpp' -not -path 'src/gfx/*' -not -path 'src/os/win/*' | sort)
 elif [ ${#files[@]} -eq 0 ]; then
     mapfile -t files < <(sed -n 's/^[[:space:]]*"\{0,1\}\(src\/[^"[:space:]]*\.cpp\)"\{0,1\}[[:space:]]*$/\1/p' "$rt/cmake/linux_pending.cmake")
 fi
@@ -69,9 +69,14 @@ trap 'rm -rf "$gen" "$out"' EXIT
 export cxx rt out
 export flags_str="${flags[*]}"   # arrays do not cross xargs: the flag string is re-split (no flag contains a space)
 check_one() {
-    local f="$1" log="$out/$(echo "$1" | tr '/' '_').log"
+    local f="$1" log="$out/$(echo "$1" | tr '/' '_').log" extra=""
+    # test and game sources get the include directories and definitions their CMake targets add
+    case "$f" in
+        tests/*) extra="-I$rt/tests -DNXRT_TEST_DATA_DIR=\"$rt/tests/data\"" ;;
+        games/*) extra="-I$rt/games -I$rt/games/ObeliskChamber -I$rt/src/gfx -I$rt/src/gfx/play" ;;
+    esac
     # shellcheck disable=SC2086
-    if (cd "$rt" && "$cxx" $flags_str "$f" -o /dev/null) >"$log" 2>&1; then
+    if (cd "$rt" && "$cxx" $flags_str $extra "$f" -o /dev/null) >"$log" 2>&1; then
         echo "PASS $f"
     else
         echo "FAIL $f"
@@ -88,6 +93,13 @@ if [ "${VERBOSE:-0}" = 1 ]; then
         echo "--- $f"
         grep -E 'error' "$out/$(echo "$f" | tr '/' '_').log" | head -3
     done
+fi
+if [ "$mode" = tests ]; then
+    echo
+    echo "# SPDX-License-Identifier: GPL-3.0-or-later"
+    echo "set(NXRT_LINUX_TESTS_PENDING"
+    grep '^FAIL' <<<"$results" | cut -d' ' -f2 | sort | sed 's/^/    /'
+    echo ")"
 fi
 if [ "$mode" = regen ]; then
     echo

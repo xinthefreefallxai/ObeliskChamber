@@ -74,7 +74,7 @@ bool vm_query(const void* addr, VmInfo* out) {
     FILE* f = std::fopen("/proc/self/maps", "r");
     if (!f) return false;
     const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
-    uintptr_t run_lo = 0, run_hi = 0, prev_hi = 0;   // prev_hi: end of the run before the current one (the hole starts there)
+    uintptr_t run_lo = 0, run_hi = 0;
     char run_perm[5] = {};
     bool have_run = false, found = false;
     char line[512];
@@ -90,7 +90,6 @@ bool vm_query(const void* addr, VmInfo* out) {
             found = true;
             break;
         }
-        prev_hi = have_run ? run_hi : 0;
         run_lo = lo;
         run_hi = hi;
         std::memcpy(run_perm, perm, 5);
@@ -99,12 +98,9 @@ bool vm_query(const void* addr, VmInfo* out) {
     }
     std::fclose(f);
     if (!found && have_run && a >= run_lo && a < run_hi) found = true;
-    if (!found) {   // unmapped address space: the whole hole around the address, as VirtualQuery reports a free region
-        constexpr uintptr_t kUserEnd = 0x800000000000ull;
-        const uintptr_t hole_lo = have_run && a >= run_hi ? run_hi : prev_hi;
-        const uintptr_t hole_hi = have_run && a < run_lo ? run_lo : kUserEnd;
-        out->base = reinterpret_cast<void*>(hole_lo);
-        out->size = hole_hi > hole_lo ? hole_hi - hole_lo : page_size();
+    if (!found) {   // unmapped address space
+        out->base = const_cast<void*>(addr);
+        out->size = page_size();
         out->reserved = out->committed = false;
         out->prot = Prot::None;
         return true;
@@ -140,82 +136,13 @@ void* section_map(Section* s, uint64_t offset, size_t size, uintptr_t addr, Prot
 }
 bool section_unmap(void* view, size_t size) { return munmap(view, size) == 0; }
 
-void* section_map_over(Section* s, uint64_t offset, size_t size, void* addr, Prot prot) {
-    // MAP_FIXED over our own PROT_NONE reservation: one atomic replacement, no window in which the range is free
-    void* p = mmap(addr, size, prot_flags(prot), MAP_SHARED | MAP_FIXED, s->fd, static_cast<off_t>(offset));
-    return p == MAP_FAILED ? nullptr : p;
+bool vm_read_guarded(const void* src, void* dst, size_t n) {
+    iovec l{dst, n}, r{const_cast<void*>(src), n};
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == static_cast<ssize_t>(n);
 }
-bool section_unmap_to_reserved(void* view, size_t size) {
-    return mmap(view, size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+bool vm_write_guarded(void* dst, const void* src, size_t n) {
+    iovec l{const_cast<void*>(src), n}, r{dst, n};
+    return process_vm_writev(getpid(), &l, 1, &r, 1, 0) == static_cast<ssize_t>(n);
 }
-
-// /proc/self/maps with open/read/close only (async-signal-safe), parsed as a stream so no line has to fit a buffer.
-bool vm_prot_at(const void* addr, Prot* out) {
-    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
-    enum { Lo, Hi, Perm, Rest } st = Lo;
-    uintptr_t lo = 0, hi = 0;
-    char perm[4] = {};
-    int np = 0;
-    bool found = false, done = false;
-    char buf[1024];
-    while (!done) {
-        const ssize_t n = read(fd, buf, sizeof buf);
-        if (n <= 0) break;
-        for (ssize_t i = 0; i < n && !done; i++) {
-            const char c = buf[i];
-            switch (st) {
-                case Lo:
-                    if (c == '-') { st = Hi; hi = 0; }
-                    else lo = lo * 16 + static_cast<uintptr_t>(c <= '9' ? c - '0' : c - 'a' + 10);
-                    break;
-                case Hi:
-                    if (c == ' ') { st = Perm; np = 0; }
-                    else hi = hi * 16 + static_cast<uintptr_t>(c <= '9' ? c - '0' : c - 'a' + 10);
-                    break;
-                case Perm:
-                    if (np < 4) perm[np++] = c;
-                    if (np == 4) {
-                        if (a >= lo && a < hi) { found = true; done = true; }
-                        st = Rest;
-                    }
-                    break;
-                case Rest:
-                    if (c == '\n') { st = Lo; lo = 0; }
-                    break;
-            }
-        }
-    }
-    close(fd);
-    if (!found) {
-        *out = Prot::None;
-        return true;
-    }
-    *out = prot_of(perm[0] == 'r', perm[1] == 'w', perm[2] == 'x');
-    return true;
-}
-
-bool vm_readable(const void* p, size_t n) {
-    char tmp[256];
-    const char* src = static_cast<const char*>(p);
-    while (n) {
-        const size_t k = n < sizeof tmp ? n : sizeof tmp;
-        iovec local{tmp, k}, remote{const_cast<char*>(src), k};
-        const ssize_t r = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-        if (r < 0) {
-            if (errno == EFAULT) return false;
-            Prot pr;   // the call is unavailable (seccomp, old kernel): ask the mapping table about the first page
-            return vm_prot_at(p, &pr) && pr != Prot::None;
-        }
-        if (static_cast<size_t>(r) != k) return false;
-        src += k;
-        n -= k;
-    }
-    return true;
-}
-
-uint32_t vm_last_error() { return static_cast<uint32_t>(errno); }
-bool vm_error_is_out_of_memory(uint32_t err) { return err == ENOMEM; }
 
 }  // namespace nxrt::os
