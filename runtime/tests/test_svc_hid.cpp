@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 
+#include "test_platform.h"
 #include "../src/services/hid_shm.h"
 #include "nxrt/config.h"
 #include "nxrt/input_source.h"

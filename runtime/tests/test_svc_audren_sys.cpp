@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 
+#include "test_platform.h"
 #include "../src/services/audren/Server/AudioRendererManager.h"
 #include "../src/services/audren/Integration/HostAudioDevice.h"
 #include "../src/services/audren/audren_types.h"

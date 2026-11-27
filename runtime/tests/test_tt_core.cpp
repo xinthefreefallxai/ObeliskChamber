@@ -4,7 +4,7 @@
 // memory-region hashing, the warp sequence (host functions registered at the guest addresses of the real functions) and @shot.
 #include "test_framework.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <cmath>
 #include <cstdio>
@@ -546,7 +546,7 @@ NXTEST(watchdog_freeze_ends_a_scripted_run_with_code_5) {
     init();
     ::Ctx ctx{};
     frame_boundary(&ctx);                       // one frame, then the "game" hangs
-    for (int i = 0; i < 60 && r.exit_code_seen == -999; i++) Sleep(100);
+    for (int i = 0; i < 60 && r.exit_code_seen == -999; i++) nxtest::sleep_ms(100);
     CHECK_EQ(r.exit_code_seen, 5);
     CHECK(slurp(r.out + "\\result.json").find("\"verdict\":\"freeze\"") != std::string::npos);
     shutdown();

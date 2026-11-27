@@ -5,7 +5,7 @@
 
 #include "nxrt/symbols.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <algorithm>
 #include <atomic>

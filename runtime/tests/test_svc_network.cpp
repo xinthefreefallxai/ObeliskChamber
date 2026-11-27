@@ -2,6 +2,7 @@
 // Offline network services (S3c): what a console without a connection, friends or BCAT data answers. The request bytes and the
 // expected values are written out from Switchbrew's command ids and result codes (result = module | (description << 9)), not read from
 // the service under test.
+#include "test_platform.h"
 #include "svc_test_util.h"
 
 NXTEST_GROUP(svc_network)

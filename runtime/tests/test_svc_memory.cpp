@@ -7,7 +7,7 @@
 #include "nxrt/memory.h"
 #include "nxrt/svc.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <cstdint>
 #include <cstring>

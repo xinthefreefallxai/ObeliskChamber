@@ -4,7 +4,7 @@
 // Every case starts from kernel_reset + fn_clear + svc_init + mem::shutdown/init and ends with a kernel_reset (which joins its threads).
 // Guest threads never run CHECK (the failure counter is thread-local): they store results in atomics and the test thread checks them
 // after the join. Every wait has a 20 s deadline: a hung guest thread ends the run with exit code 3 instead of hanging CTest.
-#include <windows.h>
+#include "test_platform.h"
 
 #include <atomic>
 #include <chrono>
@@ -216,7 +216,7 @@ void fn_identity(::Ctx* c) {
 // Release gate for threads that must stay alive while the test inspects them.
 std::atomic<bool> g_release{false};
 void fn_wait_release(::Ctx*) {
-    while (!g_release.load()) Sleep(1);
+    while (!g_release.load()) nxtest::sleep_ms(1);
 }
 
 std::atomic<int> g_mid_reached{0};
@@ -672,7 +672,7 @@ NXTEST(main_thread_adopt_on_host_thread) {
     });
     {
         Deadline dl("main_thread_adopt helper");
-        while (!done.load()) Sleep(1);
+        while (!done.load()) nxtest::sleep_ms(1);
     }
     th.join();
     CHECK(adopted.load() != 0);
@@ -908,10 +908,10 @@ NXTEST(system_tick_monotonic_and_rate) {
     CHECK(monotonic);
 
     const uint64_t a = k::system_tick();
-    Sleep(100);
+    nxtest::sleep_ms(100);
     const uint64_t b = k::system_tick();
     const int64_t d = static_cast<int64_t>(b - a);
-    CHECK(d >= static_cast<int64_t>(hz / 10 - hz * 15 / 1000));   // Sleep(100) never returns early: at least 100 ms - 15 ms of ticks
+    CHECK(d >= static_cast<int64_t>(hz / 10 - hz * 15 / 1000));   // nxtest::sleep_ms(100) never returns early: at least 100 ms - 15 ms of ticks
     CHECK(d <= static_cast<int64_t>(hz / 10 * 50));                 // and returns (a busy machine may delay the wake-up by any amount: the upper bound only catches a wrong tick rate, 50x)
 
     const uint64_t before = k::system_tick();

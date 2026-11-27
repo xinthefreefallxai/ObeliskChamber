@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Service library framework: registration, events, shared memory, the title profile, the test client.
+#include "test_platform.h"
 #include "svc_test_util.h"
 
 #include <algorithm>

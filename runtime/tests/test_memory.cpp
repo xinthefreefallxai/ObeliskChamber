@@ -4,7 +4,7 @@
 #include "nxrt/config.h"
 #include "nxrt/memory.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -240,7 +240,7 @@ NXTEST(heap_commit_counts_each_page_once) {
 // heap_rw_pages commit what they cover; a decommitted page still faults.
 NXTEST(heap_lazy_commit_on_first_use) {
     mem::shutdown();
-    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");   // the test process turns it off in the environment (test_main.cpp)
+    nxtest::set_env("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");   // the test process turns it off in the environment (test_main.cpp)
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     constexpr uint64_t kGran = 2ull << 20;
@@ -248,7 +248,7 @@ NXTEST(heap_lazy_commit_on_first_use) {
     if (mem::heap_committed() != 0) {   // Wine: lazy commit stays off (no section heap there)
         nxtest::skip("heap_lazy_commit is off on this host");
         mem::shutdown();
-        _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+        nxtest::set_env("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
         return;
     }
     CHECK(mem::is_mapped(mem::kHeapBase, kPg));                  // but answers as mapped
@@ -273,7 +273,7 @@ NXTEST(heap_lazy_commit_on_first_use) {
     CHECK(!touch(mem::kHeapBase + 8 * kGran, false));
     CHECK(!touch(mem::kHeapBase + 16 * kGran, false));            // past what heap_commit asked for
     mem::shutdown();
-    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+    nxtest::set_env("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
 }
 
 // [memory] heap_lazy_commit with several threads touching the same 2 MiB granules at once and no write-tracker handler installed (as at
@@ -281,7 +281,7 @@ NXTEST(heap_lazy_commit_on_first_use) {
 // (a boot crash on the laptop, 2026-11-23). touch() catches what the vectored handlers pass on, so a lost access shows as a failure here.
 NXTEST(heap_lazy_commit_threads_racing_for_a_granule) {
     mem::shutdown();
-    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");
+    nxtest::set_env("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     constexpr uint64_t kGran = 2ull << 20, kGrans = 48;
@@ -289,7 +289,7 @@ NXTEST(heap_lazy_commit_threads_racing_for_a_granule) {
     if (mem::heap_committed() != 0) {   // Wine: lazy commit stays off
         nxtest::skip("heap_lazy_commit is off on this host");
         mem::shutdown();
-        _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+        nxtest::set_env("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
         return;
     }
     constexpr int kThreads = 8;
@@ -306,7 +306,7 @@ NXTEST(heap_lazy_commit_threads_racing_for_a_granule) {
     CHECK_EQ(lost.load(), 0);
     CHECK_EQ(mem::heap_committed(), kGrans * kGran);
     mem::shutdown();
-    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+    nxtest::set_env("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
 }
 
 NXTEST(alias_commit_through_alias_view_is_seen_by_primary) {

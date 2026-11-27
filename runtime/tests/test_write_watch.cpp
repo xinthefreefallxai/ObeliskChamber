@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // S38: page write tracking (include/nxrt/write_watch.h).
-#include <windows.h>
+#include "test_platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -77,9 +77,9 @@ NXTEST(arm_then_write_releases_the_page) {
 // [memory] write_watch_coalesce: the third write in a row on neighbouring pages releases the next 8 pages with its own; they count as
 // written, a page outside the region and a guarded page stop a run, and with the setting off every page faults.
 NXTEST(sequential_writes_release_pages_ahead) {
-    _putenv_s("NXRT_MEMORY_WRITE_WATCH_COALESCE", "1");
+    nxtest::set_env("NXRT_MEMORY_WRITE_WATCH_COALESCE", "1");
     ww::Region* r = setup();
-    _putenv_s("NXRT_MEMORY_WRITE_WATCH_COALESCE", "0");
+    nxtest::set_env("NXRT_MEMORY_WRITE_WATCH_COALESCE", "0");
     REQUIRE(r != nullptr);
     CHECK(ww::arm(r, 0, kPages));
     const uint64_t f0 = ww::faults(), c0 = ww::coalesced_pages();
@@ -199,7 +199,7 @@ NXTEST(writer_thread_while_arming) {
     int armed = 0;
     for (int i = 0; i < 3000; ++i)
         armed += ww::arm(r, static_cast<uint64_t>(i % 13), 4) ? 1 : 0;
-    for (int i = 0; i < 5000 && writes.load() == 0; ++i) Sleep(1);     // the writer may start late on a loaded machine
+    for (int i = 0; i < 5000 && writes.load() == 0; ++i) nxtest::sleep_ms(1);     // the writer may start late on a loaded machine
     stop.store(true);
     t.join();
     CHECK(armed > 0);

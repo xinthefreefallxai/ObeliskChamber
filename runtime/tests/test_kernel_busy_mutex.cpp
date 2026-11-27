@@ -2,7 +2,7 @@
 // nn::os::LockBusyMutex as host code (src/kernel/busy_mutex.cpp, debug note 240): it takes the lock the way the SDK does (lock word at +0x10,
 // disable count in TLS+0x100) and gives the processor away while it waits, so a waiter that outranks the holder on the same host
 // processor cannot starve it. Guest threads never run CHECK: results go through atomics and the test thread checks after the join.
-#include <windows.h>
+#include "test_platform.h"
 
 #include <atomic>
 #include <chrono>
@@ -64,7 +64,7 @@ NXTEST(waiter_that_outranks_the_holder_does_not_starve_it) {
         f.word()->store(0, std::memory_order_release);
         holder_done = true;
     });
-    while (!holder_ready) Sleep(1);
+    while (!holder_ready) nxtest::sleep_ms(1);
     std::thread waiter([&] {
         SetThreadAffinityMask(GetCurrentThread(), cpu);
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -73,7 +73,7 @@ NXTEST(waiter_that_outranks_the_holder_does_not_starve_it) {
         acquired = true;
     });
     const auto t0 = std::chrono::steady_clock::now();
-    while (!acquired && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10)) Sleep(5);
+    while (!acquired && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10)) nxtest::sleep_ms(5);
     const bool got = acquired.load();
     if (!got) f.word()->store(0);                             // let the threads end whatever happens
     holder.join();
@@ -117,7 +117,7 @@ NXTEST(wfe_spin_loop_does_not_starve_the_thread_it_waits_for) {
     std::thread releaser([&] {
         SetThreadAffinityMask(GetCurrentThread(), cpu);
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-        while (!spinner_started) Sleep(1);
+        while (!spinner_started) nxtest::sleep_ms(1);
         volatile uint64_t sink = 0;
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
         while (std::chrono::steady_clock::now() < until) sink += 1;     // 300 ms of work before it can release the spinner
@@ -132,7 +132,7 @@ NXTEST(wfe_spin_loop_does_not_starve_the_thread_it_waits_for) {
         done = true;
     });
     const auto t0 = std::chrono::steady_clock::now();
-    while (!done && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10)) Sleep(5);
+    while (!done && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10)) nxtest::sleep_ms(5);
     const bool got = done.load();
     if (!got) flag.store(1);
     releaser.join();

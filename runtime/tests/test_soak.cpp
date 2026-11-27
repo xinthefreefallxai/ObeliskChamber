@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // S34: gauges, the soak sampler, and the per-thread cache of the indirect-call dispatch.
-#include <windows.h>
+#include "test_platform.h"
 
 #include <atomic>
 #include <chrono>
@@ -80,7 +80,7 @@ NXTEST(gauge_register_again_replaces) {
 NXTEST(soak_sampler_writes_json_lines) {
     char tmp[MAX_PATH];
     GetTempPathA(sizeof tmp, tmp);
-    const std::string path = std::string(tmp) + "nxrt_soak_test_" + std::to_string(GetCurrentProcessId()) + ".jsonl";
+    const std::string path = std::string(tmp) + "nxrt_soak_test_" + std::to_string(nxtest::process_id()) + ".jsonl";
     std::remove(path.c_str());
     nxrt::config_set("diag", "soak_csv", path.c_str());
     nxrt::config_set("diag", "soak_interval_s", "0.5");
@@ -162,7 +162,7 @@ NXTEST(dispatch_cache_colliding_addresses) {
 NXTEST(sampling_profiler_writes_folded_stacks) {
     char tmp[MAX_PATH];
     GetTempPathA(sizeof tmp, tmp);
-    const std::string path = std::string(tmp) + "nxrt_prof_test_" + std::to_string(GetCurrentProcessId()) + ".folded";
+    const std::string path = std::string(tmp) + "nxrt_prof_test_" + std::to_string(nxtest::process_id()) + ".folded";
     std::remove(path.c_str());
     nxrt::config_set("prof", "sample_hz", "200");
     nxrt::config_set("prof", "sample_out", path.c_str());

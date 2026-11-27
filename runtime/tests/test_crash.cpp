@@ -11,7 +11,7 @@
 #include "nxrt/memory.h"
 #include "nxrt/write_watch.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -261,12 +261,12 @@ bool run_child(const char* mode, const std::string& report, const std::string& l
     std::string cmd = std::string("\"") + exe + "\" --child " + mode + " \"" + report + "\"";
     std::vector<char> cmdline(cmd.begin(), cmd.end());
     cmdline.push_back('\0');
-    SetEnvironmentVariableA("NXRT_LOG", log.c_str());
+    nxtest::set_env("NXRT_LOG", log.c_str());
     STARTUPINFOA si{};
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessA(exe, cmdline.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
-    SetEnvironmentVariableA("NXRT_LOG", nullptr);
+    nxtest::set_env("NXRT_LOG", nullptr);
     if (!ok) return false;
     bool finished = WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0;
     if (!finished) TerminateProcess(pi.hProcess, 1);

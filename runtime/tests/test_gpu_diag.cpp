@@ -5,7 +5,7 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -79,7 +79,7 @@ NXTEST(first_failure_and_device_lost_not_masked_by_oom) {
 
 NXTEST(dispatch_ring_wraparound_and_formatting) {
     nxrt::diag_gpu_reset_for_test();
-    _putenv_s("NXRT_DIAG_DISPATCH_RING", "");
+    nxtest::set_env("NXRT_DIAG_DISPATCH_RING", "");
 
     // Missing compute shader entry.
     {
@@ -107,15 +107,15 @@ NXTEST(dispatch_ring_wraparound_and_formatting) {
               "newest indirect dispatch formatting wrong");
 
     // Depth clamp via config env.
-    _putenv_s("NXRT_DIAG_DISPATCH_RING", "4");
+    nxtest::set_env("NXRT_DIAG_DISPATCH_RING", "4");
     const std::string small = nxrt::diag_dispatch_text();
     CHECK_MSG(has(small, "recent dispatches (last 4 of 70"), "depth override ignored");
     CHECK_MSG(!has(small, "  #66  "), "entry older than depth=4 included");
     CHECK_MSG(has(small, "  #67  "), "entry #67 missing at depth=4");
 
-    _putenv_s("NXRT_DIAG_DISPATCH_RING", "0");
+    nxtest::set_env("NXRT_DIAG_DISPATCH_RING", "0");
     CHECK_EQ(nxrt::diag_dispatch_text(), std::string(""));
-    _putenv_s("NXRT_DIAG_DISPATCH_RING", "");
+    nxtest::set_env("NXRT_DIAG_DISPATCH_RING", "");
 }
 
 namespace {

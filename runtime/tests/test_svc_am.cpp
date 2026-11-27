@@ -3,7 +3,7 @@
 // Request bytes and expected reply bytes are written out from Switchbrew "Applet Manager services" and ScarletNX am.swipc, and from
 // Ryujinx for the result codes (module 128: result = module | description << 9), not read from the service.
 #include <filesystem>
-#include <windows.h>
+#include "test_platform.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -445,7 +445,7 @@ NXTEST(swkbdui_ask_answer) {
     CHECK(sk::pending(nullptr) == 0);
     auto wait_open = [] {
         uint64_t id = 0;
-        for (int i = 0; i < 5000 && !(id = sk::pending(nullptr)); ++i) Sleep(1);
+        for (int i = 0; i < 5000 && !(id = sk::pending(nullptr)); ++i) nxtest::sleep_ms(1);
         return id;
     };
     sk::Request req;
@@ -465,7 +465,7 @@ NXTEST(swkbdui_ask_answer) {
     CHECK(seen.initial == "Jo");
     CHECK(seen.max_len == 10u);
     sk::answer(id + 1, true, "wrong");               // not the open question: ignored
-    Sleep(30);
+    nxtest::sleep_ms(30);
     CHECK(!done.load());
     CHECK(sk::pending(nullptr) == id);
     sk::answer(id, true, "Josh");
@@ -572,7 +572,7 @@ NXTEST(am_save_data_extend_and_size) {
 
 NXTEST(am_ensure_save_data) {
     nxsvc::Env env;
-    const std::string dir = (std::filesystem::temp_directory_path() / ("nxrt_am_save_" + std::to_string(GetCurrentProcessId()))).string();
+    const std::string dir = (std::filesystem::temp_directory_path() / ("nxrt_am_save_" + std::to_string(nxtest::process_id()))).string();
     std::filesystem::remove_all(dir);
     config_set("fs", "save_dir", dir.c_str());
     nxsvc::Session proxy = open_proxy();

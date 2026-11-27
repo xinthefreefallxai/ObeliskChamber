@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "test_platform.h"
 #include "nxrt/config.h"
 #include "svc_test_util.h"
 

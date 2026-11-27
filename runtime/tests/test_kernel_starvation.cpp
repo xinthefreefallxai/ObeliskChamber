@@ -2,7 +2,7 @@
 // The starvation guard (src/kernel/starvation_guard.cpp, debug note 422): a guest thread in the lowest priority band that the host leaves
 // ready on its pinned processor, because ordinary programs keep that processor busy, gets a time slice at top priority now and then.
 // Guest threads never run CHECK: results go through atomics and the test thread checks after the join.
-#include <windows.h>
+#include "test_platform.h"
 
 #include <atomic>
 #include <chrono>
@@ -81,15 +81,15 @@ NXTEST(boosts_a_lowest_band_thread_that_other_programs_starve) {
             volatile uint64_t x = 0;
             while (!hogs_stop.load(std::memory_order_relaxed)) x += 1;
         });
-    Sleep(200);
+    nxtest::sleep_ms(200);
     REQUIRE(k::thread_start(h) == k::kOk);
     auto t = k::handle_as<k::KThread>(h);
     HANDLE host = static_cast<HANDLE>(t->host_handle);
-    Sleep(3000);
+    nxtest::sleep_ms(3000);
     const uint64_t without = cpu_ms(host);               // no guard yet: the hogs outrank the lowest band
     const uint64_t boosts0 = k::starvation_boosts();
     k::starvation_guard_start();
-    Sleep(4000);
+    nxtest::sleep_ms(4000);
     const uint64_t with = cpu_ms(host) - without;
     const uint64_t boosts = k::starvation_boosts() - boosts0;
     g_stop = true;

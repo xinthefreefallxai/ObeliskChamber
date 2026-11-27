@@ -5,7 +5,7 @@
 
 #include "nxrt/sync.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <atomic>
 #include <chrono>

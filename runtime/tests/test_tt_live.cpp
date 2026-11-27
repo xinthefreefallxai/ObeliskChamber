@@ -4,7 +4,7 @@
 // a line that does not parse: it is skipped with a note in the status, and the run goes on.
 #include "test_framework.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <cstdlib>
 #include <fstream>
@@ -40,7 +40,7 @@ std::string wait_status(const std::string& status, const char* what) {
     for (int waited = 0; waited < 10000; waited += 10) {
         const std::string s = slurp(status);
         if (s.find(what) != std::string::npos) return s;
-        Sleep(10);
+        nxtest::sleep_ms(10);
     }
     return std::string();
 }

@@ -3,6 +3,7 @@
 // The sizes come from the hand derivations in test_svc_audren_sys.cpp (Ryujinx AudioRenderSystem.GetWorkBufferSize).
 #include <cstring>
 
+#include "test_platform.h"
 #include "../src/services/audren/audren_types.h"
 #include "svc_test_util.h"
 

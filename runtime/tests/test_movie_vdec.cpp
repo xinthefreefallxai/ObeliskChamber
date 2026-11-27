@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Tests for the Switch 2 AV1 movie decoder (media/movie_vdec.cpp): the dav1d thread hook (third_party/dav1d/src/win32/thread.c),
 // frame-level parallelism settings, and the SSE2 I420 -> NV12 converter (#40).
-#include <windows.h>
+#include "test_platform.h"
 
 #include <atomic>
 #include <cstdint>
@@ -95,7 +95,7 @@ NXTEST(dav1d_thread_hook_runs_on_each_task_thread) {
     Dav1dContext* c = nullptr;
     REQUIRE(dav1d_open(&c, &s) == 0);
     // dav1d_open creates its task threads (n_threads of them) but does not wait for them to run: wait here, 5 s at most
-    for (int i = 0; i < 500 && g_begins.load() < 4; ++i) Sleep(10);
+    for (int i = 0; i < 500 && g_begins.load() < 4; ++i) nxtest::sleep_ms(10);
     const int begun = g_begins.load();
     CHECK_EQ(begun, 4);
     CHECK_EQ(g_prio_ok.load(), begun);

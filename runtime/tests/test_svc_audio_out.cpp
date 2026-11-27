@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // audout:u and audin:u (S3c). Request bytes and expected reply bytes are written out from Switchbrew's Audio_services page
 // (command ids, AudioOutParameter / AudioOutParameterInternal / AudioOutBuffer layouts, result 153-2 = 0x499, 153-1 = 0x299).
+#include "test_platform.h"
 #include "svc_test_util.h"
 
 #include <cstring>

@@ -6,7 +6,7 @@
 // ffmpeg say; it needs the movie folder made by tools/media/movie_oracle.py (game data read at test time, never committed) and skips without
 // it:   NXRT_MOVIE_DIR=<dir with expected.tsv, <id>.mp4, <id>.md5, <id>.pts, <id>.ref.pcm>   [NXRT_MOVIE_OUT=<dir for decoded PCM>]
 //       [NXRT_MOVIE_ONLY=<id prefix>]  [NXRT_MOVIE_THREADS=8]  [NXRT_MOVIE_FRAME_STEP=1 (check every n-th frame hash)]
-#include <windows.h>
+#include "test_platform.h"
 #include <bcrypt.h>
 
 #include <algorithm>

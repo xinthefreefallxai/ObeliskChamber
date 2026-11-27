@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_framework.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <cstdint>
 #include <cstring>

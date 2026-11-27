@@ -2,6 +2,7 @@
 // Settings services set and set:sys (S3c). Request bytes and expected replies are written out by hand from Switchbrew's
 // "Settings services" and "System Version Title" pages (layouts and result codes as libnx and ScarletNX lay them out), never read
 // from the implementation.
+#include "test_platform.h"
 #include "svc_test_util.h"
 
 #include <cstring>

@@ -5,7 +5,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include "test_platform.h"
 #include <winioctl.h>
 
 #include <algorithm>
@@ -87,7 +87,7 @@ struct TempTree {
         std::error_code ec;
         std::wstring base = std::filesystem::temp_directory_path(ec).wstring();
         while (!base.empty() && base.back() == L'\\') base.pop_back();   // the temp path ends with a separator
-        root = std::filesystem::path(L"\\\\?\\" + base + L"\\nxrt_romfs_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+        root = std::filesystem::path(L"\\\\?\\" + base + L"\\nxrt_romfs_" + std::to_wstring(nxtest::process_id()) + L"_" +
                                      std::to_wstring(seq++));
         std::filesystem::create_directories(root, ec);
     }

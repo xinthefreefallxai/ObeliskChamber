@@ -12,6 +12,7 @@
 // Values: PerformanceMode Normal 0, Boost 1; PerformanceConfiguration 0x00020003 is the Normal default (Switchbrew); ChargerType
 // EnoughPower 1 (Switchbrew). The apm module is 148 (Switchbrew Error_codes); InvalidParameters = module | (1 << 9) = 0x294
 // (description 1 from ryubing: Switchbrew lists no apm error rows, so that one value is not confirmed against Switchbrew).
+#include "test_platform.h"
 #include "nxrt/services_api.h"
 #include "svc_test_util.h"
 

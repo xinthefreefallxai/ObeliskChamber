@@ -9,7 +9,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/symbols.h"
 
-#include <windows.h>
+#include "test_platform.h"
 #include <intrin.h>
 
 #include <atomic>
@@ -114,7 +114,7 @@ struct Worker {
         } else {
             while (!stop) {
                 counter++;
-                Sleep(1);
+                nxtest::sleep_ms(1);
             }
         }
         nxrt::diag_unregister_thread();

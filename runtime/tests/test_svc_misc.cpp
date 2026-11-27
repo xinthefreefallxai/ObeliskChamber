@@ -6,7 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <vector>
-#include <windows.h>
+#include "test_platform.h"
 
 #include "svc_test_util.h"
 
@@ -126,7 +126,7 @@ NXTEST(misc_aoc_lists_supplied_dlc) {
     config_clear();
     services::profile_reload();
     const uint64_t base = services::profile().program_id + 0x1000ull;
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("nxrt_aoc_" + std::to_string(GetCurrentProcessId()));
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("nxrt_aoc_" + std::to_string(nxtest::process_id()));
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     char name[17];

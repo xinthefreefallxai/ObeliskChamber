@@ -6,7 +6,7 @@
 // threads never CHECK. They store results in atomics and the test thread checks them after joining.
 // Timing rule: sleeps and timeouts are only ever asserted as lower bounds (with 1 ms slack for the Windows timer) and upper bounds
 // that are generous enough for a loaded machine.
-#include <windows.h>
+#include "test_platform.h"
 
 #include <atomic>
 #include <chrono>
@@ -1085,7 +1085,7 @@ public:
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};
         lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &lim, sizeof lim);
-        const std::string sem_name = "Local\\nxrt_ks_hog_" + std::to_string(GetCurrentProcessId());
+        const std::string sem_name = "Local\\nxrt_ks_hog_" + std::to_string(nxtest::process_id());
         HANDLE ready = CreateSemaphoreA(nullptr, 0, 1000, sem_name.c_str());
         if (!ready) return false;
         char exe[MAX_PATH];
