@@ -7,8 +7,6 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#else
-#include <link.h>
 #endif
 
 #include "test_platform.h"
@@ -49,16 +47,8 @@ uint64_t fn_addr(F* f) {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f));
 }
 
-// The address the executable is loaded at (GetModuleHandle(nullptr)); Linux: the load bias of the main program from dl_iterate_phdr.
-uint64_t exe_base() {
-#ifdef _WIN32
-    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)));
-#else
-    uint64_t base = 0;
-    dl_iterate_phdr([](dl_phdr_info* i, size_t, void* out) { *static_cast<uint64_t*>(out) = i->dlpi_addr; return 1; }, &base);   // the first object is the program
-    return base;
-#endif
-}
+// The address the executable is loaded at (GetModuleHandle(nullptr) / the first PT_LOAD of the main program).
+uint64_t exe_base() { return static_cast<uint64_t>(nxrt::os::exe_image_base()); }
 
 std::string exe_path() { return nxrt::os::exe_path(); }
 
