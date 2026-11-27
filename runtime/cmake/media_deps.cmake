@@ -1,4 +1,24 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# FFmpeg (LGPL libraries, system install) for the Linux movie player (src/media/movie_ffmpeg*.cpp; Windows uses Media Foundation). Found through
+# pkg-config (libavformat libavcodec libavutil libswresample libswscale); NXRT_FFMPEG is ON on Linux and a missing library is an error. The
+# build needs only the headers of Fedora's `-free` FFmpeg; at run time the H.264 decoder comes from the full libavcodec (RPM Fusion's
+# libavcodec-freeworld, same ABI) or from libopenh264, else H.264 movies are skipped with a log line (movie_ffmpeg_decode.cpp).
+if(NXRT_LINUX)
+    set(_nxrt_ffmpeg_default ON)
+else()
+    set(_nxrt_ffmpeg_default OFF)
+endif()
+option(NXRT_FFMPEG "Build the FFmpeg movie backend (src/media/movie_ffmpeg*.cpp)" ${_nxrt_ffmpeg_default})
+if(NXRT_LINUX AND NOT NXRT_FFMPEG)
+    message(FATAL_ERROR "NXRT_FFMPEG=OFF: the Linux movie player is built on FFmpeg (src/media/movie_ffmpeg.cpp)")
+endif()
+if(NXRT_FFMPEG)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(NXRT_FFMPEG_LIBS REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswresample libswscale)
+    target_link_libraries(nxrt PUBLIC PkgConfig::NXRT_FFMPEG_LIBS)
+    message(STATUS "nxrt: FFmpeg libavformat ${NXRT_FFMPEG_LIBS_libavformat_VERSION}, libavcodec ${NXRT_FFMPEG_LIBS_libavcodec_VERSION} (movies)")
+endif()
+
 # libvpx (BSD-3-Clause; x86inc macros ISC) for the host nn::codec VP9/VP8 decoders (src/media/video_codec.cpp).
 # libvpx builds with its own configure script, not CMake, so it is taken prebuilt from vcpkg, static with the static MSVC runtime (/MT)
 # like everything else here:

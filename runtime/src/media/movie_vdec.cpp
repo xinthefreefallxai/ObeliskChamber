@@ -155,7 +155,9 @@ os::Priority g_priority = os::Priority::AboveNormal;   // of the decode worker a
 bool g_movie_clock = false;                 // [media] movie_clock (off by default: FE:FW paces frames by timestamp)
 bool g_skip = false;                        // [media] movies = skip: each movie ends at its first packet (vd_decode_async)
 std::atomic<int> g_skipped_logged{0};
+#ifdef _WIN32
 std::atomic<int> g_dav1d_threads{0};        // dav1d task threads alive (numbers their names)
+#endif
 
 // The calling thread as a movie decoder thread: its priority, no power throttling (EcoQoS would clock it down on a hybrid or a laptop CPU),
 // and a diag registration, so place_log, the sampling profiler and the freeze watchdog see it.

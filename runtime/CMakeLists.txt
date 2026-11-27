@@ -87,6 +87,13 @@ else()
     set(NXRT_OS_IMPL_DIR win)
     list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/os/posix/")
 endif()
+# The movie player's backend: Media Foundation on Windows (movie_mf.cpp), FFmpeg on Linux (movie_ffmpeg.cpp over movie_ffmpeg_decode.cpp). Both
+# export the same entry points (include/nxrt/movie.h), so exactly one protocol file is built.
+if(NXRT_LINUX)
+    list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/media/movie_mf\\.cpp$")
+else()
+    list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/media/movie_ffmpeg[a-z_]*\\.cpp$")
+endif()
 add_library(nxrt STATIC ${NXRT_SOURCES})
 target_include_directories(nxrt PUBLIC include)
 if(EXISTS "${NXRT_RECOMP_INCLUDE}")
@@ -132,7 +139,7 @@ add_custom_command(OUTPUT "${NXRT_EXPERIMENTAL_INC}"
 set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/diag/experimental.cpp" PROPERTIES OBJECT_DEPENDS "${NXRT_EXPERIMENTAL_INC}")
 target_sources(nxrt PRIVATE "${NXRT_EXPERIMENTAL_INC}")
 target_include_directories(nxrt PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-include(cmake/media_deps.cmake)   # libvpx for the Switch 2 video decoders (optional)
+include(cmake/media_deps.cmake)   # FFmpeg (Linux movies), libvpx and dav1d for the Switch 2 video decoders
 
 # nxrt::os tests (tests/os): a standalone executable that needs only the os layer, so it builds on Linux while the rest of the runtime
 # is ported. Always built on Linux; on Windows it comes with NXRT_BUILD_TESTS.
@@ -159,6 +166,31 @@ if(NXRT_LINUX OR NXRT_BUILD_TESTS)
         set_tests_properties(${g} PROPERTIES TIMEOUT 60)
     endforeach()
     message(STATUS "nxrt os test groups: ${NXRT_OS_GROUPS}")
+endif()
+
+# Media tests (tests/media): the FFmpeg decode layer and dav1d, standalone like the os tests. Their fixtures come from the system `ffmpeg`
+# command at test time; a case skips when it cannot encode the codec. Linux only (Windows plays movies through Media Foundation).
+if(NXRT_LINUX AND NXRT_FFMPEG)
+    enable_testing()
+    file(GLOB NXRT_MEDIA_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/media/*.cpp")
+    add_executable(nxrt_media_tests ${NXRT_MEDIA_TEST_SOURCES} tests/os/os_test_main.cpp src/media/movie_ffmpeg_decode.cpp)
+    target_include_directories(nxrt_media_tests PRIVATE tests include)
+    target_link_libraries(nxrt_media_tests PRIVATE PkgConfig::NXRT_FFMPEG_LIBS pthread)
+    if(NXRT_DAV1D)
+        target_link_libraries(nxrt_media_tests PRIVATE nxrt_dav1d)
+        target_compile_definitions(nxrt_media_tests PRIVATE NXRT_DAV1D_ASM_BUILT=$<BOOL:${NXRT_DAV1D_ASM}>)
+    endif()
+    set(NXRT_MEDIA_GROUPS media_ffmpeg)
+    if(NXRT_DAV1D)
+        list(APPEND NXRT_MEDIA_GROUPS media_dav1d)
+    else()
+        list(FILTER NXRT_MEDIA_TEST_SOURCES EXCLUDE REGEX "test_media_dav1d")
+    endif()
+    foreach(g ${NXRT_MEDIA_GROUPS})
+        add_test(NAME ${g} COMMAND nxrt_media_tests ${g} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(${g} PROPERTIES TIMEOUT 120)
+    endforeach()
+    message(STATUS "nxrt media test groups: ${NXRT_MEDIA_GROUPS}")
 endif()
 
 if(NXRT_BUILD_TESTS)
