@@ -1,3 +1,4 @@
+#include <filesystem>
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Live mode of the scripted-run runner (tt_runner.cpp, Runner::poll_live): when the script has no steps left, the run waits for lines
 // appended to the [test] live file, runs them, and writes <live>.status each time it goes idle. Covers the status handshake and @end, and
@@ -58,21 +59,21 @@ struct LiveRun {
     std::string live, status, out;
     std::thread th;
     explicit LiveRun(const char* name, const std::string& script_text) {
-        CreateDirectoryA("tt_test_out", nullptr);
-        out = std::string("tt_test_out\\") + name;
-        CreateDirectoryA(out.c_str(), nullptr);
-        live = out + "\\live.nxs";
+        std::filesystem::create_directories("tt_test_out");
+        out = std::string("tt_test_out/") + name;
+        std::filesystem::create_directories(out);
+        live = out + "/live.nxs";
         status = live + ".status";
-        DeleteFileA(status.c_str());
+        std::filesystem::remove(status);
         spit(live, "");
-        spit(out + "\\script.nxs", script_text);
+        spit(out + "/script.nxs", script_text);
         nxrt::config_clear();
         reset_for_tests();
         set_exit_handler(on_exit_code);
         g_exit_seen = -999;
         nxrt::config_set("test", "out", out.c_str());
         nxrt::config_set("test", "frame_source", "manual");
-        nxrt::config_set("test", "script", (out + "\\script.nxs").c_str());
+        nxrt::config_set("test", "script", (out + "/script.nxs").c_str());
         nxrt::config_set("test", "live", live.c_str());
         init();
         th = std::thread([] {
@@ -105,7 +106,7 @@ NXTEST(lines_appended_while_idle_run_and_end_the_run) {
     spit(r.live, "@end\n", true);
     r.join();
     CHECK_EQ(g_exit_seen, 0);
-    CHECK(slurp(r.out + "\\result.json").find("\"verdict\":\"pass\"") != std::string::npos);
+    CHECK(slurp(r.out + "/result.json").find("\"verdict\":\"pass\"") != std::string::npos);
 }
 
 NXTEST(a_line_that_does_not_parse_is_skipped_and_the_run_goes_on) {

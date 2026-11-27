@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -64,9 +65,9 @@ struct Rig {
 
     explicit Rig(const char* name) {
         cur = this;
-        out = std::string("tt_test_out\\") + name;
-        mgr = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x4f0000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        cgs = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x101000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        out = std::string("tt_test_out/") + name;
+        mgr = static_cast<uint8_t*>(nxtest::host_alloc(0x4f0000));
+        cgs = static_cast<uint8_t*>(nxtest::host_alloc(0x101000));
         tt_guid_to_bytes(kWorld, gs);
         std::memcpy(worlds, gs, 16);
         tt_guid_to_bytes(kAreaA, worlds + 0x10);
@@ -90,8 +91,8 @@ struct Rig {
     }
     void set_loader_queue(int32_t n) { std::memcpy(loader + 0xe8, &n, 4); }      // the load list count
     ~Rig() {
-        VirtualFree(mgr, 0, MEM_RELEASE);
-        VirtualFree(cgs, 0, MEM_RELEASE);
+        nxtest::host_free(mgr, 0x4f0000);
+        nxtest::host_free(cgs, 0x101000);
         cur = nullptr;
     }
     static void put(uint8_t* where, const void* ptr) { const uint64_t v = reinterpret_cast<uint64_t>(ptr); std::memcpy(where, &v, 8); }
@@ -140,8 +141,8 @@ std::string slurp(const std::string& p) {
 void spit(const std::string& p, const std::string& t) { std::ofstream f(p, std::ios::binary); f << t; }
 
 std::string scriptfile(const char* name, const std::string& text) {
-    CreateDirectoryA("tt_test_out", nullptr);
-    const std::string p = std::string("tt_test_out\\") + name;
+    std::filesystem::create_directories("tt_test_out");
+    const std::string p = std::string("tt_test_out/") + name;
     spit(p, text);
     return p;
 }
@@ -231,13 +232,13 @@ NXTEST(script_runs_and_passes) {
     run_frames(r, 200);
     CHECK(finished());
     CHECK_EQ(r.exit_code_seen, 0);
-    const std::string res = slurp(r.out + "\\result.json");
+    const std::string res = slurp(r.out + "/result.json");
     CHECK(res.find("\"verdict\":\"pass\"") != std::string::npos);
     CHECK(res.find("\"label\":\"walked\"") != std::string::npos);
     // UP held for 20 frames (+ the frame the hold takes effect): y = 0.5 per frame
     CHECK(std::fabs(r.xf[7] - 10.0f) < 0.01f);
     CHECK(std::fabs(r.xf[11] - 0.375f) < 1e-6f);
-    CHECK(!hashes_of(slurp(r.out + "\\trace.jsonl")).empty());
+    CHECK(!hashes_of(slurp(r.out + "/trace.jsonl")).empty());
     shutdown();
 }
 
@@ -248,7 +249,7 @@ NXTEST(wait_timeout_fails_with_the_script_line) {
     begin(r, {{"script", s}});
     run_frames(r, 100);
     CHECK_EQ(r.exit_code_seen, 1);
-    const std::string res = slurp(r.out + "\\result.json");
+    const std::string res = slurp(r.out + "/result.json");
     CHECK(res.find("\"verdict\":\"fail\"") != std::string::npos);
     CHECK(res.find("timeout.nxs:2:") != std::string::npos);
     CHECK(res.find("\"fail_line\":2") != std::string::npos);
@@ -262,7 +263,7 @@ NXTEST(assert_failure_ends_the_run) {
     begin(r, {{"script", s}});
     run_frames(r, 50);
     CHECK_EQ(r.exit_code_seen, 1);
-    CHECK(slurp(r.out + "\\result.json").find("assertion failed") != std::string::npos);
+    CHECK(slurp(r.out + "/result.json").find("assertion failed") != std::string::npos);
     shutdown();
 }
 
@@ -272,7 +273,7 @@ NXTEST(parse_error_is_exit_code_2) {
     const std::string s = scriptfile("bad.nxs", "5\nfrobnicate 3\n");
     begin(r, {{"script", s}});
     CHECK_EQ(r.exit_code_seen, 2);
-    CHECK(slurp(r.out + "\\result.json").find("bad.nxs:2") != std::string::npos);
+    CHECK(slurp(r.out + "/result.json").find("bad.nxs:2") != std::string::npos);
     shutdown();
 }
 
@@ -280,12 +281,12 @@ NXTEST(replay_of_a_recording_is_bit_identical) {
     if (skip_unless_mpr()) return;
     Rig a("rec");
     const std::string s = scriptfile("session.nxs", kSession);
-    const std::string rec = "tt_test_out\\session.nxin";
+    const std::string rec = "tt_test_out/session.nxin";
     begin(a, {{"script", s}, {"deterministic", "1"}, {"record", rec}});
     run_frames(a, 200);
     REQUIRE(a.exit_code_seen == 0);
     const uint64_t chain_script = chain_hash();
-    const auto trace_script = hashes_of(slurp(a.out + "\\trace.jsonl"));
+    const auto trace_script = hashes_of(slurp(a.out + "/trace.jsonl"));
     shutdown();
     CHECK(slurp(rec).find("# nxin 1") == 0);
 
@@ -297,7 +298,7 @@ NXTEST(replay_of_a_recording_is_bit_identical) {
         run_frames(b, 300);
         CHECK_EQ(b.exit_code_seen, 0);
         chain_replay[i] = chain_hash();
-        traces[i] = hashes_of(slurp(b.out + "\\trace.jsonl"));
+        traces[i] = hashes_of(slurp(b.out + "/trace.jsonl"));
         CHECK(std::fabs(b.xf[7] - 10.0f) < 0.01f);       // the replay moved the player the same way
         shutdown();
     }
@@ -317,7 +318,7 @@ NXTEST(two_script_runs_have_the_same_final_hash) {
         run_frames(r, 200);
         CHECK_EQ(r.exit_code_seen, 0);
         h[i] = chain_hash();
-        CHECK(slurp(r.out + "\\result.json").find("\"final_hash\":\"") != std::string::npos);
+        CHECK(slurp(r.out + "/result.json").find("\"final_hash\":\"") != std::string::npos);
         shutdown();
     }
     CHECK_EQ(h[0], h[1]);
@@ -415,9 +416,9 @@ NXTEST(warp_runs_the_practice_mod_sequence) {
     nxrt::fn_register(kBase + 0x40a820, fake_continue);
     nxrt::fn_register(kBase + 0xb01cc8, fake_gis);
     nxrt::fn_register(kBase + 0x410544, fake_quit);
-    spit("tt_test_out\\regions.tsv", std::string("# test table\nfrig\t") + kWorld + "\t\nfrig_b\t" + kWorld + "\t" + kAreaB + "\n");
+    spit("tt_test_out/regions.tsv", std::string("# test table\nfrig\t") + kWorld + "\t\nfrig_b\t" + kWorld + "\t" + kAreaB + "\n");
     const std::string s = scriptfile("warp.nxs", "2\n@warp frig frig_b\n@assert area == frig_b\n@assert world == frig\n@pass\n");
-    begin(r, {{"script", s}, {"regions", "tt_test_out\\regions.tsv"}});
+    begin(r, {{"script", s}, {"regions", "tt_test_out/regions.tsv"}});
     run_frames(r, 100);
     CHECK_EQ(r.exit_code_seen, 0);
     CHECK_EQ(r.warp_calls, 1);                              // SetCurrentWorldId once, ContinueWithNewInitialState got the right arguments
@@ -438,7 +439,7 @@ void register_warp_fakes() {
     nxrt::fn_register(kBase + 0x40a820, fake_continue);
     nxrt::fn_register(kBase + 0xb01cc8, fake_gis);
     nxrt::fn_register(kBase + 0x410544, fake_quit);
-    spit("tt_test_out\\regions.tsv", std::string("# test table\nfrig\t") + kWorld + "\t\nfrig_b\t" + kWorld + "\t" + kAreaB + "\n");
+    spit("tt_test_out/regions.tsv", std::string("# test table\nfrig\t") + kWorld + "\t\nfrig_b\t" + kWorld + "\t" + kAreaB + "\n");
 }
 const char* kWarpScript = "2\n@warp frig frig_b\n@assert area == frig_b\n@pass\n";
 }  // namespace
@@ -451,7 +452,7 @@ NXTEST(warp_waits_for_the_idle_resource_loader) {
     r.set_loader_queue(3);
     register_warp_fakes();
     const std::string s = scriptfile("warpgate.nxs", kWarpScript);
-    begin(r, {{"script", s}, {"regions", "tt_test_out\\regions.tsv"}});
+    begin(r, {{"script", s}, {"regions", "tt_test_out/regions.tsv"}});
     run_frames(r, 60);
     CHECK_EQ(r.warp_calls, 0);                              // still busy: no warp
     CHECK(!finished());
@@ -477,8 +478,8 @@ NXTEST(warp_gate_can_be_turned_off_and_gives_up_after_its_limit) {
         r.set_loader_queue(5);                              // busy for the whole run
         register_warp_fakes();
         const std::string s = scriptfile("warpgate2.nxs", kWarpScript);
-        if (mode == 0) begin(r, {{"script", s}, {"regions", "tt_test_out\\regions.tsv"}, {"warp_wait_loader", "0"}});
-        else begin(r, {{"script", s}, {"regions", "tt_test_out\\regions.tsv"}, {"warp_loader_max_ms", "0"}});
+        if (mode == 0) begin(r, {{"script", s}, {"regions", "tt_test_out/regions.tsv"}, {"warp_wait_loader", "0"}});
+        else begin(r, {{"script", s}, {"regions", "tt_test_out/regions.tsv"}, {"warp_loader_max_ms", "0"}});
         run_frames(r, 100);
         CHECK_EQ(r.warp_calls, 1);
         CHECK_EQ(r.exit_code_seen, 0);
@@ -498,9 +499,9 @@ NXTEST(shots_go_through_the_provider) {
     set_screenshot_provider(shot_ok, nullptr);
     run_frames(r, 50);
     CHECK_EQ(r.exit_code_seen, 0);
-    const std::string res = slurp(r.out + "\\result.json");
+    const std::string res = slurp(r.out + "/result.json");
     CHECK(res.find("\"first.png\"") != std::string::npos && res.find("\"second.png\"") != std::string::npos);
-    CHECK_EQ(slurp(r.out + "\\shots\\first.png"), std::string("PNG?"));
+    CHECK_EQ(slurp(r.out + "/shots/first.png"), std::string("PNG?"));
     shutdown();
     set_screenshot_provider(nullptr, nullptr);
 }
@@ -513,7 +514,7 @@ NXTEST(missing_provider_is_a_note_unless_required) {
         begin(r, {{"script", s}, {"require_shots", req ? "1" : "0"}});
         run_frames(r, 50);
         CHECK_EQ(r.exit_code_seen, req ? 1 : 0);
-        if (!req) CHECK(slurp(r.out + "\\result.json").find("\"missing_shots\":[\"x\"]") != std::string::npos);
+        if (!req) CHECK(slurp(r.out + "/result.json").find("\"missing_shots\":[\"x\"]") != std::string::npos);
         shutdown();
     }
 }
@@ -525,7 +526,7 @@ NXTEST(max_frames_budget_fails_the_run) {
     begin(r, {{"script", s}, {"max_frames", "30"}});
     run_frames(r, 500);
     CHECK_EQ(r.exit_code_seen, 1);
-    CHECK(slurp(r.out + "\\result.json").find("max_frames") != std::string::npos);
+    CHECK(slurp(r.out + "/result.json").find("max_frames") != std::string::npos);
     shutdown();
 }
 
@@ -548,7 +549,7 @@ NXTEST(watchdog_freeze_ends_a_scripted_run_with_code_5) {
     frame_boundary(&ctx);                       // one frame, then the "game" hangs
     for (int i = 0; i < 60 && r.exit_code_seen == -999; i++) nxtest::sleep_ms(100);
     CHECK_EQ(r.exit_code_seen, 5);
-    CHECK(slurp(r.out + "\\result.json").find("\"verdict\":\"freeze\"") != std::string::npos);
+    CHECK(slurp(r.out + "/result.json").find("\"verdict\":\"freeze\"") != std::string::npos);
     shutdown();
     nxrt::watchdog_stop();
 }

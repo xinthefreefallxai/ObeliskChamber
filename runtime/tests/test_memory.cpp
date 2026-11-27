@@ -33,41 +33,20 @@ constexpr uint32_t kFree = static_cast<uint32_t>(mem::kMemFree);
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
-// The access itself lives in a non-inlined callee: clang-cl's SEH only models faults at call sites (without
-// -fasync-exceptions), so a plain store inside the __try block would not reliably reach the handler.
-__declspec(noinline) void access_byte(uint64_t addr, bool write) {
-    if (write) {
-        *reinterpret_cast<volatile uint8_t*>(addr) = 0x5A;
-    } else {
-        volatile uint8_t v = *reinterpret_cast<volatile uint8_t*>(addr);
-        (void)v;
-    }
-}
-
 // 1 when one byte at addr can be read (write = false) or written (write = true), 0 when it raises an access violation.
-// Kept free of C++ objects so that the __try block is legal.
-__declspec(noinline) int touch(uint64_t addr, bool write) {
-    int ok = 1;
-    __try {
-        access_byte(addr, write);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        ok = 0;
-    }
-    return ok;
-}
+int touch(uint64_t addr, bool write) { return nxtest::probe_access(addr, write, 0x5A) ? 1 : 0; }
 
 uint32_t* word_at(uint64_t addr) { return reinterpret_cast<uint32_t*>(addr); }
 
-// The host's answer for [addr, addr + size): VirtualQuery over the same page span that mem::is_mapped uses, with no page table.
+// The host's answer for [addr, addr + size): vm_query over the same page span that mem::is_mapped uses, with no page table.
 bool host_mapped(uint64_t addr, uint64_t size) {
     const uint64_t start = addr & ~(kPg - 1);
     const uint64_t end = (addr + size + kPg - 1) & ~(kPg - 1);
     for (uint64_t cur = start; cur < end;) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof mbi) != sizeof mbi || mbi.RegionSize == 0) return false;
-        if (mbi.State != MEM_COMMIT) return false;
-        if ((mbi.Protect & 0xFF) == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) return false;
-        cur = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
+        nxrt::os::VmInfo vi{};
+        if (!nxrt::os::vm_query(reinterpret_cast<void*>(cur), &vi) || vi.size == 0) return false;
+        if (!vi.committed) return false;       // reserved, free, no-access or guard pages
+        cur = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(vi.base) + vi.size);
     }
     return true;
 }
@@ -153,7 +132,7 @@ NXTEST(commit_prot_none_read_faults) {
     const uint64_t a = mem::kMainBase;
     CHECK(mem::reserve_fixed(a, 0x10000, "test"));
     CHECK(mem::commit(a, kPg, mem::Prot::None));
-    CHECK(!touch(a, false));  // committed but PAGE_NOACCESS: read faults
+    CHECK(!touch(a, false));  // committed but no access: read faults
     CHECK(!mem::is_mapped(a, kPg));
     CHECK(mem::protect(a, kPg, mem::Prot::RW));
     CHECK(touch(a, true));
@@ -316,7 +295,7 @@ NXTEST(alias_commit_through_alias_view_is_seen_by_primary) {
     const uint64_t a = mem::heap_alias(0, kGr, 0, mem::Prot::RW);
     CHECK(a != 0);
     // Commit the range through the alias view itself, bypassing heap_commit.
-    CHECK(VirtualAlloc(reinterpret_cast<void*>(a), static_cast<SIZE_T>(kGr), MEM_COMMIT, PAGE_READWRITE) != nullptr);
+    CHECK(nxrt::os::vm_commit(reinterpret_cast<void*>(a), static_cast<size_t>(kGr), nxrt::os::Prot::RW));
     word_at(a)[7] = 0xCAFE0001u;
     CHECK_EQ(word_at(mem::kHeapBase)[7], 0xCAFE0001u);  // visible through the primary view
     CHECK_EQ(mem::heap_committed(), 0ull);              // the module counter only counts heap_commit

@@ -30,6 +30,24 @@ inline void set_env(const char* name, const char* value) {
     else nxrt::os::unsetenv_utf8(name);
 }
 
+// Host memory the test owns (VirtualAlloc(MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) / mmap): `host_alloc` returns zeroed read-write pages anywhere
+// in the address space, `host_free` takes the same size back. nullptr on failure.
+inline void* host_alloc(size_t n) {
+    void* p = nxrt::os::vm_reserve(0, n);
+    if (p && !nxrt::os::vm_commit(p, n, nxrt::os::Prot::RW)) {
+        nxrt::os::vm_release(p, n);
+        return nullptr;
+    }
+    return p;
+}
+inline void host_free(void* p, size_t n) { nxrt::os::vm_release(p, n); }
+
+// True when one byte at `addr` can be read (write = false) or written (write = true); false when the access raises an access violation
+// (SIGSEGV / SIGBUS on Linux, a structured exception on Windows). The access runs in this thread, so the runtime's fault handlers (lazy commit,
+// write watch, unmapped-page zero fill) see it as they see a guest access. A write stores `store` (0..255), or writes the old byte back when
+// `store` is -1. Call fault_thread_init() on threads other than the test thread first.
+bool probe_access(uint64_t addr, bool write, int store = -1);
+
 #ifdef _WIN32
 inline constexpr bool kWindowsHost = true;
 #else
@@ -38,15 +56,13 @@ inline constexpr bool kWindowsHost = false;
 
 }  // namespace nxtest
 
-// First statement of a case whose subject is Windows-only: on Linux the case reports SKIP and returns.
+// A function that must not be inlined (the SEH probes need a call site); both compilers are clang.
+#define NXTEST_NOINLINE __attribute__((noinline))
+
+// Body of a case whose subject is Windows-only (structured exceptions, Windows path forms, Wine): on Linux the case reports SKIP.
+//   NXTEST(case) { NXTEST_WINDOWS_ONLY("SEH") { ...body... } }
 #ifdef _WIN32
-#define NXTEST_WINDOWS_ONLY(why) \
-    do {                         \
-    } while (0)
+#define NXTEST_WINDOWS_ONLY(why) if (true)
 #else
-#define NXTEST_WINDOWS_ONLY(why) \
-    do {                         \
-        ::nxtest::skip("Windows only: " why); \
-        return;                  \
-    } while (0)
+#define NXTEST_WINDOWS_ONLY(why) if (::nxtest::skip("Windows only: " why); false)
 #endif
