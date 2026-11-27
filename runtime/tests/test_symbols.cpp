@@ -5,6 +5,12 @@
 
 #include "nxrt/symbols.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <link.h>
+#endif
+
 #include "test_platform.h"
 
 #include <algorithm>
@@ -12,6 +18,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -19,7 +26,7 @@
 NXTEST_GROUP(symbols)
 
 // Marker resolved by the real-map case. extern "C" keeps its name undecorated in the map.
-extern "C" __declspec(noinline) int nxrt_symtest_marker(volatile int* p) {
+extern "C" NXTEST_NOINLINE int nxrt_symtest_marker(volatile int* p) {
     *p += 1;
     return *p;
 }
@@ -27,11 +34,11 @@ extern "C" __declspec(noinline) int nxrt_symtest_marker(volatile int* p) {
 namespace {
 
 // Distinct bodies, so ICF cannot fold them into one address.
-__declspec(noinline) int symtest_f0(volatile int* p) { *p += 2; return *p; }
-__declspec(noinline) int symtest_f1(volatile int* p) { *p += 3; return *p; }
-__declspec(noinline) int symtest_f2(volatile int* p) { *p += 5; return *p; }
-__declspec(noinline) int symtest_f3(volatile int* p) { *p += 7; return *p; }
-__declspec(noinline) int symtest_f4(volatile int* p) { *p += 9; return *p; }
+NXTEST_NOINLINE int symtest_f0(volatile int* p) { *p += 2; return *p; }
+NXTEST_NOINLINE int symtest_f1(volatile int* p) { *p += 3; return *p; }
+NXTEST_NOINLINE int symtest_f2(volatile int* p) { *p += 5; return *p; }
+NXTEST_NOINLINE int symtest_f3(volatile int* p) { *p += 7; return *p; }
+NXTEST_NOINLINE int symtest_f4(volatile int* p) { *p += 9; return *p; }
 
 constexpr uint64_t kPreferred = 0x140000000ull;
 constexpr const char* kFailMangled =
@@ -42,15 +49,18 @@ uint64_t fn_addr(F* f) {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f));
 }
 
+// The address the executable is loaded at (GetModuleHandle(nullptr)); Linux: the load bias of the main program from dl_iterate_phdr.
 uint64_t exe_base() {
+#ifdef _WIN32
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)));
+#else
+    uint64_t base = 0;
+    dl_iterate_phdr([](dl_phdr_info* i, size_t, void* out) { *static_cast<uint64_t*>(out) = i->dlpi_addr; return 1; }, &base);   // the first object is the program
+    return base;
+#endif
 }
 
-std::string exe_path() {
-    char b[1024];
-    DWORD n = GetModuleFileNameA(nullptr, b, sizeof b);
-    return std::string(b, n);
-}
+std::string exe_path() { return nxrt::os::exe_path(); }
 
 std::string exe_name() {
     std::string p = exe_path();
@@ -102,6 +112,7 @@ std::string make_map(const std::vector<Sym>& publics, const std::vector<Sym>& st
 }  // namespace
 
 NXTEST(fabricated_map_counts_and_exact_lookups) {
+    NXTEST_WINDOWS_ONLY("the fabricated map is in lld-link's format and a Linux program is not loaded at that preferred base");
     const uint64_t f0 = fn_addr(&symtest_f0), f1 = fn_addr(&symtest_f1), f2 = fn_addr(&symtest_f2);
     const uint64_t f3 = fn_addr(&symtest_f3), f4 = fn_addr(&symtest_f4);
     // Deliberately unsorted; symtest_f4 sits in the Static symbols table.
@@ -134,6 +145,7 @@ NXTEST(fabricated_map_counts_and_exact_lookups) {
 }
 
 NXTEST(undecorates_msvc_names) {
+    NXTEST_WINDOWS_ONLY("MSVC name mangling");
     nxrt::symbols_load_map_text(make_map({{kFailMangled, fn_addr(&symtest_f0)}}));
     auto s = nxrt::symbols_lookup(fn_addr(&symtest_f0));
     CHECK(s.symbol.find("nxtest::fail") != std::string::npos);
@@ -141,7 +153,8 @@ NXTEST(undecorates_msvc_names) {
 }
 
 NXTEST(real_map_resolves_marker) {
-    if (GetFileAttributesA(map_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
+    std::error_code ec;
+    if (!std::filesystem::exists(std::filesystem::path(map_path()), ec)) {
         nxtest::skip("no map");
         return;
     }
@@ -164,6 +177,8 @@ NXTEST(real_map_resolves_marker) {
 }
 
 NXTEST(kernel32_address_reports_module_without_symbol) {
+    NXTEST_WINDOWS_ONLY("kernel32.dll");
+#ifdef _WIN32
     HMODULE k = GetModuleHandleA("kernel32.dll");
     REQUIRE(k != nullptr);
     FARPROC p = GetProcAddress(k, "Sleep");
@@ -173,6 +188,7 @@ NXTEST(kernel32_address_reports_module_without_symbol) {
     CHECK(m == "kernel32.dll" || m == "kernelbase.dll");
     CHECK(s.symbol.empty());
     CHECK(!s.from_map);
+#endif
 }
 
 NXTEST(null_and_top_addresses_report_unknown_module) {

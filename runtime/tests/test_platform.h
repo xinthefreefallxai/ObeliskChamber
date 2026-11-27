@@ -84,10 +84,12 @@ inline constexpr bool kWindowsHost = false;
 // A function that must not be inlined (the SEH probes need a call site); both compilers are clang.
 #define NXTEST_NOINLINE __attribute__((noinline))
 
-// Body of a case whose subject is Windows-only (structured exceptions, Windows path forms, Wine): on Linux the case reports SKIP.
-//   NXTEST(case) { NXTEST_WINDOWS_ONLY("SEH") { ...body... } }
-#ifdef _WIN32
-#define NXTEST_WINDOWS_ONLY(why) if (true)
-#else
-#define NXTEST_WINDOWS_ONLY(why) if (::nxtest::skip("Windows only: " why); false)
-#endif
+// First statement of a case whose subject is Windows-only (lld-link map format, MSVC name mangling, Windows module names): on Linux the case
+// reports SKIP and returns. The rest of the case must still compile on Linux; use #ifdef _WIN32 around code that cannot (SEH, windows.h calls).
+#define NXTEST_WINDOWS_ONLY(why)                                  \
+    do {                                                          \
+        if (!::nxtest::kWindowsHost) {                            \
+            ::nxtest::skip("Windows only: " why);                 \
+            return;                                               \
+        }                                                         \
+    } while (0)
