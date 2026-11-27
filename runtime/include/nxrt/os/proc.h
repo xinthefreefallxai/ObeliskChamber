@@ -16,6 +16,18 @@ struct MemUse {
     uint64_t page_faults;               // cumulative page-fault count
 };
 bool mem_use(MemUse* out);
+// Private committed memory of this process: Windows PrivateUsage (PagefileUsage when a Wine-like host leaves it 0, as memguard.h explains);
+// Linux RssAnon + RssShmem of /proc/self/status (anonymous and memfd pages that are resident; file-backed code and data are not counted).
+// 0 when the query fails.
+uint64_t private_bytes();
+// Whole-machine memory: physical RAM and the commit budget (Windows: page file + RAM; Linux: swap + RAM with MemAvailable as available).
+struct SystemMem {
+    uint64_t ram_total = 0, ram_avail = 0;
+    uint64_t commit_total = 0, commit_avail = 0;
+};
+bool system_memory(SystemMem* out);
+// Ends the process at once, running no atexit handlers or destructors (Windows TerminateProcess(GetCurrentProcess(), code), Linux _exit).
+[[noreturn]] void process_terminate(int code);
 uint32_t cpu_count();                   // logical CPUs this process may run on
 uint32_t process_id();
 bool getenv_utf8(const char* name, std::string* out);   // false when unset

@@ -29,6 +29,26 @@ bool mem_use(MemUse* out) {
     out->page_faults = pm.PageFaultCount;
     return true;
 }
+uint64_t private_bytes() {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof pmc;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc)) return 0;
+    return pmc.PrivateUsage ? pmc.PrivateUsage : pmc.PagefileUsage;   // memguard_commit_bytes
+}
+bool system_memory(SystemMem* out) {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return false;
+    out->ram_total = ms.ullTotalPhys;
+    out->ram_avail = ms.ullAvailPhys;
+    out->commit_total = ms.ullTotalPageFile;
+    out->commit_avail = ms.ullAvailPageFile;
+    return true;
+}
+[[noreturn]] void process_terminate(int code) {
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+    for (;;) Sleep(1000);
+}
 uint32_t cpu_count() { return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS); }
 uint32_t process_id() { return GetCurrentProcessId(); }
 bool getenv_utf8(const char* name, std::string* out) {

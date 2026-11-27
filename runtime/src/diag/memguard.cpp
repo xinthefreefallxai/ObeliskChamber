@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Linux: the footprint is the process's resident anonymous + shared memory (os::private_bytes), the limit report and the system line read
+// /proc through the os layer; the video-memory discount and lines work as on Windows. After a trip the process ends with _exit(3).
 // Adapted from SuperMarioWonderRecomp runtime/src/memguard_win.cpp (MIT, Copyright (c) 2026 BelmanteGu); see THIRD_PARTY_NOTICES.md.
 #include "nxrt/game.h"
 #include "nxrt/memguard.h"
@@ -7,9 +9,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
-
-#include <windows.h>
-#include <psapi.h>
+#include "nxrt/os/proc.h"
 
 #include <atomic>
 #include <chrono>
@@ -63,10 +63,9 @@ void raise_peak(uint64_t f) {
 // The memory-limit report: same file as the crash report. The core of it (reason, footprint, frame times) is written first; the gauges follow
 // once read, on a helper thread because a gauge callback takes the lock of the thing it counts and that lock may be held by a stuck thread.
 void write_limit_report(uint64_t footprint, uint64_t limit) {
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    pmc.cb = sizeof pmc;
-    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc);
-    const uint64_t priv = memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage);
+    os::MemUse mu{};
+    os::mem_use(&mu);
+    const uint64_t priv = os::private_bytes();
     char b[512];
     std::string text;
     std::snprintf(b, sizeof b, "MEMORY LIMIT EXCEEDED (reason: memory limit)\n  footprint %.2f GB is over the %.1f GB limit ([memory] limit_gb)\n",
@@ -74,7 +73,7 @@ void write_limit_report(uint64_t footprint, uint64_t limit) {
     text += b;
     std::snprintf(b, sizeof b, "  private commit %.2f GB (the footprint is that minus %.2f GB of video memory), working set %.2f GB, peak working set %.2f GB, peak footprint %.2f GB\n",
                   static_cast<double>(priv) / kBytesPerGb, static_cast<double>(priv > footprint ? priv - footprint : 0) / kBytesPerGb,
-                  static_cast<double>(pmc.WorkingSetSize) / kBytesPerGb, static_cast<double>(pmc.PeakWorkingSetSize) / kBytesPerGb,
+                  static_cast<double>(mu.resident) / kBytesPerGb, static_cast<double>(mu.peak_resident) / kBytesPerGb,
                   static_cast<double>(g_peak.load()) / kBytesPerGb);
     text += b;
     std::snprintf(b, sizeof b, "  presented frames: %llu\n", static_cast<unsigned long long>(diag_frame_count()));
@@ -138,9 +137,8 @@ void write_limit_report(uint64_t footprint, uint64_t limit) {
 // What the machine has left, next to the footprint line: a game that runs out of video memory or of system commit fails in the
 // driver, far from the cause, and the log is then the only place that shows it.
 void log_system_memory() {
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof ms;
-    if (!GlobalMemoryStatusEx(&ms)) return;
+    os::SystemMem ms;
+    if (!os::system_memory(&ms)) return;
     char video[288] = "";
     if (auto fn = g_video.load()) {
         MemGuardVideo v;
@@ -153,9 +151,9 @@ void log_system_memory() {
                           static_cast<double>(v.heap) / kBytesPerGb, static_cast<double>(v.driver_bytes) / kBytesPerGb,
                           static_cast<double>(v.alloc_taken) / kBytesPerGb, static_cast<double>(v.alloc_used) / kBytesPerGb);
     }
-    NXLOG_I("memory", "system: RAM %.1f GB free of %.1f GB, commit %.1f GB free of %.1f GB%s", static_cast<double>(ms.ullAvailPhys) / kBytesPerGb,
-            static_cast<double>(ms.ullTotalPhys) / kBytesPerGb, static_cast<double>(ms.ullAvailPageFile) / kBytesPerGb,
-            static_cast<double>(ms.ullTotalPageFile) / kBytesPerGb, video);
+    NXLOG_I("memory", "system: RAM %.1f GB free of %.1f GB, commit %.1f GB free of %.1f GB%s", static_cast<double>(ms.ram_avail) / kBytesPerGb,
+            static_cast<double>(ms.ram_total) / kBytesPerGb, static_cast<double>(ms.commit_avail) / kBytesPerGb,
+            static_cast<double>(ms.commit_total) / kBytesPerGb, video);
     // Past the OS budget Windows moves video memory to system memory and the GPU reads it over PCIe: on an Arc B580 (#49) the frame
     // rate halved at 99% of the budget and fell to single digits past it. Said once per crossing, next to the figures above.
     static bool over = false;
@@ -204,7 +202,7 @@ void guard_loop(Settings s) {
                 NXLOG_E("memory", "%.2f GB is over the %.1f GB limit ([memory] limit_gb): stopping", gb, limit_gb);
                 write_limit_report(f, s.limit);
                 std::fflush(nullptr);
-                TerminateProcess(GetCurrentProcess(), 3);
+                os::process_terminate(3);
             }
         }
 
@@ -224,11 +222,7 @@ int memguard_sysram_usage_percent() {
 }
 
 uint64_t memguard_footprint() {
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    pmc.cb = sizeof pmc;
-    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc))
-        return 0;
-    return memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage);
+    return os::private_bytes();   // Windows: PrivateUsage (PagefileUsage when it is 0); Linux: RssAnon + RssShmem
 }
 
 void memguard_set_discount(uint64_t (*gpu_bytes)()) { g_discount.store(gpu_bytes); }

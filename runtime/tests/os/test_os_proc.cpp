@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nxrt::os process facts: executable path, memory counters, CPU count, process id, environment.
+#include <vector>
 #include <filesystem>
 #include <string>
 
@@ -47,4 +48,16 @@ NXTEST(exe_image_base_precedes_the_code) {
     CHECK(base != 0);
     CHECK(fn > base && fn - base < 0xFFFFFFFFull);   // the offset of a function from the image base fits dispatch.cpp's 32-bit table
     CHECK_EQ(image_probe(), 7);
+}
+
+NXTEST(private_and_system_memory) {
+    const uint64_t before = private_bytes();
+    CHECK(before > 0);
+    std::vector<char> big(64u << 20, 1);   // touched: resident anonymous memory
+    CHECK(private_bytes() >= before + (48u << 20));
+    SystemMem sm;
+    REQUIRE(system_memory(&sm));
+    CHECK(sm.ram_total >= sm.ram_avail && sm.ram_avail > 0);
+    CHECK(sm.commit_total >= sm.ram_total);
+    CHECK(big[1000] == 1);
 }

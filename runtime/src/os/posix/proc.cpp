@@ -55,6 +55,40 @@ bool mem_use(MemUse* out) {
     out->page_faults = static_cast<uint64_t>(ru.ru_minflt + ru.ru_majflt);
     return rss != 0;
 }
+uint64_t private_bytes() {
+    FILE* f = std::fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    uint64_t kb_total = 0;
+    char line[256];
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned long long kb;
+        if (std::sscanf(line, "RssAnon: %llu kB", &kb) == 1 || std::sscanf(line, "RssShmem: %llu kB", &kb) == 1) kb_total += kb;
+    }
+    std::fclose(f);
+    return kb_total * 1024;
+}
+bool system_memory(SystemMem* out) {
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return false;
+    uint64_t total = 0, avail = 0, swap_total = 0, swap_free = 0;
+    bool have_avail = false;
+    char line[256];
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned long long kb;
+        if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) total = kb * 1024;
+        else if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) avail = kb * 1024, have_avail = true;
+        else if (std::sscanf(line, "SwapTotal: %llu kB", &kb) == 1) swap_total = kb * 1024;
+        else if (std::sscanf(line, "SwapFree: %llu kB", &kb) == 1) swap_free = kb * 1024;
+    }
+    std::fclose(f);
+    if (!total || !have_avail) return false;
+    out->ram_total = total;
+    out->ram_avail = avail;
+    out->commit_total = total + swap_total;
+    out->commit_avail = avail + swap_free;
+    return true;
+}
+[[noreturn]] void process_terminate(int code) { _exit(code); }
 uint32_t cpu_count() {
     cpu_set_t set;
     CPU_ZERO(&set);
