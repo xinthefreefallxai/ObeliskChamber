@@ -6,7 +6,11 @@
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 
+#include "nxrt/os/proc.h"
+
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -27,8 +31,15 @@ std::string lower_trimmed(std::string s) {
 }
 
 // An SMBIOS string: HKLM\HARDWARE\DESCRIPTION\System\BIOS (Windows; Wine's wineboot fills it from SMBIOS), else the Linux DMI file
-// through Wine's Z: drive (on Windows that path does not exist).
+// through Wine's Z: drive (on Windows that path does not exist). Native Linux reads /sys/class/dmi/id/<file> directly.
 std::string smbios(const char* value, const char* dmi_file) {
+#ifndef _WIN32
+    (void)value;
+    std::ifstream f(std::string("/sys/class/dmi/id/") + dmi_file);
+    std::string s;
+    if (f && std::getline(f, s)) return lower_trimmed(s);
+    return {};
+#else
     char buf[128] = {};
     DWORD n = sizeof buf;
     if (RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\BIOS", value, RRF_RT_REG_SZ, nullptr, buf, &n) == ERROR_SUCCESS)
@@ -37,15 +48,15 @@ std::string smbios(const char* value, const char* dmi_file) {
     std::string s;
     if (f && std::getline(f, s)) return lower_trimmed(s);
     return {};
+#endif
 }
 
 bool detect(std::string* why) {
     const std::string forced = lower_trimmed(config_get_str("host", "handheld", "auto"));
     if (forced == "1" || forced == "on" || forced == "true" || forced == "yes") return *why = "[host] handheld = on", true;
     if (forced == "0" || forced == "off" || forced == "false" || forced == "no") return *why = "[host] handheld = off", false;
-    char env[16] = {};
-    const DWORD n = GetEnvironmentVariableA("SteamDeck", env, sizeof env);
-    if (n > 0 && n < sizeof env && lower_trimmed(std::string(env, n)) == "1") return *why = "Steam's SteamDeck=1", true;
+    std::string env;
+    if (os::getenv_utf8("SteamDeck", &env) && env.size() < 16 && lower_trimmed(env) == "1") return *why = "Steam's SteamDeck=1", true;
     const std::string product = smbios("SystemProductName", "product_name"), family = smbios("SystemFamily", "product_family");
     if (host_board_is_handheld(product.c_str(), family.c_str())) return *why = "board " + product + " / " + family, true;
     *why = "not a known handheld (board '" + product + "' / '" + family + "')";
