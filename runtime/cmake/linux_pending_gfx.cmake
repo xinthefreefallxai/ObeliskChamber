@@ -4,7 +4,6 @@
 # this file.
 set(NXRT_LINUX_GFX_PENDING
     src/gfx/nvn/nvn_replay.cpp
-    src/gfx/nvn/nvn_shaders.cpp
     src/gfx/nvn/nvn_tex_edit.cpp
     src/gfx/nvn/nvn_texprep.cpp
 )

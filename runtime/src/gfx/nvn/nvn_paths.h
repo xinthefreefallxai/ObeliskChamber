@@ -10,4 +10,9 @@ namespace nxrt::nvn::be {
 
 inline std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem::path(std::u8string(utf8.begin(), utf8.end())); }
 
+inline std::string utf8_of(const std::filesystem::path& p) {
+    const std::u8string u = p.u8string();
+    return std::string(u.begin(), u.end());
+}
+
 }  // namespace nxrt::nvn::be

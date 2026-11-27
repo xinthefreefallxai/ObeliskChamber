@@ -23,6 +23,11 @@ File* file_open_rw_create(const std::string& path) {
     int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     return fd < 0 ? nullptr : new File{fd};
 }
+File* file_create(const std::string& path) {
+    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    return fd < 0 ? nullptr : new File{fd};
+}
+bool file_sync(File* f) { return fsync(f->fd) == 0; }
 void file_close(File* f) {
     if (!f) return;
     close(f->fd);

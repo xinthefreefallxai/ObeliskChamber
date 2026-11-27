@@ -16,6 +16,10 @@ size_t file_read_at(File*, uint64_t offset, void* buf, size_t size);
 size_t file_write_at(File*, uint64_t offset, const void* buf, size_t size);
 bool file_size(File*, uint64_t* out);
 bool file_resize(File*, uint64_t size);
+// Added for the shader pack writer. file_create: read/write, created or truncated, not shared for writing (Windows: CREATE_ALWAYS, no
+// sharing; POSIX: O_TRUNC). file_sync: flushes the file's data to the device (FlushFileBuffers / fsync).
+File* file_create(const std::string& utf8_path);
+bool file_sync(File*);
 
 
 // Added for the host-folder file systems (services/fs_volume.cpp). All paths UTF-8.

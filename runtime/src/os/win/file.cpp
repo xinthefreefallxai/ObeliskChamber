@@ -26,6 +26,12 @@ File* file_open_rw_create(const std::string& path) {
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     return h == INVALID_HANDLE_VALUE ? nullptr : new File{h};
 }
+File* file_create(const std::string& path) {
+    std::wstring w = win::widen(path);
+    HANDLE h = CreateFileW(w.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    return h == INVALID_HANDLE_VALUE ? nullptr : new File{h};
+}
+bool file_sync(File* f) { return FlushFileBuffers(f->h) != 0; }
 void file_close(File* f) {
     if (!f) return;
     CloseHandle(f->h);
