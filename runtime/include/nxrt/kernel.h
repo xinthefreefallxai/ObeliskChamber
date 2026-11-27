@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// A small Horizon kernel: result codes, kernel objects and the handle table, guest threads (one Win32 thread per guest thread,
+// A small Horizon kernel: result codes, kernel objects and the handle table, guest threads (one host thread per guest thread,
 // console core model), and the 19.2 MHz system tick. The SVC dispatcher lives in svc.h, IPC sessions in ipc.h.
 // Pattern from SuperMarioWonderRecomp runtime/src/kernel.cpp + kernel_state.h (MIT) and smo-recomp runtime/os/os_threads.c (GPL-3.0).
 #pragma once
@@ -101,8 +101,9 @@ struct KThread : KObject {
     int prio = 44;                      // HOS priority 0 (highest) .. 63; applications use 28..59 (nn::os 0..31 = prio - 28)
     int ideal_core = 0;                 // console core 0..2 the thread prefers (-1 none)
     uint64_t core_mask = 1;             // console cores the thread may run on (bit n = core n)
-    void* host_handle = nullptr;        // Win32 thread handle (owned by the thread object)
-    uint32_t host_tid = 0;
+    void* host_handle = nullptr;        // the host thread's os::Thread handle (owned by the thread object, freed by ~KThread); null until it starts
+    uint32_t host_tid = 0;              // host thread id (os::thread_id)
+    std::atomic<uint32_t> host_done{0}; // 1 once the host thread has run its last guest instruction (thread_join waits on it)
     bool started = false, cancel_sync = false;
     std::atomic<bool> exited{false};    // written under the kernel lock (thread_mark_exited), read under the thread-list lock and elsewhere
     std::atomic<bool> aged{false};      // starvation guard (starvation_guard.cpp): the host leaves this thread ready, so its yields keep the processor
@@ -115,7 +116,9 @@ struct KThread : KObject {
     uint32_t wait_result = 0;
     uint64_t wait_mutex = 0, wait_key = 0, wait_addr = 0;
     uint32_t wait_tag = 0;
-    void* cv_storage[1] = {nullptr};    // CONDITION_VARIABLE is pointer sized: this thread's own wake-up (kernel_sync.cpp)
+    const void* const* sync_keys = nullptr;   // in WaitSynchronization: the wait_key() of each object it waits on
+    int sync_nkeys = 0;
+    void* cv_storage[1] = {nullptr};    // this thread's own wake-up, a std::condition_variable made on first use (kernel_internal.h)
     std::weak_ptr<KThread> self;
     // [kernel] spin_threads / lock_spin_threads (kernel_sync.cpp): this thread spins on its wake flag before it sleeps / polls a held mutex
     // word before it queues. Set when the game names the thread (main: when it is adopted). Read by the thread itself.

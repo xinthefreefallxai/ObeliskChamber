@@ -2,8 +2,6 @@
 // [sched] cpu_limit: the process held to N physical cores for performance tests (nxrt/cpu_limit.h).
 #include "nxrt/cpu_limit.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -14,42 +12,20 @@
 
 #include "nxrt/config.h"
 #include "nxrt/log.h"
+#include "nxrt/os/proc.h"
 
 namespace nxrt {
 namespace {
 
 constexpr const char* kTag = "sched";
 
-struct Core {
-    uint64_t mask = 0;     // its hardware threads in processor group 0
-    int eff = 0;           // EfficiencyClass: higher is faster (P-cores above E-cores on a hybrid CPU; 0 everywhere on others)
-};
+using Core = os::CpuCore;   // its hardware threads in processor group 0 (mask), EfficiencyClass: higher is faster (P-cores above E-cores)
 
 std::atomic<bool> g_active{false};
 std::atomic<unsigned> g_threads{0};
 std::atomic<int> g_cores{0};
 
-std::vector<Core> cores_of_group0(int* groups) {
-    std::vector<Core> out;
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (!len) return out;
-    std::string buf(len, '\0');
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len))
-        return out;
-    int other_groups = 0;
-    for (DWORD off = 0; off < len;) {
-        auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-        if (e->Relationship == RelationProcessorCore) {
-            const GROUP_AFFINITY& g = e->Processor.GroupMask[0];
-            if (g.Group == 0) out.push_back({static_cast<uint64_t>(g.Mask), static_cast<int>(e->Processor.EfficiencyClass)});
-            else ++other_groups;
-        }
-        off += e->Size;
-    }
-    if (groups) *groups = other_groups;
-    return out;
-}
+std::vector<Core> cores_of_group0(int* groups) { return os::cpu_cores(groups); }
 
 int popcount64(uint64_t v) {
     int n = 0;
@@ -70,28 +46,27 @@ void cpu_limit_apply() {
 
     int other_groups = 0;
     std::vector<Core> cores = cores_of_group0(&other_groups);
-    DWORD_PTR proc = 0, sys = 0;
-    GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
-    for (Core& c : cores) c.mask &= static_cast<uint64_t>(proc);            // only processors the process may already use
+    const uint64_t proc = os::process_affinity();
+    for (Core& c : cores) c.mask &= proc;            // only processors the process may already use
     cores.erase(std::remove_if(cores.begin(), cores.end(), [](const Core& c) { return c.mask == 0; }), cores.end());
     if (cores.empty()) {
         NXLOG_W(kTag, "[sched] cpu_limit = %lld: the processor list is not available, no limit", static_cast<long long>(want));
         return;
     }
     // fastest (or slowest) first; within a class, the lower processor numbers first as Windows numbers them
-    std::stable_sort(cores.begin(), cores.end(), [&](const Core& a, const Core& b) { return slow ? a.eff < b.eff : a.eff > b.eff; });
+    std::stable_sort(cores.begin(), cores.end(), [&](const Core& a, const Core& b) { return slow ? a.efficiency < b.efficiency : a.efficiency > b.efficiency; });
     const size_t n = std::min(cores.size(), static_cast<size_t>(want));
     uint64_t mask = 0;
-    int kept_eff_min = cores[0].eff, kept_eff_max = cores[0].eff;
+    int kept_eff_min = cores[0].efficiency, kept_eff_max = cores[0].efficiency;
     for (size_t i = 0; i < n; ++i) {
         const uint64_t m = smt ? cores[i].mask : cores[i].mask & (~cores[i].mask + 1);   // one hardware thread: the core's first
         mask |= m;
-        kept_eff_min = std::min(kept_eff_min, cores[i].eff);
-        kept_eff_max = std::max(kept_eff_max, cores[i].eff);
+        kept_eff_min = std::min(kept_eff_min, cores[i].efficiency);
+        kept_eff_max = std::max(kept_eff_max, cores[i].efficiency);
     }
-    if (!SetProcessAffinityMask(GetCurrentProcess(), static_cast<DWORD_PTR>(mask))) {
-        NXLOG_W(kTag, "[sched] cpu_limit = %lld: SetProcessAffinityMask(%llx) failed (%lu), no limit", static_cast<long long>(want),
-                static_cast<unsigned long long>(mask), GetLastError());
+    if (!os::process_set_affinity(mask)) {
+        NXLOG_W(kTag, "[sched] cpu_limit = %lld: setting the process affinity to %llx failed, no limit", static_cast<long long>(want),
+                static_cast<unsigned long long>(mask));
         return;
     }
     g_threads.store(static_cast<unsigned>(popcount64(mask)));

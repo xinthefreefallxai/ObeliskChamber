@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Internal to src/kernel: state shared by thread.cpp, kernel_sync.cpp and svc_thread.cpp.
 #pragma once
-#include <windows.h>
+#include <condition_variable>
+#include <mutex>
 
 #include "nxrt/kernel.h"
 
 namespace nxrt::kernel::detail {
 
-static_assert(sizeof(CONDITION_VARIABLE) == sizeof(void*), "KThread::cv_storage holds one CONDITION_VARIABLE");
-inline CONDITION_VARIABLE* thread_cv(KThread& t) { return reinterpret_cast<CONDITION_VARIABLE*>(&t.cv_storage[0]); }
+// The "kernel lock" g_k is a std::mutex (an SRWLOCK under the MSVC STL) and each KThread sleeps on its own std::condition_variable; waits
+// hand g_k to the condition variable through a unique_lock that adopts it (kernel_sync.cpp), so it stays held from the caller's view.
+// The condition variable lives behind KThread::cv_storage and is created on first use (thread_cv) and freed by ~KThread (thread.cpp).
+std::condition_variable& thread_cv(KThread& t);
 
 void sync_reset();                       // forget every wait queue (kernel_sync.cpp)
 void thread_mark_exited(KThread& t);     // marks exited under the kernel lock and wakes WaitSynchronization waiters (kernel_sync.cpp)
-extern SRWLOCK g_k;                      // the "kernel lock": wait queues and wait state of every thread
+extern std::mutex g_k;                   // the "kernel lock": wait queues and wait state of every thread
 // Blocks the calling thread on its own condition variable with g_k held until t.wake or the deadline (ns, < 0 = forever).
 // kind (for [kernel] wait_stats): 0 WaitForAddress, 1 ArbitrateLock, 2 WaitProcessWideKeyAtomic.
 bool block_on_wake(KThread& t, int64_t timeout_ns, int kind = 0);

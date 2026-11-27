@@ -14,7 +14,6 @@
 // occ_block / occ_unblock, so a pool thread asleep in one of those counts as not blocked. Main's waits are also counted by length,
 // whoever ends them, timeouts included, timed to main taking the kernel lock back (so wake latency is in it). Spins count as blocked for
 // both sides (occ_block is called before block_on_wake spins). Every period: one line each.
-#include <windows.h>
 
 #include <atomic>
 #include <cstdio>
@@ -30,6 +29,7 @@
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/diag.h"
+#include "nxrt/os/os.h"
 #include "nxrt/runlog.h"
 
 namespace nxrt::kernel {
@@ -70,12 +70,13 @@ void drain_waits() {
     std::vector<WaitRec> recs, fresh;
     fresh.reserve(kMaxWaitRecs);   // allocated here, so the wait path never grows the vector under g_k
     uint64_t dropped;
-    AcquireSRWLockExclusive(&detail::g_k);
-    recs.swap(g_wait_recs);
-    g_wait_recs.swap(fresh);
-    dropped = g_wait_dropped;
-    g_wait_dropped = 0;
-    ReleaseSRWLockExclusive(&detail::g_k);
+    {
+        std::lock_guard<std::mutex> lk(detail::g_k);
+        recs.swap(g_wait_recs);
+        g_wait_recs.swap(fresh);
+        dropped = g_wait_dropped;
+        g_wait_dropped = 0;
+    }
     static const char* const kKind[3] = {"address", "mutex", "cv"};
     for (const WaitRec& r : recs) {
         char b[256];
@@ -90,11 +91,7 @@ void drain_waits() {
     if (dropped) runlog_event("wait_dropped", "\"n\":" + std::to_string(dropped));
 }
 
-int64_t qpc() {
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return c.QuadPart;
-}
+int64_t qpc() { return static_cast<int64_t>(os::time_ticks()); }
 
 struct Hist {
     uint64_t n = 0;
@@ -104,22 +101,13 @@ struct Hist {
 int64_t g_period_s = 0;
 
 void sampler() {
-    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    os::thread_set_priority(os::Priority::Highest);
     Hist h[4];   // main blocked on an address, on a mutex, on a condition variable; main running
     uint64_t total = 0;
-    LARGE_INTEGER f, t0, now;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&t0);
+    const int64_t freq = static_cast<int64_t>(os::time_frequency());
+    int64_t t0 = qpc(), now = 0;
     for (;;) {
-        if (timer) {
-            LARGE_INTEGER due;
-            due.QuadPart = -2500;   // 250 us
-            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-            WaitForSingleObject(timer, INFINITE);
-        } else {
-            Sleep(1);
-        }
+        if (!os::sleep_until(os::time_ticks() + static_cast<uint64_t>(freq) / 4000)) os::sleep_for_ms(1);   // 250 us
         if (g_wait_min_ticks) {   // the wait events, once a second
             static int64_t next_drain = 0;
             const int64_t q = qpc();
@@ -138,8 +126,8 @@ void sampler() {
             r = r < 0 ? 0 : (r > 8 ? 8 : r);
             x.run[g][r]++;
         }
-        QueryPerformanceCounter(&now);
-        if (now.QuadPart - t0.QuadPart < g_period_s * f.QuadPart) continue;
+        now = qpc();
+        if (now - t0 < g_period_s * freq) continue;
         t0 = now;
         static const char* const kWhat[4] = {"main waits on an address", "main waits on a mutex", "main waits on a cv", "main runs"};
         std::string out;
@@ -170,9 +158,10 @@ void sampler() {
         NXLOG_I("kernel", "%s", out.c_str());
         {   // who main waited for
             std::unordered_map<std::string, Waker> w;
-            AcquireSRWLockExclusive(&detail::g_k);
-            w.swap(g_wakers);
-            ReleaseSRWLockExclusive(&detail::g_k);
+            {
+                std::lock_guard<std::mutex> lk(detail::g_k);
+                w.swap(g_wakers);
+            }
             std::vector<std::pair<std::string, Waker>> v(w.begin(), w.end());
             auto tot = [](const Waker& x) { return x.ticks[0] + x.ticks[1] + x.ticks[2]; };
             std::sort(v.begin(), v.end(), [&](const auto& a, const auto& b) { return tot(a.second) > tot(b.second); });
@@ -180,24 +169,25 @@ void sampler() {
             for (size_t i = 0; i < v.size() && i < 10; i++) {
                 const Waker& x = v[i].second;
                 std::snprintf(b, sizeof b, "%s %s: address %llu %.1f ms, mutex %llu %.1f ms, cv %llu %.1f ms", i ? ";" : "", v[i].first.c_str(),
-                              (unsigned long long)x.n[0], x.ticks[0] * 1000.0 / f.QuadPart, (unsigned long long)x.n[1], x.ticks[1] * 1000.0 / f.QuadPart,
-                              (unsigned long long)x.n[2], x.ticks[2] * 1000.0 / f.QuadPart);
+                              (unsigned long long)x.n[0], x.ticks[0] * 1000.0 / freq, (unsigned long long)x.n[1], x.ticks[1] * 1000.0 / freq,
+                              (unsigned long long)x.n[2], x.ticks[2] * 1000.0 / freq);
                 line += b;
             }
             NXLOG_I("kernel", "main woken in %llds by (blocked time ended by each waker):%s", static_cast<long long>(g_period_s), line.c_str());
             const uint64_t nc = g_k_contended.exchange(0), wt = g_k_wait_ticks.exchange(0);
             NXLOG_I("kernel", "kernel lock (g_k) in %llds: %llu contended acquisitions, %.1f ms waiting in all (%.1f us each)", static_cast<long long>(g_period_s),
-                    (unsigned long long)nc, wt * 1000.0 / f.QuadPart, nc ? wt * 1e6 / f.QuadPart / nc : 0.0);
+                    (unsigned long long)nc, wt * 1000.0 / freq, nc ? wt * 1e6 / freq / nc : 0.0);
         }
         {   // the wait split and main's waits by length
             Split sp;
             uint64_t ln[kLenBins], lt[kLenBins];
-            AcquireSRWLockExclusive(&detail::g_k);
-            sp = g_split;
-            g_split = Split{};
-            for (int i = 0; i < kLenBins; i++) ln[i] = g_len_n[i], lt[i] = g_len_ticks[i], g_len_n[i] = 0, g_len_ticks[i] = 0;
-            ReleaseSRWLockExclusive(&detail::g_k);
-            auto ms = [&](uint64_t t) { return t * 1000.0 / f.QuadPart; };
+            {
+                std::lock_guard<std::mutex> lk(detail::g_k);
+                sp = g_split;
+                g_split = Split{};
+                for (int i = 0; i < kLenBins; i++) ln[i] = g_len_n[i], lt[i] = g_len_ticks[i], g_len_n[i] = 0, g_len_ticks[i] = 0;
+            }
+            auto ms = [&](uint64_t t) { return t * 1000.0 / freq; };
             NXLOG_I("kernel", "main's waits in %llds, by the thread that woke main (to the wake): a pool thread that was blocked during main's wait %llu "
                     "(%.1f ms until its last unblock, %.1f ms after it); one not blocked during it %llu (%.1f ms); a thread outside the pools %llu (%.1f ms)",
                     static_cast<long long>(g_period_s), (unsigned long long)sp.n[0], ms(sp.before[0]), ms(sp.during[0]),
@@ -261,7 +251,7 @@ void occ_name(KThread& t, const char* game_name) {
 
 void occ_lock_contended() {
     const int64_t t0 = qpc();
-    AcquireSRWLockExclusive(&detail::g_k);
+    detail::g_k.lock();
     g_k_contended.fetch_add(1, std::memory_order_relaxed);
     g_k_wait_ticks.fetch_add(static_cast<uint64_t>(qpc() - t0), std::memory_order_relaxed);
 }
@@ -307,9 +297,7 @@ void occ_main_woken() {
 
 void install_occupancy() {
     if (!occupancy_wanted()) return;
-    LARGE_INTEGER fq;
-    QueryPerformanceFrequency(&fq);
-    g_qpc_per_us = static_cast<double>(fq.QuadPart) / 1e6;   // before g_occ_on: occ_unblock divides by it
+    g_qpc_per_us = static_cast<double>(os::time_frequency()) / 1e6;   // before g_occ_on: occ_unblock divides by it
     if (const int64_t us = config_get_int("kernel", "wait_events_us", 0); us > 0) {   // written once the run record is on
         g_wait_min_ticks = static_cast<int64_t>(us * g_qpc_per_us);
         g_wait_recs.reserve(4096);

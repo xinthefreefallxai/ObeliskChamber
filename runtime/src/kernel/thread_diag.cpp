@@ -3,8 +3,6 @@
 // and ask for cores are wrapped: each call is logged with its arguments and the guest backtrace of the caller, then the SDK's own code
 // runs unchanged (the wrapper calls the lifted SDK function). svcCreateThread tags the guest thread it makes with the nn::os call that
 // asked for it, so the log ties ThreadType pointers, names and the runtime's guest-<id> names together (notes/threads.md).
-#include <windows.h>
-
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -20,6 +18,7 @@
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
+#include "nxrt/os/vm.h"
 
 namespace nxrt::kernel {
 namespace {
@@ -56,7 +55,7 @@ std::string bt(const ::Ctx* c) {
 }
 
 std::string guest_str(uint64_t p) {
-    if (!p || IsBadReadPtr(reinterpret_cast<const void*>(p), 1)) return "(null)";
+    if (!p || !os::vm_readable(reinterpret_cast<const void*>(p), 1)) return "(null)";
     std::string s;
     for (int i = 0; i < 64; i++) {
         const char ch = *reinterpret_cast<const char*>(p + i);
@@ -194,7 +193,7 @@ void install_thread_diag() {
     const std::string at = config_get_str("sched", "core_number_at", "");
     if (!at.empty()) {
         const size_t colon = at.find(':');
-        g_core_at_ret = _strtoui64(at.c_str(), nullptr, 16);
+        g_core_at_ret = std::strtoull(at.c_str(), nullptr, 16);
         g_core_at_val = colon == std::string::npos ? 0 : std::atoi(at.c_str() + colon + 1);
     }
     if (!g_log && !occupancy_wanted() && !g_core_at_ret && !g_names) return;
