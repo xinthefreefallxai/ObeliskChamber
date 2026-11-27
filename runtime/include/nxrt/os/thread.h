@@ -48,4 +48,33 @@ bool thread_suspend(Thread*);
 bool thread_resume(Thread*);
 bool thread_get_pc_sp(Thread*, uintptr_t* pc, uintptr_t* sp);   // POSIX: thread_sample on the handle's tid
 
+// ---- scheduling support of the kernel's console core model (kernel/sched.cpp) ----
+// A handle for the calling thread, which was not made by thread_create (the adopted guest main thread): priority, affinity, cpu time and
+// the hints below work on it. Free it with thread_detach; thread_join on it is not allowed. (Windows: a duplicated thread handle.)
+Thread* thread_adopt_current();
+// false (POSIX): lowering the priority below Normal cannot be undone without privilege (nice values only go up for an unprivileged
+// thread), so callers that change a thread's priority more than once must not go below Normal there. true: any change can be undone.
+bool thread_priority_reversible();
+// Preferred processor and the scheduler's dynamic priority boost. POSIX: no ideal processor and no boost exist, both return false.
+bool thread_set_ideal_processor(Thread*, int cpu);   // logical CPU number (group 0 on Windows)
+bool thread_set_dynamic_boost(Thread*, bool on);     // Windows: SetThreadPriorityBoost(!on)
+// Logical CPU the calling thread runs on right now (GetCurrentProcessorNumber / sched_getcpu), -1 when unknown.
+int thread_current_cpu();
+// CPU time (user + kernel) the thread has used, in nanoseconds; null: the calling thread. 0 when it cannot be read.
+uint64_t thread_cpu_time_ns(Thread*);
+// The same for other host threads known only by their id (placement of the runtime's own threads, diagnostics). The ideal processor
+// and priority queries return -1 / Priority::Normal when the system cannot say (POSIX: no ideal processor).
+bool thread_set_affinity_by_id(uint64_t tid, uint64_t cpu_mask);
+bool thread_set_ideal_processor_by_id(uint64_t tid, int cpu);
+int thread_ideal_processor_by_id(uint64_t tid);
+Priority thread_priority_by_id(uint64_t tid);
+// A pause hint for spin loops (YieldProcessor / PAUSE).
+inline void cpu_relax() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
 }  // namespace nxrt::os

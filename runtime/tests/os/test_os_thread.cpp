@@ -94,52 +94,40 @@ NXTEST(priority_and_affinity_of_a_handle) {
     thread_yield();
 }
 
-namespace {
-struct Spin {
-    std::atomic<uint32_t> stop{0};
-    std::atomic<uint64_t> tid{0};
-    std::atomic<uintptr_t> stack_local{0};
-    bool block = false;   // wait on a futex instead of spinning
-};
-[[gnu::noinline]] void spin_here(Spin* s) {
-    volatile char local = 0;
-    s->stack_local = reinterpret_cast<uintptr_t>(&local);
-    s->tid = thread_current_id();
-    while (!s->stop.load(std::memory_order_relaxed)) {
-        if (s->block) futex_wait(&s->stop, 0, 1000);
-        else local = local + 1;
-    }
-}
-}  // namespace
-
-NXTEST(sample_another_thread) {
-    for (int blocked = 0; blocked < 2; blocked++) {
-        Spin s;
-        s.block = blocked != 0;
-        Thread* t = thread_create({}, [](void* p) { spin_here(static_cast<Spin*>(p)); }, &s);
-        REQUIRE(t != nullptr);
-        while (s.tid.load() == 0) thread_yield();
-        sleep_for_ms(20);
-        for (int i = 0; i < 20; i++) {   // repeatedly: the handler and the slot are reused
-            ThreadPos pos;
-            REQUIRE(thread_sample(s.tid.load(), &pos));
-            CHECK(pos.pc != 0);
-            const uintptr_t local = s.stack_local.load();
-            CHECK(pos.sp > local - (1u << 20) && pos.sp < local + (1u << 20));   // inside the sampled thread's stack
-        }
-        uintptr_t pc = 0, sp = 0;
-        CHECK(thread_get_pc_sp(t, &pc, &sp));
-        CHECK(pc != 0 && sp != 0);
-        s.stop = 1;
-        futex_wake_all(&s.stop);
-        thread_join(t);
-    }
+// The adopted calling thread gets a handle of its own: cpu time, affinity by id, the scheduling hints that exist everywhere.
+NXTEST(adopt_current_thread_and_cpu_time) {
+    Thread* me = thread_adopt_current();
+    REQUIRE(me != nullptr);
+    CHECK_EQ(thread_id(me), thread_current_id());
+    volatile uint64_t sink = 0;
+    for (uint64_t i = 0; i < 20'000'000; i++) sink = sink + i;
+    const uint64_t t0 = thread_cpu_time_ns(me), t1 = thread_cpu_time_ns(nullptr);
+    CHECK(t0 > 0);
+    CHECK(t1 >= t0);
+    CHECK(thread_current_cpu() >= 0);
+    thread_set_dynamic_boost(me, false);   // no effect or failure on POSIX, but never a crash
+    thread_set_ideal_processor(me, 0);
+    (void)thread_priority_reversible();
+    CHECK(thread_set_affinity_by_id(thread_current_id(), uint64_t(1) << thread_current_cpu()));
+    CHECK_EQ(thread_priority_by_id(thread_current_id()), Priority::Normal);
+    thread_set_affinity(me, ~uint64_t(0));
+    thread_detach(me);
 }
 
-NXTEST(sample_self_and_missing_thread) {
-    ThreadPos pos;
-    CHECK(thread_sample(thread_current_id(), &pos));
-    CHECK(pos.pc != 0 && pos.sp != 0);
-    CHECK(!thread_sample(0, &pos));
-    CHECK(!thread_sample(0x7ffffff0, &pos));   // no such thread
+NXTEST(cpu_time_of_another_thread) {
+    struct S { std::atomic<int> go{0}; std::atomic<int> done{0}; } s;
+    Thread* t = thread_create(ThreadDesc{}, [](void* a) {
+        S* s = static_cast<S*>(a);
+        volatile uint64_t sink = 0;
+        for (uint64_t i = 0; i < 30'000'000; i++) sink = sink + i;
+        s->done.store(1);
+        futex_wake_all(reinterpret_cast<std::atomic<uint32_t>*>(&s->go));
+        while (!s->go.load()) futex_wait(reinterpret_cast<std::atomic<uint32_t>*>(&s->go), 0, 50);
+    }, &s);
+    REQUIRE(t != nullptr);
+    while (!s.done.load()) thread_yield();
+    CHECK(thread_cpu_time_ns(t) > 0);
+    s.go.store(1);
+    futex_wake_all(reinterpret_cast<std::atomic<uint32_t>*>(&s.go));
+    thread_join(t);
 }

@@ -2,6 +2,7 @@
 // nxrt::os process facts: executable path, memory counters, CPU count, process id, environment.
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include "nxrt/os/proc.h"
 #include "test_framework.h"
@@ -40,22 +41,30 @@ NXTEST(environment) {
     CHECK(v == "value 2");
 }
 
-NXTEST(process_alive_and_named_lock) {
-    CHECK(process_alive(process_id()));
-    CHECK(!process_alive(0x7ffffff0u));   // no such process (above any pid limit)
-    // Linux keeps the lock file in $TMPDIR: point it at a folder of its own so that the test leaves nothing behind
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("nxrt_os_lock_" + std::to_string(process_id()));
-    std::filesystem::create_directories(dir);
-    std::string old_tmp;
-    const bool had_tmp = getenv_utf8("TMPDIR", &old_tmp);
-    setenv_utf8("TMPDIR", dir.string().c_str());
-    NamedLock* l = named_lock_acquire("os_test_lock");
-    REQUIRE(l != nullptr);
-    named_lock_release(l);
-    l = named_lock_acquire("os_test_lock");   // free again
-    REQUIRE(l != nullptr);
-    named_lock_release(l);
-    named_lock_release(nullptr);
-    setenv_utf8("TMPDIR", had_tmp ? old_tmp.c_str() : "");
-    std::filesystem::remove_all(dir);
+NXTEST(cpu_topology_and_affinity) {
+    int others = -1;
+    std::vector<CpuCore> cores = cpu_cores(&others);
+    CHECK(others >= 0);
+    REQUIRE(!cores.empty());
+    uint64_t all = 0;
+    for (const CpuCore& c : cores) {
+        CHECK(c.mask != 0);
+        CHECK_EQ(all & c.mask, uint64_t(0));   // a logical CPU belongs to one core
+        all |= c.mask;
+    }
+    const uint64_t proc = process_affinity();
+    CHECK(proc != 0);
+    CHECK((proc & all) != 0);
+    // restricting to the current CPU set again changes nothing
+    CHECK(process_set_affinity(proc));
+    CHECK_EQ(process_affinity(), proc);
+}
+
+NXTEST(named_lock_excludes_a_second_holder) {
+    void *a = nullptr, *b = nullptr;
+    CHECK_EQ(named_lock_acquire("nxrt_test_lock_b1", &a), 1);
+    CHECK_EQ(named_lock_acquire("nxrt_test_lock_b1", &b), 0);   // held (by this process, through another descriptor)
+    named_lock_release(a);
+    CHECK_EQ(named_lock_acquire("nxrt_test_lock_b1", &b), 1);
+    named_lock_release(b);
 }

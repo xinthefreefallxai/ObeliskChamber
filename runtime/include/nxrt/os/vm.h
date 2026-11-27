@@ -45,4 +45,21 @@ void section_close(Section*);  // views stay mapped until unmapped
 void* section_map(Section*, uint64_t offset, size_t size, uintptr_t addr, Prot prot);
 bool section_unmap(void* view, size_t size);
 
+// Views inside address space the caller already reserved with vm_reserve. section_map fails there (it never replaces a mapping).
+// section_map_over maps [offset, offset+size) of the section over [addr, addr+size), a range inside the caller's *own* reservation
+// (POSIX: one MAP_FIXED mmap over our own PROT_NONE pages: atomic, nothing else can take the range meanwhile; Windows: the whole
+// reservation starting at addr is released and the view mapped there, as the placeholder-less code did before: not atomic, and addr
+// must be the base of a reservation made by vm_reserve). Returns the view base (== addr) or nullptr, leaving the reservation as it was.
+void* section_map_over(Section*, uint64_t offset, size_t size, void* addr, Prot prot);
+// The reverse: a view made by section_map or section_map_over becomes a reservation again (POSIX: MAP_FIXED PROT_NONE anonymous over it;
+// Windows: unmap then vm_reserve at the same address). The range is then free to be committed or mapped over again.
+bool section_unmap_to_reserved(void* view, size_t size);
+
+// Async-signal-safe protection lookup for fault handlers (no allocation, no stdio, no locks): the protection of the page holding addr
+// (Prot::None when it is not accessible or not mapped). POSIX: parses /proc/self/maps with raw system calls, so it costs a read of the
+// whole table: use it on slow paths only. Windows: VirtualQuery (committed pages without PAGE_GUARD).
+bool vm_prot_at(const void* addr, Prot* out);
+// [p, p+n) can be read without a fault (IsBadReadPtr == 0 / process_vm_readv): for diagnostics that follow guest frame pointers.
+bool vm_readable(const void* p, size_t n);
+
 }  // namespace nxrt::os

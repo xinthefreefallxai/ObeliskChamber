@@ -2,18 +2,16 @@
 // nxrt::os threads on Linux: pthreads with an explicit stack size, names through pthread_setname_np (15 characters), priorities as nice
 // values on the thread's kernel tid (setpriority(PRIO_PROCESS, tid)), affinity through sched_setaffinity on the tid. A thread created
 // suspended waits on a futex-style gate until thread_start. The handle is shared between the creator and the thread (last one frees it).
-// Sampling another thread (thread_sample, thread_get_pc_sp) uses the real-time signal SIGRTMIN+1: the handler records RIP/RSP/RBP of the
-// interrupted context into a global slot and wakes the requester. Suspend / resume are unsupported (return false).
+// Suspend / get-context are unsupported (return false): the samplers need a signal-based scheme that a later slice adds.
 #include <pthread.h>
-#include <signal.h>
-#include <ucontext.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <time.h>
+
 #include <atomic>
-#include <mutex>
 #include <cerrno>
 #include <cstring>
 #include <string>
@@ -122,74 +120,44 @@ bool thread_set_affinity(uint64_t mask) { return set_affinity_tid(gettid_(), mas
 bool thread_set_affinity(Thread* t, uint64_t mask) { return set_affinity_tid(static_cast<pid_t>(t->tid.load()), mask); }
 void thread_yield() { sched_yield(); }
 
-// ---- sampling another thread -------------------------------------------------------------------------------------------------------
-namespace {
-// One request at a time (g_sample_mu). The handler of the targeted thread fills the slot, publishes `done` last and wakes the requester.
-struct SampleSlot {
-    std::atomic<uint32_t> done{0};
-    std::atomic<uint32_t> tid{0};     // the thread that answered; a late answer of an earlier, timed-out request has another tid
-    std::atomic<uint64_t> pc{0}, sp{0}, bp{0};
-};
-SampleSlot g_slot;
-std::mutex g_sample_mu;
-bool g_sample_installed = false;
-
-int sample_signal() { return SIGRTMIN + 1; }
-
-void on_sample(int, siginfo_t*, void* uc) {
-    const int saved_errno = errno;
-    const auto* ctx = static_cast<const ucontext_t*>(uc);
-    g_slot.pc.store(static_cast<uint64_t>(ctx->uc_mcontext.gregs[REG_RIP]), std::memory_order_relaxed);
-    g_slot.sp.store(static_cast<uint64_t>(ctx->uc_mcontext.gregs[REG_RSP]), std::memory_order_relaxed);
-    g_slot.bp.store(static_cast<uint64_t>(ctx->uc_mcontext.gregs[REG_RBP]), std::memory_order_relaxed);
-    g_slot.tid.store(static_cast<uint32_t>(gettid_()), std::memory_order_relaxed);
-    g_slot.done.store(1, std::memory_order_release);
-    futex_wake_all(&g_slot.done);
-    errno = saved_errno;
-}
-
-bool install_sample_handler() {
-    if (g_sample_installed) return true;
-    struct sigaction sa{};
-    sa.sa_sigaction = on_sample;
-    sa.sa_flags = SA_SIGINFO | SA_RESTART;
-    sigemptyset(&sa.sa_mask);
-    if (sigaction(sample_signal(), &sa, nullptr) != 0) return false;
-    g_sample_installed = true;
-    return true;
-}
-}  // namespace
-
-bool thread_sample(uint64_t tid, ThreadPos* out, uint32_t timeout_ms) {
-    if (!tid || !out) return false;
-    std::lock_guard lk(g_sample_mu);
-    if (!install_sample_handler()) return false;
-    g_slot.done.store(0, std::memory_order_relaxed);
-    g_slot.tid.store(0, std::memory_order_relaxed);
-    if (syscall(SYS_tgkill, getpid(), static_cast<pid_t>(tid), sample_signal()) != 0) return false;   // no such thread
-    const uint64_t deadline_ms = timeout_ms;
-    uint64_t waited_ms = 0;
-    while (g_slot.done.load(std::memory_order_acquire) == 0) {
-        if (waited_ms >= deadline_ms) return false;
-        const uint32_t step = static_cast<uint32_t>(deadline_ms - waited_ms < 5 ? deadline_ms - waited_ms : 5);
-        futex_wait(&g_slot.done, 0, step ? step : 1);
-        waited_ms += step ? step : 1;
-    }
-    if (g_slot.tid.load(std::memory_order_relaxed) != static_cast<uint32_t>(tid)) return false;
-    out->pc = static_cast<uintptr_t>(g_slot.pc.load(std::memory_order_relaxed));
-    out->sp = static_cast<uintptr_t>(g_slot.sp.load(std::memory_order_relaxed));
-    out->bp = static_cast<uintptr_t>(g_slot.bp.load(std::memory_order_relaxed));
-    return true;
-}
-
 bool thread_suspend(Thread*) { return false; }
 bool thread_resume(Thread*) { return false; }
-bool thread_get_pc_sp(Thread* t, uintptr_t* pc, uintptr_t* sp) {
-    ThreadPos p;
-    if (!t || !thread_sample(t->tid.load(), &p)) return false;
-    if (pc) *pc = p.pc;
-    if (sp) *sp = p.sp;
-    return true;
+bool thread_get_pc_sp(Thread*, uintptr_t*, uintptr_t*) { return false; }
+
+// ---- scheduling support (kernel/sched.cpp) ----
+Thread* thread_adopt_current() {
+    Thread* t = new Thread;
+    t->th = pthread_self();
+    t->tid.store(static_cast<uint32_t>(gettid_()));
+    t->refs.store(1);   // only the caller owns it: thread_detach frees it
+    return t;
+}
+// nice values only go up without privilege: a priority lowered below Normal cannot be raised again
+bool thread_priority_reversible() { return false; }
+bool thread_set_ideal_processor(Thread*, int) { return false; }
+bool thread_set_dynamic_boost(Thread*, bool) { return false; }
+int thread_current_cpu() { return sched_getcpu(); }
+uint64_t thread_cpu_time_ns(Thread* t) {
+    clockid_t cid = CLOCK_THREAD_CPUTIME_ID;
+    if (t && pthread_getcpuclockid(t->th, &cid) != 0) return 0;
+    timespec ts;
+    if (clock_gettime(cid, &ts) != 0) return 0;
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+bool thread_set_affinity_by_id(uint64_t tid, uint64_t mask) { return set_affinity_tid(static_cast<pid_t>(tid), mask); }
+bool thread_set_ideal_processor_by_id(uint64_t, int) { return false; }
+int thread_ideal_processor_by_id(uint64_t) { return -1; }
+Priority thread_priority_by_id(uint64_t tid) {
+    errno = 0;
+    const int n = getpriority(PRIO_PROCESS, static_cast<id_t>(tid));
+    if (errno != 0) return Priority::Normal;
+    if (n >= 15) return Priority::Idle;
+    if (n >= 8) return Priority::Lowest;
+    if (n >= 3) return Priority::BelowNormal;
+    if (n > -1) return Priority::Normal;
+    if (n > -4) return Priority::AboveNormal;
+    if (n > -8) return Priority::Highest;
+    return Priority::TimeCritical;
 }
 
 }  // namespace nxrt::os

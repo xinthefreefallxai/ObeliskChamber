@@ -9,8 +9,6 @@
 
 namespace nxrt::os {
 
-uintptr_t exe_image_base() { return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)); }
-
 std::string exe_path() {
     std::wstring w(1024, L'\0');
     for (;;) {
@@ -29,26 +27,6 @@ bool mem_use(MemUse* out) {
     out->page_faults = pm.PageFaultCount;
     return true;
 }
-uint64_t private_bytes() {
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    pmc.cb = sizeof pmc;
-    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc)) return 0;
-    return pmc.PrivateUsage ? pmc.PrivateUsage : pmc.PagefileUsage;   // memguard_commit_bytes
-}
-bool system_memory(SystemMem* out) {
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof ms;
-    if (!GlobalMemoryStatusEx(&ms)) return false;
-    out->ram_total = ms.ullTotalPhys;
-    out->ram_avail = ms.ullAvailPhys;
-    out->commit_total = ms.ullTotalPageFile;
-    out->commit_avail = ms.ullAvailPageFile;
-    return true;
-}
-[[noreturn]] void process_terminate(int code) {
-    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
-    for (;;) Sleep(1000);
-}
 uint32_t cpu_count() { return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS); }
 uint32_t process_id() { return GetCurrentProcessId(); }
 bool getenv_utf8(const char* name, std::string* out) {
@@ -66,35 +44,52 @@ bool setenv_utf8(const char* name, const char* value) {
     return _wputenv_s(wn.c_str(), wv.c_str()) == 0;
 }
 
-bool process_alive(uint32_t pid) {
-    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    if (!p) return GetLastError() == ERROR_ACCESS_DENIED;
-    const bool alive = WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
-    CloseHandle(p);
-    return alive;
+// ---- CPU topology and process-wide scheduling ----
+std::vector<CpuCore> cpu_cores(int* other_groups) {
+    std::vector<CpuCore> out;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (!len) return out;
+    std::string buf(len, '\0');
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len))
+        return out;
+    int others = 0;
+    for (DWORD off = 0; off < len;) {
+        auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+        if (e->Size == 0) break;
+        if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount >= 1) {
+            const GROUP_AFFINITY& g = e->Processor.GroupMask[0];
+            if (g.Group == 0) out.push_back({static_cast<uint64_t>(g.Mask), static_cast<int>(e->Processor.EfficiencyClass)});
+            else ++others;
+        }
+        off += e->Size;
+    }
+    if (other_groups) *other_groups = others;
+    return out;
 }
-
-void terminate_process(int exit_code) {
-    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exit_code));
-    for (;;) Sleep(INFINITE);   // not reached: TerminateProcess on the own process does not return
+uint64_t process_affinity() {
+    DWORD_PTR proc = 0, sys = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys)) return 0;
+    return static_cast<uint64_t>(proc);
 }
-
-struct NamedLock {
-    HANDLE m;
-};
-// A named mutex "nxrt_<name>" shared by every process that asks for the same name.
-NamedLock* named_lock_acquire(const std::string& name) {
-    const std::wstring w = win::widen("nxrt_" + name);
-    HANDLE m = CreateMutexW(nullptr, FALSE, w.c_str());
-    if (!m) return nullptr;
-    WaitForSingleObject(m, INFINITE);
-    return new NamedLock{m};
+bool process_set_affinity(uint64_t cpu_mask) { return SetProcessAffinityMask(GetCurrentProcess(), static_cast<DWORD_PTR>(cpu_mask)) != 0; }
+bool process_set_priority(ProcessPriority p) {
+    const DWORD cls = p == ProcessPriority::High ? HIGH_PRIORITY_CLASS : p == ProcessPriority::AboveNormal ? ABOVE_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS;
+    return SetPriorityClass(GetCurrentProcess(), cls) != 0;
 }
-void named_lock_release(NamedLock* l) {
-    if (!l) return;
-    ReleaseMutex(l->m);
-    CloseHandle(l->m);
-    delete l;
+int named_lock_acquire(const char* name, void** handle) {
+    const std::string full = std::string("Local\\") + name;
+    HANDLE m = CreateMutexA(nullptr, FALSE, full.c_str());
+    if (!m) return -1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(m);
+        return 0;
+    }
+    *handle = m;
+    return 1;
+}
+void named_lock_release(void* handle) {
+    if (handle) CloseHandle(static_cast<HANDLE>(handle));
 }
 
 }  // namespace nxrt::os

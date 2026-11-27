@@ -5,6 +5,7 @@
 // pages. vm_query reads /proc/self/maps: one line is one run, adjacent lines with the same permissions are merged.
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -134,5 +135,80 @@ void* section_map(Section* s, uint64_t offset, size_t size, uintptr_t addr, Prot
     return map_noreplace(addr, size, prot_flags(prot), MAP_SHARED, s->fd, static_cast<off_t>(offset));
 }
 bool section_unmap(void* view, size_t size) { return munmap(view, size) == 0; }
+
+void* section_map_over(Section* s, uint64_t offset, size_t size, void* addr, Prot prot) {
+    // MAP_FIXED over our own PROT_NONE reservation: one atomic replacement, no window in which the range is free
+    void* p = mmap(addr, size, prot_flags(prot), MAP_SHARED | MAP_FIXED, s->fd, static_cast<off_t>(offset));
+    return p == MAP_FAILED ? nullptr : p;
+}
+bool section_unmap_to_reserved(void* view, size_t size) {
+    return mmap(view, size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+}
+
+// /proc/self/maps with open/read/close only (async-signal-safe), parsed as a stream so no line has to fit a buffer.
+bool vm_prot_at(const void* addr, Prot* out) {
+    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+    enum { Lo, Hi, Perm, Rest } st = Lo;
+    uintptr_t lo = 0, hi = 0;
+    char perm[4] = {};
+    int np = 0;
+    bool found = false, done = false;
+    char buf[1024];
+    while (!done) {
+        const ssize_t n = read(fd, buf, sizeof buf);
+        if (n <= 0) break;
+        for (ssize_t i = 0; i < n && !done; i++) {
+            const char c = buf[i];
+            switch (st) {
+                case Lo:
+                    if (c == '-') { st = Hi; hi = 0; }
+                    else lo = lo * 16 + static_cast<uintptr_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+                    break;
+                case Hi:
+                    if (c == ' ') { st = Perm; np = 0; }
+                    else hi = hi * 16 + static_cast<uintptr_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+                    break;
+                case Perm:
+                    if (np < 4) perm[np++] = c;
+                    if (np == 4) {
+                        if (a >= lo && a < hi) { found = true; done = true; }
+                        st = Rest;
+                    }
+                    break;
+                case Rest:
+                    if (c == '\n') { st = Lo; lo = 0; }
+                    break;
+            }
+        }
+    }
+    close(fd);
+    if (!found) {
+        *out = Prot::None;
+        return true;
+    }
+    *out = prot_of(perm[0] == 'r', perm[1] == 'w', perm[2] == 'x');
+    return true;
+}
+
+bool vm_readable(const void* p, size_t n) {
+    char tmp[256];
+    const char* src = static_cast<const char*>(p);
+    while (n) {
+        const size_t k = n < sizeof tmp ? n : sizeof tmp;
+        iovec local{tmp, k}, remote{const_cast<char*>(src), k};
+        const ssize_t r = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+        if (r < 0) {
+            if (errno == EFAULT) return false;
+            Prot pr;   // the call is unavailable (seccomp, old kernel): ask the mapping table about the first page
+            return vm_prot_at(p, &pr) && pr != Prot::None;
+        }
+        if (static_cast<size_t>(r) != k) return false;
+        src += k;
+        n -= k;
+    }
+    return true;
+}
 
 }  // namespace nxrt::os

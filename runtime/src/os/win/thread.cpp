@@ -94,24 +94,61 @@ bool thread_get_pc_sp(Thread* t, uintptr_t* pc, uintptr_t* sp) {
     return true;
 }
 
-bool thread_sample(uint64_t tid, ThreadPos* out, uint32_t) {
-    if (!tid || !out) return false;
-    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, static_cast<DWORD>(tid));
+// ---- scheduling support (kernel/sched.cpp) ----
+Thread* thread_adopt_current() {
+    Thread* t = new Thread;
+    HANDLE real = nullptr;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &real, THREAD_ALL_ACCESS, FALSE, 0);
+    t->h = real;
+    t->tid = GetCurrentThreadId();
+    t->refs.store(1);   // only the caller owns it: thread_detach closes the handle and frees it
+    return t;
+}
+bool thread_priority_reversible() { return true; }
+bool thread_set_ideal_processor(Thread* t, int cpu) {
+    PROCESSOR_NUMBER pn{};
+    pn.Group = 0;
+    pn.Number = static_cast<BYTE>(cpu);
+    return SetThreadIdealProcessorEx(t->h, &pn, nullptr) != 0;
+}
+bool thread_set_dynamic_boost(Thread* t, bool on) { return SetThreadPriorityBoost(t->h, on ? FALSE : TRUE) != 0; }
+int thread_current_cpu() { return static_cast<int>(GetCurrentProcessorNumber()); }
+uint64_t thread_cpu_time_ns(Thread* t) {
+    FILETIME created{}, exited{}, kernel_time{}, user_time{};
+    if (!GetThreadTimes(t ? t->h : GetCurrentThread(), &created, &exited, &kernel_time, &user_time)) return 0;
+    auto to_u64 = [](const FILETIME& f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+    return (to_u64(kernel_time) + to_u64(user_time)) * 100;
+}
+bool thread_set_affinity_by_id(uint64_t tid, uint64_t mask) {
+    HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, static_cast<DWORD>(tid));
     if (!h) return false;
-    bool ok = false;
-    if (SuspendThread(h) != static_cast<DWORD>(-1)) {
-        CONTEXT c{};
-        c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-        if (GetThreadContext(h, &c)) {
-            out->pc = static_cast<uintptr_t>(c.Rip);
-            out->sp = static_cast<uintptr_t>(c.Rsp);
-            out->bp = static_cast<uintptr_t>(c.Rbp);
-            ok = true;
-        }
-        ResumeThread(h);
-    }
+    const bool ok = SetThreadAffinityMask(h, static_cast<DWORD_PTR>(mask)) != 0;
     CloseHandle(h);
     return ok;
+}
+bool thread_set_ideal_processor_by_id(uint64_t tid, int cpu) {
+    HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, static_cast<DWORD>(tid));
+    if (!h) return false;
+    PROCESSOR_NUMBER pn{};
+    pn.Number = static_cast<BYTE>(cpu);
+    const bool ok = SetThreadIdealProcessorEx(h, &pn, nullptr) != 0;
+    CloseHandle(h);
+    return ok;
+}
+int thread_ideal_processor_by_id(uint64_t tid) {
+    HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, static_cast<DWORD>(tid));
+    if (!h) return -1;
+    PROCESSOR_NUMBER pn{};
+    const int r = GetThreadIdealProcessorEx(h, &pn) ? pn.Number : -1;
+    CloseHandle(h);
+    return r;
+}
+Priority thread_priority_by_id(uint64_t tid) {
+    HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, static_cast<DWORD>(tid));
+    if (!h) return Priority::Normal;
+    const int p = GetThreadPriority(h);
+    CloseHandle(h);
+    return p == THREAD_PRIORITY_ERROR_RETURN ? Priority::Normal : static_cast<Priority>(p);
 }
 
 }  // namespace nxrt::os
