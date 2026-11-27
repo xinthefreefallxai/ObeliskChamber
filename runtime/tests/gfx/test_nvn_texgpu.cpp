@@ -4,6 +4,7 @@
 // layout transitions, samplers and border colours, CPU and GPU write rules, the download of a render target, the failure path and
 // the dummy views. Each case builds its own device and textures and checks that validation reports nothing and that no VMA
 // allocation is left after shutdown.
+#include "nxrt/os/os.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -55,11 +56,7 @@ uint32_t g_next_id = 100;
 
 // Texture data is cached on disk by prepare_texture: the tests keep the cache off (the env var wins over the config).
 void no_cache() {
-#ifdef _WIN32
-    _putenv_s("NXRT_NVN_BC7_CACHE", "");
-#else
-    unsetenv("NXRT_NVN_BC7_CACHE");
-#endif
+    nxrt::os::unsetenv_utf8("NXRT_NVN_BC7_CACHE");
     config_set("nvn", "bc7_cache", "");
 }
 
@@ -951,11 +948,7 @@ fs::path new_cache_dir(const char* tag) {
                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code ec;
     fs::create_directories(dir, ec);
-#ifdef _WIN32
-    _putenv_s("NXRT_NVN_BC7_CACHE", dir.string().c_str());
-#else
-    setenv("NXRT_NVN_BC7_CACHE", dir.string().c_str(), 1);
-#endif
+    nxrt::os::setenv_utf8("NXRT_NVN_BC7_CACHE", dir.string().c_str());
     return dir;
 }
 

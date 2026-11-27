@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Shared helpers of the scene tests (gfx_scene, gfx_present, gfx_pacing).
 #pragma once
-#include <windows.h>
-#include <psapi.h>
-
 #include <algorithm>
+#include <filesystem>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,8 +11,10 @@
 #include "nxrt/gfx.h"
 #include "nxrt/input.h"
 #include "nxrt/log.h"
+#include "nxrt/os/os.h"
 #include "nxrt/platform.h"
 #include "nxrt/scene.h"
+#include "process_handles.h"
 #include "test_framework.h"
 
 namespace gfxtest {
@@ -59,10 +59,7 @@ inline bool capture_scene(SceneRunDesc d, std::vector<uint8_t>* px, uint32_t* w,
     return load_png_rgba(tmp, px, w, h);
 }
 
-inline DWORD handle_count() {
-    DWORD n = 0;
-    GetProcessHandleCount(GetCurrentProcess(), &n);
-    return n;
-}
+// Private committed memory in MB (os::private_bytes: PrivateUsage / RssAnon + RssShmem).
+inline double private_mb() { return static_cast<double>(os::private_bytes()) / (1024.0 * 1024.0); }
 
 }  // namespace gfxtest

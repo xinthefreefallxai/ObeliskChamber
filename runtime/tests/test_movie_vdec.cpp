@@ -63,6 +63,7 @@ NXTEST(i420_to_nv12_matches_scalar_reference) {
 
 #if __has_include(<dav1d/dav1d.h>)
 #include <dav1d/dav1d.h>
+#ifdef _WIN32
 extern "C" void (*dav1d_nxrt_thread_hook)(int begin);
 
 namespace {
@@ -97,9 +98,7 @@ NXTEST(dav1d_thread_hook_runs_on_each_task_thread) {
     for (int i = 0; i < 500 && g_begins.load() < 4; ++i) nxtest::sleep_ms(10);
     const int begun = g_begins.load();
     CHECK_EQ(begun, 4);
-    #ifdef _WIN32
-    CHECK_EQ(g_prio_ok.load(), begun);                     // Linux: raising the priority (a lower nice value) needs privilege, so it may fail there
-#endif
+    CHECK_EQ(g_prio_ok.load(), begun);
     {
         std::lock_guard<std::mutex> lk(g_mu);
         CHECK_EQ(static_cast<int>(g_tids.size()), begun);   // a thread of its own each time
@@ -120,6 +119,19 @@ NXTEST(dav1d_without_hook_still_opens) {
     dav1d_close(&c);
     CHECK(c == nullptr);
 }
+#else
+// Linux: dav1d runs on pthreads directly; the hook is a patch of the Windows thread shim (third_party/dav1d/src/win32/thread.c).
+NXTEST(dav1d_thread_hook_runs_on_each_task_thread) { nxtest::skip("the dav1d thread hook exists only in the Windows thread shim; Linux dav1d uses pthreads"); }
+NXTEST(dav1d_without_hook_still_opens) {
+    Dav1dSettings s;
+    dav1d_default_settings(&s);
+    s.n_threads = 2;
+    Dav1dContext* c = nullptr;
+    REQUIRE(dav1d_open(&c, &s) == 0);
+    dav1d_close(&c);
+    CHECK(c == nullptr);
+}
+#endif
 #else   // built with -DNXRT_DAV1D=OFF: one skipped case, so `nxrt_tests media_vdec` still finds a test
 NXTEST(dav1d_thread_hook_runs_on_each_task_thread) { nxtest::skip("built without dav1d (NXRT_DAV1D=OFF)"); }
 #endif

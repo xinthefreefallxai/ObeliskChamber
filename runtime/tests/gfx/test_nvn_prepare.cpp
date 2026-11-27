@@ -17,6 +17,7 @@
 #include <system_error>
 #include <vector>
 
+#include "nxrt/os/os.h"
 #include "nvn_app.h"
 #include "nvn_pipeline.h"
 #include "nvn_shaders.h"
@@ -42,7 +43,7 @@ struct TempDir {
     fs::path path;
     TempDir() {
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path = fs::temp_directory_path() / ("nxrt_gfx_prepare_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(stamp));
+        path = fs::temp_directory_path() / ("nxrt_gfx_prepare_" + std::to_string(nxrt::os::process_id()) + "_" + std::to_string(stamp));
         std::error_code ec;
         fs::create_directories(path, ec);
     }

@@ -8,6 +8,7 @@
 //   a compute shader with 28 push words finds its storage buffer after them and reads the pushed words and the work-group counts in c[0];
 //   a fragment shader samples the texture pool by handle through the 2D and the cube array, before and after an id is registered again,
 //   and gets the dummy for a texture finalized while still registered.
+#include "nxrt/os/os.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -161,7 +162,7 @@ bool cache_ready() {
     std::ofstream(dir / "results.tsv", std::ios::binary) << tsv;
     if (!fs::exists(dir / "results.tsv")) return false;
     const std::string d = dir.generic_string();
-    _putenv_s("NXRT_NVN_SHADER_CACHE", d.c_str());       // over test_main's work-folder default (the environment wins over the config)
+    nxrt::os::setenv_utf8("NXRT_NVN_SHADER_CACHE", d.c_str());       // over test_main's work-folder default (the environment wins over the config)
     nxrt::config_set("nvn", "shader_cache", d.c_str());
     nxrt::config_set("nvn", "shader_order", "");      // no boot preload order file in the test's folder
     nxrt::config_set("nvn", "shader_pack", "false");
