@@ -53,6 +53,13 @@ bool host_mapped(uint64_t addr, uint64_t size) {
 
 }  // namespace
 
+// Alias views need the heap to be a section. Linux and Wine default to private memory ([memory] heap_section = auto, memory.h), so the
+// alias cases ask for the section the way Windows gets it by default; the setting is back to auto afterwards.
+struct SectionHeap {
+    SectionHeap() { nxrt::config_set("memory", "heap_section", "1"); }
+    ~SectionHeap() { nxrt::config_set("memory", "heap_section", "auto"); }
+};
+
 NXTEST(init_is_idempotent_and_reinitialises) {
     mem::shutdown();
     CHECK(mem::init());
@@ -142,6 +149,12 @@ NXTEST(commit_prot_none_read_faults) {
 }
 
 NXTEST(protect_refuses_uncommitted_range) {
+#ifndef _WIN32
+    // Linux has no mapping-table difference between a committed page and a reserved one outside the heap (memory.cpp, file comment), so
+    // protect cannot refuse a range that merely holds a reserved page there; the heap range is covered by heap_protect_* cases.
+    nxtest::skip("outside the heap Linux cannot tell a reserved page from a committed one (PROT_NONE both)");
+    return;
+#endif
     mem::shutdown();
     CHECK(mem::init());
     const uint64_t a = mem::kMainBase;
@@ -289,6 +302,7 @@ NXTEST(heap_lazy_commit_threads_racing_for_a_granule) {
 }
 
 NXTEST(alias_commit_through_alias_view_is_seen_by_primary) {
+    SectionHeap section_heap;
     mem::shutdown();
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
@@ -316,6 +330,7 @@ NXTEST(heap_create_rounding_second_call_and_limit) {
 }
 
 NXTEST(alias_sees_primary_writes_and_back) {
+    SectionHeap section_heap;
     mem::shutdown();
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
@@ -344,6 +359,7 @@ NXTEST(alias_sees_primary_writes_and_back) {
 }
 
 NXTEST(alias_of_nonzero_offset_maps_right_pages) {
+    SectionHeap section_heap;
     mem::shutdown();
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
@@ -361,6 +377,7 @@ NXTEST(alias_of_nonzero_offset_maps_right_pages) {
 }
 
 NXTEST(unmapping_one_alias_keeps_the_others) {
+    SectionHeap section_heap;
     mem::shutdown();
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
@@ -381,6 +398,7 @@ NXTEST(unmapping_one_alias_keeps_the_others) {
 }
 
 NXTEST(heap_offset_of_primary_alias_and_unrelated) {
+    SectionHeap section_heap;
     mem::shutdown();
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));

@@ -77,6 +77,10 @@ void begin() {
 }  // namespace
 
 NXTEST(boosts_a_lowest_band_thread_that_other_programs_starve) {
+    if (!nxrt::os::thread_priority_reversible()) {
+        nxtest::skip("Linux never applies a guest priority below Normal (it could not be undone, kernel/sched.cpp), so the hogs cannot starve the lowest band");
+        return;
+    }
     begin();
     nxrt::config_set("sched", "affinity", "strict");   // the pinned placement of [sched] affinity = strict
     k::sched_reset_for_tests();

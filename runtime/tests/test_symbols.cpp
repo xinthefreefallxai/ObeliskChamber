@@ -11,6 +11,9 @@
 
 #include "test_platform.h"
 
+#ifndef _WIN32
+#include <link.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -47,8 +50,18 @@ uint64_t fn_addr(F* f) {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f));
 }
 
-// The address the executable is loaded at (GetModuleHandle(nullptr) / the first PT_LOAD of the main program).
-uint64_t exe_base() { return static_cast<uint64_t>(nxrt::os::exe_image_base()); }
+// What symbols_lookup subtracts from a host address to get the executable's link-time address: the image base (GetModuleHandle(nullptr)) on
+// Windows; on Linux the load bias of the main program (dlpi_addr: the load address of a PIE, 0 for the -no-pie test executable, whose
+// link-time addresses are the run-time ones).
+uint64_t exe_base() {
+#ifdef _WIN32
+    return static_cast<uint64_t>(nxrt::os::exe_image_base());
+#else
+    uint64_t bias = 0;
+    dl_iterate_phdr([](dl_phdr_info* i, size_t, void* out) { *static_cast<uint64_t*>(out) = i->dlpi_addr; return 1; }, &bias);   // first object: the main program
+    return bias;
+#endif
+}
 
 std::string exe_path() { return nxrt::os::exe_path(); }
 

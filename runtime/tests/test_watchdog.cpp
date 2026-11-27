@@ -327,7 +327,7 @@ NXTEST(dump_names_symbolised_host_function) {
 }
 
 NXTEST(dump_request_file_writes_dump) {
-    const std::string req = exe_dir() + "\\dump_threads";
+    const std::string req = exe_dir() + "/dump_threads";
     const std::string rep = temp_file("request");
     std::remove(rep.c_str());
     FILE* f = std::fopen(req.c_str(), "wb");

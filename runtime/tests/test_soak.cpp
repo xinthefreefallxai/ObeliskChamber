@@ -226,11 +226,12 @@ NXTEST(diag_threads_dup_handles_survive_unregister) {
     for (auto& r : recs)
         if (r.name == "dup-test") {
             found = true;
-            CHECK(r.host_handle != nullptr);
 #ifdef _WIN32
+            CHECK(r.host_handle != nullptr);
             CHECK_EQ(GetThreadId(static_cast<HANDLE>(r.host_handle)), r.host_tid);   // still a valid handle to that thread
 #else
-            CHECK(r.host_tid != 0);                                                  // Linux: the record keeps the thread id
+            CHECK(r.host_handle == nullptr);                                         // Linux: no thread handles, the record keeps the thread id
+            CHECK(r.host_tid != 0);
 #endif
         }
     CHECK(found);

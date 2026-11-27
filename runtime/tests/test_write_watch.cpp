@@ -43,6 +43,12 @@ ww::Region* setup() {
     return ww::region_create(mem::kHeapBase, kPages * kPg);
 }
 
+// The alias case needs the heap to be a section (Linux and Wine default to private memory, memory.h): set before setup(), auto afterwards.
+struct SectionHeap {
+    SectionHeap() { nxrt::config_set("memory", "heap_section", "1"); }
+    ~SectionHeap() { nxrt::config_set("memory", "heap_section", "auto"); }
+};
+
 void teardown(ww::Region* r) {
     ww::region_destroy(r);
     mem::shutdown();
@@ -162,6 +168,7 @@ NXTEST(file_read_into_armed_pages) {
 }
 
 NXTEST(memory_module_changes_are_respected) {
+    SectionHeap section_heap;
     ww::Region* r = setup();
     REQUIRE(r != nullptr);
     CHECK(ww::arm(r, 20, 2));

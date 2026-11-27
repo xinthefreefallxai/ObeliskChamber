@@ -13,7 +13,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
-#include <setjmp.h>
+#include "nxrt/os/fault.h"
 #endif
 
 namespace nxtest {
@@ -67,16 +67,11 @@ NXTEST_NOINLINE bool probe_access(uint64_t addr, bool write, int store) {
 #else
 
 namespace {
-thread_local sigjmp_buf* t_jmp = nullptr;
-
-nxrt::os::FaultAction leave_probe(const nxrt::os::FaultInfo&, void*) {
-    if (t_jmp) siglongjmp(*t_jmp, 1);
-    return nxrt::os::FaultAction::Continue;
-}
-void install() {
-    static void* token = nxrt::os::fault_add_handler(-1000000, &leave_probe);
-    (void)token;
-}
+struct Access {
+    uint64_t addr;
+    bool write;
+    int store;
+};
 NXTEST_NOINLINE void access_byte(uint64_t addr, bool write, int store) {
     volatile uint8_t* p = reinterpret_cast<volatile uint8_t*>(addr);
     if (write) {
@@ -89,19 +84,10 @@ NXTEST_NOINLINE void access_byte(uint64_t addr, bool write, int store) {
 }
 }  // namespace
 
+// os::fault_guarded: the runtime's handlers (lazy commit, write watches) get the fault first; one that no handler fixes leaves the call.
 NXTEST_NOINLINE bool probe_access(uint64_t addr, bool write, int store) {
-    install();
-    nxrt::os::fault_thread_init();
-    sigjmp_buf jb;
-    sigjmp_buf* const prev = t_jmp;
-    if (sigsetjmp(jb, 1) != 0) {
-        t_jmp = prev;
-        return false;
-    }
-    t_jmp = &jb;
-    access_byte(addr, write, store);
-    t_jmp = prev;
-    return true;
+    Access a{addr, write, store};
+    return nxrt::os::fault_guarded([](void* p) { const Access* x = static_cast<Access*>(p); access_byte(x->addr, x->write, x->store); }, &a);
 }
 
 #endif
