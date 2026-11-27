@@ -37,7 +37,6 @@ set(NXRT_LINUX_PENDING
     src/kernel/thread_diag.cpp
     src/kernel/time.cpp
     src/media/movie_mf.cpp
-    src/media/movie_vdec.cpp
     src/mem/memory.cpp
     src/mem/unmapped.cpp
     src/mem/write_watch.cpp

@@ -27,12 +27,8 @@ endif()
 # dav1d (BSD-2-Clause, third_party/dav1d) for the Switch 2 movie player's AV1 decoder (src/media/movie_vdec.cpp): built from source, with
 # its x86-64 assembly when NASM is found (NXRT_DAV1D_ASM, third_party/dav1d/CMakeLists.txt). A release build should pass
 # -DNXRT_DAV1D_ASM=ON so a missing NASM fails the configure instead of shipping the C-only decoder (too slow for 1440p movies).
-# Linux: not yet (the vendored config and thread shim are the Windows ones); movies are left out until the media slice.
-if(WIN32)
-    set(_nxrt_dav1d_default ON)
-else()
-    set(_nxrt_dav1d_default OFF)
-endif()
+# Linux: the same sources, config.h picks the POSIX settings, dav1d's own pthread code replaces the Windows thread shim, NASM writes elf64.
+set(_nxrt_dav1d_default ON)
 option(NXRT_DAV1D "Build dav1d for AV1 movies (src/media/movie_vdec.cpp)" ${_nxrt_dav1d_default})
 if(NXRT_DAV1D)
     add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../third_party/dav1d" "${CMAKE_BINARY_DIR}/third_party/dav1d")
