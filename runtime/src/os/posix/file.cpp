@@ -64,6 +64,11 @@ File* file_open_rw_new(const std::string& path) {
     int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     return fd < 0 ? nullptr : new File{fd};
 }
+OpenError file_open_error(unsigned long* code) {
+    const int err = errno;
+    if (code) *code = static_cast<unsigned long>(err);
+    return err == ENOENT || err == ENOTDIR ? OpenError::NotFound : OpenError::Other;
+}
 bool file_flush(File* f) {
     while (fsync(f->fd) != 0)
         if (errno != EINTR) return false;

@@ -78,6 +78,13 @@ static File* open_rw(const std::string& path, DWORD disposition) {
 }
 File* file_open_rw_existing(const std::string& path) { return open_rw(path, OPEN_EXISTING); }
 File* file_open_rw_new(const std::string& path) { return open_rw(path, CREATE_NEW); }
+OpenError file_open_error(unsigned long* code) {
+    const DWORD err = GetLastError();
+    if (code) *code = err;
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return OpenError::NotFound;
+    if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) return OpenError::Busy;
+    return OpenError::Other;
+}
 bool file_flush(File* f) { return FlushFileBuffers(f->h) != 0; }
 bool file_replace(const std::string& from, const std::string& to) {
     const std::wstring a = win::widen(from), b = win::widen(to);

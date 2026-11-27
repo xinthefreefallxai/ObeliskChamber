@@ -28,4 +28,8 @@ bool file_replace(const std::string& from_utf8, const std::string& to_utf8);
 // Creation, modification and access time of a file or folder, in seconds since 1970. On Linux the creation time is the birth time when the
 // file system reports it (statx), else the modification time.
 bool file_times(const std::string& utf8_path, int64_t* created, int64_t* modified, int64_t* accessed);
+// Why the calling thread's last file_open_* returned nullptr; ask right after the call. Busy: another program holds the file (a Windows
+// sharing or lock violation: antivirus, a cloud sync), worth a retry; POSIX opens never report it. *code: GetLastError / errno.
+enum class OpenError { NotFound, Busy, Other };
+OpenError file_open_error(unsigned long* code = nullptr);
 }  // namespace nxrt::os

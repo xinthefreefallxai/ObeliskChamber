@@ -25,7 +25,6 @@ set(NXRT_LINUX_PENDING
     src/services/album.cpp
     src/services/common.cpp
     src/services/fs_romfs.cpp
-    src/services/fs_volume.cpp
     src/services/logfault.cpp
     src/services/misc.cpp
     src/services/mods_dll.cpp
