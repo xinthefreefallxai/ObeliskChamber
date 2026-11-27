@@ -26,6 +26,7 @@
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nvn_enums.h"
+#include "nvn_paths.h"
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_spirv_patch.h"
@@ -151,15 +152,13 @@ void ensure_cache() {
     g_cache_path = config_get_str("nvn", "pipeline_cache", "pipeline_cache.bin");
     std::vector<char> data;
     if (!g_cache_path.empty()) {
-        if (FILE* f = std::fopen(g_cache_path.c_str(), "rb")) {          // one read: the file can be hundreds of MB after a shader preparation
-            _fseeki64(f, 0, SEEK_END);                                   // 64-bit: std::ftell is a long, 32 bits on Windows
-            const int64_t len = _ftelli64(f);
-            _fseeki64(f, 0, SEEK_SET);
-            if (len > 0) {
+        std::error_code fe;
+        const uintmax_t len = std::filesystem::file_size(fs_path(g_cache_path), fe);   // 64-bit: the file can be hundreds of MB
+        if (!fe && len > 0) {
+            if (std::ifstream f(fs_path(g_cache_path), std::ios::binary); f) {   // one read
                 data.resize(static_cast<size_t>(len));
-                if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
+                if (!f.read(data.data(), static_cast<std::streamsize>(data.size()))) data.clear();
             }
-            std::fclose(f);
         }
     }
     if (!data.empty()) {
@@ -225,16 +224,16 @@ bool save_cache() {
     // written to a temporary file and renamed, so a process that ends in the middle of it leaves the old cache intact
     const std::string tmp = g_cache_path + ".tmp";
     {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        std::ofstream f(fs_path(tmp), std::ios::binary | std::ios::trunc);
         if (!f) return failed();
         f.write(data.data(), static_cast<std::streamsize>(n));
         if (!f) return failed();
     }
     std::error_code ec;
-    std::filesystem::rename(tmp, g_cache_path, ec);
+    std::filesystem::rename(fs_path(tmp), fs_path(g_cache_path), ec);
     if (ec) {
-        std::filesystem::remove(g_cache_path, ec);
-        std::filesystem::rename(tmp, g_cache_path, ec);
+        std::filesystem::remove(fs_path(g_cache_path), ec);
+        std::filesystem::rename(fs_path(tmp), fs_path(g_cache_path), ec);
     }
     return ec ? failed() : true;
 }
@@ -313,7 +312,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words_in, const
     static const std::string replace_dir = config_get_str("nvn", "shader_replace_dir", "");
     std::vector<uint32_t> replaced;
     if (!replace_dir.empty() && what) {
-        const std::filesystem::path f = std::filesystem::path(replace_dir) / (std::string(what) + "_" + std::to_string(words_in.size()) + ".spv");
+        const std::filesystem::path f = fs_path(replace_dir) / (std::string(what) + "_" + std::to_string(words_in.size()) + ".spv");
         std::error_code ec;
         const uintmax_t bytes = std::filesystem::file_size(f, ec);
         if (!ec && bytes >= 20 && bytes % 4 == 0) {
@@ -331,7 +330,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words_in, const
             static const std::unordered_set<std::string> hashes = [] {
                 std::unordered_set<std::string> v;
                 std::error_code e;
-                for (const auto& d : std::filesystem::directory_iterator(replace_dir, e)) {
+                for (const auto& d : std::filesystem::directory_iterator(fs_path(replace_dir), e)) {
                     const std::string n = d.path().filename().string();
                     const size_t u = n.find('_');
                     if (u != std::string::npos) v.insert(n.substr(0, u));
