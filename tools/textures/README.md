@@ -28,7 +28,7 @@ background re-encode; `runtime/docs/CONFIG.md`).
 - Partial blocks: image sizes that are not multiples of 4 (or of the ASTC footprint) are handled; edge pixels are replicated into partial BC7 blocks.
 - Passthrough: DDS files with BC1 to BC7 (DX10 or legacy FourCC headers) are copied byte for byte, same format.
 - Presets: `--quality 0..6` = bc7e ultrafast, veryfast, fast, basic, slow, veryslow, slowest; default 5 (veryslow). Chosen from the sweep below: 5 has the best mean PSNR per unit time; 6 is 2x slower for no mean gain.
-- Not handled: ASTC HDR, 3D ASTC, texture arrays and mip chains inside one call (call once per level), non-Windows hosts (`LoadLibrary`).
+- Not handled: ASTC HDR, 3D ASTC, texture arrays and mip chains inside one call (call once per level), the ISPC build on Linux is untested (the astcenc decoder loads as `libastcdec-<isa>-shared.so` with `dlopen`; the default C++ build links the decoder in and runs on Linux).
 
 ## Build and use
 
@@ -36,6 +36,8 @@ background re-encode; `runtime/docs/CONFIG.md`).
 powershell -File tools\textures\scripts\fetch_third_party.ps1     # astc-encoder 5.7.1, bc7enc_rdo, ISPC 1.32.0 into third_party\
 pwsh -File tools\textures\scripts\build.ps1                       # C++ build: CMake + Ninja + clang-cl (runtime\scripts\env.cmd) -> build\release\astc2bc7.exe
 pwsh -File tools\textures\scripts\build.ps1 -Ispc                 # ISPC build -> build\release\astc2bc7.exe + 3 DLLs (+ bc7e_ispc.lib)
+tools/textures/scripts/fetch_third_party.sh                                # Linux: astc-encoder 5.7.1 and bc7enc_rdo (same pins, commits verified; no ISPC)
+tools/textures/scripts/build.sh                                            # Linux: C++ build, CMake + Ninja + clang -> build/release/astc2bc7
 build\release\astc2bc7.exe in.astc out.dds --srgb [--quality 5] [--threads N] [--dump-rgba f.rgba] [--bench N]
 build\release\astc2bc7.exe blocks.bin out.dds --raw 1024x1024:6x6 [--raw-out]     # bare ASTC blocks
 python -I tools\textures\scripts\port_bc7e.py                     # regenerate src\bc7e_cpp.{h,cpp} after bc7e.ispc changes
