@@ -441,7 +441,7 @@ NXTEST(heap_private_memory_without_section) {
     nxrt::config_set("memory", "heap_section", "auto");
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));                         // the region was released: a section fits again
-    CHECK(mem::heap_has_section());
+    CHECK_EQ(mem::heap_has_section(), nxrt::os::host_kind() == nxrt::os::Host::Windows);   // auto: a section on Windows, private memory on Linux and Wine
     mem::shutdown();
 }
 

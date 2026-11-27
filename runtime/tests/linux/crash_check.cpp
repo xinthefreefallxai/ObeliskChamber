@@ -26,14 +26,6 @@
 #include "nxrt/os/thread.h"
 #include "nxrt/symbols.h"
 
-// Until memory.cpp, write_watch.cpp and the kernel are ported (phase B slices), the report's three outside lookups are weak stand-ins; the
-// real definitions replace them as soon as the library has them.
-namespace nxrt {
-__attribute__((weak)) std::string kernel::sync_wait_report() { return {}; }
-__attribute__((weak)) std::string mem::describe_page(uint64_t) { return "  guest page: (stand-in)\n"; }
-__attribute__((weak)) std::string mem::ww::describe_page(uint64_t) { return {}; }
-}  // namespace nxrt
-
 namespace {
 
 int g_failures = 0;

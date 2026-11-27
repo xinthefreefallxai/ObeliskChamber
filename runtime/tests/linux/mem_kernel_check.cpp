@@ -25,12 +25,6 @@
 #include "nxrt/sync.h"
 #include "nxrt/write_watch.h"
 
-// kernel/time.cpp asks the test tooling for its virtual clock; src/testtools is not ported yet, so the deterministic mode is off here.
-namespace nxrt::tt {
-__attribute__((weak)) bool virtual_tick(uint64_t*) { return false; }
-__attribute__((weak)) bool virtual_sleep(int64_t) { return false; }
-}  // namespace nxrt::tt
-
 using namespace nxrt;
 
 namespace {
