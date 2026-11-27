@@ -20,6 +20,15 @@
 namespace nxrt::audio {
 
 namespace {
+// The host sink of the platform: XAudio2 on Windows, SDL3 on Linux.
+#ifdef _WIN32
+constexpr const char* kHostSinkName = "XAudio2";
+std::shared_ptr<AudioSink> make_host_sink() { return make_xaudio2_sink(); }
+#else
+constexpr const char* kHostSinkName = "SDL3 audio";
+std::shared_ptr<AudioSink> make_host_sink() { return make_sdl_sink(); }
+#endif
+
 std::mutex g_mu;
 std::shared_ptr<AudioSink> g_sink;
 
@@ -84,27 +93,34 @@ std::shared_ptr<AudioSink> sink() {
         const std::string want = config_get_str("audio", "sink", "auto");
         if (want == "paced") {
             chosen = make_paced_sink(config_get_double("audio", "paced_ppm", 0.0));
-        } else if (want == "xaudio2" || want == "auto") {
+        } else if (want == "xaudio2" || want == "sdl" || want == "auto") {
             // The real open comes with the first frames; the probe below only finds out whether a device is there. With gap_fades it
             // asks for the channel count the renderer will use (audio.cpp configured_channels), so a 5.1 start keeps the probe too.
             const bool fades = config_get_bool("audio", "gap_fades", false);
+#ifdef _WIN32
             const bool spatial = config_get_bool("audio", "spatial", false);
+#else
+            const bool spatial = false;   // the Windows spatial audio API: no Linux counterpart
+            if (config_get_bool("audio", "spatial", false)) NXLOG_W("audio", "[audio] spatial is Windows only: ignored");
+#endif
             const uint32_t probe_channels = fades && !spatial && config_get_int("audio", "channels", 2) == 6 ? 6u : 2u;
-            chosen = make_xaudio2_sink();
+            chosen = make_host_sink();
             if (!chosen) {
-                NXLOG_W("audio", "XAudio2 is not available: using the null sink (no sound)");
+                NXLOG_W("audio", "%s is not available: using the null sink (no sound)", kHostSinkName);
             } else if (!chosen->open(48000, probe_channels) && (probe_channels == 2 || !chosen->open(48000, 2))) {
                 // (a 6-channel probe that fails is tried again at 2, as without gap_fades, before giving up on the device)
-                NXLOG_W("audio", "XAudio2 cannot open an output device: using the null sink (no sound)");
+                NXLOG_W("audio", "%s cannot open an output device: using the null sink (no sound)", kHostSinkName);
                 chosen.reset();
             } else if (!fades || spatial) {
                 chosen->close();
             }  // with gap_fades the probe stays open and the first real open at the same format keeps it (one device open at start);
                // with spatial on it is closed: the XAudio2 sink is then only the fallback, opened when spatial can't play
             // [audio] spatial = on (off by default): Windows spatial audio, with the XAudio2 sink as its fallback.
+#ifdef _WIN32
             if (chosen && spatial) chosen = make_spatial_sink(chosen);
+#endif
         } else if (want != "null") {
-            NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, xaudio2, paced, null): using the null sink", want.c_str());
+            NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, xaudio2, sdl, paced, null): using the null sink", want.c_str());
         }
         if (!chosen) chosen = std::make_shared<NullSink>();
         const std::string wav = config_get_str("audio", "wav_dump", "");

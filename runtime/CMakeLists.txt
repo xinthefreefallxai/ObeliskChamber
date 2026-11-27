@@ -80,6 +80,7 @@ list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/gfx/")   # the graphics shell is it
 if(NXRT_LINUX)
     set(NXRT_OS_IMPL_DIR posix)
     list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/os/win/")
+    list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/services/audio_(xaudio2|spatial)[.]cpp$")   # XAudio2 and spatial audio are Windows-only: Linux plays through SDL3 (audio_sdl.cpp)
     include(cmake/linux_pending.cmake)   # NXRT_LINUX_PENDING: sources not yet ported
     foreach(_p ${NXRT_LINUX_PENDING})
         list(REMOVE_ITEM NXRT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${_p}")
@@ -255,6 +256,12 @@ endif()
 
 if(NXRT_BUILD_GFX)
     include(cmake/gfx.cmake)
+    if(NXRT_LINUX)
+        # the SDL3 audio sink (src/services/audio_sdl.cpp, audio_devices.cpp) uses the SDL3 the graphics shell builds; without the shell
+        # (NXRT_BUILD_GFX=OFF) the sink reports itself unavailable and the null sink plays
+        target_compile_definitions(nxrt PRIVATE NXRT_HAVE_SDL_AUDIO=1)
+        target_link_libraries(nxrt PRIVATE SDL3::SDL3-static)
+    endif()
 endif()
 
 if(NXRT_BUILD_GAMES)

@@ -23,11 +23,6 @@ set(NXRT_LINUX_PENDING
     src/mem/write_watch.cpp
     src/os/sync.cpp
     src/services/album.cpp
-    src/services/audio.cpp
-    src/services/audio_devices.cpp
-    src/services/audio_out.cpp
-    src/services/audio_wav.cpp
-    src/services/audio_xaudio2.cpp
     src/services/common.cpp
     src/services/fs_romfs.cpp
     src/services/fs_volume.cpp
