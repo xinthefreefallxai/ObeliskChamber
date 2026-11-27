@@ -7,7 +7,6 @@
 // it:   NXRT_MOVIE_DIR=<dir with expected.tsv, <id>.mp4, <id>.md5, <id>.pts, <id>.ref.pcm>   [NXRT_MOVIE_OUT=<dir for decoded PCM>]
 //       [NXRT_MOVIE_ONLY=<id prefix>]  [NXRT_MOVIE_THREADS=8]  [NXRT_MOVIE_FRAME_STEP=1 (check every n-th frame hash)]
 #include "test_platform.h"
-#include <bcrypt.h>
 
 #include <algorithm>
 #include <atomic>
@@ -34,6 +33,10 @@
 #pragma comment(lib, "bcrypt.lib")
 
 NXTEST_GROUP(media_movie)
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+
 
 using namespace nxrt;
 
@@ -550,3 +553,9 @@ NXTEST(movie_all_fmv) {
     CHECK_EQ(st.extractors_created, st.extractors_destroyed);
     CHECK_EQ(st.decoders_created, st.decoders_destroyed);
 }
+
+#else
+
+NXTEST(movie_mf_is_windows_only) { nxtest::skip("Windows only: Media Foundation; the Linux movie player is covered by the media tests (tests/media)"); }
+
+#endif  // _WIN32

@@ -13,6 +13,10 @@
 #include <string>
 
 NXTEST_GROUP(gpu_diag)
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 
 namespace {
 
@@ -118,10 +122,11 @@ NXTEST(dispatch_ring_wraparound_and_formatting) {
     nxtest::set_env("NXRT_DIAG_DISPATCH_RING", "");
 }
 
+#ifdef _WIN32
 namespace {
 std::string g_crash_report;
-__declspec(noinline) void capture_crash(EXCEPTION_POINTERS* ep) { g_crash_report = nxrt::crash_build_report(ep); }
-__declspec(noinline) void raise_for_gpu_diag() {
+NXTEST_NOINLINE void capture_crash(EXCEPTION_POINTERS* ep) { g_crash_report = nxrt::crash_build_report(ep); }
+NXTEST_NOINLINE void raise_for_gpu_diag() {
     __try {
         RaiseException(0xE0000042u, 0, 0, nullptr);
     } __except (capture_crash(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
@@ -142,3 +147,11 @@ NXTEST(crash_report_has_the_gpu_failure_only_when_there_was_one) {
               "crash report missing GPU failure");
     nxrt::diag_gpu_reset_for_test();
 }
+
+#else
+
+NXTEST(crash_report_has_the_gpu_failure_only_when_there_was_one) {
+    nxtest::skip("Windows only: the case raises a structured exception under __try to build the crash report");
+}
+
+#endif  // _WIN32
