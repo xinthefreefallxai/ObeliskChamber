@@ -3,7 +3,6 @@
 # runtime/, sorted. The NVN slice removes the files it ports; check them with scripts/linux_check.sh --gfx <files>. The Windows build ignores
 # this file.
 set(NXRT_LINUX_GFX_PENDING
-    src/gfx/nvn/nvn_cmdq.cpp
     src/gfx/nvn/nvn_gpl.cpp
     src/gfx/nvn/nvn_gpu.cpp
     src/gfx/nvn/nvn_gpu_pool.cpp
