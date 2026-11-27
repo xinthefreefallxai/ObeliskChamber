@@ -17,8 +17,8 @@ namespace nxrt {
 // Ctx and the watchdog can dump its stack. The registry is independent of the kernel's thread objects.
 struct ThreadRecord {
     std::string name;
-    uint32_t host_tid = 0;        // GetCurrentThreadId
-    void* host_handle = nullptr;  // a real HANDLE opened with THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION
+    uint32_t host_tid = 0;        // os::thread_current_id (Windows thread id / Linux kernel tid)
+    void* host_handle = nullptr;  // Windows: a real HANDLE opened with THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION; Linux: always null (threads are sampled by host_tid)
     ::Ctx* ctx = nullptr;         // guest registers of the thread (may be null for a host-only thread)
     uint64_t guest_tid = 0;       // kernel thread id (0 = none)
 };
