@@ -17,6 +17,10 @@ struct ThreadDesc {
     const char* name = nullptr;      // thread name for debuggers and /proc (POSIX truncates to 15 characters)
     bool suspended = false;          // do not run until thread_start
     Priority priority = Priority::Normal;
+    // POSIX: non-zero places the stack (stack_size must be set) wholly below this address, for threads whose stack buffers are described
+    // by 39-bit IPC addresses (the test executables). Windows ignores it: with /HIGHENTROPYVA:NO every stack is below 2 GiB anyway.
+    // A thread made this way is joined, not detached (a detached one leaks its stack mapping).
+    uint64_t stack_below = 0;
 };
 
 Thread* thread_create(const ThreadDesc& desc, ThreadFn fn, void* arg);   // nullptr on failure

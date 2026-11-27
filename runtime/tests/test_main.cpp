@@ -5,6 +5,9 @@
 #include "nxrt/os/os.h"
 
 #include <cstdlib>
+#ifndef _WIN32
+#include <malloc.h>
+#endif
 #include <cstring>
 #include <set>
 
@@ -94,6 +97,10 @@ static int run_tests(int argc, char** argv) {
 // Windows links the test executable with a 64 MiB main stack (/STACK in CMakeLists.txt): several cases run deep guest call chains on the host
 // stack. Linux has no link-time stack size for the main thread (it is the shell's `ulimit -s`, 8 MiB), so the tests run on a thread whose stack
 // is 64 MiB; main only waits for it and returns its status.
+// Host buffers of the tests (stack arrays, vectors) are passed to the HLE services as IPC buffer descriptors, which hold 39-bit addresses.
+// Windows gets that from /HIGHENTROPYVA:NO (everything below 2 GiB). Linux: the executable is linked -no-pie (static data and the brk heap
+// are low), the test thread's stack is mapped below 0x60'0000'0000 (ThreadDesc::stack_below) and malloc is kept on the brk heap (one
+// arena, a 32 MiB mmap threshold) so that vectors and strings land low too.
 #ifdef _WIN32
 int main(int argc, char** argv) { return run_tests(argc, argv); }
 #else
@@ -106,10 +113,14 @@ struct MainArgs {
 }  // namespace
 
 int main(int argc, char** argv) {
+    mallopt(M_ARENA_MAX, 1);
+    mallopt(M_MMAP_THRESHOLD, 32 << 20);
+    mallopt(M_TRIM_THRESHOLD, 256 << 20);
     MainArgs a{argc, argv, 1};
     nxrt::os::fault_thread_init();       // the main thread too: a fault here must still reach the handlers
     nxrt::os::ThreadDesc d;
     d.stack_size = 64u << 20;
+    d.stack_below = 0x60'0000'0000;   // stack buffers of the tests go into 39-bit IPC descriptors (see the comment on main below)
     d.name = "nxrt_tests";
     nxrt::os::Thread* t = nxrt::os::thread_create(d, [](void* p) { auto* m = static_cast<MainArgs*>(p); m->rc = run_tests(m->argc, m->argv); }, &a);
     if (!t) {
