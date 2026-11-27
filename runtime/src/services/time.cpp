@@ -164,12 +164,10 @@ uint64_t raw_ticks_ns() {
 }
 
 int64_t host_unix_ns() {
-#if defined(_WIN32)
-    const uint64_t t = tt::wall_filetime();   // 100 ns ticks since 1601-01-01 (the host clock; a fixed epoch + virtual time in deterministic test mode)
+    // 100 ns ticks since 1601-01-01 (the host clock; a fixed epoch + virtual time in deterministic test mode): the same call on both platforms,
+    // so a replay on Linux sees the same time as one on Windows
+    const uint64_t t = tt::wall_filetime();
     const int64_t ns = static_cast<int64_t>(t - 116444736000000000ull) * 100;
-#else
-    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-#endif
     return ns + g_host_skew_ns.load(std::memory_order_relaxed);
 }
 int64_t host_unix_now() { return host_unix_ns() / 1000000000; }

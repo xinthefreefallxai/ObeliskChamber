@@ -43,11 +43,19 @@ NXTEST(environment) {
 NXTEST(process_alive_and_named_lock) {
     CHECK(process_alive(process_id()));
     CHECK(!process_alive(0x7ffffff0u));   // no such process (above any pid limit)
-    NamedLock* l = named_lock_acquire("os_test_lock_" + std::to_string(process_id()));
+    // Linux keeps the lock file in $TMPDIR: point it at a folder of its own so that the test leaves nothing behind
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("nxrt_os_lock_" + std::to_string(process_id()));
+    std::filesystem::create_directories(dir);
+    std::string old_tmp;
+    const bool had_tmp = getenv_utf8("TMPDIR", &old_tmp);
+    setenv_utf8("TMPDIR", dir.string().c_str());
+    NamedLock* l = named_lock_acquire("os_test_lock");
     REQUIRE(l != nullptr);
     named_lock_release(l);
-    l = named_lock_acquire("os_test_lock_" + std::to_string(process_id()));   // free again
+    l = named_lock_acquire("os_test_lock");   // free again
     REQUIRE(l != nullptr);
     named_lock_release(l);
     named_lock_release(nullptr);
+    setenv_utf8("TMPDIR", had_tmp ? old_tmp.c_str() : "");
+    std::filesystem::remove_all(dir);
 }

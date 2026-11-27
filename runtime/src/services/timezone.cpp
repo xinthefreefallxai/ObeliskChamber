@@ -17,6 +17,12 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <ctime>
 #endif
 
 namespace nxrt::services::tz {
@@ -96,7 +102,7 @@ void civil_from_days(int64_t z, int64_t* y, int* m, int* d) {
     *y = yoe + era * 400 + (*m <= 2 ? 1 : 0);
 }
 
-int days_in_month(int64_t y, int m) {
+[[maybe_unused]] int days_in_month(int64_t y, int m) {
     static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     const bool leap = (y % 4 == 0) && (y % 100 != 0 || y % 400 == 0);
     return (m == 2 && leap) ? 29 : kDays[m - 1];
@@ -226,8 +232,11 @@ int to_posix_impl(const RuleImage& r, const CalendarTime& cal, int64_t out[2]) {
     return count;
 }
 
-// ---- host rule (Windows) ----
+// ---- host rule ----
+// Shared by both platforms: HostType, HostTransition, find_or_add, assemble_rule. Windows reads the dynamic zone (resolve_systemtime,
+// build_host_rule); Linux samples localtime_r (the zone of TZ or /etc/localtime) over 1970..2037 and bisects each change to the second.
 
+#ifdef _WIN32
 struct AbbrMap {
     const char* windows_id;
     const char* iana;
@@ -294,6 +303,8 @@ std::string numeric_abbr(int32_t off) {
     return b;
 }
 
+#endif
+
 struct HostType {
     int32_t utoff;
     bool isdst;
@@ -312,6 +323,71 @@ int find_or_add(std::vector<HostType>& types, int32_t utoff, bool isdst, const s
     }
     types.push_back({utoff, isdst, abbr});
     return static_cast<int>(types.size() - 1);
+}
+
+// Turns the host's zone (its types and the transitions found for 1970..2037) into the rule image: the part both platforms share.
+// `std_1970`: the standard-time type in effect in 1970. Returns false when the zone does not fit a rule.
+bool assemble_rule(RuleImage& img, std::vector<HostType>& types, std::vector<HostTransition>& trans, int std_1970) {
+    std::sort(trans.begin(), trans.end(), [](const HostTransition& a, const HostTransition& b) { return a.at < b.at; });
+
+    // The type in effect before the first transition is the table's default; it must be type 0.
+    const int default_ty = trans.empty() ? std_1970 : trans[0].before;
+    if (types.size() > static_cast<size_t>(kMaxTypes)) return false;
+    auto remap = [&](int i) {
+        if (i == 0) return default_ty;
+        if (i == default_ty) return 0;
+        return i;
+    };
+    std::swap(types[0], types[default_ty]);
+
+    // Drop transitions that do not change the type (keeps the table minimal and strictly increasing).
+    std::vector<HostTransition> table;
+    int state = remap(default_ty);
+    for (const HostTransition& t : trans) {
+        if (!table.empty() && t.at == table.back().at) return false;
+        const int after = remap(t.after);
+        if (after == state) continue;
+        table.push_back({t.at, state, after});
+        state = after;
+    }
+    if (static_cast<int>(table.size()) > kMaxTimes) return false;
+
+    // Abbreviations into chars, NUL separated, each name stored once.
+    std::string chars;
+    std::vector<int32_t> desig(types.size(), 0);
+    for (size_t i = 0; i < types.size(); ++i) {
+        const std::string& a = types[i].abbr;
+        const size_t pos = chars.find(a + '\0');
+        if (pos != std::string::npos && (pos == 0 || chars[pos - 1] == '\0')) {
+            desig[i] = static_cast<int32_t>(pos);
+        } else {
+            desig[i] = static_cast<int32_t>(chars.size());
+            chars += a;
+            chars.push_back('\0');
+        }
+    }
+    if (chars.size() > static_cast<size_t>(kMaxChars)) return false;
+
+    img.timecnt = static_cast<int32_t>(table.size());
+    img.typecnt = static_cast<int32_t>(types.size());
+    img.charcnt = static_cast<int32_t>(chars.size());
+    img.goback = 0;
+    img.goahead = 0;
+    for (int i = 0; i < img.timecnt; ++i) {
+        img.ats[i] = table[static_cast<size_t>(i)].at;
+        img.types[i] = static_cast<uint8_t>(table[static_cast<size_t>(i)].after);
+    }
+    for (size_t j = 0; j < types.size(); ++j) {
+        TtInfo& tt = img.ttis[j];
+        tt.utoff = types[j].utoff;
+        tt.isdst = types[j].isdst ? 1 : 0;
+        tt.desigidx = desig[j];
+        tt.ttisstd = 0;
+        tt.ttisut = 0;
+    }
+    std::memcpy(img.chars, chars.data(), chars.size());
+    img.defaulttype = 0;
+    return valid_rule(img);
 }
 
 #ifdef _WIN32
@@ -374,66 +450,82 @@ bool build_host_rule(RuleImage& img, std::string& name) {
     }
     if (std_1970 < 0) return false;
 
-    std::sort(trans.begin(), trans.end(), [](const HostTransition& a, const HostTransition& b) { return a.at < b.at; });
+    return assemble_rule(img, types, trans, std_1970);
+}
+#else
+// ---- Linux: the zone of the process (TZ, else /etc/localtime) through localtime_r ----
+struct ZoneSample {
+    int32_t utoff = 0;
+    bool isdst = false;
+    std::string abbr;
+};
 
-    // The type in effect before the first transition is the table's default; it must be type 0.
-    const int default_ty = trans.empty() ? std_1970 : trans[0].before;
-    if (types.size() > static_cast<size_t>(kMaxTypes)) return false;
-    auto remap = [&](int i) {
-        if (i == 0) return default_ty;
-        if (i == default_ty) return 0;
-        return i;
-    };
-    std::swap(types[0], types[default_ty]);
+bool sample_zone(int64_t t, ZoneSample* out) {
+    const time_t tt = static_cast<time_t>(t);
+    struct tm tmv{};
+    if (!localtime_r(&tt, &tmv)) return false;
+    out->utoff = static_cast<int32_t>(tmv.tm_gmtoff);
+    out->isdst = tmv.tm_isdst > 0;
+    out->abbr = tmv.tm_zone ? tmv.tm_zone : "";
+    return !out->abbr.empty();
+}
 
-    // Drop transitions that do not change the type (keeps the table minimal and strictly increasing).
-    std::vector<HostTransition> table;
-    int state = remap(default_ty);
-    for (const HostTransition& t : trans) {
-        if (!table.empty() && t.at == table.back().at) return false;
-        const int after = remap(t.after);
-        if (after == state) continue;
-        table.push_back({t.at, state, after});
-        state = after;
+bool same_zone_state(const ZoneSample& a, const ZoneSample& b) { return a.utoff == b.utoff && a.isdst == b.isdst && a.abbr == b.abbr; }
+
+// The IANA name of the host zone: TZ ("Europe/Paris", ":Europe/Paris"), else the target of /etc/localtime below "zoneinfo/", else "UTC".
+std::string host_zone_name() {
+    if (const char* tz = std::getenv("TZ"); tz && *tz) {
+        std::string n = tz[0] == ':' ? tz + 1 : tz;
+        if (n.rfind("/usr/share/zoneinfo/", 0) == 0) n = n.substr(20);
+        if (!n.empty()) return n;
     }
-    if (static_cast<int>(table.size()) > kMaxTimes) return false;
+    char buf[512];
+    const ssize_t len = readlink("/etc/localtime", buf, sizeof buf - 1);
+    if (len > 0) {
+        const std::string target(buf, static_cast<size_t>(len));
+        const size_t at = target.find("zoneinfo/");
+        if (at != std::string::npos && at + 9 < target.size()) return target.substr(at + 9);
+    }
+    return "UTC";
+}
 
-    // Abbreviations into chars, NUL separated, each name stored once.
-    std::string chars;
-    std::vector<int32_t> desig(types.size(), 0);
-    for (size_t i = 0; i < types.size(); ++i) {
-        const std::string& a = types[i].abbr;
-        const size_t pos = chars.find(a + '\0');
-        if (pos != std::string::npos && (pos == 0 || chars[pos - 1] == '\0')) {
-            desig[i] = static_cast<int32_t>(pos);
-        } else {
-            desig[i] = static_cast<int32_t>(chars.size());
-            chars += a;
-            chars.push_back('\0');
+// For each change of offset, DST flag or abbreviation between 1970 and 2038 a transition at the exact second (a day's step finds the
+// change, a bisection pins it down). The zone's state at the start of 1970 is the default type.
+bool build_host_rule(RuleImage& img, std::string& name) {
+    tzset();
+    name = host_zone_name();
+    constexpr int64_t kStep = kSecondsPerDay;
+    const int64_t t_end = days_from_civil(2038, 1, 1) * kSecondsPerDay;
+    ZoneSample cur;
+    if (!sample_zone(0, &cur)) return false;
+    std::vector<HostType> types;
+    std::vector<HostTransition> trans;
+    int cur_ty = find_or_add(types, cur.utoff, cur.isdst, cur.abbr);
+    const int first_ty = cur_ty;
+    for (int64_t t = 0; t < t_end;) {
+        const int64_t next = std::min(t + kStep, t_end);
+        ZoneSample s;
+        if (!sample_zone(next, &s)) return false;
+        if (same_zone_state(s, cur)) {
+            t = next;
+            continue;
         }
+        int64_t lo = t, hi = next;   // the state is `cur` at lo and something else at hi
+        while (hi - lo > 1) {
+            const int64_t mid = lo + (hi - lo) / 2;
+            ZoneSample m;
+            if (!sample_zone(mid, &m)) return false;
+            (same_zone_state(m, cur) ? lo : hi) = mid;
+        }
+        ZoneSample after;
+        if (!sample_zone(hi, &after)) return false;
+        const int after_ty = find_or_add(types, after.utoff, after.isdst, after.abbr);
+        trans.push_back({hi, cur_ty, after_ty});
+        cur = after;
+        cur_ty = after_ty;
+        t = hi;
     }
-    if (chars.size() > static_cast<size_t>(kMaxChars)) return false;
-
-    img.timecnt = static_cast<int32_t>(table.size());
-    img.typecnt = static_cast<int32_t>(types.size());
-    img.charcnt = static_cast<int32_t>(chars.size());
-    img.goback = 0;
-    img.goahead = 0;
-    for (int i = 0; i < img.timecnt; ++i) {
-        img.ats[i] = table[static_cast<size_t>(i)].at;
-        img.types[i] = static_cast<uint8_t>(table[static_cast<size_t>(i)].after);
-    }
-    for (size_t j = 0; j < types.size(); ++j) {
-        TtInfo& tt = img.ttis[j];
-        tt.utoff = types[j].utoff;
-        tt.isdst = types[j].isdst ? 1 : 0;
-        tt.desigidx = desig[j];
-        tt.ttisstd = 0;
-        tt.ttisut = 0;
-    }
-    std::memcpy(img.chars, chars.data(), chars.size());
-    img.defaulttype = 0;
-    return valid_rule(img);
+    return assemble_rule(img, types, trans, first_ty);
 }
 #endif
 
@@ -453,7 +545,6 @@ void make_utc_rule(uint8_t* out) {
 }
 
 bool make_host_rule(uint8_t* out, std::string* name_out) {
-#ifdef _WIN32
     auto img = std::make_unique<RuleImage>();
     std::string name;
     if (build_host_rule(*img, name)) {
@@ -461,7 +552,6 @@ bool make_host_rule(uint8_t* out, std::string* name_out) {
         if (name_out) *name_out = name;
         return true;
     }
-#endif
     make_utc_rule(out);
     if (name_out) *name_out = "UTC";
     return false;
