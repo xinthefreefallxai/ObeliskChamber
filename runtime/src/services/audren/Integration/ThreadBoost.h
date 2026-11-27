@@ -75,7 +75,7 @@ inline int64_t ThreadCpuNs() {
 #ifndef _WIN32
 class ScopedAudioLockBoost {
   public:
-    ScopedAudioLockBoost() = default;
+    ScopedAudioLockBoost() noexcept {}   // user-provided, so an unused local of this type is not a warning
     ScopedAudioLockBoost(const ScopedAudioLockBoost&) = delete;
     ScopedAudioLockBoost& operator=(const ScopedAudioLockBoost&) = delete;
 };

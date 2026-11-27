@@ -59,7 +59,7 @@ constexpr uint64_t kFileFixed = 0x20;       // file entry without its name
 constexpr size_t kMaxName = 255;            // bytes of UTF-8 in one name
 constexpr size_t kMaxPath = 0x300;          // SDK FS_MAX_PATH (0x301 with the terminator); the path counts its leading '/'
 constexpr size_t kOpenFiles = 16;           // host files kept open by the cache
-constexpr size_t kLongPath = 240;           // host paths this long or longer get the \\?\ prefix
+[[maybe_unused]] constexpr size_t kLongPath = 240;           // host paths this long or longer get the \\?\ prefix
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 uint64_t pad4(size_t n) { return align_up(n, 4); }

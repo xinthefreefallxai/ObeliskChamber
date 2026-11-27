@@ -128,6 +128,7 @@ std::vector<OutputDevice> list_output_devices() {
 namespace nxrt::audio {
 namespace {
 
+#if defined(NXRT_HAVE_SDL_AUDIO) && NXRT_HAVE_SDL_AUDIO
 // UTF-8 to wchar_t (UTF-32 here); a malformed sequence becomes U+FFFD.
 std::wstring utf8_to_wide(const std::string& u) {
     std::wstring out;
@@ -152,7 +153,6 @@ std::wstring utf8_to_wide(const std::string& u) {
     return out;
 }
 
-#if defined(NXRT_HAVE_SDL_AUDIO) && NXRT_HAVE_SDL_AUDIO
 struct Subsystem {   // keeps SDL's audio subsystem initialised while the list is read
     bool ok = SDL_InitSubSystem(SDL_INIT_AUDIO);
     ~Subsystem() {

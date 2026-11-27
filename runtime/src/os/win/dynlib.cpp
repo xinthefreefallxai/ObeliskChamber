@@ -16,6 +16,12 @@ DynLib* dynlib_open(const std::string& path) {
     t_err = m ? 0 : GetLastError();
     return reinterpret_cast<DynLib*>(m);
 }
+DynLib* dynlib_open_module(const std::string& path) {
+    std::wstring w = win::widen(path);
+    HMODULE m = LoadLibraryExW(w.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    t_err = m ? 0 : GetLastError();
+    return reinterpret_cast<DynLib*>(m);
+}
 void* dynlib_symbol(DynLib* l, const char* name) {
     void* p = reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(l), name));
     t_err = p ? 0 : GetLastError();

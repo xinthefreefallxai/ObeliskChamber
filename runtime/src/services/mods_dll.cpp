@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Code mods as DLLs (nxrt/mod_api.h): every *.dll in the exefs/ folder of an installed mod (installed_mods(), common.cpp) is loaded when
+// Code mods as DLLs (nxrt/mod_api.h): every *.dll (Linux: *.so) in the exefs/ folder of an installed mod (installed_mods(), common.cpp) is loaded when
 // play mode starts; its nxmod_init is called with a table of runtime functions at the game's first frame boundary (main thread), when
 // the game's modules are mapped and relocated. [fs] dll_mods = false turns loading off.
 // A DLL may also export nxmod_early, called straight after it is loaded: the place to register file edits (edit_file), which the RomFS
 // image applies when it is built (fs.cpp, on the game's first file access, long before the first frame).
+// Linux: a mod is a shared object (*.so) loaded with dlopen through nxrt::os::dynlib_open_module; its entry points are exported with
+// NXMOD_EXPORT (mod_api.h). A mod that calls runtime functions by name (rather than through the NxModApi table) needs the game executable to
+// export them (-rdynamic or an export list: a phase D link requirement). The site list of a build is <exe path without extension>.sites.
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
 #include <algorithm>
 #include <atomic>
@@ -35,6 +38,7 @@
 #include "nxrt/services_api.h"
 #include "services_internal.h"
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -42,16 +46,39 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
+
+#include "nxrt/os/dynlib.h"
+#include "nxrt/os/proc.h"
 
 namespace nxrt::services::modapi {
 namespace {
 
 constexpr const char* kTag = "mods";
+#ifdef _WIN32
+constexpr const char* kModExt = ".dll";
+#else
+constexpr const char* kModExt = ".so";
+#endif
+
+// The file's extension in ASCII lower case, UTF-8 (what _wcsicmp / towlower compared the wide extension by).
+std::string ext_lower(const std::filesystem::path& p) {
+    const std::u8string e = p.extension().u8string();
+    std::string out(e.begin(), e.end());
+    for (char& c : out)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+    return out;
+}
+bool iequals_ascii(const char* a, const char* b) {
+    for (; *a && *b; ++a, ++b)
+        if (std::tolower(static_cast<unsigned char>(*a)) != std::tolower(static_cast<unsigned char>(*b))) return false;
+    return *a == *b;
+}
 
 struct Mod {
     std::string name;            // mod folder below [fs] mods, then the DLL's file name
     NxModApi api{};              // the mod's own copy (log() finds the mod by it)
-    HMODULE dll = nullptr;
+    os::DynLib* dll = nullptr;
     NxModInitFn init = nullptr;
     std::string dir;             // the mod's folder, UTF-8
     std::vector<uint32_t> hooks; // added during nxmod_init, removed if the mod declines
@@ -179,7 +206,7 @@ bool read_site_list(const std::filesystem::path& file, SiteList* out) {
         if (const size_t h = line.find('#'); h != std::string::npos) line.resize(h);
         char kind[32] = {}, arg[80] = {};
         if (std::sscanf(line.c_str(), "%31s %79s", kind, arg) != 2) continue;
-        if (_stricmp(kind, "@nsobid") == 0) out->bid = upper(arg);
+        if (iequals_ascii(kind, "@nsobid")) out->bid = upper(arg);
         else out->sites.insert({kind, std::strtoull(arg, nullptr, 16)});
     }
     out->known = true;
@@ -189,10 +216,9 @@ bool read_site_list(const std::filesystem::path& file, SiteList* out) {
 const SiteList& lifted_sites() {
     static const SiteList list = [] {
         SiteList l;
-        wchar_t exe[MAX_PATH * 2];
-        const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
-        if (n == 0 || n >= std::size(exe)) return l;
-        const std::filesystem::path file = std::filesystem::path(exe).replace_extension(L".sites");
+        const std::string exe = os::exe_path();
+        if (exe.empty()) return l;
+        const std::filesystem::path file = std::filesystem::path(std::u8string(exe.begin(), exe.end())).replace_extension(".sites");
         const std::u8string name = file.filename().u8string();
         const char* shown = reinterpret_cast<const char*>(name.c_str());
         if (read_site_list(file, &l)) NXLOG_I(kTag, "this build's hook sites: %zu (%s)", l.sites.size(), shown);
@@ -368,7 +394,7 @@ int api_write_file(const char* path, const void* data, uint64_t size) {
     if (!path || !*path || (size && !data)) return 0;
     const std::filesystem::path p = std::filesystem::u8path(path);
     std::filesystem::path tmp = p;
-    tmp += L".tmp";
+    tmp += ".tmp";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return 0;
@@ -376,11 +402,21 @@ int api_write_file(const char* path, const void* data, uint64_t size) {
         f.flush();
         if (!f) return 0;
     }
+#ifdef _WIN32
     if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         std::error_code ec;
         std::filesystem::remove(tmp, ec);
         return 0;
     }
+#else
+    std::error_code rec;
+    std::filesystem::rename(tmp, p, rec);   // rename(2) replaces an existing file in one step
+    if (rec) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        return 0;
+    }
+#endif
     return 1;
 }
 
@@ -463,12 +499,11 @@ std::string json_str(const std::string& t) {
 void write_status(const char* phase) {
     static const bool on = config_get_bool("fs", "mod_status", true);
     if (!on) return;
-    wchar_t exe[MAX_PATH * 2];
-    const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
-    if (n == 0 || n >= std::size(exe)) return;
-    std::filesystem::path file(exe);
+    const std::string exe = os::exe_path();
+    if (exe.empty()) return;
+    std::filesystem::path file(std::u8string(exe.begin(), exe.end()));
     file.replace_extension();
-    file += L"_mods.json";
+    file += "_mods.json";
     std::string j;
     {
         std::lock_guard<std::mutex> lk(st().mu);
@@ -494,17 +529,16 @@ void write_status(const char* phase) {
         j += "]\n}\n";
     }
     std::filesystem::path tmp = file;
-    tmp += L".tmp";
+    tmp += ".tmp";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return;
         f.write(j.data(), static_cast<std::streamsize>(j.size()));
         if (!f) return;
     }
-    if (!MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        std::error_code ec;
-        std::filesystem::remove(tmp, ec);
-    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);   // replaces an existing file (MoveFileExW with REPLACE_EXISTING on Windows, rename(2))
+    if (ec) std::filesystem::remove(tmp, ec);
 }
 
 DllStatus& status_of(const Mod* m) { return st().status[m->status]; }   // under st().mu
@@ -577,13 +611,11 @@ void load_one(const std::string& mod, const std::filesystem::path& mod_dir, cons
         DllStatus d;
         d.mod = mod;
         d.dll = u8(file.filename());
-        WIN32_FILE_ATTRIBUTE_DATA fa{};
-        if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fa)) {
-            d.size = (static_cast<uint64_t>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
-            const uint64_t ft = (static_cast<uint64_t>(fa.ftLastWriteTime.dwHighDateTime) << 32) | fa.ftLastWriteTime.dwLowDateTime;
-            constexpr uint64_t kTo1970 = 116444736000000000ull;   // 100 ns intervals from 1601 to 1970
-            d.mtime = ft > kTo1970 ? (ft - kTo1970) / 10000000ull : 0;
-        }
+        std::error_code fec;
+        const uintmax_t size = std::filesystem::file_size(file, fec);
+        if (!fec) d.size = static_cast<uint64_t>(size);
+        int64_t created = 0, modified = 0, accessed = 0;
+        if (os::file_times(u8(file), &created, &modified, &accessed)) d.mtime = modified > 0 ? static_cast<uint64_t>(modified) : 0;
         st().status.push_back(std::move(d));
     }
     const auto set_state = [rec](const char* state, unsigned long error = 0, int code = 0) {
@@ -592,21 +624,26 @@ void load_one(const std::string& mod, const std::filesystem::path& mod_dir, cons
         st().status[rec].error = error;
         st().status[rec].code = code;
     };
-    // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR needs a full path (a relative one fails with ERROR_INVALID_PARAMETER): [fs] mods may be relative
+    // dynlib_open_module needs a full path (a relative one fails with ERROR_INVALID_PARAMETER on Windows, and dlopen would search the
+    // library path for a name without a slash): [fs] mods may be relative
     std::error_code ec;
     const std::filesystem::path full = std::filesystem::absolute(file, ec);
-    HMODULE dll = LoadLibraryExW((ec ? file : full).wstring().c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    os::DynLib* dll = os::dynlib_open_module(u8(ec ? file : full));
     if (!dll) {
-        const unsigned long err = GetLastError();
+#ifdef _WIN32
+        const unsigned long err = GetLastError();   // dynlib_open_module's LoadLibraryExW failure
+#else
+        const unsigned long err = 0;   // dlopen has a message, no number
+#endif
         set_state("load_error", err);
-        NXLOG_E(kTag, "%s: cannot be loaded (Windows error %lu)", name.c_str(), err);
+        NXLOG_E(kTag, "%s: cannot be loaded (%s)", name.c_str(), os::dynlib_error().c_str());
         return;
     }
-    const auto init = reinterpret_cast<NxModInitFn>(GetProcAddress(dll, "nxmod_init"));
+    const auto init = reinterpret_cast<NxModInitFn>(os::dynlib_symbol(dll, "nxmod_init"));
     if (!init) {
         set_state("not_code_mod");
         NXLOG_W(kTag, "%s: no nxmod_init export, not a code mod: unloaded", name.c_str());
-        FreeLibrary(dll);
+        os::dynlib_close(dll);
         return;
     }
     Mod* m = new Mod;
@@ -650,7 +687,7 @@ void load_one(const std::string& mod, const std::filesystem::path& mod_dir, cons
     }
     NXLOG_I(kTag, "%s: loaded, starts at the first frame", name.c_str());
     // nxmod_early (optional): before the game's file system is set up, so the mod can register file edits
-    if (const auto early = reinterpret_cast<NxModEarlyFn>(GetProcAddress(dll, "nxmod_early"))) {
+    if (const auto early = reinterpret_cast<NxModEarlyFn>(os::dynlib_symbol(dll, "nxmod_early"))) {
         st().in_init = m;
         const int rc = early(&m->api, m->dir.c_str());
         st().in_init = nullptr;
@@ -675,8 +712,8 @@ int sites_missing(const std::string& mod_dir) {
     if (!l.known || mod_dir.empty()) return -1;
     std::error_code ec;
     int missing = 0;
-    for (const stdfs::directory_entry& e : stdfs::directory_iterator(stdfs::u8path(mod_dir) / "exefs", ec)) {
-        if (!e.is_regular_file(ec) || _wcsicmp(e.path().extension().c_str(), L".sites") != 0) continue;
+    for (const stdfs::directory_entry& e : stdfs::directory_iterator(child_ci(stdfs::u8path(mod_dir), "exefs"), ec)) {
+        if (!e.is_regular_file(ec) || ext_lower(e.path()) != ".sites") continue;
         SiteList want;
         if (!read_site_list(e.path(), &want) || want.bid.empty() || !same_build(want.bid, l.bid)) continue;
         for (const auto& s : want.sites) {
@@ -787,7 +824,7 @@ void load_dll_mods(uint64_t base, uint64_t frame_update) {
         st().missing_sites.emplace_back(mod.name, missing);
     }
     if (!config_get_bool("fs", "dll_mods", true)) {
-        NXLOG_I(kTag, "code mods (exefs/*.dll) are off ([fs] dll_mods = false)");
+        NXLOG_I(kTag, "code mods (exefs/*%s) are off ([fs] dll_mods = false)", kModExt);
         {
             std::lock_guard<std::mutex> lk(st().mu);
             st().dll_mods = false;
@@ -802,9 +839,7 @@ void load_dll_mods(uint64_t base, uint64_t frame_update) {
         std::vector<stdfs::path> dlls;
         for (const stdfs::directory_entry& e : stdfs::directory_iterator(stdfs::u8path(mod.exefs), ec)) {
             if (!e.is_regular_file(ec)) continue;
-            std::wstring ext = e.path().extension().wstring();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-            if (ext == L".dll") dlls.push_back(e.path());
+            if (ext_lower(e.path()) == kModExt) dlls.push_back(e.path());
         }
         std::sort(dlls.begin(), dlls.end());
         for (const stdfs::path& p : dlls) load_one(mod.name, stdfs::u8path(mod.exefs).parent_path(), p, base);

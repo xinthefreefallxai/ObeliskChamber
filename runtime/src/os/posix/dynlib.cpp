@@ -18,6 +18,7 @@ DynLib* dynlib_open(const std::string& path) {
     if (h) t_err.clear(); else note_error();
     return reinterpret_cast<DynLib*>(h);
 }
+DynLib* dynlib_open_module(const std::string& path) { return dynlib_open(path); }   // an absolute path has a '/': dlopen takes it as it is
 void* dynlib_symbol(DynLib* l, const char* name) {
     dlerror();
     void* p = dlsym(reinterpret_cast<void*>(l), name);
