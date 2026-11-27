@@ -65,6 +65,8 @@ bool process_alive(uint32_t pid) {
     return errno == EPERM;   // exists, but belongs to someone else (Windows: ERROR_ACCESS_DENIED counts as alive too)
 }
 
+void terminate_process(int exit_code) { _exit(exit_code); }
+
 struct NamedLock {
     int fd;
 };

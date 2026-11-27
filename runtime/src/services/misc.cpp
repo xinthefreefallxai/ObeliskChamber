@@ -27,10 +27,16 @@
 #include "nxrt/tt.h"
 #include "services_internal.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
 
 #pragma comment(lib, "bcrypt")
+#else
+#include <sys/random.h>
+
+#include <cerrno>
+#endif
 
 namespace nxrt::services {
 
@@ -100,7 +106,7 @@ MiscEvents& events() {
 }
 
 // ---- csrng ----------------------------------------------------------------------------------------------------------------------
-// GenerateRandomBytes(buffer<u8, 6> data): fills the output buffer from the Windows CSPRNG.
+// GenerateRandomBytes(buffer<u8, 6> data): fills the output buffer from the host CSPRNG (BCryptGenRandom on Windows, getrandom on Linux).
 std::shared_ptr<Service> make_csrng() {
     return make_iface("csrng", [](Service& s) {
         s.add_cmd(0, "GenerateRandomBytes", [](Request& req, Response&) -> uint32_t {
@@ -112,12 +118,23 @@ std::shared_ptr<Service> make_csrng() {
             }
             while (off < b.size) {
                 const uint64_t n = std::min<uint64_t>(b.size - off, 0x10000000ull);
+#ifdef _WIN32
                 const NTSTATUS st = BCryptGenRandom(nullptr, buf_mut(b) + off, static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
                 if (!BCRYPT_SUCCESS(st)) {
                     NXLOG_E("csrng", "BCryptGenRandom failed: 0x%lX", static_cast<unsigned long>(st));
                     return kNotSupported;
                 }
                 off += n;
+#else
+                // getrandom(2): at most 256 bytes per call are never short; more may return less (or EINTR), so go on with what is left
+                const ssize_t got = getrandom(buf_mut(b) + off, static_cast<size_t>(std::min<uint64_t>(n, 256)), 0);
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) {
+                    NXLOG_E("csrng", "getrandom failed: errno %d", errno);
+                    return kNotSupported;
+                }
+                off += static_cast<uint64_t>(got);
+#endif
             }
             NXLOG_D("csrng", "GenerateRandomBytes: %llu bytes", static_cast<unsigned long long>(b.size));
             return 0;

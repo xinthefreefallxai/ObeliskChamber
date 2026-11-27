@@ -76,6 +76,8 @@ std::vector<RomfsMod> installed_mods();
 std::shared_ptr<ipc::Service> make_screenshot_app();
 // The album folder: [album] dir (default "album"), a relative path taken from the exe's folder.
 std::filesystem::path album_dir();
+// dir / name, resolving `name` ignoring ASCII case on Linux when dir has no exact match (mod folders: "romfs", "exefs", "mod.ini"); common.cpp.
+std::filesystem::path child_ci(const std::filesystem::path& dir, const char* name);
 // Writes `width` x `height` linear RGBA8 pixels as a 24-bit PNG (alpha dropped). False, with the failing step in `err`, on error.
 bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uint32_t width, uint32_t height, std::string* err);
 

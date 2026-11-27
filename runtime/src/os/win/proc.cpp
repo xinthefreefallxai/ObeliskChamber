@@ -74,6 +74,11 @@ bool process_alive(uint32_t pid) {
     return alive;
 }
 
+void terminate_process(int exit_code) {
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exit_code));
+    for (;;) Sleep(INFINITE);   // not reached: TerminateProcess on the own process does not return
+}
+
 struct NamedLock {
     HANDLE m;
 };
