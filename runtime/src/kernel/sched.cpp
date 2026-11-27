@@ -292,6 +292,7 @@ void sched_reset_for_tests() {
     g_done = false;
     g_info = SchedInfo{};
     os::named_lock_release(g_slot_lock);     // so the next sched_info() can take the same slot again
+    g_slot_lock = nullptr;                  // released once: a second reset must not close the handle again (a double free on Linux)
 }
 
 // nn::os priorities run 0 (highest) .. 31 (lowest); HOS priority = nn::os + 28. Six bands under the model:

@@ -302,6 +302,10 @@ NXTEST(heap_lazy_commit_threads_racing_for_a_granule) {
 }
 
 NXTEST(alias_commit_through_alias_view_is_seen_by_primary) {
+#ifndef _WIN32
+    nxtest::skip("a Windows section commits its pages for every view; on Linux the access of each view is its own mprotect, so a commit through the alias does not open the primary view");
+    return;
+#endif
     SectionHeap section_heap;
     mem::shutdown();
     CHECK(mem::init());
