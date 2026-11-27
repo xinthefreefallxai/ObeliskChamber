@@ -93,3 +93,53 @@ NXTEST(priority_and_affinity_of_a_handle) {
     thread_join(t);
     thread_yield();
 }
+
+namespace {
+struct Spin {
+    std::atomic<uint32_t> stop{0};
+    std::atomic<uint64_t> tid{0};
+    std::atomic<uintptr_t> stack_local{0};
+    bool block = false;   // wait on a futex instead of spinning
+};
+[[gnu::noinline]] void spin_here(Spin* s) {
+    volatile char local = 0;
+    s->stack_local = reinterpret_cast<uintptr_t>(&local);
+    s->tid = thread_current_id();
+    while (!s->stop.load(std::memory_order_relaxed)) {
+        if (s->block) futex_wait(&s->stop, 0, 1000);
+        else local = local + 1;
+    }
+}
+}  // namespace
+
+NXTEST(sample_another_thread) {
+    for (int blocked = 0; blocked < 2; blocked++) {
+        Spin s;
+        s.block = blocked != 0;
+        Thread* t = thread_create({}, [](void* p) { spin_here(static_cast<Spin*>(p)); }, &s);
+        REQUIRE(t != nullptr);
+        while (s.tid.load() == 0) thread_yield();
+        sleep_for_ms(20);
+        for (int i = 0; i < 20; i++) {   // repeatedly: the handler and the slot are reused
+            ThreadPos pos;
+            REQUIRE(thread_sample(s.tid.load(), &pos));
+            CHECK(pos.pc != 0);
+            const uintptr_t local = s.stack_local.load();
+            CHECK(pos.sp > local - (1u << 20) && pos.sp < local + (1u << 20));   // inside the sampled thread's stack
+        }
+        uintptr_t pc = 0, sp = 0;
+        CHECK(thread_get_pc_sp(t, &pc, &sp));
+        CHECK(pc != 0 && sp != 0);
+        s.stop = 1;
+        futex_wake_all(&s.stop);
+        thread_join(t);
+    }
+}
+
+NXTEST(sample_self_and_missing_thread) {
+    ThreadPos pos;
+    CHECK(thread_sample(thread_current_id(), &pos));
+    CHECK(pos.pc != 0 && pos.sp != 0);
+    CHECK(!thread_sample(0, &pos));
+    CHECK(!thread_sample(0x7ffffff0, &pos));   // no such thread
+}

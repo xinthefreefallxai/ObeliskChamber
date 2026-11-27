@@ -32,9 +32,20 @@ bool thread_set_affinity(uint64_t cpu_mask);          // the calling thread; mas
 bool thread_set_affinity(Thread*, uint64_t cpu_mask);
 void thread_yield();
 
-// Stop another thread and read its position (samplers, watchdog). Unsupported on POSIX for now: these return false.
+// Read another thread's position without keeping it stopped (samplers, watchdog). Windows: SuspendThread + GetThreadContext +
+// ResumeThread. POSIX: a real-time signal (SIGRTMIN+1) sent to the thread whose handler copies RIP/RSP/RBP out of the interrupted
+// ucontext (async-signal-safe: no allocation, no locks); the caller waits up to `timeout_ms` for it. A thread that blocks the signal or
+// sits in an uninterruptible state times out and the call returns false. Requests are serialised, so concurrent callers queue.
+// Do not call while holding a lock the target (or this thread's signal handler) could need; the target runs normally afterwards.
+struct ThreadPos {
+    uintptr_t pc = 0;
+    uintptr_t sp = 0;
+    uintptr_t bp = 0;   // frame pointer (RBP), for a frame-pointer walk of the target
+};
+bool thread_sample(uint64_t tid, ThreadPos* out, uint32_t timeout_ms = 200);   // by OS thread id (thread_current_id), any thread of the process
+// Suspend/resume stay Windows-only: POSIX returns false (a sampler uses thread_sample, which needs no suspension).
 bool thread_suspend(Thread*);
 bool thread_resume(Thread*);
-bool thread_get_pc_sp(Thread*, uintptr_t* pc, uintptr_t* sp);
+bool thread_get_pc_sp(Thread*, uintptr_t* pc, uintptr_t* sp);   // POSIX: thread_sample on the handle's tid
 
 }  // namespace nxrt::os
