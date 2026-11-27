@@ -3,8 +3,6 @@
 // SuperMarioWonderRecomp runtime/src/loader.cpp (thunks, logging stub for unknown imports).
 #include "nxrt/dispatch.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <bit>
 #include <atomic>
@@ -17,8 +15,11 @@
 
 #include "nxrt/ftrace.h"
 #include "nxrt/config.h"
+#include "nxrt/diag.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/os/proc.h"
+#include "nxrt/os/vm.h"
 
 // The flat table of the main module's functions, under C names: one entry per 4-byte guest slot of [kMainBase, kMainBase +
 // kFlatSpan), the function as an offset from nx_fn_flat_host (0: not a registered function). Generated code built with a cxx.h that
@@ -70,9 +71,13 @@ inline uint64_t flat_index(uint64_t a) { return std::rotr(a - mem::kMainBase, 2)
 
 void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
     if (!nx_fn_flat) {
-        void* p = VirtualAlloc(nullptr, kFlatSpan, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        void* p = os::vm_reserve(0, kFlatSpan);   // reserve + commit (VirtualAlloc MEM_RESERVE | MEM_COMMIT; Linux: lazily backed zero pages)
         if (!p) return;
-        nx_fn_flat_host = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        if (!os::vm_commit(p, kFlatSpan, os::Prot::RW)) {
+            os::vm_release(p, kFlatSpan);
+            return;
+        }
+        nx_fn_flat_host = os::exe_image_base();   // the flat table's offsets count from the exe image
         nx_fn_flat = static_cast<uint32_t*>(p);
         __atomic_store_n(&nx_fn_flat_n, kFlatSpan / 4, __ATOMIC_RELEASE);
     }
@@ -330,9 +335,7 @@ void host_callback_restore(uint32_t flags) { t_host_cb_flags = flags; }
 void trap(const char* what, uint64_t addr) {
     NXLOG_E("guest", "GUEST TRAP: %s (0x%llx)", what, static_cast<unsigned long long>(addr));
     log_flush();
-    RaiseException(0xE0000001, EXCEPTION_NONCONTINUABLE, 0, nullptr);
-    TerminateProcess(GetCurrentProcess(), 2);
-    for (;;) {}
+    crash_raise_guest(0xE0000001, 2);
 }
 
 void dispatch_call(::Ctx* c, uint64_t addr) {

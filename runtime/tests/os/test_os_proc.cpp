@@ -39,3 +39,12 @@ NXTEST(environment) {
     REQUIRE(getenv_utf8("NXRT_OS_TEST_VAR", &v));
     CHECK(v == "value 2");
 }
+
+[[gnu::noinline]] static int image_probe() { return 7; }
+NXTEST(exe_image_base_precedes_the_code) {
+    const uintptr_t base = exe_image_base();
+    const uintptr_t fn = reinterpret_cast<uintptr_t>(&image_probe);
+    CHECK(base != 0);
+    CHECK(fn > base && fn - base < 0xFFFFFFFFull);   // the offset of a function from the image base fits dispatch.cpp's 32-bit table
+    CHECK_EQ(image_probe(), 7);
+}

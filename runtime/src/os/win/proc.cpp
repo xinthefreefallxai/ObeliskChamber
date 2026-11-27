@@ -9,6 +9,8 @@
 
 namespace nxrt::os {
 
+uintptr_t exe_image_base() { return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)); }
+
 std::string exe_path() {
     std::wstring w(1024, L'\0');
     for (;;) {

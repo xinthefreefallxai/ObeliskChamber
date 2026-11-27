@@ -22,7 +22,11 @@
 // Reference: the oracle's recomp/oracle/e2e/rt/eh_rt.cpp (S1, GPL-3.0-or-later) for the table walk and landing protocol; this file adds
 // two-phase search, typeinfo matching with class hierarchies (typeinfo.cpp), the libc++abi exception header protocol, per-thread
 // state, rethrow, nested exceptions and uncaught-exception reporting.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <atomic>
 #include <cstdarg>
@@ -295,7 +299,7 @@ void legacy_forget(uint64_t exc) {
             g_stats.catch_landings.fetch_add(1, std::memory_order_relaxed);
             NXLOG_D(kTag, "landing in catch frame (cfa 0x%llx) at pad 0x%llx selector %lld", static_cast<unsigned long long>(frame_cfa),
                     static_cast<unsigned long long>(pad), static_cast<long long>(selector));
-            longjmp(rec->jb, 1);
+            NXRT_LONGJMP(rec->jb, 1);
         }
     }
     // A function with no catch frame: only cleanup pads (and terminate pads) are resumed this way, through NxModule.resume.
@@ -341,14 +345,17 @@ void legacy_forget(uint64_t exc) {
 
 uint64_t unwind(::Ctx* c, const Thrown& t, bool skip_first, bool legacy) {
     const Frame start = frame_from_ctx(c);
-    std::string why;
-    Handler h = search_phase(start, t, skip_first, &why);
-    if (!h.found) {
-        g_stats.uncaught.fetch_add(1, std::memory_order_relaxed);
-        NXLOG_E(kTag, "uncaught C++ exception of type %s (exception 0x%llx): no handler on the guest stack (%s)", describe_thrown(c, t).c_str(),
-                static_cast<unsigned long long>(t.exc), why.c_str());
-        NXLOG_E(kTag, "guest backtrace of the throw:\n%s", guest_backtrace(c).c_str());
-        return kUrcEndOfStack;
+    Handler h;
+    {   // `why` ends before cleanup_phase's longjmp: Linux's longjmp would skip its destructor (see eh_internal.h)
+        std::string why;
+        h = search_phase(start, t, skip_first, &why);
+        if (!h.found) {
+            g_stats.uncaught.fetch_add(1, std::memory_order_relaxed);
+            NXLOG_E(kTag, "uncaught C++ exception of type %s (exception 0x%llx): no handler on the guest stack (%s)", describe_thrown(c, t).c_str(),
+                    static_cast<unsigned long long>(t.exc), why.c_str());
+            NXLOG_E(kTag, "guest backtrace of the throw:\n%s", guest_backtrace(c).c_str());
+            return kUrcEndOfStack;
+        }
     }
     if (t.header) {                                              // what libc++abi's personality leaves in the header for __cxa_begin_catch
         const AbiLayout g_abi = current_layout();
@@ -555,7 +562,11 @@ void terminate_process(::Ctx* c, const char* why) {
         h(c, why);
         return;
     }
+#ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), kTerminateExitCode);
+#else
+    _exit(kTerminateExitCode);
+#endif
 }
 
 Stats stats() {

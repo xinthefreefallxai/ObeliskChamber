@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nxrt::os process facts on Linux: /proc/self/exe, /proc/self/status (VmRSS, VmHWM) and getrusage for page faults, sched_getaffinity
 // for the CPU count (honours taskset / cgroup cpusets), setenv/getenv.
+#include <link.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -13,6 +14,23 @@
 #include "nxrt/os/proc.h"
 
 namespace nxrt::os {
+
+uintptr_t exe_image_base() {
+    static const uintptr_t base = [] {
+        uintptr_t r = 0;
+        dl_iterate_phdr(
+            [](dl_phdr_info* i, size_t, void* user) {
+                uint64_t lo = ~0ull;
+                for (int k = 0; k < i->dlpi_phnum; ++k)
+                    if (i->dlpi_phdr[k].p_type == PT_LOAD && i->dlpi_phdr[k].p_vaddr < lo) lo = i->dlpi_phdr[k].p_vaddr;
+                *static_cast<uintptr_t*>(user) = static_cast<uintptr_t>(i->dlpi_addr + (lo == ~0ull ? 0 : lo));
+                return 1;   // the first entry is the main program
+            },
+            &r);
+        return r;
+    }();
+    return base;
+}
 
 std::string exe_path() {
     char buf[PATH_MAX];
