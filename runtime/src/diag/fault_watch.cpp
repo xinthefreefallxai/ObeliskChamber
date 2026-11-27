@@ -16,7 +16,25 @@
 //     below 4 GiB, whose addresses Windows picks.
 // Every 60 s a log line lists the instructions with the most faults (module + offset: look them up in the .map file).
 // Diagnostics only: the watch makes every page fault a little slower. Off by default. Read once.
+//
+// Linux: there is no working-set watch (nothing delivers the address and instruction of every page fault to a thread), so fault_watch_start()
+// logs once that [diag] fault_watch is unavailable and registers no pf_* counters. The `load` line's total page-fault count (getrusage) is
+// still reported by gauge.cpp. (userfaultfd or a perf_event_open software page-fault sampler could give the same split later.)
 #include "nxrt/gauge.h"
+
+#ifndef _WIN32
+#include "nxrt/config.h"
+#include "nxrt/log.h"
+
+namespace nxrt {
+void fault_watch_start() {
+    static bool started = false;
+    if (started || !config_get_bool("diag", "fault_watch", false)) return;
+    started = true;
+    NXLOG_W("faults", "[diag] fault_watch is not available on Linux (no working-set watch); no fault split");
+}
+}  // namespace nxrt
+#else
 
 #include <windows.h>
 #include <psapi.h>
@@ -216,3 +234,5 @@ void fault_watch_start() {
 }
 
 }  // namespace nxrt
+
+#endif  // _WIN32

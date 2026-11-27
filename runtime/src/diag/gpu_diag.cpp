@@ -5,7 +5,12 @@
 //     freeze dumps.
 //   - the last 64 compute dispatches of the render thread ([diag] dispatch_ring), in device-lost reports and freeze dumps.
 // (Their [diag] gpu_breadcrumbs is not carried over: [gfx] gpu_checkpoints names the draw or dispatch the GPU stopped in, on NVIDIA and AMD.)
+#ifdef _WIN32
 #include <windows.h>
+#define NXRT_CPU_RELAX() YieldProcessor()
+#else
+#define NXRT_CPU_RELAX() __builtin_ia32_pause()
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -16,6 +21,7 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
+#include "nxrt/os/thread.h"
 
 namespace nxrt {
 namespace {
@@ -90,7 +96,7 @@ struct VkFailureSlot {
     const char* call = "";
     const char* file = "";
     int line = 0;
-    DWORD tid = 0;
+    uint32_t tid = 0;
     char thread[48] = {};
     uint64_t ms = 0;
     uint64_t frames = 0;
@@ -117,7 +123,7 @@ bool record_slot(VkFailureSlot& slot, int result, const char* call, const char* 
     slot.call = call ? call : "";
     slot.file = file_name(file);
     slot.line = line;
-    slot.tid = GetCurrentThreadId();
+    slot.tid = static_cast<uint32_t>(os::thread_current_id());
     copy_cstr(slot.thread, sizeof slot.thread, log_thread_name());
     slot.ms = ms_since_start();
     slot.frames = diag_frame_count();
@@ -207,7 +213,7 @@ void diag_note_dispatch(const DispatchNote& note) {
     uint8_t expected = 0;
     while (!s.held.compare_exchange_weak(expected, 1, std::memory_order_acquire)) {
         expected = 0;
-        YieldProcessor();
+        NXRT_CPU_RELAX();
     }
     s.note = copy;
     s.held.store(0, std::memory_order_release);
