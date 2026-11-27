@@ -212,6 +212,13 @@ if(NXRT_LINUX)
     target_link_libraries(nxrt_crash_check PRIVATE nxrt)
     add_test(NAME crash_linux COMMAND nxrt_crash_check WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(crash_linux PROPERTIES TIMEOUT 120)
+
+    # Guest address space and kernel check (tests/linux/mem_kernel_check.cpp): heap modes, write tracker faults, unmapped accesses, sync
+    # objects and kernel waits against the nxrt library alone.
+    add_executable(nxrt_mem_check tests/linux/mem_kernel_check.cpp)
+    target_link_libraries(nxrt_mem_check PRIVATE nxrt)
+    add_test(NAME mem_kernel_linux COMMAND nxrt_mem_check WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(mem_kernel_linux PROPERTIES TIMEOUT 180)
 endif()
 
 if(NXRT_BUILD_TESTS)

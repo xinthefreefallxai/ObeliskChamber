@@ -474,6 +474,10 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
             const uint64_t p0 = (start - kHeapBase) / kPage, p1 = (end - kHeapBase) / kPage;
             bool all = true;
             for (uint64_t q = p0; q < p1 && all; ++q) all = g_heap_cls[q] != 0;
+            if (!all && os::host_kind() == os::Host::Linux) {   // the mapping table cannot tell a committed page from a reserved one there
+                NXLOG_E(kTag, "protect %llx: the range holds a page that is not committed", static_cast<unsigned long long>(start));
+                return false;
+            }
             if (all) all = lazy_commit_locked(p0, p1);   // an uncommitted page cannot be protected
             if (all && os::vm_protect(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), np)) {
                 std::fill(g_heap_cls.begin() + static_cast<std::ptrdiff_t>(p0), g_heap_cls.begin() + static_cast<std::ptrdiff_t>(p1),
