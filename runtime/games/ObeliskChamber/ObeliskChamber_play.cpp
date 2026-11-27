@@ -40,13 +40,12 @@
 #include <mutex>
 #include <thread>
 
-#include <windows.h>
-
 #include "nxrt/config.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/os/os.h"
 #include "nxrt/movie_vdec.h"
 #include "nxrt/pgo.h"
 #include "nxrt/tt.h"
@@ -59,6 +58,9 @@ namespace nxrt::games::ObeliskChamber {
 void twprobe_start(uint64_t base);      // ObeliskChamber_twprobe.cpp (debug)
 
 namespace {
+
+// the monotonic host clock in milliseconds (QueryPerformanceCounter / CLOCK_MONOTONIC)
+double host_ms() { return static_cast<double>(os::time_ticks()) * 1000.0 / static_cast<double>(os::time_frequency()); }
 
 constexpr const char* kTag = "fefw";
 
@@ -158,10 +160,7 @@ void hook_step_choice(::Ctx* c, uint64_t, void*) {
     }
     frame_step(c->v[1].f[0], target);   // ObeliskChamber_frame.cpp: the per-frame amounts follow the step taken
     if (s.step_csv) {
-        LARGE_INTEGER q, f;
-        QueryPerformanceCounter(&q);
-        QueryPerformanceFrequency(&f);
-        std::fprintf(s.step_csv, "%.3f,%d,%.4f,%.4f,%.4f\n", static_cast<double>(q.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart),
+        std::fprintf(s.step_csv, "%.3f,%d,%.4f,%.4f,%.4f\n", host_ms(),
                      target, e, chosen, c->v[1].f[0]);
         if ((s.steps_logged++ & 63) == 0) std::fflush(s.step_csv);
     }
@@ -212,7 +211,7 @@ void clock_thread() {
     int since_log = 0;
     bool have = false;
     while (s.clock_run.load(std::memory_order_relaxed)) {
-        Sleep(1000);
+        os::sleep_for_ms(1000);
         uint64_t tm = 0, gfx = 0;
         int64_t real = 0, game = 0;
         float step = 0;
@@ -286,7 +285,7 @@ void clock_thread() {
 void rate_thread() {
     State& s = st();
     while (s.clock_run.load(std::memory_order_relaxed)) {
-        Sleep(100);
+        os::sleep_for_ms(100);
         uint64_t gfx = 0;
         int32_t display = 0;
         if (!rd(s.base + kGraphics, &gfx) || !rd(gfx + kDisplayRate, &display) || display <= 0) continue;
@@ -300,7 +299,7 @@ void rate_thread() {
 
 void exit_writing_profile(int code) {
     profile_flush();
-    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+    os::exit_now(code);
 }
 
 }  // namespace
@@ -336,11 +335,7 @@ void play_install(uint64_t base, play::GameHost*, const play::Settings&) {
     if (!step_csv.empty()) s.step_csv = std::fopen(step_csv.c_str(), "w");
     if (s.step_csv) {
         std::fprintf(s.step_csv, "host_ms,target,measured,game_step,used_step\n");
-        LARGE_INTEGER q, f;
-        QueryPerformanceCounter(&q);
-        QueryPerformanceFrequency(&f);
-        NXLOG_I(kTag, "step csv %s: host_ms %.3f at this line", step_csv.c_str(),
-                static_cast<double>(q.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart));
+        NXLOG_I(kTag, "step csv %s: host_ms %.3f at this line", step_csv.c_str(), host_ms());
     }
     s.step_hook = hook_add_inline(base + kStepChoice, &hook_step_choice);   // always: the menu switches smooth_step while the game runs
     frame_install(base);   // after the gameplay target hook: both see the same store
