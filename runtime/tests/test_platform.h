@@ -36,6 +36,15 @@ inline void pin_current_thread(unsigned cpu, nxrt::os::Priority prio) {
     nxrt::os::thread_set_priority(prio);
 }
 
+// the CPU's spin-wait hint (YieldProcessor / PAUSE)
+inline void cpu_relax() {
+#if defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+
 // a 16-byte aligned block (_aligned_malloc / _aligned_free)
 inline void* aligned_alloc16(size_t n) { return ::operator new(n, std::align_val_t{16}); }
 inline void aligned_free16(void* p) { ::operator delete(p, std::align_val_t{16}); }

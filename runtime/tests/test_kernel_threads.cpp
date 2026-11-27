@@ -4,6 +4,12 @@
 // Every case starts from kernel_reset + fn_clear + svc_init + mem::shutdown/init and ends with a kernel_reset (which joins its threads).
 // Guest threads never run CHECK (the failure counter is thread-local): they store results in atomics and the test thread checks them
 // after the join. Every wait has a 20 s deadline: a hung guest thread ends the run with exit code 3 instead of hanging CTest.
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sched.h>
+#endif
+
 #include "test_platform.h"
 
 #include <atomic>
@@ -173,26 +179,82 @@ bool has_line(const std::vector<LogLine>& v, const std::string& needle, int leve
     return false;
 }
 
+// Host-thread facts the tests read back. Windows: the thread's HANDLE (GetThreadGroupAffinity, GetThreadPriority) and
+// GetCurrentProcessorNumberEx; Linux: the thread id (sched_getaffinity) and sched_getcpu. Linux priorities are nice values that the console
+// bands map onto (os/thread.h), so there is no number to compare with the band table: host_priority returns kPrioUnknown and the checks skip.
+constexpr int kPrioUnknown = -1000;
+
+uint64_t process_affinity() {
+#ifdef _WIN32
+    DWORD_PTR proc = 0, sys = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
+    return static_cast<uint64_t>(proc);
+#else
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    sched_getaffinity(0, sizeof set, &set);
+    uint64_t m = 0;
+    for (int i = 0; i < 64; i++)
+        if (CPU_ISSET(i, &set)) m |= 1ull << i;
+    return m;
+#endif
+}
+
+uint64_t thread_affinity(const k::KThread& t) {
+#ifdef _WIN32
+    GROUP_AFFINITY ga{};
+    GetThreadGroupAffinity(static_cast<HANDLE>(t.host_handle), &ga);
+    return static_cast<uint64_t>(ga.Mask);
+#else
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    sched_getaffinity(static_cast<pid_t>(t.host_tid), sizeof set, &set);
+    uint64_t m = 0;
+    for (int i = 0; i < 64; i++)
+        if (CPU_ISSET(i, &set)) m |= 1ull << i;
+    return m;
+#endif
+}
+
+int host_priority(const k::KThread& t) {
+#ifdef _WIN32
+    return GetThreadPriority(static_cast<HANDLE>(t.host_handle));
+#else
+    (void)t;
+    return kPrioUnknown;
+#endif
+}
+
+uint32_t current_cpu() {
+#ifdef _WIN32
+    PROCESSOR_NUMBER pn{};
+    GetCurrentProcessorNumberEx(&pn);
+    return pn.Number;
+#else
+    return static_cast<uint32_t>(sched_getcpu());
+#endif
+}
+
 // Console-model helpers.
 int bit_of(uint64_t m) { return m ? __builtin_ctzll(m) : -1; }
 
 // Expected band table, written from the scheduling model (six bands).
 int band_active(int nn) {
-    if (nn <= 4) return THREAD_PRIORITY_TIME_CRITICAL;
-    if (nn <= 8) return THREAD_PRIORITY_HIGHEST;
-    if (nn <= 15) return THREAD_PRIORITY_ABOVE_NORMAL;
-    if (nn == 16) return THREAD_PRIORITY_NORMAL;
-    if (nn == 17) return THREAD_PRIORITY_BELOW_NORMAL;
-    return THREAD_PRIORITY_LOWEST;
+    if (nn <= 4) return static_cast<int>(nxrt::os::Priority::TimeCritical);
+    if (nn <= 8) return static_cast<int>(nxrt::os::Priority::Highest);
+    if (nn <= 15) return static_cast<int>(nxrt::os::Priority::AboveNormal);
+    if (nn == 16) return static_cast<int>(nxrt::os::Priority::Normal);
+    if (nn == 17) return static_cast<int>(nxrt::os::Priority::BelowNormal);
+    return static_cast<int>(nxrt::os::Priority::Lowest);
 }
 
 // Expected table without the model, as sched.cpp has it.
 int band_inactive(int nn) {
-    if (nn <= 4) return THREAD_PRIORITY_HIGHEST;
-    if (nn <= 15) return THREAD_PRIORITY_ABOVE_NORMAL;
-    if (nn == 16) return THREAD_PRIORITY_NORMAL;
-    if (nn <= 27) return THREAD_PRIORITY_BELOW_NORMAL;
-    return THREAD_PRIORITY_LOWEST;
+    if (nn <= 4) return static_cast<int>(nxrt::os::Priority::Highest);
+    if (nn <= 15) return static_cast<int>(nxrt::os::Priority::AboveNormal);
+    if (nn == 16) return static_cast<int>(nxrt::os::Priority::Normal);
+    if (nn <= 27) return static_cast<int>(nxrt::os::Priority::BelowNormal);
+    return static_cast<int>(nxrt::os::Priority::Lowest);
 }
 
 // Guest function bodies.
@@ -207,7 +269,7 @@ k::KThread* g_expect_thread = nullptr;
 
 void fn_identity(::Ctx* c) {
     g_arg_seen = c->x[0];
-    g_tid_seen = GetCurrentThreadId();
+    g_tid_seen = static_cast<uint32_t>(nxtest::thread_id());
     const bool ok = nxrt::diag_thread_ctx() == c && k::current_thread() == g_expect_thread && k::current_ctx() == c;
     g_ctx_ok = ok ? 1 : 0;
     g_ran = 1;
@@ -254,9 +316,7 @@ void fn_probe(::Ctx* c) {
         const int64_t t = mono_ns();
         if (t >= end) break;
         if (t >= next) {
-            PROCESSOR_NUMBER pn{};
-            GetCurrentProcessorNumberEx(&pn);
-            p->samples.push_back({t, pn.Number});
+            p->samples.push_back({t, current_cpu()});
             next = t + kMs;
         }
     }
@@ -412,7 +472,7 @@ NXTEST(thread_start_runs_entry_on_host_thread) {
     CHECK_EQ(g_ran.load(), 1);
     CHECK_EQ(g_arg_seen.load(), 0xABCDull);
     CHECK_EQ(g_ctx_ok.load(), 1);
-    CHECK(g_tid_seen.load() != GetCurrentThreadId());
+    CHECK(g_tid_seen.load() != static_cast<uint32_t>(nxtest::thread_id()));
     CHECK(g_tid_seen.load() == t->host_tid);
     CHECK(t->exited);
     CHECK(k::thread_join(h, 1000));
@@ -664,7 +724,7 @@ NXTEST(main_thread_adopt_on_host_thread) {
             const mem::VmInfo vi = mem::vm_query(top - 0x100000);
             vm_ok = vi.state == mem::kMemStack ? 1 : 0;
             for (const auto& r : nxrt::diag_threads())
-                if (r.host_tid == GetCurrentThreadId()) diag_ok = 1;
+                if (r.host_tid == static_cast<uint32_t>(nxtest::thread_id())) diag_ok = 1;
         }
         // The helper ends here: drop its diagnostics record, or the watchdog case later in --all finds a dead thread it cannot suspend.
         nxrt::diag_unregister_thread();
@@ -695,8 +755,7 @@ NXTEST(console_core_placement) {
         nxtest::skip("console core model not active on this machine");
         return;
     }
-    DWORD_PTR proc = 0, sys = 0;
-    GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
+    const uint64_t proc = process_affinity();
     for (int i = 0; i < 3; i++) {
         CHECK_EQ(__builtin_popcountll(si.host_masks[i]), 1);
         CHECK((si.host_masks[i] & proc) == si.host_masks[i]);
@@ -712,10 +771,7 @@ NXTEST(console_core_placement) {
         CHECK_EQ(k::thread_start(hs[core]), k::kOk);
         auto t = thread_of(hs[core]);
         REQUIRE(t);
-        GROUP_AFFINITY ga{};
-        CHECK(GetThreadGroupAffinity(static_cast<HANDLE>(t->host_handle), &ga) != 0);
-        CHECK_EQ(ga.Group, 0);
-        CHECK_EQ(static_cast<uint64_t>(ga.Mask), si.host_masks[core]);
+        CHECK_EQ(thread_affinity(*t), si.host_masks[core]);
     }
     for (int core = 0; core < 3; core++) CHECK(join_guest(hs[core], names[core]));
     for (int core = 0; core < 3; core++) {
@@ -751,9 +807,7 @@ NXTEST(core_mask_0x3_stays_on_cores_0_and_1) {
     CHECK_EQ(k::thread_start(h), k::kOk);
     auto t = thread_of(h);
     REQUIRE(t);
-    GROUP_AFFINITY ga{};
-    GetThreadGroupAffinity(static_cast<HANDLE>(t->host_handle), &ga);
-    CHECK_EQ(static_cast<uint64_t>(ga.Mask), si.host_masks[0] | si.host_masks[1]);
+    CHECK_EQ(thread_affinity(*t), si.host_masks[0] | si.host_masks[1]);
     CHECK(join_guest(h, "mask3"));
     const int ok0 = bit_of(si.host_masks[0]), ok1 = bit_of(si.host_masks[1]);
     bool only_01 = true;
@@ -789,9 +843,7 @@ NXTEST(set_core_mask_moves_running_thread) {
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
     auto t = thread_of(h);
     REQUIRE(t);
-    GROUP_AFFINITY ga{};
-    GetThreadGroupAffinity(static_cast<HANDLE>(t->host_handle), &ga);
-    CHECK_EQ(static_cast<uint64_t>(ga.Mask), si.host_masks[2]);
+    CHECK_EQ(thread_affinity(*t), si.host_masks[2]);
     CHECK(join_guest(h, "mover"));
 
     const int own0 = bit_of(si.host_masks[0]), own2 = bit_of(si.host_masks[2]);
@@ -844,7 +896,8 @@ NXTEST(started_thread_win32_priority_follows_bands) {
     for (int i = 0; i < 6; i++) {
         auto t = thread_of(hs[i]);
         if (!t || !t->host_handle) continue;
-        const int got = GetThreadPriority(static_cast<HANDLE>(t->host_handle));
+        const int got = host_priority(*t);
+        if (got == kPrioUnknown) continue;       // Linux: nice values, see host_priority
         CHECK_EQ(got, k::sched_host_priority(prios[i]));
         if (k::sched_info().active) CHECK_EQ(got, band_active(prios[i] - 28));
     }
@@ -852,7 +905,7 @@ NXTEST(started_thread_win32_priority_follows_bands) {
     auto t0 = thread_of(hs[0]);
     if (t0) {
         CHECK(k::thread_set_priority(*t0, 28 + 17));
-        CHECK_EQ(GetThreadPriority(static_cast<HANDLE>(t0->host_handle)), k::sched_host_priority(28 + 17));
+        if (host_priority(*t0) != kPrioUnknown) CHECK_EQ(host_priority(*t0), k::sched_host_priority(28 + 17));
     }
     g_release = true;
     for (int i = 0; i < 6; i++)
@@ -864,8 +917,7 @@ NXTEST(started_thread_win32_priority_follows_bands) {
 
 NXTEST(config_switch_console_cores) {
     begin();
-    DWORD_PTR proc = 0, sys = 0;
-    GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
+    const uint64_t proc = process_affinity();
     k::sched_reset_for_tests();
     const bool capable = k::sched_info().active;
 
@@ -878,9 +930,7 @@ NXTEST(config_switch_console_cores) {
     CHECK_EQ(k::thread_start(h), k::kOk);
     auto t = thread_of(h);
     REQUIRE(t);
-    GROUP_AFFINITY ga{};
-    GetThreadGroupAffinity(static_cast<HANDLE>(t->host_handle), &ga);
-    CHECK_EQ(static_cast<uint64_t>(ga.Mask), static_cast<uint64_t>(proc));
+    CHECK_EQ(thread_affinity(*t), proc);
     g_release = true;
     CHECK(join_guest(h, "unpinned"));
 
@@ -1194,7 +1244,7 @@ NXTEST(event_reset_signal_races_resolve_to_one) {
         std::atomic<bool> go{false};
         std::atomic<int> ok{0};
         auto reset = [&] {
-            while (!go.load()) YieldProcessor();
+            while (!go.load()) nxtest::cpu_relax();
             ::Ctx r{};
             r.x[0] = hr;
             if (svc_rc(&r, 0x17) == k::kOk) ok.fetch_add(1);   // ResetSignal
