@@ -3,24 +3,6 @@
 # sorted. A porting slice removes the files it ports; check them with scripts/linux_check.sh <files>, and regenerate the whole list from
 # the compiler with scripts/linux_check.sh --regen. The Windows build ignores this file.
 set(NXRT_LINUX_PENDING
-    src/core/abi_glue.cpp
-    src/core/dispatch.cpp
-    src/core/nxmodule.cpp
-    src/diag/cpu_info.cpp
-    src/diag/crash.cpp
-    src/diag/fault_watch.cpp
-    src/diag/ftrace.cpp
-    src/diag/gauge.cpp
-    src/diag/gpu_diag.cpp
-    src/diag/log.cpp
-    src/diag/memguard.cpp
-    src/diag/registry.cpp
-    src/diag/sampler.cpp
-    src/diag/stackwalk.cpp
-    src/diag/symbols.cpp
-    src/diag/watchdog.cpp
-    src/eh/unwind.cpp
-    src/host_device.cpp
     src/kernel/busy_mutex.cpp
     src/kernel/cpu_limit.cpp
     src/kernel/handles.cpp
@@ -55,5 +37,4 @@ set(NXRT_LINUX_PENDING
     src/testtools/tt_core.cpp
     src/testtools/tt_game.cpp
     src/testtools/tt_runner.cpp
-    src/timestep/timestep.cpp
 )

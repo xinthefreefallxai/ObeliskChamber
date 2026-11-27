@@ -47,7 +47,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     if(WIN32)
         add_compile_options(/W3)
     else()
-        add_compile_options(-Wall -fPIC -pthread)   # -Wall is the nearest to clang-cl's /W3
+        # -fno-omit-frame-pointer: the Linux samplers, the freeze watchdog and the crash report walk other threads' stacks along RBP (diag/stackwalk.h)
+        add_compile_options(-Wall -fPIC -pthread -fno-omit-frame-pointer)   # -Wall is the nearest to clang-cl's /W3
         add_link_options(-pthread)
     endif()
     add_compile_options(-Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type-mismatch
@@ -191,6 +192,15 @@ if(NXRT_LINUX AND NXRT_FFMPEG)
         set_tests_properties(${g} PROPERTIES TIMEOUT 120)
     endforeach()
     message(STATUS "nxrt media test groups: ${NXRT_MEDIA_GROUPS}")
+endif()
+
+# Linux crash-path check: a forked child fails on purpose and the crash handler's report is read back (tests/linux/crash_check.cpp). It links
+# the nxrt library only, so it runs before the rest of the runtime (and nxrt_tests) is ported.
+if(NXRT_LINUX)
+    add_executable(nxrt_crash_check tests/linux/crash_check.cpp)
+    target_link_libraries(nxrt_crash_check PRIVATE nxrt)
+    add_test(NAME crash_linux COMMAND nxrt_crash_check WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(crash_linux PROPERTIES TIMEOUT 120)
 endif()
 
 if(NXRT_BUILD_TESTS)

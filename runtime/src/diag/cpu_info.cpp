@@ -60,11 +60,13 @@ void cpuid(int* b, unsigned leaf, unsigned sub = 0) {
 #endif
 }
 
+#ifdef _WIN32
 int bits(uint64_t m) {
     int n = 0;
     for (; m; m &= m - 1) ++n;
     return n;
 }
+#endif
 
 void read_cpuid(Static& s) {
     int b[4] = {};

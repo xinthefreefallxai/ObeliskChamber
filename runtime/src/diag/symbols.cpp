@@ -59,8 +59,10 @@ struct Table {
 // Copy-on-write: a load builds a new table and swaps the pointer; readers keep the table they copied.
 std::shared_mutex g_table_mu;
 std::shared_ptr<const Table> g_table = std::make_shared<Table>();
+#ifdef _WIN32
 // dbghelp is not thread safe.
 std::mutex g_dbghelp_mu;
+#endif
 
 std::shared_ptr<const Table> current_table() {
     std::shared_lock lk(g_table_mu);
