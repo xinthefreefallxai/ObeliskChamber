@@ -257,6 +257,10 @@ void feedback_record(PoolFeedback* fb, Frame& f) {
     memory_barrier(f.cb);
     VkBufferCopy c = {0, 0, kFbBytes};
     vkCmdCopyBuffer(f.cb, fb->dev.buffer, fb->rb.buffer, 1, &c);
+    // The clear writes the buffer the copy reads: without a dependency between them the GPU may clear before the copy has read
+    // (synchronization validation: SYNC-HAZARD-WRITE-AFTER-READ, vkCmdFillBuffer after vkCmdCopyBuffer), and the readback then
+    // says nothing was sampled, so textures in use count as idle. Seen on RADV; NVIDIA happened to order them.
+    memory_barrier(f.cb);
     vkCmdFillBuffer(f.cb, fb->dev.buffer, 0, kFbBytes, 0);
     memory_barrier(f.cb);
     fb->pending = true;
