@@ -184,9 +184,7 @@ NXTEST(misc_caps_album_is_empty) {
 
 NXTEST(misc_caps_su_saves_png) {
     nxsvc::Env env;
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    const std::filesystem::path dir = std::filesystem::path(tmp) / "nxrt_album_test";
+    const std::filesystem::path dir = std::filesystem::path(nxtest::temp_dir()) / "nxrt_album_test";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     config_set("album", "dir", dir.string().c_str());

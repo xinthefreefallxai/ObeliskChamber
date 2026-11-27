@@ -27,10 +27,13 @@ constexpr uint64_t kPg = 4096;
 constexpr uint64_t kHeap = 64ull << 20;
 constexpr uint64_t kPages = 64;
 
-DWORD prot_of(uint64_t addr) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof mbi);
-    return mbi.Protect & 0xff;
+using nxrt::os::Prot;
+
+// the host protection of the page at addr (Prot::None for a reserved, no-access or guard page: PAGE_NOACCESS)
+Prot prot_of(uint64_t addr) {
+    nxrt::os::VmInfo vi{};
+    if (!nxrt::os::vm_query(reinterpret_cast<void*>(addr), &vi) || !vi.committed) return Prot::None;
+    return vi.prot;
 }
 
 // A fresh heap with kPages committed pages at offset 0 and a region over them.
@@ -53,7 +56,7 @@ NXTEST(arm_then_write_releases_the_page) {
     CHECK_EQ(ww::region_pages(r), kPages);
     CHECK(ww::arm(r, 2, 4));
     CHECK(ww::all_valid(r, 2, 4));
-    CHECK_EQ(prot_of(mem::kHeapBase + 3 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    CHECK(prot_of(mem::kHeapBase + 3 * kPg) == Prot::R);
     std::vector<uint64_t> w;
     ww::take_written(r, w);
     CHECK(w.empty());
@@ -63,12 +66,12 @@ NXTEST(arm_then_write_releases_the_page) {
     CHECK_EQ(ww::faults(), before + 1);
     CHECK(!ww::page_valid(r, 3));
     CHECK(ww::page_valid(r, 2) && ww::page_valid(r, 4) && ww::page_valid(r, 5));
-    CHECK_EQ(prot_of(mem::kHeapBase + 3 * kPg), static_cast<DWORD>(PAGE_READWRITE));
+    CHECK(prot_of(mem::kHeapBase + 3 * kPg) == Prot::RW);
     ww::take_written(r, w);
     CHECK(w.size() == 1 && w[0] == 3);
     ww::invalidate(r, 4, 1);                                  // the owner wrote it (GPU): not valid, still read-only
     CHECK(!ww::page_valid(r, 4));
-    CHECK_EQ(prot_of(mem::kHeapBase + 4 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    CHECK(prot_of(mem::kHeapBase + 4 * kPg) == Prot::R);
     CHECK(ww::arm(r, 2, 4));                                  // re-arming a mix of armed and released pages
     CHECK(ww::all_valid(r, 2, 4));
     teardown(r);
@@ -87,11 +90,11 @@ NXTEST(sequential_writes_release_pages_ahead) {
     put(10);
     put(11);                                                  // two in a row: nothing ahead yet
     CHECK_EQ(ww::coalesced_pages(), c0);
-    CHECK_EQ(prot_of(mem::kHeapBase + 12 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    CHECK(prot_of(mem::kHeapBase + 12 * kPg) == Prot::R);
     put(12);                                                  // the third: pages 13..20 go with it
     CHECK_EQ(ww::coalesced_pages(), c0 + 8);
-    CHECK_EQ(prot_of(mem::kHeapBase + 20 * kPg), static_cast<DWORD>(PAGE_READWRITE));
-    CHECK_EQ(prot_of(mem::kHeapBase + 21 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    CHECK(prot_of(mem::kHeapBase + 20 * kPg) == Prot::RW);
+    CHECK(prot_of(mem::kHeapBase + 21 * kPg) == Prot::R);
     for (uint64_t p = 13; p <= 20; ++p) put(p);               // no fault for them
     CHECK_EQ(ww::faults(), f0 + 3);
     std::vector<uint64_t> w;
@@ -102,13 +105,13 @@ NXTEST(sequential_writes_release_pages_ahead) {
     CHECK(ww::arm(r, 0, kPages));
     CHECK(ww::guard(r, 34, 1));
     put(30); put(31); put(32);
-    CHECK_EQ(prot_of(mem::kHeapBase + 33 * kPg), static_cast<DWORD>(PAGE_READWRITE));
-    CHECK_EQ(prot_of(mem::kHeapBase + 34 * kPg), static_cast<DWORD>(PAGE_NOACCESS));
+    CHECK(prot_of(mem::kHeapBase + 33 * kPg) == Prot::RW);
+    CHECK(prot_of(mem::kHeapBase + 34 * kPg) == Prot::None);
     ww::unguard(r, 34, 1);
     // the end of the region ends it too
     CHECK(ww::arm(r, 0, kPages));
     put(kPages - 4); put(kPages - 3); put(kPages - 2);
-    CHECK_EQ(prot_of(mem::kHeapBase + (kPages - 1) * kPg), static_cast<DWORD>(PAGE_READWRITE));
+    CHECK(prot_of(mem::kHeapBase + (kPages - 1) * kPg) == Prot::RW);
     teardown(r);
     // off: every page faults
     r = setup();
@@ -125,7 +128,7 @@ NXTEST(destroy_makes_pages_writable) {
     REQUIRE(r != nullptr);
     CHECK(ww::arm(r, 0, kPages));
     ww::region_destroy(r);
-    CHECK_EQ(prot_of(mem::kHeapBase), static_cast<DWORD>(PAGE_READWRITE));
+    CHECK(prot_of(mem::kHeapBase) == Prot::RW);
     *reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + 10 * kPg) = 7;      // no region: a plain write
     mem::shutdown();
 }
@@ -133,33 +136,28 @@ NXTEST(destroy_makes_pages_writable) {
 NXTEST(file_read_into_armed_pages) {
     ww::Region* r = setup();
     REQUIRE(r != nullptr);
-    char tmp[MAX_PATH], path[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    GetTempFileNameA(tmp, "nww", 0, path);
+    const std::string path = nxtest::temp_dir() + "nww_" + std::to_string(nxtest::process_id()) + ".tmp";
     std::vector<uint8_t> data(3 * kPg);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i * 7);
-    FILE* f = std::fopen(path, "wb");
+    FILE* f = std::fopen(path.c_str(), "wb");
     REQUIRE(f != nullptr);
     std::fwrite(data.data(), 1, data.size(), f);
     std::fclose(f);
-    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING * 0, nullptr);
-    REQUIRE(h != INVALID_HANDLE_VALUE);
+    nxrt::os::File* h = nxrt::os::file_open_read(path);
+    REQUIRE(h != nullptr);
     uint8_t* dst = reinterpret_cast<uint8_t*>(mem::kHeapBase + 8 * kPg);
     CHECK(ww::arm(r, 8, 3));
-    DWORD got = 0;
-    SetFilePointer(h, 0, nullptr, FILE_BEGIN);
-    CHECK(!ReadFile(h, dst, static_cast<DWORD>(data.size()), &got, nullptr));   // what the scope is for: the kernel cannot write read-only pages
+    CHECK_EQ(nxrt::os::file_read_at(h, 0, dst, data.size()), size_t(0));   // what the scope is for: the kernel cannot write read-only pages
     {
         const ww::OsWriteScope ws(dst, data.size());
         CHECK(!ww::arm(r, 8, 3));                              // no arming while the read is in progress
-        SetFilePointer(h, 0, nullptr, FILE_BEGIN);
-        CHECK(ReadFile(h, dst, static_cast<DWORD>(data.size()), &got, nullptr) && got == data.size());
+        CHECK_EQ(nxrt::os::file_read_at(h, 0, dst, data.size()), data.size());
     }
     CHECK(std::memcmp(dst, data.data(), data.size()) == 0);
     CHECK(!ww::page_valid(r, 8));
     CHECK(ww::arm(r, 8, 3));                                   // the scope ended
-    CloseHandle(h);
-    DeleteFileA(path);
+    nxrt::os::file_close(h);
+    std::remove(path.c_str());
     teardown(r);
 }
 
@@ -170,7 +168,7 @@ NXTEST(memory_module_changes_are_respected) {
     CHECK(mem::protect(mem::kHeapBase + 20 * kPg, kPg, mem::Prot::R));   // the guest's own protection wins over the tracker's
     CHECK(!ww::page_valid(r, 20));
     CHECK(ww::page_valid(r, 21));
-    CHECK_EQ(prot_of(mem::kHeapBase + 20 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    CHECK(prot_of(mem::kHeapBase + 20 * kPg) == Prot::R);
     CHECK(!ww::arm(r, 20, 1));                                 // a page the guest made read-only is not armed
     CHECK(mem::protect(mem::kHeapBase + 20 * kPg, kPg, mem::Prot::RW));
     CHECK(ww::arm(r, 20, 1));
@@ -178,7 +176,7 @@ NXTEST(memory_module_changes_are_respected) {
     CHECK(ww::page_banned(r, 20));
     CHECK(!ww::page_valid(r, 20) && !ww::page_valid(r, 21));
     CHECK(!ww::arm(r, 16, 1));
-    CHECK_EQ(prot_of(mem::kHeapBase + 21 * kPg), static_cast<DWORD>(PAGE_READWRITE));
+    CHECK(prot_of(mem::kHeapBase + 21 * kPg) == Prot::RW);
     CHECK(ww::arm(r, 2, 1));                                   // pages outside the alias still work
     teardown(r);
 }
@@ -206,9 +204,9 @@ NXTEST(writer_thread_while_arming) {
     CHECK(writes.load() > 0);
     // Invariant: a valid page is read-only; a page that is not armed is writable.
     for (uint64_t p = 0; p < 20; ++p) {
-        const DWORD pr = prot_of(mem::kHeapBase + p * kPg);
-        if (ww::page_valid(r, p)) CHECK_EQ(pr, static_cast<DWORD>(PAGE_READONLY));
-        CHECK(pr == PAGE_READONLY || pr == PAGE_READWRITE);
+        const Prot pr = prot_of(mem::kHeapBase + p * kPg);
+        if (ww::page_valid(r, p)) CHECK(pr == Prot::R);
+        CHECK(pr == Prot::R || pr == Prot::RW);
     }
     for (uint64_t p = 0; p < 16; ++p) *reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + p * kPg) = 1;   // every page still writable through faults
     for (uint64_t p = 0; p < 16; ++p) CHECK(!ww::page_valid(r, p));
@@ -217,32 +215,21 @@ NXTEST(writer_thread_while_arming) {
 
 namespace {
 
-// The store sits in a non-inlined callee: clang-cl's SEH only models faults at call sites (see test_memory.cpp).
-__declspec(noinline) void store_word(uint64_t addr) { *reinterpret_cast<volatile uint32_t*>(addr) = 0x55aa; }
-
-// A write that may fault; true when the fault went past the tracker to the caller's own handler. (SEH needs a function without destructors.)
-__declspec(noinline) bool write_passes_or_faults(uint64_t addr) {
-    __try {
-        store_word(addr);
-        return false;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return true;
-    }
-}
+// A write that may fault; true when the fault went past the tracker to the caller's own handler (the probe catches the access violation).
+bool write_passes_or_faults(uint64_t addr) { return !nxtest::probe_access(addr, true, 0xaa); }
 
 }  // namespace
 
 NXTEST(foreign_fault_passes_on_at_once) {
     ww::Region* r = setup();
     REQUIRE(r != nullptr);
-    DWORD was = 0;
-    REQUIRE(VirtualProtect(reinterpret_cast<void*>(mem::kHeapBase + 30 * kPg), kPg, PAGE_READONLY, &was));   // inside the region, not armed by us
+    REQUIRE(nxrt::os::vm_protect(reinterpret_cast<void*>(mem::kHeapBase + 30 * kPg), kPg, Prot::R));   // inside the region, not armed by us
     const uint64_t faults0 = ww::faults(), waits0 = ww::fault_waits();
     CHECK(write_passes_or_faults(mem::kHeapBase + 30 * kPg + 16));          // nobody is releasing: not ours, no waiting
     CHECK(write_passes_or_faults(mem::kHeapBase + 30 * kPg + 32));
     CHECK_EQ(ww::fault_waits(), waits0);
     CHECK_EQ(ww::faults(), faults0);
-    CHECK_EQ(prot_of(mem::kHeapBase + 30 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    CHECK(prot_of(mem::kHeapBase + 30 * kPg) == Prot::R);
     // an armed page next to it is still handled
     CHECK(ww::arm(r, 31, 1));
     CHECK(!write_passes_or_faults(mem::kHeapBase + 31 * kPg));
@@ -351,17 +338,17 @@ NXTEST(overlapping_owners_arm_concurrently) {
     bool ok[2]{};
     auto run = [&](int id, ww::Region* r) {
         for (int i = 1; i <= 10000; ++i) {
-            while (phase.load() != i) YieldProcessor();
+            while (phase.load() != i) nxtest::cpu_relax();
             ok[id] = ww::arm(r, 0, 1);
             ready.fetch_add(1);
-            while (phase.load() == i) YieldProcessor();
+            while (phase.load() == i) nxtest::cpu_relax();
         }
     };
     std::thread ta(run, 0, a), tb(run, 1, b);
     for (int i = 1; i <= 10000; ++i) {
         ready.store(0);
         phase.store(i);
-        while (ready.load() != 2) YieldProcessor();
+        while (ready.load() != 2) nxtest::cpu_relax();
         if (ok[0] && ok[1]) both.fetch_add(1);
         ww::forget(mem::kHeapBase, kPg, false);
         phase.store(-i);
@@ -400,14 +387,14 @@ NXTEST(destroy_and_recreate_while_writers_fault) {
 
 namespace {
 std::atomic<bool> delayed_entered{false}, delayed_resume{false};
-LONG CALLBACK delay_write_fault(EXCEPTION_POINTERS* ep) {
-    auto* e = ep->ExceptionRecord;
-    if (e->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && e->NumberParameters >= 2 &&
-        e->ExceptionInformation[1] == mem::kHeapBase) {
+// Runs ahead of the tracker's handler (a higher priority than any runtime handler), holds the faulting thread until the test lets it go, then
+// passes the fault on (Continue).
+nxrt::os::FaultAction delay_write_fault(const nxrt::os::FaultInfo& f, void*) {
+    if (f.address == mem::kHeapBase) {
         delayed_entered.store(true);
-        while (!delayed_resume.load()) YieldProcessor();
+        while (!delayed_resume.load()) nxtest::cpu_relax();
     }
-    return EXCEPTION_CONTINUE_SEARCH;
+    return nxrt::os::FaultAction::Continue;
 }
 }
 NXTEST(fault_delivered_after_last_region_destroyed) {
@@ -415,17 +402,17 @@ NXTEST(fault_delivered_after_last_region_destroyed) {
     REQUIRE(r != nullptr);
     REQUIRE(ww::arm(r, 0, 1));
     delayed_entered.store(false); delayed_resume.store(false);
-    auto veh = AddVectoredExceptionHandler(1, delay_write_fault);
+    auto veh = nxrt::os::fault_add_handler(100, delay_write_fault);
     REQUIRE(veh != nullptr);
     bool failed = false;
     std::thread writer([&] { failed = write_passes_or_faults(mem::kHeapBase); });
-    while (!delayed_entered.load()) YieldProcessor();
+    while (!delayed_entered.load()) nxtest::cpu_relax();
     ww::region_destroy(r);
     delayed_resume.store(true);
     writer.join();
-    RemoveVectoredExceptionHandler(veh);
+    nxrt::os::fault_remove_handler(veh);
     CHECK(!failed);
-    CHECK_EQ(prot_of(mem::kHeapBase), (DWORD)PAGE_READWRITE);
+    CHECK(prot_of(mem::kHeapBase) == Prot::RW);
     mem::shutdown();
 }
 
@@ -454,7 +441,7 @@ NXTEST(guarded_pages_boundaries_and_mapping_changes) {
     REQUIRE(ww::guard(a, 1, 1));
     {
         ww::OsWriteScope scope(reinterpret_cast<void*>(mem::kHeapBase + kPg), kPg);
-        CHECK_EQ(prot_of(mem::kHeapBase + kPg), (DWORD)PAGE_READWRITE);
+        CHECK(prot_of(mem::kHeapBase + kPg) == Prot::RW);
         CHECK(!ww::guard(a, 1, 1));
     }
     teardown(a);
@@ -476,9 +463,9 @@ NXTEST(import_freeze_holds_writes_until_it_ends) {
     std::thread writer;
     {
         const ww::ImportFreeze fz(reinterpret_cast<void*>(mem::kHeapBase + 4 * kPg), 4 * kPg);
-        CHECK_EQ(prot_of(mem::kHeapBase + 4 * kPg), static_cast<DWORD>(PAGE_READONLY));
-        CHECK_EQ(prot_of(mem::kHeapBase + 6 * kPg), static_cast<DWORD>(PAGE_READONLY));    // armed, left to the tracker
-        CHECK_EQ(prot_of(mem::kHeapBase + 8 * kPg), static_cast<DWORD>(PAGE_READWRITE));   // outside the range
+        CHECK(prot_of(mem::kHeapBase + 4 * kPg) == Prot::R);
+        CHECK(prot_of(mem::kHeapBase + 6 * kPg) == Prot::R);    // armed, left to the tracker
+        CHECK(prot_of(mem::kHeapBase + 8 * kPg) == Prot::RW);   // outside the range
         CHECK(!ww::arm(r, 5, 1));                              // no arming while frozen
         writer = std::thread([&] {
             *reinterpret_cast<volatile uint8_t*>(mem::kHeapBase + 5 * kPg) = 0x5a;
@@ -494,7 +481,7 @@ NXTEST(import_freeze_holds_writes_until_it_ends) {
     CHECK(wrote.load());
     CHECK_EQ(*reinterpret_cast<volatile uint8_t*>(mem::kHeapBase + 5 * kPg), 0x5au);
     CHECK_EQ(*reinterpret_cast<volatile uint8_t*>(mem::kHeapBase + 6 * kPg), 0x6bu);
-    CHECK_EQ(prot_of(mem::kHeapBase + 4 * kPg), static_cast<DWORD>(PAGE_READWRITE));
+    CHECK(prot_of(mem::kHeapBase + 4 * kPg) == Prot::RW);
     std::vector<uint64_t> w;
     ww::take_written(r, w);
     CHECK(std::find(w.begin(), w.end(), 6u) != w.end());      // the armed page's write was tracked as usual

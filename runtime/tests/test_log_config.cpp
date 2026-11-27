@@ -67,11 +67,10 @@ int count_containing(const std::vector<std::string>& lines, const char* needle) 
 }
 
 std::string temp_path(const char* name) {
-    char dir[MAX_PATH];
-    DWORD n = GetTempPathA(MAX_PATH, dir);
-    if (n == 0 || n >= MAX_PATH) return std::string();
-    char buf[MAX_PATH + 128];
-    std::snprintf(buf, sizeof buf, "%snxrt_test_%s_%lu.log", dir, name,
+    const std::string dir = nxtest::temp_dir();
+    if (dir.empty()) return std::string();
+    char buf[4096];
+    std::snprintf(buf, sizeof buf, "%snxrt_test_%s_%lu.log", dir.c_str(), name,
                   static_cast<unsigned long>(nxtest::process_id()));
     return buf;
 }
@@ -137,7 +136,7 @@ NXTEST(log_line_format_via_sink) {
     CHECK(!line.empty() && line[0] == '[');
     CHECK(contains(line, " I t"));
     char tid[32];
-    std::snprintf(tid, sizeof tid, " t%lu ", static_cast<unsigned long>(GetCurrentThreadId()));
+    std::snprintf(tid, sizeof tid, " t%lu ", static_cast<unsigned long>(nxtest::thread_id()));
     CHECK(contains(line, tid));
     CHECK(contains(line, " main] kernel: hello 5"));
     CHECK(cap.levels[0] == LogLevel::Info);
