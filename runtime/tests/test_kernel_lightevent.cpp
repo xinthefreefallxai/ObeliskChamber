@@ -124,11 +124,13 @@ void auto_round_trips(const char* name, int waiters, int rounds) {
     e.auto_clear = 1;
     std::atomic<int> consumed{0};
     std::atomic<bool> stop{false};
+    std::atomic<int> exited{0};              // waiters that have left their loop (the exit check below polls it: std::thread has no timed join)
     g_protocol_errors = 0;
     g_kernel_wakes = 0;
     std::vector<std::thread> ts;
     for (int i = 0; i < waiters; i++)
         ts.emplace_back([&] {
+            struct Exit { std::atomic<int>& c; ~Exit() { c++; } } on_exit{exited};
             for (;;) {
                 wait_auto(e);
                 if (stop.load()) return;
@@ -142,11 +144,10 @@ void auto_round_trips(const char* name, int waiters, int rounds) {
     }
     stop = true;
     for (int i = 0; i < waiters; i++) signal_auto(e);                    // release every waiter for the exit check
-    std::vector<HANDLE> hs;
-    for (auto& t : ts) hs.push_back(static_cast<HANDLE>(t.native_handle()));
     bool joined = true;
     for (int tries = 0; tries < 2000; tries++) {                         // the exit wake-ups coalesce (an auto-clear signal while signaled is lost by design): keep signaling
-        if (WaitForMultipleObjects(static_cast<DWORD>(hs.size()), hs.data(), TRUE, 10) != WAIT_TIMEOUT) break;
+        nxtest::sleep_ms(10);
+        if (exited.load() >= waiters) break;
         signal_auto(e);
         if (tries == 1999) joined = false;
     }

@@ -53,10 +53,9 @@ NXTEST(waiter_that_outranks_the_holder_does_not_starve_it) {
     Fake f;
     f.word()->store(1);                                       // held by the other thread
     std::atomic<bool> holder_ready{false}, acquired{false}, holder_done{false};
-    const DWORD_PTR cpu = DWORD_PTR(1) << 1;                  // both threads on host processor 1
+    const unsigned cpu = 1;                                   // both threads on host processor 1
     std::thread holder([&] {
-        SetThreadAffinityMask(GetCurrentThread(), cpu);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        nxtest::pin_current_thread(cpu, nxrt::os::Priority::Lowest);
         holder_ready = true;
         volatile uint64_t sink = 0;
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
@@ -66,9 +65,7 @@ NXTEST(waiter_that_outranks_the_holder_does_not_starve_it) {
     });
     while (!holder_ready) nxtest::sleep_ms(1);
     std::thread waiter([&] {
-        SetThreadAffinityMask(GetCurrentThread(), cpu);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-        SetThreadPriorityBoost(GetCurrentThread(), TRUE);
+        nxtest::pin_current_thread(cpu, nxrt::os::Priority::Highest);
         call_lock(f);
         acquired = true;
     });
@@ -113,10 +110,9 @@ NXTEST(wfe_spin_loop_does_not_starve_the_thread_it_waits_for) {
     alignas(64) static std::atomic<uint32_t> flag;
     flag.store(0);
     std::atomic<bool> done{false}, spinner_started{false};
-    const DWORD_PTR cpu = DWORD_PTR(1) << 1;
+    const unsigned cpu = 1;
     std::thread releaser([&] {
-        SetThreadAffinityMask(GetCurrentThread(), cpu);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        nxtest::pin_current_thread(cpu, nxrt::os::Priority::Lowest);
         while (!spinner_started) nxtest::sleep_ms(1);
         volatile uint64_t sink = 0;
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
@@ -124,9 +120,7 @@ NXTEST(wfe_spin_loop_does_not_starve_the_thread_it_waits_for) {
         flag.store(1, std::memory_order_release);
     });
     std::thread spinner([&] {
-        SetThreadAffinityMask(GetCurrentThread(), cpu);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-        SetThreadPriorityBoost(GetCurrentThread(), TRUE);
+        nxtest::pin_current_thread(cpu, nxrt::os::Priority::Highest);
         spinner_started = true;
         while (flag.load(std::memory_order_relaxed) == 0) nx_spin_hint(1);
         done = true;

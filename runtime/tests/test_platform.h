@@ -7,18 +7,34 @@
 #include <cstdint>
 #include <new>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "nxrt/os/os.h"
 #include "test_framework.h"
 
 namespace nxtest {
 
-inline void sleep_ms(uint32_t ms) { nxrt::os::sleep_for_ms(ms); }
+inline void sleep_ms(uint32_t ms) {   // Sleep(0) gives up the time slice
+    if (ms) nxrt::os::sleep_for_ms(ms);
+    else nxrt::os::thread_yield();
+}
 inline uint64_t thread_id() { return nxrt::os::thread_current_id(); }
 inline uint32_t process_id() { return nxrt::os::process_id(); }
 inline void yield_thread() { nxrt::os::thread_yield(); }
 // temporary directory with a trailing separator (GetTempPath)
 inline std::string temp_dir() { return nxrt::os::temp_dir(); }
+
+// Joins every thread of `ts`, but no longer than `ms` overall: on timeout the whole test process ends with exit code 3, so a deadlock fails
+// the run instead of hanging CTest (a watchdog thread; Windows used WaitForMultipleObjects on the thread handles).
+void join_watched(const char* test, std::vector<std::thread>& ts, uint32_t ms = 20000);
+
+// Pins the calling thread to host processor `cpu` and sets its priority (SetThreadAffinityMask + SetThreadPriority; the Windows priority boost
+// is not touched on Linux, where priorities are nice values and best effort, thread.h).
+inline void pin_current_thread(unsigned cpu, nxrt::os::Priority prio) {
+    nxrt::os::thread_set_affinity(uint64_t(1) << cpu);
+    nxrt::os::thread_set_priority(prio);
+}
 
 // a 16-byte aligned block (_aligned_malloc / _aligned_free)
 inline void* aligned_alloc16(size_t n) { return ::operator new(n, std::align_val_t{16}); }

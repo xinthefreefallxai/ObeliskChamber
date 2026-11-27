@@ -5,6 +5,11 @@
 // below every runtime handler, so a lazily committed or write-watched page is fixed first and only a real fault ends the probe.
 #include "test_platform.h"
 
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -12,6 +17,27 @@
 #endif
 
 namespace nxtest {
+
+void join_watched(const char* test, std::vector<std::thread>& ts, uint32_t ms) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::thread dog([&] {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return done; })) {
+            std::printf("    WATCHDOG: %s did not finish within %u s; aborting the test run\n", test, ms / 1000);
+            std::fflush(stdout);
+            std::_Exit(3);
+        }
+    });
+    for (auto& t : ts) t.join();
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        done = true;
+    }
+    cv.notify_all();
+    dog.join();
+}
 
 #ifdef _WIN32
 
