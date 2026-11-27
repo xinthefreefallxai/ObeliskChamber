@@ -26,6 +26,14 @@
 #include "nxrt/os/thread.h"
 #include "nxrt/symbols.h"
 
+// The kernel code the report reaches (kernel/time.cpp) asks the test tooling for its virtual clock. src/testtools is in the nxrt library now,
+// but it pulls in the graphics shell (screenshots, HDR notes), which a -DNXRT_BUILD_GFX=OFF build lacks: these weak definitions keep this
+// standalone check linkable there, and the deterministic mode stays off in it.
+namespace nxrt::tt {
+__attribute__((weak)) bool virtual_tick(uint64_t*) { return false; }
+__attribute__((weak)) bool virtual_sleep(int64_t) { return false; }
+}  // namespace nxrt::tt
+
 namespace {
 
 int g_failures = 0;
