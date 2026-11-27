@@ -7,7 +7,8 @@
 #                                          default: every file of cmake/linux_pending.cmake
 #   scripts/linux_check.sh --all           check every nxrt source (src/**/*.cpp except src/gfx and src/os/win)
 #   scripts/linux_check.sh --tests         check src/testtools, games/*/*.cpp and tests/*.cpp (not tests/{gfx,launcher,lift,os}) and print a
-#                                          fresh cmake/linux_pending_tests.cmake on stdout
+#                                          fresh cmake/linux_pending_tests.cmake on stdout. With a configured gfx build (NXRT_GFX_BUILD_DIR,
+#                                          default build/linux-gfx) the game module's graphics files are checked against its dependencies
 #   scripts/linux_check.sh --regen         like --all, then print a fresh linux_pending.cmake on stdout (the file is not rewritten)
 #   CXX=clang++ JOBS=8 VERBOSE=1 scripts/linux_check.sh ...   (VERBOSE=1 prints the compiler errors of failing files)
 #
@@ -27,6 +28,9 @@ for a in "$@"; do
         *) files+=("$a") ;;
     esac
 done
+
+# --tests: the game module's graphics files need the dependency headers of a configured gfx build; use them when there are some
+if [ "$mode" = tests ] && [ -d "${NXRT_GFX_BUILD_DIR:-$rt/../build/linux-gfx}/_deps/sdl3-src/include" ]; then gfx=1; fi
 
 # the generated ini-key list (src/diag/config.cpp) is written by a configured build; fall back to an empty list
 gen="$(mktemp -d)"

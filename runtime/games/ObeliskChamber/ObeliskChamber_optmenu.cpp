@@ -336,6 +336,30 @@ void smooth_after() {
 }
 void frame_fixes_after() { frame_set_enabled(norm(ini("fefw", "frame_fixes", "1")) != "0"); }
 void upscaler_after() { nxrt::nvn::backend_set_upscaler(ini("dlss", "upscaler", "taau").c_str()); }
+// The Upscaler row's list. A build without the vendor upscalers (NXRT_VENDOR_UPSCALERS off: Linux) offers TAAU and Bilinear only: DLSS, FSR 3
+// and XeSS cannot run there, and Auto would only pick one of them. The list keeps the order of kUpscalerVals and the ini words are unchanged;
+// a vendor word already in the ini shows as its own text (row_name for -1) and runs as TAAU (extras::upscaler_word_for_build).
+bool upscaler_offered(int v) { return nxrt::extras::vendor_upscalers_built() || v == 0 || v == 4; }    // kUpscalerVals: 0 taau, 4 bilinear
+int upscaler_val(int pos) {      // the kUpscalerVals index of list position `pos`, -1 past the end
+    for (int v = 0, n = 0; v < 6; ++v)
+        if (upscaler_offered(v) && n++ == pos) return v;
+    return -1;
+}
+int upscaler_count() { return nxrt::extras::vendor_upscalers_built() ? 6 : 2; }
+int upscaler_get() {
+    const std::string now = norm(ini("dlss", "upscaler", "taau"));
+    for (int pos = 0, v; (v = upscaler_val(pos)) >= 0; ++pos)
+        if (norm(kUpscalerVals[v]) == now) return pos;
+    return -1;
+}
+void upscaler_set(int pos) {
+    if (const int v = upscaler_val(pos); v >= 0) ini_write("dlss", "upscaler", kUpscalerVals[v]);
+    upscaler_after();
+}
+void upscaler_name(int pos, char* out, size_t n) {
+    if (const int v = upscaler_val(pos); v >= 0) std::snprintf(out, n, "%s", kUpscalerNames[v]);
+    else std::snprintf(out, n, "%.24s", ini("dlss", "upscaler", "taau").c_str());
+}
 void preset_after() { nxrt::extras::set_dlss_preset_override(std::max(0, nxrt::extras::dlss_preset_from_word(lower(ini("dlss", "preset", "default"))))); }
 void rate_after() { nxrt::nvn::backend_set_shading_rate(lower(ini("nvn", "shading_rate", "off")).c_str()); }
 // Output Size: the shared list (ObeliskChamber_presets.h kOutputChoices), then "Monitor WxH" (the display the window is on) when known.
@@ -391,8 +415,9 @@ int fg_get() {
     return -1;
 }
 int three() { return 3; }
+int fg_count() { return nxrt::extras::vendor_upscalers_built() ? 3 : 1; }       // without the vendor upscalers only "Off": no DLSS-G, no FSR 3 frame generation
 void fg_name(int i, char* out, size_t n) {
-    if (i >= 0 && i < 3) std::snprintf(out, n, "%s", kFgNames[i]);
+    if (i >= 0 && i < fg_count()) std::snprintf(out, n, "%s", kFgNames[i]);
     else std::snprintf(out, n, "%.24s", ini("dlss", "frame_gen", "0").c_str());
 }
 
@@ -513,14 +538,14 @@ const Row kRows[] = {
     INI_ROW(kPageGraphics, "Scene Shading Rate", "Shades 3D surfaces once per 2 or 4 pixels. Edges and the UI stay sharp.", "nvn", "shading_rate", "off",
             kRateNames, kRateVals, rate_after),
     // Upscaling (end of Graphics)
-    INI_ROW(kPageGraphics, "Upscaler", "Applies at once. DLSS and XeSS only when the game started with them; otherwise TAAU until the next start.", "dlss",
-            "upscaler", "taau", kUpscalerNames, kUpscalerVals, upscaler_after),
+    FN_ROW(kPageGraphics, "Upscaler", "Applies at once. DLSS and XeSS only when the game started with them; otherwise TAAU until the next start.",
+           upscaler_count, upscaler_get, upscaler_set, upscaler_name),
     INI_ROW(kPageGraphics, "DLSS Model", "K, J, L and M are the transformer models. E and F are older and lighter. Used with DLSS.", "dlss", "preset", "default",
             kPresetNames, kPresetVals, preset_after),
     INI_ROW(kPageGraphics, "FSR 3 Sharpening", "Used with the FSR 3 upscaler. Applies at once.", "dlss", "sharpness", "0", kSharpNames, kSharpVals, tuning_after),
     INI_ROW(kPageGraphics, "TAAU History", "Used with TAAU. Higher is smoother and slower to follow change. Applies at once.", "dlss", "history_weight", "12",
             kHistoryNames, kHistoryVals, tuning_after),
-    FN_ROW(kPageGraphics, "Frame Generation", "One generated frame per rendered frame. Keep vsync and low latency off. Applies on restart.", three, fg_get,
+    FN_ROW(kPageGraphics, "Frame Generation", "One generated frame per rendered frame. Keep vsync and low latency off. Applies on restart.", fg_count, fg_get,
            [](int i) { ini_write("dlss", "frame_gen", kFgVals[i]); }, fg_name),
     // Frame rate
     FN_ROW(kPageFrameRate, "Gameplay Frame Rate", "30 is the game's own. 120 needs a frame limit of 120 or more. Applies at once.", three, rate_get, rate_set,
@@ -1300,6 +1325,7 @@ bool row_shown(const Row& r) {
     if (!r.sec || std::strcmp(r.sec, "dlss") != 0) return true;
     std::string u = lower(ini("dlss", "upscaler", "taau"));
     if (u == "fsr") u = "fsr3";
+    if (!nxrt::extras::vendor_upscalers_built() && (!std::strcmp(r.key, "preset") || !std::strcmp(r.key, "sharpness"))) return false;   // DLSS / FSR 3 only
     if (u == "auto") return true;
     if (!std::strcmp(r.key, "preset")) return u == "dlss";
     if (!std::strcmp(r.key, "sharpness")) return u == "fsr3";
@@ -1320,6 +1346,7 @@ void reset_all() {
             }
     }
     if (output_get() != 0) ini_write("fefw", "output", kOutputChoices[0].value), ++changed;
+    if (upscaler_get() != 0) upscaler_set(0), ++changed;      // the Upscaler row is a function row: back to TAAU, its first entry
     if (fg_get() != 0) ini_write("dlss", "frame_gen", kFgVals[0]), ++changed;
     if (rate_get() != 0) rate_set(0), ++changed;
     for (const char* key : {"camera_speed_pad", "camera_speed_mouse"})
