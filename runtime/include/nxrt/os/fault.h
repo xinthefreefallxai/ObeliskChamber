@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// nxrt::os memory-fault dispatch: one place that owns the process's access-violation hook (Windows vectored exception handler,
+// POSIX SIGSEGV/SIGBUS sigaction) and calls the registered handlers in priority order. A handler that fixed the page (lazy commit,
+// write-watch unprotect, zero-fill of an unmapped page) returns Retry and the faulting instruction runs again; otherwise it returns
+// Continue and the next handler is tried. When none retries, the previous hook runs (POSIX: the previously installed sigaction, then the
+// default action; Windows: the next vectored handler). Handlers run in the faulting thread, possibly inside a signal handler on POSIX:
+// they must not take locks the faulting code can hold, malloc or log through stdio. Only memory access faults are delivered.
+#pragma once
+#include <cstdint>
+
+namespace nxrt::os {
+
+struct FaultInfo {
+    uintptr_t address;  // the address that was accessed
+    bool is_write;      // the access was a write
+    uintptr_t pc;       // instruction pointer of the faulting instruction
+    void* context;      // opaque platform context (Windows EXCEPTION_POINTERS*, POSIX ucontext_t*), for the crash report
+};
+enum class FaultAction { Continue, Retry };
+using FaultHandler = FaultAction (*)(const FaultInfo&, void* user);
+
+// Registers a handler; higher priority runs first (equal: registration order; Windows: priority > 0 is a "first" vectored handler,
+// ahead of handlers added by other code). Returns a token for fault_remove_handler, nullptr on failure. Installs the hook on first use.
+void* fault_add_handler(int priority, FaultHandler fn, void* user = nullptr);
+void fault_remove_handler(void* token);
+// Per-thread setup. POSIX: an alternate signal stack, so a fault on a small or exhausted guest stack can still be handled
+// (thread_create calls it for its threads; call it on threads created otherwise, including main). Windows: no-op.
+void fault_thread_init();
+
+}  // namespace nxrt::os

@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// nxrt::os files: create, positional write and read, size, resize, reopen read-only, missing file.
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+
+#include "nxrt/os/file.h"
+#include "nxrt/os/proc.h"
+#include "test_framework.h"
+NXTEST_GROUP(os_file)
+
+using namespace nxrt::os;
+
+namespace {
+std::string utf8_of(const std::filesystem::path& p) {
+    auto s = p.u8string();
+    return std::string(s.begin(), s.end());
+}
+}  // namespace
+
+NXTEST(positional_read_write) {
+    std::string path = utf8_of(std::filesystem::temp_directory_path() / ("nxrt_os_file_test_" + std::to_string(process_id()) + ".bin"));
+    std::filesystem::remove(path);
+    File* f = file_open_rw_create(path);
+    REQUIRE(f != nullptr);
+    CHECK_EQ(file_write_at(f, 0, "hello", 5), size_t(5));
+    CHECK_EQ(file_write_at(f, 100, "world", 5), size_t(5));
+    uint64_t sz = 0;
+    REQUIRE(file_size(f, &sz));
+    CHECK_EQ(sz, uint64_t(105));
+    char buf[8] = {};
+    CHECK_EQ(file_read_at(f, 100, buf, 5), size_t(5));
+    CHECK(std::memcmp(buf, "world", 5) == 0);
+    CHECK_EQ(file_read_at(f, 0, buf, 5), size_t(5));
+    CHECK(std::memcmp(buf, "hello", 5) == 0);
+    CHECK_EQ(file_read_at(f, 103, buf, 8), size_t(2));   // short read at EOF
+    CHECK_EQ(file_read_at(f, 500, buf, 8), size_t(0));
+    char hole[1] = {1};
+    CHECK_EQ(file_read_at(f, 50, hole, 1), size_t(1));
+    CHECK_EQ(hole[0], char(0));
+    REQUIRE(file_resize(f, 10));
+    REQUIRE(file_size(f, &sz));
+    CHECK_EQ(sz, uint64_t(10));
+    file_close(f);
+
+    File* r = file_open_read(path);
+    REQUIRE(r != nullptr);
+    CHECK_EQ(file_read_at(r, 0, buf, 5), size_t(5));
+    CHECK(std::memcmp(buf, "hello", 5) == 0);
+    file_close(r);
+    std::filesystem::remove(path);
+    CHECK(file_open_read(path) == nullptr);
+}
+
+NXTEST(utf8_path) {
+    std::u8string name = u8"nxrt_os_\u00e4\u00f6_";
+    for (char c : std::to_string(process_id())) name += static_cast<char8_t>(c);
+    name += u8".bin";
+    std::filesystem::path p = std::filesystem::temp_directory_path() / name;
+    std::string path = utf8_of(p);
+    File* f = file_open_rw_create(path);
+    REQUIRE(f != nullptr);
+    file_close(f);
+    CHECK(std::filesystem::exists(p));
+    std::filesystem::remove(p);
+}

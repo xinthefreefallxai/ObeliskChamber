@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// nxrt::os files on Linux: open(2) with O_CLOEXEC, pread/pwrite looped over short transfers and EINTR.
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+
+#include "nxrt/os/file.h"
+
+namespace nxrt::os {
+
+struct File {
+    int fd;
+};
+
+File* file_open_read(const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    return fd < 0 ? nullptr : new File{fd};
+}
+File* file_open_rw_create(const std::string& path) {
+    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    return fd < 0 ? nullptr : new File{fd};
+}
+void file_close(File* f) {
+    if (!f) return;
+    close(f->fd);
+    delete f;
+}
+size_t file_read_at(File* f, uint64_t off, void* buf, size_t size) {
+    size_t done = 0;
+    while (done < size) {
+        ssize_t n = pread(f->fd, static_cast<char*>(buf) + done, size - done, static_cast<off_t>(off + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += static_cast<size_t>(n);
+    }
+    return done;
+}
+size_t file_write_at(File* f, uint64_t off, const void* buf, size_t size) {
+    size_t done = 0;
+    while (done < size) {
+        ssize_t n = pwrite(f->fd, static_cast<const char*>(buf) + done, size - done, static_cast<off_t>(off + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += static_cast<size_t>(n);
+    }
+    return done;
+}
+bool file_size(File* f, uint64_t* out) {
+    struct stat st;
+    if (fstat(f->fd, &st) != 0) return false;
+    *out = static_cast<uint64_t>(st.st_size);
+    return true;
+}
+bool file_resize(File* f, uint64_t size) { return ftruncate(f->fd, static_cast<off_t>(size)) == 0; }
+
+}  // namespace nxrt::os

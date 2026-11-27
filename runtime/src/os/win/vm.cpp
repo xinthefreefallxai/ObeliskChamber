@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// nxrt::os virtual memory on Windows: VirtualAlloc/VirtualFree/VirtualProtect/VirtualQuery and file-mapping sections, with the flags
+// memory.cpp uses today (MEM_RESERVE + PAGE_NOACCESS, SEC_RESERVE sections, MapViewOfFileEx at a fixed address).
+#include <windows.h>
+
+#include "nxrt/os/vm.h"
+#include "win_util.h"
+
+namespace nxrt::os {
+
+size_t page_size() {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwPageSize;
+}
+size_t alloc_granularity() {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwAllocationGranularity;
+}
+
+void* vm_reserve(uintptr_t addr, size_t size) {
+    void* p = VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_RESERVE, PAGE_NOACCESS);   // fails when the range is taken
+    if (p && addr && reinterpret_cast<uintptr_t>(p) != addr) {
+        VirtualFree(p, 0, MEM_RELEASE);
+        return nullptr;
+    }
+    return p;
+}
+bool vm_commit(void* addr, size_t size, Prot prot) { return VirtualAlloc(addr, size, MEM_COMMIT, win::page_protect(prot)) != nullptr; }
+bool vm_decommit(void* addr, size_t size) { return VirtualFree(addr, size, MEM_DECOMMIT) != 0; }
+bool vm_protect(void* addr, size_t size, Prot prot, Prot* old) {
+    DWORD o = 0;
+    if (!VirtualProtect(addr, size, win::page_protect(prot), &o)) return false;
+    if (old) *old = win::prot_of(o);
+    return true;
+}
+bool vm_release(void* base, size_t) { return VirtualFree(base, 0, MEM_RELEASE) != 0; }
+
+bool vm_query(const void* addr, VmInfo* out) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(addr, &mbi, sizeof mbi) != sizeof mbi) return false;
+    out->base = mbi.BaseAddress;
+    out->size = mbi.RegionSize;
+    out->reserved = mbi.State != MEM_FREE;
+    out->committed = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+    out->prot = out->committed ? win::prot_of(mbi.Protect) : Prot::None;
+    return true;
+}
+
+struct Section {
+    HANDLE h;
+};
+Section* section_create(uint64_t size) {
+    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE, static_cast<DWORD>(size >> 32),
+                                  static_cast<DWORD>(size & 0xFFFFFFFFu), nullptr);
+    return h ? new Section{h} : nullptr;
+}
+void section_close(Section* s) {
+    if (!s) return;
+    CloseHandle(s->h);
+    delete s;
+}
+void* section_map(Section* s, uint64_t offset, size_t size, uintptr_t addr, Prot prot) {
+    DWORD access = prot == Prot::R ? FILE_MAP_READ : FILE_MAP_ALL_ACCESS;
+    if (prot == Prot::RX || prot == Prot::RWX) access |= FILE_MAP_EXECUTE;
+    return MapViewOfFileEx(s->h, access, static_cast<DWORD>(offset >> 32), static_cast<DWORD>(offset & 0xFFFFFFFFu), size,
+                           reinterpret_cast<void*>(addr));
+}
+bool section_unmap(void* view, size_t) { return UnmapViewOfFile(view) != 0; }
+
+}  // namespace nxrt::os

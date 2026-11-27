@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// nxrt::os fault dispatch: lazy commit of a reserved page on first touch (read and write), handler priority order and chaining.
+#include <atomic>
+
+#include "nxrt/os/fault.h"
+#include "nxrt/os/thread.h"
+#include "nxrt/os/vm.h"
+#include "test_framework.h"
+NXTEST_GROUP(os_fault)
+
+using namespace nxrt::os;
+
+namespace {
+struct Lazy {
+    uintptr_t lo, hi;
+    std::atomic<int> faults{0};
+    std::atomic<int> writes{0};
+    std::atomic<uintptr_t> last_addr{0};
+    std::atomic<uintptr_t> last_pc{0};
+};
+FaultAction commit_on_touch(const FaultInfo& fi, void* user) {
+    auto* l = static_cast<Lazy*>(user);
+    if (fi.address < l->lo || fi.address >= l->hi) return FaultAction::Continue;
+    l->faults++;
+    if (fi.is_write) l->writes++;
+    l->last_addr = fi.address;
+    l->last_pc = fi.pc;
+    uintptr_t page = fi.address & ~uintptr_t(page_size() - 1);
+    return vm_commit(reinterpret_cast<void*>(page), page_size(), Prot::RW) ? FaultAction::Retry : FaultAction::Continue;
+}
+}  // namespace
+
+NXTEST(lazy_commit_read_and_write) {
+    fault_thread_init();
+    const size_t ps = page_size();
+    const uintptr_t base = 0x60'4000'0000ull;
+    REQUIRE(vm_reserve(base, 8 * ps) != nullptr);
+    Lazy lz;
+    lz.lo = base;
+    lz.hi = base + 8 * ps;
+    void* tok = fault_add_handler(10, commit_on_touch, &lz);
+    REQUIRE(tok != nullptr);
+
+    volatile char* p = reinterpret_cast<volatile char*>(base);
+    char v = p[ps + 5];                 // read fault on page 1
+    CHECK_EQ(v, char(0));
+    CHECK_EQ(lz.faults.load(), 1);
+    CHECK_EQ(lz.writes.load(), 0);
+    CHECK_EQ(lz.last_addr.load(), base + ps + 5);
+    CHECK(lz.last_pc.load() != 0);
+
+    p[3 * ps + 7] = 9;                  // write fault on page 3
+    CHECK_EQ(lz.faults.load(), 2);
+    CHECK_EQ(lz.writes.load(), 1);
+    CHECK_EQ(p[3 * ps + 7], char(9));
+
+    p[ps + 6] = 1;                      // page 1 is committed already: no fault
+    CHECK_EQ(lz.faults.load(), 2);
+
+    // a thread created by the layer faults the same way (its own alternate stack)
+    struct Arg { volatile char* p; } arg{p + 6 * ps};
+    Thread* t = thread_create({}, [](void* a) { *static_cast<Arg*>(a)->p = 5; }, &arg);
+    REQUIRE(t != nullptr);
+    thread_join(t);
+    CHECK_EQ(lz.faults.load(), 3);
+    CHECK_EQ(p[6 * ps], char(5));
+
+    fault_remove_handler(tok);
+    vm_release(reinterpret_cast<void*>(base), 8 * ps);
+}
+
+namespace {
+struct Order {
+    std::atomic<int> seq{0};
+    std::atomic<int> hi_seen{0}, mid_seen{0};
+};
+FaultAction hi_handler(const FaultInfo& fi, void* user) {
+    auto* o = static_cast<Order*>(user);
+    o->hi_seen = ++o->seq;
+    return FaultAction::Continue;   // not mine: fall through
+}
+FaultAction mid_handler(const FaultInfo& fi, void* user) {
+    auto* o = static_cast<Order*>(user);
+    o->mid_seen = ++o->seq;
+    uintptr_t page = fi.address & ~uintptr_t(page_size() - 1);
+    return vm_commit(reinterpret_cast<void*>(page), page_size(), Prot::RW) ? FaultAction::Retry : FaultAction::Continue;
+}
+FaultAction never_handler(const FaultInfo&, void* user) {
+    static_cast<std::atomic<int>*>(user)->fetch_add(1);
+    return FaultAction::Retry;
+}
+}  // namespace
+
+NXTEST(priority_order_and_chaining) {
+    fault_thread_init();
+    const uintptr_t base = 0x60'4100'0000ull;
+    REQUIRE(vm_reserve(base, page_size()) != nullptr);
+    Order o;
+    std::atomic<int> low_calls{0};
+    // registered out of order on purpose: the priority decides, not the registration order
+    void* t_low = fault_add_handler(-5, never_handler, &low_calls);
+    void* t_mid = fault_add_handler(5, mid_handler, &o);
+    void* t_hi = fault_add_handler(50, hi_handler, &o);
+    REQUIRE(t_low && t_mid && t_hi);
+
+    *reinterpret_cast<volatile char*>(base + 100) = 1;
+    CHECK_EQ(o.hi_seen.load(), 1);    // the high handler ran first and passed the fault on
+    CHECK_EQ(o.mid_seen.load(), 2);   // the next one fixed it
+    CHECK_EQ(low_calls.load(), 0);    // and the chain stopped there
+
+    fault_remove_handler(t_hi);
+    fault_remove_handler(t_mid);
+    fault_remove_handler(t_low);
+    vm_release(reinterpret_cast<void*>(base), page_size());
+}
