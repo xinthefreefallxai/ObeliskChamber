@@ -5,10 +5,12 @@
 // is replayed under one lock and never overlaps the next); the code is new.
 #include "nxrt/boot_timeline.h"
 #include "nxrt/nvn_backend.h"
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +39,7 @@
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
+#include "nxrt/os/os.h"
 #include "vk_gauges.h"
 #include "submit_timeline.h"
 #include "nvn_astc_gpu.h"
@@ -151,7 +154,7 @@ Reaper& reaper() {
 }
 void reaper_loop() {
     log_set_thread_name("nvn-reap");
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    os::thread_set_priority(os::Priority::BelowNormal);
     Reaper& r = reaper();
     std::unique_lock<std::mutex> lk(r.mu);
     for (;;) {
@@ -367,7 +370,10 @@ template <class Fn> OnExit<Fn> on_exit(Fn fn) { return OnExit<Fn>{std::move(fn)}
 std::atomic<int> g_render_throw_reports{0};
 
 // A C++ exception thrown on the render thread is caught by render_loop, which aborts that job; the first few are logged with
-// the throwing stack (the catch alone cannot say where it came from).
+// the throwing stack (the catch alone cannot say where it came from). Windows only: the report hooks the MSVC exception code
+// (0xE06D7363) of a vectored exception handler, which os::fault does not deliver (it carries memory faults only), and Linux has no
+// throw-time hook of that kind; there the catch in render_loop logs the what() alone.
+#if defined(_WIN32)
 LONG WINAPI render_throw_report(EXCEPTION_POINTERS* ep) {
     if (t_render_thread && ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == 0xE06D7363u &&
         g_render_throw_reports.fetch_add(1) < 3) {
@@ -378,11 +384,14 @@ LONG WINAPI render_throw_report(EXCEPTION_POINTERS* ep) {
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#endif
 
 void render_loop() {
     t_render_thread = true;
+#if defined(_WIN32)
     static void* veh = AddVectoredExceptionHandler(0, render_throw_report);
     (void)veh;
+#endif
     g->tid = std::this_thread::get_id();
     log_set_thread_name("nvn-render");
     diag_register_thread("nvn-render", nullptr);   // so the freeze watchdog and the stall sampler can see its stack
@@ -1870,13 +1879,21 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     gp->rend = rend;
     gp->limiter = limiter;
     gp->keep_aspect = keep_aspect;
-    {   // [nvn] submit_batch: auto = frame under Wine (each kernel submission walks the imported pools again, flush_batch), 1 elsewhere.
+    {   // [nvn] submit_batch: auto = frame under Wine and on Linux (each kernel submission walks the imported pools again, flush_batch), 1 elsewhere.
         // frame: one kernel submission per frame, the present's; N: flush every N submissions and whenever the render thread idles.
         std::string b = nxrt::config_get_str("nvn", "submit_batch", "auto");
+#if defined(_WIN32)
         HMODULE nt = GetModuleHandleW(L"ntdll.dll");
-        const bool wine = nt && GetProcAddress(nt, "wine_get_version");
-        const std::string how = b == "auto" ? (wine ? "auto, Wine" : "auto, not Wine") : b;
-        if (b == "auto") b = wine ? "frame" : "1";
+        const bool host_import = nt && GetProcAddress(nt, "wine_get_version");   // Wine: the guest heap is private memory the driver imports
+        const char* where = host_import ? "Wine" : "not Wine";
+#else
+        // Native Linux behaves like Wine here: the guest heap is private anonymous memory imported by host pointer (amdgpu userptr), so each
+        // kernel submission validates every imported pool again, and one submission per frame is the cheaper shape.
+        const bool host_import = true;
+        const char* where = "Linux, host-imported pools";
+#endif
+        const std::string how = b == "auto" ? std::string("auto, ") + where : b;
+        if (b == "auto") b = host_import ? "frame" : "1";
         gp->frame_batch = b == "frame";
         gp->batch_max = gp->frame_batch ? kSlots / 2 : static_cast<uint32_t>(std::clamp<int64_t>(std::atoll(b.c_str()), 1, kSlots / 2));
         NXLOG_I(kTag, "submit_batch %s (%s)", gp->frame_batch ? "frame" : std::to_string(gp->batch_max).c_str(), how.c_str());
