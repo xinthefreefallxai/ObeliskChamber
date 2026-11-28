@@ -227,7 +227,7 @@ void low_body(void* p) {
 }  // namespace
 
 NXTEST(thread_stack_below_a_limit) {
-    constexpr uint64_t kLimit = 0x60'0000'0000ull;
+    constexpr uint64_t kLimit = kLowStackLimit;
     Low l;
     ThreadDesc d;
     d.stack_size = 64u << 20;
@@ -240,3 +240,43 @@ NXTEST(thread_stack_below_a_limit) {
     CHECK(l.where != 0 && l.where < kLimit);
 #endif
 }
+
+// Detached threads with a stack_below stack: their mappings are reclaimed once the threads have ended (POSIX; Windows has no such mapping).
+#ifndef _WIN32
+namespace {
+size_t mappings_below(uint64_t limit) {
+    size_t n = 0;
+    if (FILE* f = std::fopen("/proc/self/maps", "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof line, f))
+            if (std::strtoull(line, nullptr, 16) < limit) n++;
+        std::fclose(f);
+    }
+    return n;
+}
+}  // namespace
+
+NXTEST(thread_detached_low_stacks_are_reclaimed) {
+    const size_t before = mappings_below(kLowStackLimit);
+    ThreadDesc d;
+    d.stack_size = 1u << 20;
+    d.stack_below = kLowStackLimit;
+    std::atomic<int> ran{0};
+    for (int i = 0; i < 200; i++) {
+        Thread* t = thread_create(d, [](void* a) { static_cast<std::atomic<int>*>(a)->fetch_add(1); }, &ran);
+        REQUIRE(t != nullptr);
+        thread_detach(t);
+    }
+    for (int i = 0; i < 500 && ran.load() < 200; i++) sleep_for_ms(10);
+    CHECK(ran.load() == 200);
+    // the next create reaps the ended ones; the last few may still be listed
+    for (int i = 0; i < 100; i++) {
+        sleep_for_ms(10);
+        Thread* t = thread_create(d, [](void*) {}, nullptr);
+        REQUIRE(t != nullptr);
+        thread_join(t);
+    }
+    const size_t after = mappings_below(kLowStackLimit);
+    CHECK(after < before + 20);   // without reaping: 200 stacks of 1 MiB (two mappings each, the guard page splits them) would be left
+}
+#endif

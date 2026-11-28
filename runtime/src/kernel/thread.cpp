@@ -168,6 +168,7 @@ uint32_t thread_start(uint32_t handle) {
     desc.stack_size = static_cast<size_t>((mb < 1 ? 64 : mb) << 20);   // a reservation: pages are committed as the stack grows
     desc.name = t->name.c_str();
     desc.suspended = true;
+    desc.stack_below = os::kLowStackLimit;   // POSIX: host pointers a guest thread's services hand to the guest must fit 39 bits (ignored on Windows)
     auto* box = new std::shared_ptr<KThread>(t);
     os::Thread* h = os::thread_create(desc, host_thread_main, box);
     if (!h) {

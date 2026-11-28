@@ -21,6 +21,7 @@
 #include <cerrno>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "nxrt/os/fault.h"
 #include "nxrt/os/futex.h"
@@ -57,6 +58,27 @@ int nice_of(Priority p) {
     }
     return 0;
 }
+// Detached threads that own a stack mapping (ThreadDesc::stack_below): not pthread_detach'ed, so that the mapping can be unmapped once they
+// have ended. They are joined without blocking (reap_stacks) at the next thread_create / thread_detach.
+struct DetachedStack {
+    pthread_t th;
+    void* map;
+    size_t len;
+};
+std::mutex g_detached_mu;
+std::vector<DetachedStack> g_detached;
+void reap_stacks() {
+    std::lock_guard<std::mutex> lk(g_detached_mu);
+    for (size_t i = 0; i < g_detached.size();) {
+        if (pthread_tryjoin_np(g_detached[i].th, nullptr) == 0) {
+            munmap(g_detached[i].map, g_detached[i].len);
+            g_detached[i] = g_detached.back();
+            g_detached.pop_back();
+        } else {
+            i++;
+        }
+    }
+}
 pid_t gettid_() { return static_cast<pid_t>(syscall(SYS_gettid)); }
 bool set_nice(pid_t tid, Priority p) { return setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_of(p)) == 0; }
 
@@ -87,6 +109,7 @@ bool set_affinity_tid(pid_t tid, uint64_t mask) {
 }  // namespace
 
 Thread* thread_create(const ThreadDesc& desc, ThreadFn fn, void* arg) {
+    if (desc.stack_below) reap_stacks();
     Thread* t = new Thread;
     t->fn = fn;
     t->arg = arg;
@@ -132,6 +155,17 @@ void thread_join(Thread* t) {
     release(t);
 }
 void thread_detach(Thread* t) {
+    if (t->stack_map) {
+        // not pthread_detach: the thread is joined (and its stack unmapped) by reap_stacks once it has ended
+        {
+            std::lock_guard<std::mutex> lk(g_detached_mu);
+            g_detached.push_back({t->th, t->stack_map, t->stack_len});
+        }
+        t->stack_map = nullptr;
+        release(t);
+        reap_stacks();
+        return;
+    }
     pthread_detach(t->th);
     release(t);
 }

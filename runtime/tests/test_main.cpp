@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
     nxrt::os::fault_thread_init();       // the main thread too: a fault here must still reach the handlers
     nxrt::os::ThreadDesc d;
     d.stack_size = 64u << 20;
-    d.stack_below = 0x60'0000'0000;   // stack buffers of the tests go into 39-bit IPC descriptors (see the comment on main below)
+    d.stack_below = nxrt::os::kLowStackLimit;   // stack buffers of the tests go into 39-bit IPC descriptors (see the comment on main below)
     d.name = "nxrt_tests";
     nxrt::os::Thread* t = nxrt::os::thread_create(d, [](void* p) { auto* m = static_cast<MainArgs*>(p); m->rc = run_tests(m->argc, m->argv); }, &a);
     if (!t) {

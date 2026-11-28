@@ -485,7 +485,7 @@ int main(int argc, char** argv) {
     nxrt::os::fault_thread_init();       // the main thread too: a fault here must still reach the handlers
     nxrt::os::ThreadDesc d;
     d.stack_size = 128u << 20;           // /STACK:134217728 of the Windows exe
-    d.stack_below = 0x60'0000'0000;
+    d.stack_below = nxrt::os::kLowStackLimit;
     d.name = "fefw_main";
     nxrt::os::Thread* t = nxrt::os::thread_create(d, [](void* p) { auto* m = static_cast<MainArgs*>(p); m->rc = fefw_start(m->argc, m->argv); }, &a);
     if (!t) {

@@ -10,6 +10,10 @@ namespace nxrt::os {
 
 enum class Priority : int8_t { Idle = -15, Lowest = -2, BelowNormal = -1, Normal = 0, AboveNormal = 1, Highest = 2, TimeCritical = 15 };
 
+// The limit the stacks of threads that hand host pointers to the guest are placed below (ThreadDesc::stack_below): IPC descriptors hold
+// 39-bit addresses, and the guest's own ranges start at 0x71'0000'0000.
+constexpr uint64_t kLowStackLimit = 0x60'0000'0000ull;
+
 struct Thread;                       // opaque handle, owned by the creator until thread_join / thread_detach
 using ThreadFn = void (*)(void* arg);
 struct ThreadDesc {
@@ -19,7 +23,8 @@ struct ThreadDesc {
     Priority priority = Priority::Normal;
     // POSIX: non-zero places the stack (stack_size must be set) wholly below this address, for threads whose stack buffers are described
     // by 39-bit IPC addresses (the test executables). Windows ignores it: with /HIGHENTROPYVA:NO every stack is below 2 GiB anyway.
-    // A thread made this way is joined, not detached (a detached one leaks its stack mapping).
+    // A detached thread made this way keeps its stack mapping until it has ended: the layer reaps it (pthread_tryjoin_np, munmap) at the
+    // next thread_create / thread_detach.
     uint64_t stack_below = 0;
 };
 
