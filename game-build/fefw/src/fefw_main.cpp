@@ -725,7 +725,16 @@ int fefw_run(int argc, char** argv) {
     // --build-pipelines logs to its own file (--log, else pipeline_build.log), so ObeliskChamber.log keeps the last play session: the
     // ini's [log] path would win over --log, the environment wins over both
     for (const auto& kv : boot_opts)
-        if (kv.first == "build_pipelines" && !std::getenv("NXRT_LOG")) _putenv_s("NXRT_LOG", logp ? logp : "pipeline_build.log");
+        if (kv.first == "build_pipelines" && !std::getenv("NXRT_LOG")) nxrt::os::setenv_utf8("NXRT_LOG", logp ? logp : "pipeline_build.log");
+#ifndef _WIN32
+    // Linux: the install folder holds the ini, and the paths in it are relative to that folder (a package moves as one piece). Started from
+    // another folder (a shortcut, Steam), with no ini there and none named, go to the folder of the executable when the ini is beside it.
+    if (!ini && !std::getenv("NXRT_INI") && !file_exists(nxrt::game::info().game_ini)) {
+        std::error_code ec;
+        const std::filesystem::path home = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
+        if (!ec && file_exists((home / nxrt::game::info().game_ini).string())) std::filesystem::current_path(home, ec);
+    }
+#endif
     if (!ini && !std::getenv("NXRT_INI")) adopt_old_ini(nxrt::game::info().game_ini);
     if (!ini && !std::getenv("NXRT_INI") && file_exists(nxrt::game::info().game_ini)) ini = nxrt::game::info().game_ini;
 

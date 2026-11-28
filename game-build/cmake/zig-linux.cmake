@@ -32,6 +32,9 @@ if(FEFW_SYS_HEADERS)
 endif()
 set(CMAKE_C_FLAGS_INIT "${_fefw_flags}")
 set(CMAKE_CXX_FLAGS_INIT "${_fefw_flags}")
+# Zig 0.17's glibc headers declare posix_spawn_file_actions_addchdir (glibc 2.35) whatever the target version, so SDL's check finds it and
+# the 2.31 floor breaks. The _np spelling (glibc 2.29) is the one that stays.
+set(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCHDIR 0 CACHE INTERNAL "glibc 2.35 symbol: above the 2.31 floor")
 # CMake 3.31+ asks the linker for --dependency-file when it is lld; zig's driver does not pass that on.
 set(CMAKE_LINK_DEPENDS_USE_LINKER OFF)
 # The lifted code of the lift tests (tests/lift) is built as the release's default "fma" variant (fefw_build.py CPU_VARIANTS): SSE4.2, FMA3.
