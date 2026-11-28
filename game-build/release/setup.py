@@ -868,7 +868,7 @@ def farm_files(inst):
               ('main_build_id', want.get('main_build_id', '')), ('variant', (done.get('tools') or {}).get('cpu', '')),
               ('exe', EXE), ('exe_sha256', done.get('exe_sha256', '')), ('built', done.get('finished', '')),
               ('build_id', '%s.%s' % ((done.get('tools') or {}).get('cpu', ''), done.get('exe_sha256', '')[:12])),
-              ('romfs', rom), ('romfs_id', romfs_id(inst.romfs)), ('relocatable', 0 if os.path.isabs(rom) or os.path.isabs(inst.ini_path(inst.dlc or '.')) else 1)]
+              ('romfs', rom), ('romfs_id', romfs_id(inst.romfs)), ('relocatable', 0 if any(os.path.isabs(v) for _, _, v in inst.owned() if v) else 1)]
     return {'manifest': ''.join('%s=%s\n' % kv for kv in fields), 'per-host': '\n'.join(PER_HOST) + '\n', 'build-only': '\n'.join(BUILD_ONLY) + '\n'}
 
 
