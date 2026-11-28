@@ -46,8 +46,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RECOMP = os.path.join(HERE, 'recomp')
 SDK = os.path.join(HERE, 'sdk')
 WINDOWS = os.name == 'nt'
-# the same Windows target from either host: on Linux the launcher starts ObeliskChamber.exe through Wine/Proton
-ZIG = os.path.join(HERE, 'zig', 'zig.exe' if WINDOWS else 'zig')
+# What the package builds: ObeliskChamber.exe for Windows (sdk/fefw_rt.lib; from a Linux host too, which starts it through Wine/Proton), or
+# the ELF ObeliskChamber for Linux (sdk/libfefw_rt.a, glibc 2.31 floor, one non-PIE executable). The package decides; FEFW_TARGET=linux|windows
+# overrides it (development).
+LINUX_TARGET = {'linux': True, 'windows': False}.get(os.environ.get('FEFW_TARGET', ''),
+                                                       os.path.isfile(os.path.join(SDK, 'libfefw_rt.a')) and not os.path.isfile(os.path.join(SDK, 'fefw_rt.lib')))
+ZIG_TARGET = 'x86_64-linux-gnu.2.31' if LINUX_TARGET else 'x86_64-windows-gnu'
+EXE = 'ObeliskChamber' if LINUX_TARGET else 'ObeliskChamber.exe'    # the file name of the game's executable
+# FEFW_ZIG: a zig other than the bundled one (development on a machine with a system Zig)
+ZIG = os.environ.get('FEFW_ZIG') or os.path.join(HERE, 'zig', 'zig.exe' if WINDOWS else 'zig')
 FORMAT = 2          # bump when the build layout or the stamp changes: older builds (partial or done) are then started over
 # the lifter as game-build/scripts/make-release.ps1 ships it: paths under RECOMP, the same in the zip (tools/build/recomp/...)
 # and in the repo (recomp/...)
@@ -56,6 +63,8 @@ LIFTER = ['nxrecomp', 'include/nxrecomp', 'games/fefw/CMakeLists.txt', 'games/fe
 SITES = 'games/fefw/main.sites'
 # what the link takes from sdk/ besides the lifted objects and fefw_rt.lib (stamped on its own, as 'runtime')
 SDK_FILES = ['fefw_stub.cpp', 'fefw_rt_api.h', 'fefw_fma.c', 'fefw.rc', 'fefw.manifest', 'fefw.ico', 'fefw_hle.cpp', 'zstd']
+if LINUX_TARGET:
+    SDK_FILES = ['fefw_stub.cpp', 'fefw_rt_api.h', 'fefw_fma.c', 'fefw_hle.cpp', 'zstd', 'libfefw_rt.syslibs']
 # fefw_hle.cpp: native routines the lifted code calls (GameConfig.inline_replace); zstd/: zstd 1.5.7's decoder sources (lib/zstd.h,
 # lib/common, lib/decompress; BSD), which fefw_hle.cpp uses. Both are compiled into fefw.exe at the link step.
 
@@ -212,7 +221,7 @@ def cxxflags(variant):
                   '-mllvm', '-enable-ext-tsp-block-placement']   # profile-driven block order (ext-TSP) for the instruction cache
     if variant == 'compat' and TUNE['fast_fma'] and not TUNE['cpu']:
         extra += ['-DNX_FAST_FMA']   # recomp fpexact.h / cxx.h / neon.h: fused multiply-adds as a multiply and an add (no FMA3 here)
-    return ['-target', 'x86_64-windows-gnu', '-mcpu=' + mcpu(variant)] + common + extra
+    return ['-target', ZIG_TARGET, '-mcpu=' + mcpu(variant)] + common + extra
 CREATE_NO_WINDOW = 0x08000000
 # subprocess's creationflags exist on Windows only: elsewhere a non-zero value raises ValueError (fefw-recomp #172, metrist38)
 NO_WINDOW = {'creationflags': CREATE_NO_WINDOW} if WINDOWS else {}
@@ -275,8 +284,10 @@ def tool_stamp(variant, patch_stamp=None, sites_stamp=None):
     the installed mods (exefs_patch_stamp) and their hook sites (mod_sites_stamp) are in it only when there are any, so a build without
     them keeps its old stamp."""
     stamp = {'lifter': tree_hash(RECOMP, LIFTER), 'sites': tree_hash(RECOMP, [SITES]), 'sdk': tree_hash(SDK, SDK_FILES),
-             'runtime': sha256(os.path.join(SDK, 'fefw_rt.lib')), 'cxxflags': cxxflags(variant), 'cpu': variant,
+             'runtime': sha256(os.path.join(SDK, 'libfefw_rt.a' if LINUX_TARGET else 'fefw_rt.lib')), 'cxxflags': cxxflags(variant), 'cpu': variant,
              'modules': [list(m) for m in MODULES]}
+    if LINUX_TARGET:
+        stamp['target'] = ZIG_TARGET     # (the Windows stamp stays as it was; cxxflags carries its target)
     if patch_stamp:
         stamp['exefs_patches'] = patch_stamp
     if sites_stamp:
@@ -333,8 +344,8 @@ def pick_variant(want):
 
 def check(game, variant):
     """Whether ObeliskChamber.exe and <game>/build/done.json were built with this package's tools for this processor: (current, reason)."""
-    if not os.path.isfile(os.path.join(game, 'ObeliskChamber.exe')):
-        return False, 'ObeliskChamber.exe is not built yet'
+    if not os.path.isfile(os.path.join(game, EXE)):
+        return False, '%s is not built yet' % EXE
     done = read_json(os.path.join(game, 'build', 'done.json'))
     if not isinstance(done, dict):
         return False, 'ObeliskChamber.exe has no finished build record'
@@ -1469,6 +1480,17 @@ def replace_retry(src, dst):
             delay *= 2
 
 
+def check_elf_exec(exe):
+    """The Linux ObeliskChamber must be a non-PIE executable (ELF type ET_EXEC): the static data and the brk heap are then below 39 bits, where
+    host pointers that reach the guest (IPC descriptors) must stay. Reads the ELF header; no tool needed."""
+    with open(exe, 'rb') as f:
+        h = f.read(20)
+    if h[:4] != b'\x7fELF' or h[4] != 2:
+        raise Fail('ObeliskChamber is not a 64-bit ELF file')
+    if int.from_bytes(h[16:18], 'little') != 2:
+        raise Fail('ObeliskChamber was linked as a position-independent executable (ELF type %d, not EXEC)' % int.from_bytes(h[16:18], 'little'))
+
+
 def clear_high_entropy_va(exe):
     """ObeliskChamber.exe keeps host allocations low (the guest ranges at 0x71_0000_0000 must stay free): no high-entropy ASLR,
     as /HIGHENTROPYVA:NO does for the clang-cl build. zig's linker has no flag for it, so clear the PE bit."""
@@ -1512,7 +1534,7 @@ def link(runner, objects, obj, game, env, variant):
                                                        for f in sorted(os.listdir(os.path.join(zdir, sub))) if f.endswith('.c')]
     for src, lang in hle:
         o = os.path.join(obj, 'hle_' + os.path.basename(src) + '.o')
-        cmd = [ZIG, lang, '-target', 'x86_64-windows-gnu', '-mcpu=' + CPU_VARIANTS[variant]['mcpu'], '-O2', '-g0', '-w', '-DZSTD_DISABLE_ASM',
+        cmd = [ZIG, lang, '-target', ZIG_TARGET, '-mcpu=' + CPU_VARIANTS[variant]['mcpu'], '-O2', '-g0', '-w', '-DZSTD_DISABLE_ASM',
                '-DZSTD_LEGACY_SUPPORT=0', '-I', zdir, '-I', os.path.join(RECOMP, 'include')]
         if lang == 'c++':
             cmd += ['-std=c++20', '-fno-exceptions', '-fno-rtti']
@@ -1524,22 +1546,40 @@ def link(runner, objects, obj, game, env, variant):
         extra.append(o)
     for src in CPU_VARIANTS[variant]['link']:
         o = os.path.join(obj, os.path.splitext(src)[0] + '.o')
-        rc, tail = runner.run([ZIG, 'cc', '-target', 'x86_64-windows-gnu', '-mcpu=' + mcpu(variant), '-O1', '-ffp-contract=off',
+        rc, tail = runner.run([ZIG, 'cc', '-target', ZIG_TARGET, '-mcpu=' + mcpu(variant), '-O1', '-ffp-contract=off',
                                '-fno-math-errno', '-c', os.path.join(SDK, src), '-o', o], env=env)
         if rc != 0:
             raise Fail('Compiling %s failed (exit %d):\n%s' % (src, rc, tail))
         extra.append(o)
-    tmp = os.path.join(obj, 'ObeliskChamber.exe')
+    tmp = os.path.join(obj, EXE)
     # FEFW_CPU_NEEDS: what fefw_rt.dll checks the processor for before the game starts (fefw_rt_api.h)
-    cmd = ([ZIG, 'c++', '-target', 'x86_64-windows-gnu', '-mcpu=x86_64+cx16', '-O1', '-fno-exceptions', '-fno-rtti', '-I', SDK,
-            '-DFEFW_CPU_NEEDS=' + CPU_VARIANTS[variant]['needs']] + (['-DFEFW_PGO_GEN'] if PGO['gen'] else []) +
-           [os.path.join(SDK, 'fefw_stub.cpp'), os.path.join(SDK, 'fefw.rc')] + extra + libs + ([PGO['gen']] if PGO['gen'] else []) +
-           [os.path.join(SDK, 'fefw_rt.lib'), '-o', tmp, '-Wl,--stack,134217728', '-Wl,--subsystem,windows'])
+    needs = ['-DFEFW_CPU_NEEDS=' + CPU_VARIANTS[variant]['needs']]
+    if LINUX_TARGET:
+        # one non-PIE executable: stub + lifted code + libfefw_rt.a (the whole runtime, no shared library of ours), so every host address is low.
+        # -rdynamic: the runtime's symbols are in the dynamic table for .so code mods and dladdr. Zig links its libc++ statically; the system
+        # libraries are the ones libfefw_rt.syslibs lists (libc, libm, libdl, libpthread of the glibc 2.31 floor). The 128 MiB game thread is
+        # fefw_rt_main's, so there is no stack option.
+        try:
+            syslibs = open(os.path.join(SDK, 'libfefw_rt.syslibs'), encoding='utf-8').read().split()
+        except OSError:
+            syslibs = ['dl', 'pthread', 'm']
+        cmd = ([ZIG, 'c++', '-target', ZIG_TARGET, '-mcpu=x86_64+cx16', '-O1', '-g0', '-fno-exceptions', '-fno-rtti', '-I', SDK] + needs +
+               [os.path.join(SDK, 'fefw_stub.cpp')] + extra + libs + [os.path.join(SDK, 'libfefw_rt.a')] +
+               ['-no-pie', '-rdynamic', '-o', tmp] + ['-l' + l for l in syslibs])
+    else:
+        cmd = ([ZIG, 'c++', '-target', ZIG_TARGET, '-mcpu=x86_64+cx16', '-O1', '-fno-exceptions', '-fno-rtti', '-I', SDK] + needs +
+               (['-DFEFW_PGO_GEN'] if PGO['gen'] else []) +
+               [os.path.join(SDK, 'fefw_stub.cpp'), os.path.join(SDK, 'fefw.rc')] + extra + libs + ([PGO['gen']] if PGO['gen'] else []) +
+               [os.path.join(SDK, 'fefw_rt.lib'), '-o', tmp, '-Wl,--stack,134217728', '-Wl,--subsystem,windows'])
     rc, tail = runner.run(cmd, env=env, cwd=SDK)
     if rc != 0:
         raise Fail('Linking ObeliskChamber.exe failed (exit %d):\n%s' % (rc, tail))
-    clear_high_entropy_va(tmp)
-    dst = os.path.join(game, 'ObeliskChamber.exe')
+    if LINUX_TARGET:
+        check_elf_exec(tmp)
+        os.chmod(tmp, 0o755)
+    else:
+        clear_high_entropy_va(tmp)
+    dst = os.path.join(game, EXE)
     replace_retry(tmp, dst)
     progress('link', 1, 1, 'ObeliskChamber.exe built')
     return dst
