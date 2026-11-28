@@ -9,6 +9,7 @@ NXTEST_GROUP(gfx_present)
 using namespace gfxtest;
 
 NXTEST(present_mode_switching_and_resizing_with_a_window) {
+    REQUIRE_DISPLAY();
     uint32_t handles_start = handle_count();
     SceneRunDesc d = base_desc();
     d.headless = false;
@@ -47,6 +48,7 @@ NXTEST(present_mode_switching_and_resizing_with_a_window) {
 }
 
 NXTEST(no_handle_or_memory_growth_over_hundreds_of_swapchain_recreations) {
+    REQUIRE_DISPLAY();
     // One device, one window, 700 frames with a present-mode change or a resize every 3 frames (about 300 swapchain rebuilds,
     // the overlay on). After a warm-up the process handle count, the private bytes and the allocator's live allocations must not
     // grow. (Creating and destroying whole devices is not what this checks: the NVIDIA driver on this machine keeps 5 handles per
@@ -101,6 +103,7 @@ NXTEST(headless_resize_and_present_mode_calls) {
 }
 
 NXTEST(minimise_and_restore) {
+    REQUIRE_DISPLAY();
     SceneRunDesc d = base_desc();
     d.headless = false;
     d.frames = 90;
@@ -127,6 +130,7 @@ NXTEST(minimise_and_restore) {
 }
 
 NXTEST(fullscreen_toggle_recreates_the_swapchain) {
+    REQUIRE_DISPLAY();
     SceneRunDesc d = base_desc();
     d.headless = false;
     d.frames = 120;

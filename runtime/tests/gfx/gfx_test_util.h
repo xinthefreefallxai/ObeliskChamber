@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "display_probe.h"
 #include "nxrt/gfx.h"
 #include "nxrt/input.h"
 #include "nxrt/log.h"

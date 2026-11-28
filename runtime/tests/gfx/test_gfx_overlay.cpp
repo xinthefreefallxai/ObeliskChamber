@@ -167,6 +167,7 @@ NXTEST(mouse_is_wanted_only_over_the_menu) {
 }
 
 NXTEST(relative_mouse_is_released_while_shown_and_restored_when_hidden) {
+    REQUIRE_DISPLAY();
     Rig rig;
     REQUIRE(rig.make(true));
     Overlay& o = *rig.overlay;

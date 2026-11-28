@@ -48,6 +48,7 @@ NXTEST(environment_switches_force_headless_and_capture) {
 }
 
 NXTEST(validation_clean_over_300_frames_with_a_window) {
+    REQUIRE_DISPLAY();
     SceneRunDesc d = base_desc();
     d.headless = false;
     d.frames = 300;
@@ -99,6 +100,7 @@ NXTEST(headless_screenshot_matches_the_reference) {
 }
 
 NXTEST(windowed_screenshot_matches_the_same_reference) {
+    REQUIRE_DISPLAY();
     SdrOutput sdr;   // the reference is the SDR picture (sdr_output.h)
     // The swapchain path (B8G8R8A8 swapchain image, window size) gives the same picture as the offscreen path.
     SceneRunDesc d = base_desc();
