@@ -117,7 +117,7 @@ std::unique_ptr<nxrt::gfx::Renderer> g_gfx_renderer;
     std::fprintf(stderr, "fefw: ");
     std::fprintf(stderr, fmt, a, b);
     std::fprintf(stderr, "\n");
-#ifdef FEFW_RT_DLL
+#if defined(FEFW_RT_DLL) && defined(_WIN32)
     char msg[1024];
     std::snprintf(msg, sizeof msg, fmt, a, b);
     MessageBoxA(nullptr, msg, "fefw", MB_OK | MB_ICONERROR);
@@ -434,13 +434,58 @@ void check_cpu_or_exit(uint32_t needs) {
 
 }  // namespace
 
+#ifdef _WIN32
+#define FEFW_RT_ENTRY_CALL(fn, argc, argv) fn(argc, argv)
+#else
+namespace {
+struct MainArgs {
+    int argc;
+    char** argv;
+    int rc;
+    int (*start)(int, char**);
+};
+}  // namespace
+
+// Linux: everything runs on a 128 MiB thread, see the file comment. Shared by main() (the developer ELF) and fefw_rt_main (the release runtime,
+// which the stub's main() calls: the stub is compiled on the player's PC and stays free of this).
+static int fefw_linux_run(int argc, char** argv, int (*start)(int, char**)) {
+    // malloc stays on the brk heap (below 39 bits for a -no-pie exe): one arena, large blocks are still brk-backed up to 32 MiB
+    mallopt(M_ARENA_MAX, 1);
+    mallopt(M_MMAP_THRESHOLD, 32 << 20);
+    mallopt(M_TRIM_THRESHOLD, 256 << 20);
+    MainArgs a{argc, argv, 1, start};
+    nxrt::os::fault_thread_init();       // the main thread too: a fault here must still reach the handlers
+    nxrt::os::ThreadDesc d;
+    d.stack_size = 128u << 20;           // /STACK:134217728 of the Windows exe
+    d.stack_below = nxrt::os::kLowStackLimit;
+    d.name = "fefw_main";
+    nxrt::os::Thread* t = nxrt::os::thread_create(d, [](void* p) { auto* m = static_cast<MainArgs*>(p); m->rc = m->start(m->argc, m->argv); }, &a);
+    if (!t) {
+        std::fprintf(stderr, "fefw: cannot create the 128 MiB main thread\n");
+        return 99;
+    }
+    nxrt::os::thread_join(t);
+    nxrt::log_flush();
+    std::fflush(nullptr);
+    nxrt::os::process_terminate(a.rc);
+}
+#define FEFW_RT_ENTRY_CALL(fn, argc, argv) fefw_linux_run(argc, argv, fn)
+#endif
+
 #ifdef FEFW_RT_DLL
-extern "C" int fefw_rt_main(int argc, char** argv, const FefwRtModules* m) {
+namespace {
+const FefwRtModules* g_rt_mods;
+int fefw_rt_start(int argc, char** argv) {
+    const FefwRtModules* m = g_rt_mods;
     // the build's processor features; a stub from before cpu_needs (0.1.6 and older) was always the FMA3 build
     const bool has_needs = m && m->size >= offsetof(FefwRtModules, cpu_needs) + sizeof(uint32_t);
     check_cpu_or_exit(has_needs ? m->cpu_needs : FEFW_CPU_NEEDS_FMA_BUILD);
     if (!m || m->size < offsetof(FefwRtModules, cpu_needs) || m->api != FEFW_RT_API) {
+#ifdef _WIN32
         MessageBoxA(nullptr, "ObeliskChamber.exe and fefw_rt.dll are from different releases: run Set up again in the launcher.", "fefw", MB_OK | MB_ICONERROR);
+#else
+        std::fprintf(stderr, "fefw: ObeliskChamber and libfefw_rt.a are from different releases: run Set up again in the launcher.\n");
+#endif
         return 3;
     }
     const NxModule* nx[6] = {m->rtld, m->main, m->subsdk0, m->subsdk1, m->subsdk2, m->sdk};
@@ -450,6 +495,12 @@ extern "C" int fefw_rt_main(int argc, char** argv, const FefwRtModules* m) {
         kModules[i].abi = abi[i];
     }
     return fefw_run(argc, argv);
+}
+}  // namespace
+
+extern "C" int fefw_rt_main(int argc, char** argv, const FefwRtModules* m) {
+    g_rt_mods = m;
+    return FEFW_RT_ENTRY_CALL(fefw_rt_start, argc, argv);
 }
 #else
 namespace {
@@ -465,39 +516,7 @@ int fefw_start(int argc, char** argv) {
 }
 }  // namespace
 
-#ifdef _WIN32
-int main(int argc, char** argv) { return fefw_start(argc, argv); }
-#else
-namespace {
-struct MainArgs {
-    int argc;
-    char** argv;
-    int rc;
-};
-}  // namespace
-
-int main(int argc, char** argv) {
-    // malloc stays on the brk heap (below 39 bits for a -no-pie exe): one arena, large blocks are still brk-backed up to 32 MiB
-    mallopt(M_ARENA_MAX, 1);
-    mallopt(M_MMAP_THRESHOLD, 32 << 20);
-    mallopt(M_TRIM_THRESHOLD, 256 << 20);
-    MainArgs a{argc, argv, 1};
-    nxrt::os::fault_thread_init();       // the main thread too: a fault here must still reach the handlers
-    nxrt::os::ThreadDesc d;
-    d.stack_size = 128u << 20;           // /STACK:134217728 of the Windows exe
-    d.stack_below = nxrt::os::kLowStackLimit;
-    d.name = "fefw_main";
-    nxrt::os::Thread* t = nxrt::os::thread_create(d, [](void* p) { auto* m = static_cast<MainArgs*>(p); m->rc = fefw_start(m->argc, m->argv); }, &a);
-    if (!t) {
-        std::fprintf(stderr, "fefw: cannot create the 128 MiB main thread\n");
-        return 99;
-    }
-    nxrt::os::thread_join(t);
-    nxrt::log_flush();
-    std::fflush(nullptr);
-    nxrt::os::process_terminate(a.rc);
-}
-#endif
+int main(int argc, char** argv) { return FEFW_RT_ENTRY_CALL(fefw_start, argc, argv); }
 #endif
 
 namespace {

@@ -26,7 +26,7 @@ set(CMAKE_ASM_COMPILER "${_zd}/zig-cc")
 # zig cc makes __DATE__/__TIME__ an error (-Werror=date-time); the About page prints the build time as the Windows build does.
 # zig cc also turns UBSan on below -O2 (the lifted code of the lift tests is compiled at -O1: its trapping/diagnostic instrumentation changes
 # results and needs a runtime nothing links); no code of ours is built with it.
-set(_fefw_flags "-Wno-date-time -fno-sanitize=undefined")
+set(_fefw_flags "-Wno-date-time -fno-sanitize=undefined -g0")   # -g0: zig cc writes DWARF by default (a 260 MB archive), the release has none
 if(FEFW_SYS_HEADERS)
     string(APPEND _fefw_flags " -idirafter ${FEFW_SYS_HEADERS}")
 endif()
