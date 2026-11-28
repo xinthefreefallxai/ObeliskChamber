@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string>
 
+#include "../../src/media/ffmpeg_dl.h"
 #include "../../src/media/movie_ffmpeg_decode.h"
 #include "media_fixture.h"
 #include "test_framework.h"
@@ -191,4 +192,28 @@ NXTEST(openh264_decodes_when_the_native_decoder_is_absent) {
         frames++;
     }
     CHECK_EQ(frames, kVideoFrames);
+}
+
+// The dlopen loader: bogus sonames leave it unavailable with a reason (no crash, repeatable), the default sonames load this system's FFmpeg.
+NXTEST(loader_reports_a_missing_library_cleanly) {
+    namespace dl = nxrt::media::ffdl;
+    dl::Names n = dl::Names::defaults();
+    CHECK(n.avcodec.rfind("libavcodec.so.", 0) == 0);
+    n.avformat = "libnxrt_no_such_avformat.so.99";
+    dl::Loader l;
+    std::string why;
+    CHECK(!l.load(n, &why));
+    CHECK(!l.available());
+    CHECK(why.find("libnxrt_no_such_avformat.so.99") != std::string::npos);
+    std::string again;
+    CHECK(!l.load(dl::Names::defaults(), &again));   // the first result stands
+    CHECK_EQ(again, why);
+    CHECK(l.api().avcodec_open2 == nullptr);
+}
+
+NXTEST(loader_loads_the_system_ffmpeg) {
+    namespace dl = nxrt::media::ffdl;
+    CHECK_MSG(dl::available(), dl::global().unavailable_reason());
+    CHECK(dl::api().avformat_open_input != nullptr);
+    CHECK(dl::api().sws_scale != nullptr);
 }

@@ -56,9 +56,8 @@
 #include "nxrt/module.h"
 #include "nxrt/movie.h"
 
-extern "C" {
-#include <libavutil/log.h>
-}
+#define NXRT_FFDL_REDIRECT   // FFmpeg is loaded with dlopen (ffmpeg_dl.h), not linked
+#include "ffmpeg_dl.h"
 
 namespace nxrt::media {
 namespace {
@@ -133,6 +132,11 @@ void ffmpeg_log(void* avcl, int level, const char* fmt, va_list vl) {
 void ffmpeg_ready() {
     static std::once_flag once;
     std::call_once(once, [] {
+        if (!ffdl::available()) {
+            NXLOG_E("movie", "FFmpeg is unavailable (%s): movies that need it cannot play. Install FFmpeg (libavformat, libavcodec, libavutil, "
+                             "libswresample, libswscale) of the major versions this build was made with", ffdl::global().unavailable_reason().c_str());
+            return;
+        }
         av_log_set_callback(ffmpeg_log);
         const std::string h264 = ff::h264_decoder_name();
         if (h264.empty())

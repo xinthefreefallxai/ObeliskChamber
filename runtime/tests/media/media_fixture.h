@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Test fixtures made at test time by the system `ffmpeg` command (nothing is committed): a short H.264 + AAC MP4 and a short AV1 IVF.
+// Test fixtures made at test time by the system `ffmpeg` command (nothing is committed): a short H.264 + AAC MP4, a short AV1 IVF and short VP9 / VP8 IVFs.
 // Each helper returns an empty path when the system ffmpeg cannot encode that codec, and the test then skips with a message.
 #pragma once
 #include <cstdio>
@@ -61,6 +61,16 @@ inline std::filesystem::path make_av1_ivf() {
     const std::string extra = std::string(enc) == "libaom-av1" ? " -cpu-used 8 -crf 40 -b:v 0" : "";
     const std::string cmd = std::string("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc=size=64x48:rate=5:duration=1.2 -frames:v 6 -c:v ") + enc + extra +
                             " -pix_fmt yuv420p -f ivf '" + out.string() + "'";
+    return run(cmd) && std::filesystem::exists(out) ? out : std::filesystem::path();
+}
+
+// 64x48, 10 fps, 8 frames of VP9 (`vp9`) or VP8 (`vp8`) in an IVF, made with the system ffmpeg's libvpx encoder. "" when it has none.
+inline std::filesystem::path make_vpx_ivf(const std::string& codec) {
+    const std::string enc = codec == "vp9" ? "libvpx-vp9" : "libvpx";
+    if (!has_encoder(enc.c_str())) return {};
+    const auto out = scratch() / ("clip_" + codec + ".ivf");
+    const std::string cmd = "ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc=size=64x48:rate=10:duration=0.8 -frames:v 8 -c:v " + enc +
+                            " -pix_fmt yuv420p -g 4 -f ivf '" + out.string() + "'";
     return run(cmd) && std::filesystem::exists(out) ? out : std::filesystem::path();
 }
 

@@ -18,20 +18,8 @@
 #include <deque>
 #include <vector>
 
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
-#include <libavutil/channel_layout.h>
-#include <libavutil/dict.h>
-#include <libavutil/error.h>
-#include <libavutil/imgutils.h>
-#include <libavutil/mathematics.h>
-#include <libavutil/opt.h>
-#include <libavutil/pixdesc.h>
-#include <libavutil/samplefmt.h>
-#include <libswresample/swresample.h>
-#include <libswscale/swscale.h>
-}
+#define NXRT_FFDL_REDIRECT   // the FFmpeg calls below go through the dlopen table (ffmpeg_dl.h)
+#include "ffmpeg_dl.h"
 
 namespace nxrt::media::ff {
 namespace {
@@ -346,6 +334,7 @@ Source::Source(std::unique_ptr<Impl> i) : impl_(std::move(i)) {}
 Source::~Source() = default;
 
 std::unique_ptr<Source> Source::open(std::vector<uint8_t> data, std::string* err) {
+    if (!ffdl::available()) { if (err) *err = "FFmpeg is not available: " + ffdl::global().unavailable_reason(); return nullptr; }
     auto im = std::make_unique<Impl>();
     im->data = std::move(data);
     im->io = MemIo{im->data.data(), im->data.size(), 0};
@@ -522,6 +511,7 @@ std::string Source::decoder_name(int track) const {
 }
 
 std::string h264_decoder_name(unsigned skip) {
+    if (!ffdl::available()) return {};
     const AVCodec* c = find_h264(skip);
     return c ? c->name : std::string();
 }
