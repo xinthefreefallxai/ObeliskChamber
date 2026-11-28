@@ -20,6 +20,9 @@
 #ifndef NXRT_VENDOR_UPSCALERS
 #define NXRT_VENDOR_UPSCALERS 1   // a build that does not set it (cmake/gfx.cmake does) has the vendor upscalers, as Windows always had
 #endif
+#ifndef NXRT_FFX_UPSCALER
+#define NXRT_FFX_UPSCALER NXRT_VENDOR_UPSCALERS   // the FidelityFX upscaler alone (Linux: the fsr4-vk library); follows the vendor set unless cmake says
+#endif
 
 namespace nxrt::extras {
 
@@ -138,6 +141,9 @@ UpscaleMode upscale_mode();
 // The vendor upscalers (FSR 3/4, XeSS, DLSS/DLAA) and FSR 3 / DLSS frame generation exist only in a build with NXRT_VENDOR_UPSCALERS (Windows
 // default; off on Linux). Without them every use of one falls back to the built-in TAAU.
 constexpr bool vendor_upscalers_built() { return NXRT_VENDOR_UPSCALERS != 0; }
+// The AMD FidelityFX upscaler (temporal_ffx.cpp, FSR 3 / FSR 4) is in the build: with the vendor upscalers (Windows), or alone on Linux, where it
+// loads the user-supplied fsr4-vk library. [dlss] upscaler fsr3 / fsr / fsr4 and [upscale] mode fsr3 are the same upscaler.
+constexpr bool ffx_upscaler_built() { return NXRT_FFX_UPSCALER != 0; }
 // An upscaler word of [dlss] upscaler ("taau", "bilinear", "fsr3", "dlss", "xess", "auto", ...) as this build can run it: unchanged when the
 // vendor upscalers are built or the word is a built-in one; otherwise "taau" for a vendor word and for "auto" (which would pick a vendor
 // one), with one log line per word. The back end (nvn) reads [dlss] upscaler through this.

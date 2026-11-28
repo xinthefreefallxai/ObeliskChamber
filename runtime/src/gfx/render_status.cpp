@@ -29,7 +29,7 @@ const char* backend_name(Backend b) {
     switch (b) {
         case Backend::Taau: return "TAAU";
         case Backend::Bilinear: return "Bilinear";
-        case Backend::Fsr3: return "FSR 3.1";
+        case Backend::Fsr3: return extras::vendor_upscalers_built() ? "FSR 3.1" : "FSR 4";
         case Backend::Dlss: return "DLSS";
         case Backend::Xess: return "XeSS";
         case Backend::Auto: return "Auto";
@@ -47,7 +47,7 @@ Backend backend_from_id(const char* id) {
     }
     if (!std::strcmp(id, "taau") || !std::strcmp(id, "spatial_taau")) return Backend::Taau;
     if (!std::strcmp(id, "bilinear") || !std::strcmp(id, "spatial")) return Backend::Bilinear;
-    if (!std::strcmp(id, "fsr3") || !std::strcmp(id, "fsr")) return Backend::Fsr3;
+    if (!std::strcmp(id, "fsr3") || !std::strcmp(id, "fsr") || !std::strcmp(id, "fsr4")) return Backend::Fsr3;
     if (!std::strcmp(id, "dlss") || !std::strcmp(id, "dlaa")) return Backend::Dlss;
     if (!std::strcmp(id, "xess")) return Backend::Xess;
     if (!std::strcmp(id, "auto")) return Backend::Auto;

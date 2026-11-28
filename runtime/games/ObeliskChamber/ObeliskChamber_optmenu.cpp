@@ -304,7 +304,7 @@ constexpr const char* kShadowNames[] = {"Game default", "1024", "1536", "2048", 
 constexpr const char* kShadowVals[] = {"0", "1024", "1536", "2048", "3072", "4096", "6144", "8192"};
 constexpr const char* kQualityNames[] = {"Console", "Docked", "Handheld"};
 constexpr const char* kQualityVals[] = {"console", "docked", "handheld"};
-constexpr const char* kUpscalerNames[] = {"TAAU", "DLSS", "FSR 3", "XeSS", "Bilinear", "Auto"};
+constexpr const char* kUpscalerNames[] = {"TAAU", "DLSS", NXRT_VENDOR_UPSCALERS ? "FSR 3" : "FSR 4", "XeSS", "Bilinear", "Auto"};
 constexpr const char* kUpscalerVals[] = {"taau", "dlss", "fsr3", "xess", "bilinear", "auto"};
 constexpr const char* kPresetNames[] = {"Default", "K", "J", "L", "M", "E", "F"};
 constexpr const char* kPresetVals[] = {"default", "k", "j", "l", "m", "e", "f"};
@@ -339,15 +339,24 @@ void upscaler_after() { nxrt::nvn::backend_set_upscaler(ini("dlss", "upscaler", 
 // The Upscaler row's list. A build without the vendor upscalers (NXRT_VENDOR_UPSCALERS off: Linux) offers TAAU and Bilinear only: DLSS, FSR 3
 // and XeSS cannot run there, and Auto would only pick one of them. The list keeps the order of kUpscalerVals and the ini words are unchanged;
 // a vendor word already in the ini shows as its own text (row_name for -1) and runs as TAAU (extras::upscaler_word_for_build).
-bool upscaler_offered(int v) { return nxrt::extras::vendor_upscalers_built() || v == 0 || v == 4; }    // kUpscalerVals: 0 taau, 4 bilinear
+// FSR (2) is the one vendor upscaler a build with only the FidelityFX upscaler offers: on Linux it runs the fsr4-vk library (FSR 4), and when the
+// game did not start with FSR the log asks for a restart.
+bool upscaler_offered(int v) {      // kUpscalerVals: 0 taau, 2 fsr3 (FSR 4 on Linux), 4 bilinear
+    return nxrt::extras::vendor_upscalers_built() || v == 0 || v == 4 || (v == 2 && nxrt::extras::ffx_upscaler_built());
+}
 int upscaler_val(int pos) {      // the kUpscalerVals index of list position `pos`, -1 past the end
     for (int v = 0, n = 0; v < 6; ++v)
         if (upscaler_offered(v) && n++ == pos) return v;
     return -1;
 }
-int upscaler_count() { return nxrt::extras::vendor_upscalers_built() ? 6 : 2; }
+int upscaler_count() {
+    int n = 0;
+    for (int v = 0; v < 6; ++v) n += upscaler_offered(v) ? 1 : 0;
+    return n;
+}
 int upscaler_get() {
-    const std::string now = norm(ini("dlss", "upscaler", "taau"));
+    std::string now = norm(ini("dlss", "upscaler", "taau"));
+    if (now == "fsr" || now == "fsr4") now = "fsr3";   // the same upscaler under its other words
     for (int pos = 0, v; (v = upscaler_val(pos)) >= 0; ++pos)
         if (norm(kUpscalerVals[v]) == now) return pos;
     return -1;
@@ -1324,8 +1333,9 @@ void menu_help(::Ctx* c) {
 bool row_shown(const Row& r) {
     if (!r.sec || std::strcmp(r.sec, "dlss") != 0) return true;
     std::string u = lower(ini("dlss", "upscaler", "taau"));
-    if (u == "fsr") u = "fsr3";
-    if (!nxrt::extras::vendor_upscalers_built() && (!std::strcmp(r.key, "preset") || !std::strcmp(r.key, "sharpness"))) return false;   // DLSS / FSR 3 only
+    if (u == "fsr" || u == "fsr4") u = "fsr3";
+    if (!nxrt::extras::vendor_upscalers_built() && (!std::strcmp(r.key, "preset") || (!std::strcmp(r.key, "sharpness") && !nxrt::extras::ffx_upscaler_built())))
+        return false;   // DLSS / FSR 3 only
     if (u == "auto") return true;
     if (!std::strcmp(r.key, "preset")) return u == "dlss";
     if (!std::strcmp(r.key, "sharpness")) return u == "fsr3";

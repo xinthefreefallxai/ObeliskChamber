@@ -6,6 +6,8 @@
 // A temporal mode the player still asks for (an ini, an old controls.ini) falls back to the built-in TAAU where the callers read the
 // setting (extras_state.cpp effective_mode, framegen.cpp fg_setting, render_status.cpp, upscaler_word_for_build) with one log line there;
 // the F1 menu does not list the vendor upscalers (play_ui.cpp). FSR 1, NIS and TAAU are unaffected.
+// With NXRT_FFX_UPSCALER (Linux default) temporal_ffx.cpp and ffx_files.cpp are built too (the fsr4-vk library through ffx-api) and this file leaves
+// out the entry points they define.
 #include <string>
 
 #include "extras/ffx_files.h"
@@ -16,10 +18,14 @@
 namespace nxrt::extras {
 
 // ---- temporal.h ------------------------------------------------------------------------------------------------------------------
+#if !NXRT_FFX_UPSCALER
 TemporalBackend* temporal_ffx(void*) { return nullptr; }
+bool temporal_ffx_available() { return false; }
+bool temporal_ffx_ready() { return false; }
+void ffx_device_setup(const std::vector<VkExtensionProperties>&, std::vector<const char*>&, void**) {}
+#endif
 TemporalBackend* temporal_dlss(void*, bool) { return nullptr; }
 TemporalBackend* temporal_xess(void*) { return nullptr; }
-bool temporal_ffx_available() { return false; }
 bool temporal_dlss_available() { return false; }
 bool temporal_xess_available() { return false; }
 bool temporal_xess_ready() { return false; }
@@ -44,16 +50,18 @@ uint64_t ffx_fg_present_count() { return 0; }
 bool ffx_fg_owns_swapchain() { return false; }
 
 // ---- ffx_files.h -----------------------------------------------------------------------------------------------------------------
+#if !NXRT_FFX_UPSCALER
 FfxFind ffx_find_upscaler() {
     FfxFind f;
     f.missing = "built without the vendor upscalers (NXRT_VENDOR_UPSCALERS=OFF)";
     return f;
 }
 FfxFind ffx_find_framegen() { return ffx_find_upscaler(); }
-std::string ffx_narrow(const std::wstring& w) {
+std::string ffx_narrow(const FfxPath& w) {
     std::string out;
-    for (const wchar_t c : w) out += c < 128 ? static_cast<char>(c) : '?';
+    for (const auto c : w) out += c < 128 ? static_cast<char>(c) : '?';
     return out;
 }
+#endif
 
 }  // namespace nxrt::extras

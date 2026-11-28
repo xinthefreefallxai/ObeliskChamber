@@ -1012,6 +1012,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         if (rba2) dev_exts.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     }
     extras::xess_device_setup(instance_, physical_, dexts, dev_exts, &chain);   // XeSS's extensions and mutable descriptor types, when chosen
+    extras::ffx_device_setup(dexts, dev_exts, &chain);   // Linux: the fsr4-vk library's descriptor buffers (and FP8 matrices), when FSR is chosen
     // availability query: one chain holding all the structs
     a11.pNext = &a12; a12.pNext = &a13; a13.pNext = chain;
     VkPhysicalDeviceFeatures2 avail = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &a11};

@@ -62,9 +62,9 @@ std::atomic<int> g_upscaler_live{-1};   // an Upscaler
 // An [dlss] upscaler word; false (and Taau) for an unknown one.
 bool parse_upscaler(std::string u, Upscaler* out) {
     for (char& c : u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    *out = u == "bilinear" || u == "spatial" ? Upscaler::Bilinear : u == "fsr3" || u == "fsr" ? Upscaler::Fsr3 : u == "dlss" ? Upscaler::Dlss
+    *out = u == "bilinear" || u == "spatial" ? Upscaler::Bilinear : u == "fsr3" || u == "fsr" || u == "fsr4" ? Upscaler::Fsr3 : u == "dlss" ? Upscaler::Dlss
          : u == "xess" ? Upscaler::Xess : u == "auto" ? Upscaler::Auto : Upscaler::Taau;
-    return u == "taau" || u == "bilinear" || u == "spatial" || u == "fsr3" || u == "fsr" || u == "dlss" || u == "xess" || u == "auto";
+    return u == "taau" || u == "bilinear" || u == "spatial" || u == "fsr3" || u == "fsr" || u == "fsr4" || u == "dlss" || u == "xess" || u == "auto";
 }
 
 const Settings& settings() {
@@ -95,7 +95,7 @@ const char* upscaler_name(Upscaler u) {
     switch (u) {
         case Upscaler::Taau: return "taau (built-in temporal)";
         case Upscaler::Bilinear: return "bilinear";
-        case Upscaler::Fsr3: return "FSR 3";
+        case Upscaler::Fsr3: return extras::vendor_upscalers_built() ? "FSR 3" : "FSR 4 (fsr4-vk)";
         case Upscaler::Dlss: return "DLSS (Streamline)";
         case Upscaler::Xess: return "XeSS";
         default: return "auto";
@@ -848,7 +848,7 @@ bool backend_upscaler_ready(const char* word) {
     switch (u) {
         case be::Upscaler::Dlss: return extras::temporal_dlss_started();
         case be::Upscaler::Xess: return extras::temporal_xess_ready();
-        case be::Upscaler::Fsr3: return extras::temporal_ffx_available();
+        case be::Upscaler::Fsr3: return extras::temporal_ffx_ready();
         default: return true;   // TAAU, bilinear; Auto picks among what is ready
     }
 }
