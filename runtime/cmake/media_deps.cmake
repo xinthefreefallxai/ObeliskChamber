@@ -3,14 +3,10 @@
 # pkg-config (libavformat libavcodec libavutil libswresample libswscale); NXRT_FFMPEG is ON on Linux and a missing library is an error. The
 # build needs only the headers of Fedora's `-free` FFmpeg; at run time the H.264 decoder comes from the full libavcodec (RPM Fusion's
 # libavcodec-freeworld, same ABI) or from libopenh264, else H.264 movies are skipped with a log line (movie_ffmpeg_decode.cpp).
-if(NXRT_LINUX)
-    set(_nxrt_ffmpeg_default ON)
-else()
-    set(_nxrt_ffmpeg_default OFF)
-endif()
-option(NXRT_FFMPEG "Build the FFmpeg movie backend (src/media/movie_ffmpeg*.cpp)" ${_nxrt_ffmpeg_default})
+# option NXRT_FFMPEG: declared in CMakeLists.txt (it decides which sources are built)
 if(NXRT_LINUX AND NOT NXRT_FFMPEG)
-    message(FATAL_ERROR "NXRT_FFMPEG=OFF: the Linux movie player is built on FFmpeg (src/media/movie_ffmpeg.cpp)")
+    # Zig release build: no FFmpeg backend; cmake/movie_none.cpp answers the two entry points the runtime calls (no movies)
+    target_sources(nxrt PRIVATE "${CMAKE_CURRENT_LIST_DIR}/movie_none.cpp")
 endif()
 if(NXRT_FFMPEG)
     find_package(PkgConfig REQUIRED)

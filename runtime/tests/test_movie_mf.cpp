@@ -30,7 +30,9 @@
 #include "nxrt/movie.h"
 #include "test_framework.h"
 
+#ifdef _WIN32
 #pragma comment(lib, "bcrypt.lib")
+#endif
 
 NXTEST_GROUP(media_movie)
 #ifdef _WIN32

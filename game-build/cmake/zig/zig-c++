@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# zig c++ for the Linux release target: Zig's own libc++ (statically linked), glibc floor 2.31.
+exec "${ZIG:-zig}" c++ -target "${FEFW_ZIG_TARGET:-x86_64-linux-gnu.2.31}" "$@"
