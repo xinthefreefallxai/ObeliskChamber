@@ -14,8 +14,6 @@
 //
 // Besides the results, a normal run checks that test_main returned with the callee-saved registers (x19..x29, d8..d15) and SP it was
 // entered with: that is what the unwinder's register restoring has to get right.
-#include <windows.h>
-
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +26,8 @@
 #include "nxrt/eh.h"
 #include "nxrt/hooks.h"
 #include "nxrt/kernel.h"
+#include "nxrt/os/os.h"
+#include "nxrt/os/spawn.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
@@ -115,7 +115,7 @@ void on_terminate(::Ctx* c, const char* why) {
     std::printf("terminate reached (%s); backtrace:\n%s%s\n", why, bt.c_str(), ok ? "TERMINATE-OK" : "TERMINATE-FAILED");
     std::fflush(stdout);
     nxrt::log_flush();
-    ExitProcess(ok ? 0 : 1);
+    nxrt::os::exit_process(ok ? 0 : 1);
 }
 
 int terminate_hook(::Ctx* c, uint64_t, void*) {
@@ -250,26 +250,23 @@ int run() {
     return ok ? 0 : 1;
 }
 
-int spawn() {
-    std::string cmd = std::string("\"") + __argv[0] + "\"";
-    for (int i = 1; i < __argc; i++) {
-        std::string a = __argv[i];
+int spawn(int argc, char** argv) {
+    nxrt::os::SpawnDesc d;
+    d.exe = nxrt::os::exe_path();
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
         if (a == "--spawn-expect-exit" || a == "--log-contains") { i++; continue; }
-        cmd += " \"" + a + "\"";
+        d.args.push_back(a);
     }
-    cmd += " --child";
-    DeleteFileA(g_opt.log.c_str());
-    STARTUPINFOA si{};
-    si.cb = sizeof si;
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { std::fprintf(stderr, "cannot start the child: %lu\n", GetLastError()); return 2; }
-    WaitForSingleObject(pi.hProcess, 120000);
-    DWORD code = 0xdead;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    bool ok = static_cast<int>(code) == g_opt.spawn_exit;
-    if (!ok) std::fprintf(stderr, "child exit code %d, expected %d\n", static_cast<int>(code), g_opt.spawn_exit);
+    d.args.push_back("--child");
+    std::remove(g_opt.log.c_str());
+    nxrt::os::Process* pr = nxrt::os::process_spawn(d);
+    if (!pr) { std::fprintf(stderr, "cannot start the child\n"); return 2; }
+    int code = 0xdead;
+    if (!nxrt::os::process_wait(pr, 120000, &code)) { nxrt::os::process_kill(pr); code = 0xdead; }
+    nxrt::os::process_close(pr);
+    bool ok = code == g_opt.spawn_exit;
+    if (!ok) std::fprintf(stderr, "child exit code %d, expected %d\n", code, g_opt.spawn_exit);
     std::string text;
     if (FILE* f = std::fopen(g_opt.log.c_str(), "rb")) {
         char buf[4096];
@@ -279,7 +276,7 @@ int spawn() {
     }
     for (const std::string& s : g_opt.log_contains)
         if (text.find(s) == std::string::npos) { std::fprintf(stderr, "child log does not contain \"%s\"\n", s.c_str()); ok = false; }
-    std::printf("%s (child exit code %d)\n", ok ? "SPAWN-PASS" : "SPAWN-FAIL", static_cast<int>(code));
+    std::printf("%s (child exit code %d)\n", ok ? "SPAWN-PASS" : "SPAWN-FAIL", code);
     return ok ? 0 : 1;
 }
 
@@ -305,6 +302,6 @@ int main(int argc, char** argv) {
     }
     if (g_opt.elf.empty() || g_opt.expected.empty()) { std::fprintf(stderr, "usage: liftrun --elf prog.elf --expected prog.expected [options]\n"); return 2; }
     if (!read_expected(g_opt.expected)) return 2;
-    if (g_opt.spawn_exit >= 0 && !g_opt.child) return spawn();
+    if (g_opt.spawn_exit >= 0 && !g_opt.child) return spawn(argc, argv);
     return run();
 }

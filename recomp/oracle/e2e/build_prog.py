@@ -12,7 +12,16 @@ import shlex
 import subprocess
 import sys
 
-LLVM = os.environ.get('LLVM_BIN', r'C:\Program Files\LLVM\bin')
+# LLVM tools: Windows keeps the installer's folder; elsewhere the tools come from PATH unless LLVM_BIN names a folder. NX_LD names the linker
+# (default lld; a path to an ld.lld also works: -fuse-ld=<path>), for hosts whose clang package ships no lld next to it.
+WIN = sys.platform == 'win32'
+LLVM = os.environ.get('LLVM_BIN', r'C:\Program Files\LLVM\bin' if WIN else '')
+LD = os.environ.get('NX_LD', 'lld')
+EXE = '.exe' if WIN else ''
+
+
+def llvm_tool(name):
+    return os.path.join(LLVM, name + EXE) if LLVM else name + EXE
 BASE = 0x7100000000
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -32,10 +41,10 @@ def program_flags(src):
 def compile_cmd(src, out, opt='-O2', extra=()):
     flags, _ = program_flags(src)
     cpp = src.endswith('.cpp')
-    cmd = [os.path.join(LLVM, 'clang++.exe' if cpp else 'clang.exe'), '--target=aarch64-linux-gnu', opt,
+    cmd = [llvm_tool('clang++' if cpp else 'clang'), '--target=aarch64-linux-gnu', opt,
            '-ffreestanding', '-nostdlib', '-fno-pic', '-fno-pie', '-fno-stack-protector',
            '-fno-asynchronous-unwind-tables', '-fno-unwind-tables', '-mno-outline-atomics', '-Wno-everything',
-           '-fuse-ld=lld', '-static', '-Wl,--image-base=0x%x' % BASE, '-Wl,-e,test_main', '-Wl,--build-id=none',
+           '-fuse-ld=' + LD, '-static', '-Wl,--image-base=0x%x' % BASE, '-Wl,-e,test_main', '-Wl,--build-id=none',
            '-Wl,-z,norelro', '-I', os.path.join(HERE, 'progs')]
     if cpp:
         cmd += ['-std=c++17', '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics']
@@ -50,7 +59,7 @@ def build(src, out, opt='-O2'):
     if r.returncode:
         return False, 'compile/link failed:\n' + r.stdout + r.stderr
     _, expect = program_flags(src)
-    dis = subprocess.run([os.path.join(LLVM, 'llvm-objdump.exe'), '-d', '--no-show-raw-insn', out], capture_output=True, text=True).stdout
+    dis = subprocess.run([llvm_tool('llvm-objdump'), '-d', '--no-show-raw-insn', out], capture_output=True, text=True).stdout
     missing = [e for e in expect if not re.search(e, dis, re.M)]
     if missing:
         return False, 'EXPECT-INSN not found in the disassembly: ' + ', '.join(missing)

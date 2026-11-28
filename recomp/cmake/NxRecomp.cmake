@@ -24,7 +24,12 @@
 # emitted with NX_OPTNONE by the lifter itself (bounded compile time); cmake/nx_cc_launcher.py adds the time-limit fallback.
 
 set(NXRECOMP_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." CACHE PATH "recomp/ folder")
-set(NX_PYTHON "${NXRECOMP_ROOT}/../tools/.venv/Scripts/python.exe" CACHE FILEPATH "Python with the nxrecomp requirements")
+if(WIN32)
+    set(_nx_venv_python "${NXRECOMP_ROOT}/../tools/.venv/Scripts/python.exe")
+else()
+    set(_nx_venv_python "${NXRECOMP_ROOT}/../tools/.venv/bin/python")
+endif()
+set(NX_PYTHON "${_nx_venv_python}" CACHE FILEPATH "Python with the nxrecomp requirements")
 # /O2 by default (risk R17): upstream measured the culler threads at 29-49 % of a core with /O1 and 3-4 % with /O2; the release build
 # (fefw_build.py, zig) already compiles at -O2. An existing build folder keeps its cached value: pass -DNX_OPT=/O2 or delete CMakeCache.txt.
 set(NX_OPT "/O2" CACHE STRING "optimisation flag of the lifted code (clang-cl syntax)")

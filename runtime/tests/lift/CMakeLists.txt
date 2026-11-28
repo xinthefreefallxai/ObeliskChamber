@@ -5,6 +5,9 @@
 #   EXPECT unicorn  Unicorn executing the original AArch64 code (S1's reference, recomp/oracle/e2e/unicorn_side.py)
 #   EXPECT native   the same program text compiled for the host (tests/lift/native/rt2.h) and run with the host's C++ exceptions
 # Needs ../recomp (lifter, ABI header, oracle helpers), ../tools/.venv (Python with unicorn) and LLVM clang for the AArch64 target.
+# Linux: the guest ELFs are linked with lld (recomp/oracle/e2e/build_prog.py): `clang --target=aarch64-linux-gnu -fuse-ld=lld` needs ld.lld
+# on PATH, or set NX_LD to the path of an ld.lld in the environment of the build; LLVM_BIN names the folder of clang / llvm-objdump / llvm-nm
+# when they are not on PATH.
 set(NXRT_RECOMP_ROOT "${CMAKE_SOURCE_DIR}/../recomp")
 include("${NXRT_RECOMP_ROOT}/cmake/NxRecomp.cmake")
 set(NXRT_LIFT_TOOLS "${CMAKE_SOURCE_DIR}/tests/tools")
@@ -46,7 +49,11 @@ function(nxrt_lift_case name)
   nxrecomp_add_module(lift_${name} INPUT "${elf}" NAME main SHARDS 2 JOBS 2 KIND static_elf ${lift_extra})
   add_executable(liftrun_${name} "${CMAKE_CURRENT_SOURCE_DIR}/driver.cpp")
   target_link_libraries(liftrun_${name} PRIVATE lift_${name} nxrt $<TARGET_NAME_IF_EXISTS:nxrt_gfx>)   # nxrt calls into the graphics shell
-  target_link_options(liftrun_${name} PRIVATE /MAP /STACK:67108864 /HIGHENTROPYVA:NO /DEBUG)
+  if(WIN32)
+    target_link_options(liftrun_${name} PRIVATE /MAP /STACK:67108864 /HIGHENTROPYVA:NO /DEBUG)
+  else()
+    target_link_options(liftrun_${name} PRIVATE -rdynamic)   # the executable's symbols in the dynamic table: the crash handler names host frames
+  endif()
   set_target_properties(liftrun_${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
   add_custom_target(lift_data_${name} DEPENDS "${elf}" "${expected}")
   add_dependencies(liftrun_${name} lift_data_${name})
