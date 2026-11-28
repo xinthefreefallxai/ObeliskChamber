@@ -27,6 +27,7 @@
 #include "nxrt/hooks.h"
 #include "nxrt/kernel.h"
 #include "nxrt/os/os.h"
+#include "nxrt/os/proc.h"
 #include "nxrt/os/spawn.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
@@ -303,5 +304,14 @@ int main(int argc, char** argv) {
     if (g_opt.elf.empty() || g_opt.expected.empty()) { std::fprintf(stderr, "usage: liftrun --elf prog.elf --expected prog.expected [options]\n"); return 2; }
     if (!read_expected(g_opt.expected)) return 2;
     if (g_opt.spawn_exit >= 0 && !g_opt.child) return spawn(argc, argv);
+#ifdef _WIN32
     return run();
+#else
+    // End without static destructors, as tests/test_main.cpp does: runtime background threads (log writer, monitors) are still parked
+    // on static condition variables, and glibc's pthread_cond_destroy waits for their waiters, so returning from main hangs at exit.
+    const int rc = run();
+    std::fflush(nullptr);
+    nxrt::log_flush();
+    nxrt::os::process_terminate(rc);
+#endif
 }

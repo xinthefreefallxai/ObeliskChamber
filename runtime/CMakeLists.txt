@@ -27,13 +27,7 @@ else()
     message(FATAL_ERROR "nxrt targets Windows x64 and Linux x86_64 only")
 endif()
 
-# The Linux port builds the library and the nxrt::os tests first; the full test executable and the game modules come with phase C.
-if(NXRT_LINUX)
-    set(_nxrt_phase_default OFF)
-else()
-    set(_nxrt_phase_default ON)
-endif()
-option(NXRT_BUILD_TESTS "Build the nxrt_tests executable and register its CTest entries" ${_nxrt_phase_default})
+option(NXRT_BUILD_TESTS "Build the nxrt_tests executable and register its CTest entries" ON)
 
 # The generated-code ABI header (Ctx, call_indirect, ...) lives in the recompiler (recomp/include/nxrecomp/).
 # Found next to the checkout (../recomp) or, for a git worktree under runtime-wt/<name>, two levels up (../../recomp).
@@ -61,7 +55,7 @@ endif()
 option(NXRT_BUILD_GFX "Build the graphics shell (SDL3 + Vulkan + NVN front end, src/gfx, cmake/gfx.cmake)" ON)
 # Game modules (games/<id>/, docs/GAME_BOUNDARY.md): the title-specific code a game exe links. The test executables register one of them, so
 # the tests of the base run against that game's tables (title facts, sites, probes, hooks) as the game exe does.
-option(NXRT_BUILD_GAMES "Build the game modules in games/" ${_nxrt_phase_default})
+option(NXRT_BUILD_GAMES "Build the game modules in games/" ON)
 set(NXRT_GAMES "ObeliskChamber" CACHE STRING "ids of the game modules to build (games/<id>/), a list")
 set(NXRT_TEST_GAME "ObeliskChamber" CACHE STRING "id of the game module the test executables register (empty: none)")
 # The module was called fefw before the project was renamed: a build folder or script that still passes the old id gets the same module.
@@ -270,7 +264,7 @@ if(NXRT_BUILD_TESTS)
     message(STATUS "nxrt test groups: ${NXRT_GROUPS}")
 
     # Lifted-code integration tests (tests/lift): need the recompiler, its Python environment and the AArch64 clang.
-    option(NXRT_BUILD_LIFT_TESTS "Lift test programs with nxrecomp and run them on the runtime (CTest entries lift_*)" ${_nxrt_phase_default})
+    option(NXRT_BUILD_LIFT_TESTS "Lift test programs with nxrecomp and run them on the runtime (CTest entries lift_*)" ON)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/.venv/Scripts/python.exe" OR EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/.venv/bin/python")
         set(_nxrt_have_venv ON)
     else()
