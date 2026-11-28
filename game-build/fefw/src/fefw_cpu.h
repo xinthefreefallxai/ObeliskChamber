@@ -15,7 +15,11 @@
 // FEFW_CPU_FORCE_MISSING=fma,avx,sse42,popcnt,cx16 (comma list; a test hook) makes the check behave as if those features were absent.
 #pragma once
 
+#ifdef _WIN32
 #include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
 
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +29,17 @@
 #include "fefw_rt_api.h"   // FEFW_CPU_*
 
 namespace fefw_cpu {
+
+// MSVC's __cpuid(int[4], leaf) on every platform (Linux: <cpuid.h> has a four-reference macro of the same name).
+inline void cpuid(int out[4], int leaf) {
+#ifdef _WIN32
+    __cpuid(out, leaf);
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __get_cpuid(static_cast<unsigned>(leaf), &a, &b, &c, &d);
+    out[0] = static_cast<int>(a), out[1] = static_cast<int>(b), out[2] = static_cast<int>(c), out[3] = static_cast<int>(d);
+#endif
+}
 
 struct Report {
     uint32_t have = 0;                              // FEFW_CPU_* present (AVX and FMA only when the OS saves the YMM state)
@@ -36,16 +51,16 @@ struct Report {
 inline Report probe() {
     Report r;
     int b[4] = {};
-    __cpuid(b, 0x80000000);
+    cpuid(b, static_cast<int>(0x80000000u));
     if (static_cast<unsigned>(b[0]) >= 0x80000004u) {
         int* p = reinterpret_cast<int*>(r.brand);
-        for (unsigned i = 0; i < 3; i++) __cpuid(p + 4 * i, static_cast<int>(0x80000002u + i));
+        for (unsigned i = 0; i < 3; i++) cpuid(p + 4 * i, static_cast<int>(0x80000002u + i));
         r.brand[48] = 0;
     }
-    __cpuid(b, 0);
+    cpuid(b, 0);
     const int max_leaf = b[0];
     if (max_leaf >= 1) {
-        __cpuid(b, 1);
+        cpuid(b, 1);
         const unsigned ecx = static_cast<unsigned>(b[2]);
         const bool sse3 = ecx & 1, ssse3 = (ecx >> 9) & 1, sse41 = (ecx >> 19) & 1, sse42 = (ecx >> 20) & 1;
         if ((ecx >> 13) & 1) r.have |= FEFW_CPU_CX16;

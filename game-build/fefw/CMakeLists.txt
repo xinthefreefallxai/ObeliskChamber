@@ -4,6 +4,7 @@
 # Nothing derived from the game lives here: the libraries are imported from the work folder; the NSOs and the RomFS are read at run time
 # where the dump is (the defaults below are baked into fefw_paths.h; [fs] exefs / main / romfs in ObeliskChamber.ini override them).
 cmake_minimum_required(VERSION 3.25)
+# Linux: the ELF ObeliskChamber (non-PIE, see "Linux" below), built by game-build/scripts/build_fefw.sh into build/linux-release.
 # Static MSVC runtime (/MT), as the runtime and the lifted libraries are built.
 if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -26,7 +27,11 @@ add_custom_target(fefw_build_id
     BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/fefw_build_id.h"
     COMMENT "Build id (version and git describe)")
 
-add_compile_options("-clang:-fmacro-prefix-map=${FEFW_ROOT}=.")
+if(MSVC)
+    add_compile_options("-clang:-fmacro-prefix-map=${FEFW_ROOT}=.")
+else()
+    add_compile_options("-fmacro-prefix-map=${FEFW_ROOT}=.")
+endif()
 set(FEFW_RUNTIME_DIR "${FEFW_ROOT}/runtime" CACHE PATH "runtime source tree compiled into ObeliskChamber.exe")
 set(NXRT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NXRT_GAMES "ObeliskChamber" CACHE STRING "" FORCE)  # runtime/games/ObeliskChamber only
@@ -151,31 +156,46 @@ endif()
 set(FEFW_LIBS "")
 foreach(m main sdk subsdk0 subsdk1 subsdk2 rtld)
     add_library(fefw_${m} STATIC IMPORTED GLOBAL)
-    set_target_properties(fefw_${m} PROPERTIES IMPORTED_LOCATION "${FEFW_LIB_DIR}/fefw_${m}.lib")
+    if(MSVC)
+        set_target_properties(fefw_${m} PROPERTIES IMPORTED_LOCATION "${FEFW_LIB_DIR}/fefw_${m}.lib")
+    else()
+        set_target_properties(fefw_${m} PROPERTIES IMPORTED_LOCATION "${FEFW_LIB_DIR}/libfefw_${m}.a")
+    endif()
     list(APPEND FEFW_LIBS fefw_${m})
 endforeach()
 
 # src/fefw_hle.cpp: native routines the lifted code calls (recomp/games/fefw/config.py inline_replace, e.g. nx_hle_zstd_multiframe).
 # The release package compiles it at its own link step (game-build/release/fefw_build.py); this build needs it here too, with the
 # runtime's zstd (nxrt_zstd) for its decoder.
-add_executable(fefw src/fefw_main.cpp src/fefw_hle.cpp res/fefw.rc)
+add_executable(fefw src/fefw_main.cpp src/fefw_hle.cpp)
+if(WIN32)
+    target_sources(fefw PRIVATE res/fefw.rc)
+    set_source_files_properties(res/fefw.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/fefw.manifest;${CMAKE_CURRENT_SOURCE_DIR}/res/fefw.ico")
+endif()
 # fefw_hle.cpp's culling tests follow the lifted code's fused multiply-adds: the lifted libraries of this build are compiled with -mfma
 # (recomp/games/fefw/CMakeLists.txt), so this file is too; without it each of them would be a call into the CRT's fmaf.
 set_source_files_properties(src/fefw_hle.cpp PROPERTIES COMPILE_OPTIONS "-mfma")
 # The target and this folder keep the name fefw (build scripts and build folders point at them); the program is ObeliskChamber.exe.
 set_target_properties(fefw PROPERTIES OUTPUT_NAME "ObeliskChamber")
-set_source_files_properties(res/fefw.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/fefw.manifest;${CMAKE_CURRENT_SOURCE_DIR}/res/fefw.ico")
 target_include_directories(fefw PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 add_dependencies(fefw fefw_build_id)
 target_link_libraries(fefw PRIVATE ${FEFW_LIBS} nxrt_game_ObeliskChamber nxrt_gfx nxrt nxrt_zstd)
 # As pkp.exe: a linker map next to the exe (host frames get names), a big main stack (lifted code nests deeply), low host allocations so
 # the guest ranges at 0x71_0000_0000 and up stay free. res/fefw.rc carries the manifest (UTF-8 code page).
-target_link_options(fefw PRIVATE /MAP /STACK:134217728 /HIGHENTROPYVA:NO /DEBUG /MANIFEST:NO)
+if(WIN32)
+    target_link_options(fefw PRIVATE /MAP /STACK:134217728 /HIGHENTROPYVA:NO /DEBUG /MANIFEST:NO)
+else()
+    # Linux: -no-pie keeps the static data and the brk heap below 39 bits (the guest ranges at 0x71_0000_0000 stay free, host pointers fit the
+    # IPC descriptors); the 128 MiB stack is a thread's (fefw_main.cpp main()). -rdynamic: the crash handler / watchdog name host code through
+    # dladdr, and the .so code mods (runtime/src/services/mods_dll.cpp) resolve the runtime's API against the exe.
+    target_link_options(fefw PRIVATE -no-pie -rdynamic -Wl,--no-warn-execstack)
+    target_compile_options(fefw PRIVATE -fno-pie)
+endif()
 # ThinLTO (docs/PGO.md, "ThinLTO"): lifted libraries compiled with -flto=thin (in NX_EXTRA_FLAGS) hold LLVM bitcode, and lld-link optimises
 # and inlines across all of them (and across the shards of each module) when it links ObeliskChamber.exe. build_fefw.ps1 sets FEFW_THINLTO from
 # NX_EXTRA_FLAGS on every configure. The cache makes a re-link after a small change fast; FEFW_LTO_JOBS limits the parallel back ends
 # (empty: one per physical core), which bounds the link's memory.
-if(FEFW_THINLTO)
+if(FEFW_THINLTO AND WIN32)
     if(NOT CMAKE_LINKER MATCHES "lld-link")
         message(FATAL_ERROR "FEFW_THINLTO needs lld-link as the linker (CMAKE_LINKER is ${CMAKE_LINKER}); link.exe cannot read LLVM bitcode")
     endif()

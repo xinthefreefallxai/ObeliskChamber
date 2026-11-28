@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ObeliskChamber.exe: Fire Emblem: Fortune's Weave (Switch 2, 04007EF01F8AE000, update 131072) as a native Windows process. A minimal pkp_main.cpp:
+// ObeliskChamber.exe (Linux: the ELF ObeliskChamber): Fire Emblem: Fortune's Weave (Switch 2, 04007EF01F8AE000, update 131072) as a native Windows process. A minimal pkp_main.cpp:
 //   1. map the six NSOs (rtld, main, subsdk0 dlss, subsdk1 cuda, subsdk2 movie, sdk) at the bases the lifter baked into the generated code
 //      (recomp/games/fefw/config.py; each library's NxModule carries its base),
 //   2. register the lifted module tables with the runtime (each library carries the ABI version it was built with),
@@ -16,10 +16,19 @@
 // console's main is ZBIC-compressed, which the runtime's NSO loader cannot read), [fs] romfs (the extracted RomFS folder). Their defaults
 // are set by the build (fefw_paths.h). The ini is --ini, else NXRT_INI, else ObeliskChamber.ini in the working directory when it exists, else nxrt.ini.
 // The command line and the NXRT_FS_* variables win over the ini. [boot] keys as in pkp_main.cpp (docs/CONFIG.md).
+// Linux (the ELF, game-build/fefw/CMakeLists.txt): no windows.h; the helper threads are nxrt::os threads, message boxes are stderr only.
+//   Linux has no link-time stack size for the main thread, so main() runs everything on a thread with a 128 MiB stack (the /STACK of the
+//   exe: lifted code nests deeply) whose stack is mapped below 0x60'0000'0000: host pointers that reach the guest (IPC descriptors) must
+//   fit 39 bits, which /HIGHENTROPYVA:NO gives on Windows and -no-pie, a brk-heap malloc and this stack give here. The process ends through
+//   process_terminate, not by returning from main (glibc's pthread_cond_destroy of the runtime's static condition variables would hang).
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS      // fopen and getenv are used as standard C intends
 #endif
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <malloc.h>
+#endif
 
 #include <cctype>
 #include <chrono>
@@ -56,6 +65,7 @@
 #include "nxrt/nvn.h"
 #include "nxrt/nvn_backend.h"
 #include "nxrt/nxmodule.h"
+#include "nxrt/os/os.h"
 #include "nxrt/platform.h"
 #include "nxrt/play.h"
 #include "nxrt/runtime.h"
@@ -90,6 +100,12 @@ struct GameModule {
 };
 
 // Load order = the console loader's: rtld (the entry), main, subsdk0..2, sdk. Filled by the entry point of the build.
+#ifdef _WIN32
+const char* const kPathSep = "\\";
+#else
+const char* const kPathSep = "/";
+#endif
+
 GameModule kModules[6] = {{"rtld"}, {"main"}, {"subsdk0"}, {"subsdk1"}, {"subsdk2"}, {"sdk"}};
 
 std::unique_ptr<nxrt::gfx::Device> g_gfx_device;
@@ -106,10 +122,10 @@ std::unique_ptr<nxrt::gfx::Renderer> g_gfx_renderer;
     std::snprintf(msg, sizeof msg, fmt, a, b);
     MessageBoxA(nullptr, msg, "fefw", MB_OK | MB_ICONERROR);
 #endif
-    TerminateProcess(GetCurrentProcess(), 1);
-    for (;;) {}
+    nxrt::os::process_terminate(1);
 }
 
+#ifdef _WIN32
 std::wstring widen_utf8(const std::string& s) {
     if (s.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -124,6 +140,22 @@ bool file_exists(const std::string& p) {
 bool dir_exists(const std::string& p) {
     const DWORD a = GetFileAttributesW(widen_utf8(p).c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+#else
+bool file_exists(const std::string& p) {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(std::filesystem::path(p), ec);
+}
+bool dir_exists(const std::string& p) {
+    std::error_code ec;
+    return std::filesystem::is_directory(std::filesystem::path(p), ec);
+}
+#endif
+
+// Windows: Sleep / GetTickCount64; elsewhere the standard clock (ms).
+void sleep_ms(uint32_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+uint64_t tick_ms() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 // [boot] gpu_thread (C1, a shorter start; on by default since 0.4.0, false brings back the old order). The Vulkan device (with Streamline and its DLSS checks when DLSS is chosen), the
@@ -141,7 +173,7 @@ struct GpuBoot {
     bool gave_up = false;       // another thread stopped waiting for it once (later calls do not wait again)
     bool headless = false;
     nxrt::play::DisplayConfig disp;
-    DWORD main_tid = 0;
+    uint64_t main_tid = 0;      // os::thread_current_id() of the main thread
     double started = 0;
     std::unique_ptr<nxrt::gfx::Device> device;
     std::unique_ptr<nxrt::gfx::Renderer> renderer;
@@ -183,7 +215,7 @@ void gpu_boot_run() {
 void gpu_boot_wait() {
     GpuBoot& b = g_gpu_boot;
     std::unique_lock<std::mutex> lk(b.mu);
-    const bool on_main = GetCurrentThreadId() == b.main_tid;
+    const bool on_main = nxrt::os::thread_current_id() == b.main_tid;
     if (!b.done) {
         const double t0 = nxrt::log_uptime();
         // the main thread owns the window: it keeps answering its messages while the worker makes the surface and swapchain
@@ -193,7 +225,7 @@ void gpu_boot_wait() {
                 nxrt::platform::pump_events();
                 lk.lock();
             }
-        NXLOG_I("boot", "gpu_thread: the game's first graphics call (thread %lu%s) waited %.2f s for the device", GetCurrentThreadId(),
+        NXLOG_I("boot", "gpu_thread: the game's first graphics call (thread %lu%s) waited %.2f s for the device", static_cast<unsigned long>(nxrt::os::thread_current_id()),
                 on_main ? ", main" : "", nxrt::log_uptime() - t0);
     }
     if (b.device) {
@@ -207,7 +239,7 @@ void gpu_boot_wait() {
         b.cv.wait_for(lk, std::chrono::seconds(2), [&] { return b.attached_done; });
         if (!b.attached_done && !b.gave_up) {
             b.gave_up = true;
-            NXLOG_W("boot", "gpu_thread: thread %lu went on before the main thread attached play mode's graphics", GetCurrentThreadId());
+            NXLOG_W("boot", "gpu_thread: thread %lu went on before the main thread attached play mode's graphics", static_cast<unsigned long>(nxrt::os::thread_current_id()));
         }
         return;
     }
@@ -233,7 +265,11 @@ void gpu_boot_wait() {
 // the usual cause is Steam's container (the Steam Linux Runtime), which sees only the home folder, /mnt, /media, /run/media and the
 // Steam libraries: a dump elsewhere does not exist inside it.
 [[noreturn]] void die_romfs(const std::string& romfs) {
+#ifdef _WIN32
     const bool wine = GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version") != nullptr;
+#else
+    const bool wine = false;     // a native Linux process: no Steam-container advice
+#endif
     std::string shown = romfs, top;
     if (wine && shown.size() > 2 && (shown[0] == 'Z' || shown[0] == 'z') && shown[1] == ':') {
         shown.erase(0, 2);                                       // Z:/cracks/... is /cracks/... on the Linux side
@@ -255,15 +291,21 @@ void gpu_boot_wait() {
         std::fprintf(f, "fefw cannot find the game's files.\n\n%s\n", msg.c_str());
         std::fclose(f);
     }
+#ifdef _WIN32
     MessageBoxW(nullptr, widen_utf8(msg).c_str(), L"fefw: the game's files cannot be read", MB_OK | MB_ICONERROR);
-    TerminateProcess(GetCurrentProcess(), 1);
-    for (;;) {}
+#endif
+    nxrt::os::process_terminate(1);
 }
 
 // NSO header flags (0x0C): bits 0..2 LZ4 per segment, bit 7 ZBIC (Switch 2's patched zstd). 0xFFFFFFFF when unreadable.
 uint32_t nso_flags(const std::string& path) {
     uint32_t flags = 0xFFFFFFFFu;
-    if (FILE* f = _wfopen(widen_utf8(path).c_str(), L"rb")) {
+#ifdef _WIN32
+    FILE* f = _wfopen(widen_utf8(path).c_str(), L"rb");
+#else
+    FILE* f = std::fopen(path.c_str(), "rb");
+#endif
+    if (f) {
         uint8_t h[16] = {};
         if (std::fread(h, 1, sizeof h, f) == sizeof h && !std::memcmp(h, "NSO0", 4)) std::memcpy(&flags, h + 12, 4);
         std::fclose(f);
@@ -275,21 +317,20 @@ uint32_t nso_flags(const std::string& path) {
 struct ScriptedPress { uint64_t bit; double at; int hold_ms; bool by_frame = false; };
 std::shared_ptr<nxrt::hid::ManualInputSource> g_pad;
 std::vector<ScriptedPress> g_presses;
-DWORD WINAPI press_thread(LPVOID) {
-    const ULONGLONG t0 = GetTickCount64();
+void press_thread(void*) {
+    const uint64_t t0 = tick_ms();
     for (const ScriptedPress& p : g_presses) {
         if (p.by_frame) {
-            while (!nxrt::nvn::backend_installed() || nxrt::nvn::backend_stats().presents < static_cast<uint64_t>(p.at)) Sleep(20);
+            while (!nxrt::nvn::backend_installed() || nxrt::nvn::backend_stats().presents < static_cast<uint64_t>(p.at)) sleep_ms(20);
         } else {
-            const ULONGLONG due = t0 + static_cast<ULONGLONG>(p.at * 1000);
-            for (ULONGLONG now = GetTickCount64(); now < due; now = GetTickCount64()) Sleep(static_cast<DWORD>(due - now > 50 ? 50 : due - now));
+            const uint64_t due = t0 + static_cast<uint64_t>(p.at * 1000);
+            for (uint64_t now = tick_ms(); now < due; now = tick_ms()) sleep_ms(static_cast<uint32_t>(due - now > 50 ? 50 : due - now));
         }
-        NXLOG_I("boot", "scripted press at %.1f s", (GetTickCount64() - t0) / 1000.0);
+        NXLOG_I("boot", "scripted press at %.1f s", (tick_ms() - t0) / 1000.0);
         g_pad->press(0, p.bit);
-        Sleep(p.hold_ms);
+        sleep_ms(static_cast<uint32_t>(p.hold_ms));
         g_pad->release(0, p.bit);
     }
-    return 0;
 }
 void parse_presses(const std::string& spec) {
     using namespace nxrt::hid;
@@ -314,10 +355,10 @@ void parse_presses(const std::string& spec) {
 }
 
 // [boot] screenshot_at / screenshot_every: shot_<n>.png of the presented frame in the working directory.
-DWORD WINAPI shot_thread(LPVOID) {
+void shot_thread(void*) {
     const int64_t first = nxrt::config_get_int("boot", "screenshot_at", 0), every = nxrt::config_get_int("boot", "screenshot_every", 0);
     int n = 0;
-    Sleep(static_cast<DWORD>(first * 1000));
+    sleep_ms(static_cast<uint32_t>(first * 1000));
     for (;;) {
         if (g_gfx_renderer) {
             char path[64];
@@ -326,14 +367,13 @@ DWORD WINAPI shot_thread(LPVOID) {
             NXLOG_I("boot", "screenshot requested: %s", path);
         }
         if (every <= 0) break;
-        Sleep(static_cast<DWORD>(every * 1000));
+        sleep_ms(static_cast<uint32_t>(every * 1000));
     }
-    return 0;
 }
 
 // [boot] max_seconds: log the state and end the process with exit code 124.
-DWORD WINAPI deadline_thread(LPVOID p) {
-    Sleep(static_cast<DWORD>(reinterpret_cast<uintptr_t>(p)));
+void deadline_thread(void* p) {
+    sleep_ms(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)));
     NXLOG_W("boot", "max_seconds reached: the guest is still running; ending the process");
     nxrt::log_flush();
     if (nxrt::nvn::backend_installed()) {
@@ -348,8 +388,14 @@ DWORD WINAPI deadline_thread(LPVOID p) {
     nxrt::runlog_end("max_seconds", 124, true);
     nxrt::profile_flush();     // profile-guided builds: a timed run ([boot] max_seconds) keeps its counters
     nxrt::log_flush();
-    TerminateProcess(GetCurrentProcess(), 124);
-    return 0;
+    nxrt::os::process_terminate(124);
+}
+
+// A detached helper thread (the default stack: it runs host code only).
+void spawn_helper(nxrt::os::ThreadFn fn, void* arg, const char* name) {
+    nxrt::os::ThreadDesc d;
+    d.name = name;
+    if (nxrt::os::Thread* t = nxrt::os::thread_create(d, fn, arg)) nxrt::os::thread_detach(t);
 }
 
 // Command line (or NXRT_FS_*), else the ini, else the build's default.
@@ -380,9 +426,10 @@ void check_cpu_or_exit(uint32_t needs) {
                      yes(FEFW_CPU_CX16));
         std::fclose(f);
     }
+#ifdef _WIN32
     MessageBoxA(nullptr, msg.c_str(), "fefw: this processor is too old", MB_OK | MB_ICONERROR);
-    TerminateProcess(GetCurrentProcess(), 4);
-    for (;;) {}
+#endif
+    nxrt::os::process_terminate(4);
 }
 
 }  // namespace
@@ -405,7 +452,8 @@ extern "C" int fefw_rt_main(int argc, char** argv, const FefwRtModules* m) {
     return fefw_run(argc, argv);
 }
 #else
-int main(int argc, char** argv) {
+namespace {
+int fefw_start(int argc, char** argv) {
     check_cpu_or_exit(FEFW_CPU_NEEDS_FMA_BUILD);     // the libraries of recomp/games/fefw are compiled with -mfma
     const NxModule* nx[6] = {&nxmod_rtld, &nxmod_main, &nxmod_subsdk0, &nxmod_subsdk1, &nxmod_subsdk2, &nxmod_sdk};
     const uint32_t* abi[6] = {&nxmod_rtld_abi, &nxmod_main_abi, &nxmod_subsdk0_abi, &nxmod_subsdk1_abi, &nxmod_subsdk2_abi, &nxmod_sdk_abi};
@@ -415,6 +463,41 @@ int main(int argc, char** argv) {
     }
     return fefw_run(argc, argv);
 }
+}  // namespace
+
+#ifdef _WIN32
+int main(int argc, char** argv) { return fefw_start(argc, argv); }
+#else
+namespace {
+struct MainArgs {
+    int argc;
+    char** argv;
+    int rc;
+};
+}  // namespace
+
+int main(int argc, char** argv) {
+    // malloc stays on the brk heap (below 39 bits for a -no-pie exe): one arena, large blocks are still brk-backed up to 32 MiB
+    mallopt(M_ARENA_MAX, 1);
+    mallopt(M_MMAP_THRESHOLD, 32 << 20);
+    mallopt(M_TRIM_THRESHOLD, 256 << 20);
+    MainArgs a{argc, argv, 1};
+    nxrt::os::fault_thread_init();       // the main thread too: a fault here must still reach the handlers
+    nxrt::os::ThreadDesc d;
+    d.stack_size = 128u << 20;           // /STACK:134217728 of the Windows exe
+    d.stack_below = 0x60'0000'0000;
+    d.name = "fefw_main";
+    nxrt::os::Thread* t = nxrt::os::thread_create(d, [](void* p) { auto* m = static_cast<MainArgs*>(p); m->rc = fefw_start(m->argc, m->argv); }, &a);
+    if (!t) {
+        std::fprintf(stderr, "fefw: cannot create the 128 MiB main thread\n");
+        return 99;
+    }
+    nxrt::os::thread_join(t);
+    nxrt::log_flush();
+    std::fflush(nullptr);
+    nxrt::os::process_terminate(a.rc);
+}
+#endif
 #endif
 
 namespace {
@@ -491,8 +574,7 @@ constexpr int kBuildOk = 0, kBuildError = 1, kBuildStopped = 5;
         nxrt::platform::shutdown();
         nxrt::shutdown();
         nxrt::log_flush();
-        TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
-        for (;;) Sleep(1000);
+        nxrt::os::process_terminate(code);
     };
     auto fail = [&](const std::string& why) {
         st.state = "error";
@@ -594,7 +676,7 @@ constexpr int kBuildOk = 0, kBuildError = 1, kBuildStopped = 5;
     write_build_status(status_path, st);
     say_build(fefw_build::end_line(st));
     finish(r.cancelled ? kBuildStopped : kBuildOk);
-    for (;;) Sleep(1000);                                       // finish ends the process
+    for (;;) sleep_ms(1000);                                    // finish ends the process
 }
 
 int fefw_run(int argc, char** argv) {
@@ -699,7 +781,7 @@ int fefw_run(int argc, char** argv) {
                 GpuBoot& b = g_gpu_boot;
                 b.headless = headless;
                 b.disp = disp;
-                b.main_tid = GetCurrentThreadId();
+                b.main_tid = nxrt::os::thread_current_id();
                 b.started = nxrt::log_uptime();
                 nxrt::boot_gpu_set_wait(&gpu_boot_wait);
                 std::thread(&gpu_boot_run).detach();   // done is signalled under the mutex; nothing joins it (an early exit must not)
@@ -749,7 +831,7 @@ int fefw_run(int argc, char** argv) {
     // 1. map, 2. register
     for (const GameModule& g : kModules) {
         const bool is_main = !std::strcmp(g.file, "main");
-        const std::string path = is_main && !main_nso.empty() ? main_nso : exefs + "\\" + g.file;
+        const std::string path = is_main && !main_nso.empty() ? main_nso : exefs + kPathSep + g.file;
         if (!file_exists(path)) die("module file %s not found (set [fs] exefs, and [fs] main for the uncompressed main)", path.c_str());
         const uint32_t flags = nso_flags(path);
         if (flags != 0xFFFFFFFFu && (flags & 0x80u))
@@ -787,11 +869,11 @@ int fefw_run(int argc, char** argv) {
         g_pad = std::make_shared<nxrt::hid::ManualInputSource>();
         g_pad->connect(0, nxrt::hid::NpadStyle::FullKey);
         nxrt::hid::set_input_source(g_pad);
-        CreateThread(nullptr, 0, press_thread, nullptr, 0, nullptr);
+        spawn_helper(press_thread, nullptr, "fefw_press");
     }
-    if (nxrt::config_get_int("boot", "screenshot_at", 0) > 0) CreateThread(nullptr, 0, shot_thread, nullptr, 0, nullptr);
+    if (nxrt::config_get_int("boot", "screenshot_at", 0) > 0) spawn_helper(shot_thread, nullptr, "fefw_shot");
     if (const int64_t s = nxrt::config_get_int("boot", "max_seconds", 0); s > 0)
-        CreateThread(nullptr, 0, deadline_thread, reinterpret_cast<void*>(static_cast<uintptr_t>(s * 1000)), 0, nullptr);
+        spawn_helper(deadline_thread, reinterpret_cast<void*>(static_cast<uintptr_t>(s * 1000)), "fefw_deadline");
 
     // 4. the main thread: main.npdm says 1 MiB of stack, priority 44, core 0 (runtime/games/ObeliskChamber/ObeliskChamber_core.cpp)
     const uint64_t stack = static_cast<uint64_t>(nxrt::config_get_int("boot", "main_stack_kb", 1024)) << 10;
