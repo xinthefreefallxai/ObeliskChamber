@@ -2,7 +2,7 @@
 """One-command setup for the native Linux build: the player's own dump (or .nup) becomes a playable install (run from a staged
 tools/build folder, game-build/scripts/stage_release_linux.sh; Python with the lifter's packages, tools/.venv in a checkout).
 
-    python3 -I tools/build/setup.py --game <dump folder | .nup file> [--install DIR] [--jobs N] [--cpu auto|fma|compat|znver2|znver3|znver5]
+    python3 -I tools/build/setup.py --game <dump folder | .nup file> [--install DIR] [--jobs N] [--cpu auto|fma|compat|znver2|znver3|znver4|znver5]
     python3 -I tools/build/setup.py --check --game <dump folder | .nup file> [--install DIR]
 
 The package ships no game code. This is the launcher's Set up of the release package (launcher/src-tauri/src/setup.rs PACKAGE_STEPS,
@@ -921,7 +921,7 @@ def main():
     ap.add_argument('--game', required=True, help='your decrypted dump (a folder with exefs/ and romfs/, or a dump root) or a .nup package; only read')
     ap.add_argument('--install', help='the install folder (default: the package folder); the ELF, exefs, shader cache, save/ and the ini go here')
     ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) - 1), help='parallel compile and translation jobs (memory: about 2 GiB each)')
-    ap.add_argument('--cpu', default='auto', help='the build for the processor: fma, compat, auto, or a family for a build farm: znver2 (Steam Deck), znver3, znver5')
+    ap.add_argument('--cpu', default='auto', help='the build for the processor: fma, compat, auto, or a family for a build farm: znver2 (Steam Deck), znver3, znver4, znver5')
     ap.add_argument('--lighting-edit', action='store_true', help='experimental decompiled lighting shader (needs spirv-cross and glslang)')
     ap.add_argument('--check', action='store_true', help='only say whether every step is current (JSON line); exit 0 current, 3 not')
     args = ap.parse_args()

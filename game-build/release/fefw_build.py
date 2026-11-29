@@ -98,8 +98,8 @@ CPU_VARIANTS = {
 # znver5). fefw_rt checks only the FMA build's features at start (FEFW_CPU_NEEDS_FMA_BUILD): running one on an older processor is the
 # publisher's mistake to avoid (setup.py writes the variant into .farm/manifest), the host does not stop it before an illegal instruction.
 #   znver2  AMD Zen 2: Steam Deck (Van Gogh), Ryzen 3000 / 4000     znver3  Zen 3 and 3+: Ryzen 5000 / 6000 / 7035
-#   znver5  Zen 5: Ryzen 9000 (AVX-512)
-for _v in ('znver2', 'znver3', 'znver5'):
+#   znver4  Zen 4: Steam Machine, Ryzen 7000 (AVX-512)     znver5  Zen 5: Ryzen 9000 (AVX-512)
+for _v in ('znver2', 'znver3', 'znver4', 'znver5'):
     CPU_VARIANTS[_v] = {'mcpu': _v, 'needs': 'FEFW_CPU_NEEDS_FMA_BUILD', 'features': ('cx16', 'sse4_2', 'avx', 'fma'), 'link': [], 'family': True}
 # recomp/cmake/NxRecomp.cmake flags for the lifted code, in clang (not clang-cl) syntax, plus NX_INLINE_INDIRECT
 # (recomp/games/fefw/CMakeLists.txt); -mcpu per variant. -ffp-contract=off: no multiply and add is fused that the guest kept apart.
@@ -1602,7 +1602,7 @@ def main():
     ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument('--keep', action='store_true', help='keep the generated sources and all build files')
     ap.add_argument('--check', action='store_true', help='only say whether <game>/build/done.json matches these tools')
-    ap.add_argument('--cpu', default='auto', help='the build for the processor: fma, compat, auto, or one family for a build farm: znver2, znver3, znver5 (CPU_VARIANTS)')
+    ap.add_argument('--cpu', default='auto', help='the build for the processor: fma, compat, auto, or one family for a build farm: znver2, znver3, znver4, znver5 (CPU_VARIANTS)')
     ap.add_argument('--pgo-gen', help='developer: build instrumented for a profile, linking this profile runtime library (.a)')
     ap.add_argument('--pgo-use', help='developer: build with this profile (.profdata)')
     ap.add_argument('--mcpu', help='developer: -mcpu for the lifted code instead of the variant one (e.g. znver2: this PC only)')
