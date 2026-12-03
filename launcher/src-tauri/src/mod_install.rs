@@ -11,7 +11,9 @@
 //! - like theirs, everything a mod holds next to romfs/ and exefs/ is copied with it (a mod's own data folders, its manifest, README,
 //!   LICENSE and source), within a budget (EXTRA_MAX_*): hidden entries (a leading `.` or the Windows hidden attribute), `__MACOSX` and
 //!   links are left out at every depth, and the names the launcher itself uses inside a mod folder are reserved (see META_FILES);
-//! - an archive with paths that differ only in case is refused;
+//! - folders whose names differ only in case are one folder (as Windows merges them), and an archive with two files whose paths
+//!   differ only in case, or a file and a folder of one name, is refused (CaseGuard): the result does not depend on the file system;
+//! - the extra content's budget is for all the mods picked in one install together;
 //! - nothing happens while the game or Set up runs (main.rs).
 //! Like Eden's installer, a pack holding several mods installs each as its own folder.
 
@@ -184,28 +186,49 @@ fn is_device_name(s: &str) -> bool {
             && stem.chars().nth(3).is_some_and(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³')))
 }
 
-/// Refuses an archive holding paths that differ only in case: Windows would let one overwrite the other, Linux would keep both.
+/// Makes an archive's paths independent of the file system's case rules. Folders whose names differ only in case are one folder,
+/// spelt as the archive first spells it (Windows merges them anyway; Linux would keep two, and the game reads RomFS paths without
+/// regard to case), so a pack stitched from `Data/` and `data/` installs as it did before. Two *files* at the same path apart from
+/// case, or a file where a folder of that name is (in any case), would overwrite or hide each other: such an archive is refused.
+/// The same file path spelt the same way twice (a duplicate entry) is left to overwrite, as before.
 #[derive(Default)]
-struct CaseGuard(HashMap<String, String>);
+struct CaseGuard {
+    /// lower-case path -> (the spelling it is unpacked under, is a file)
+    seen: HashMap<String, (PathBuf, bool)>,
+    /// lower-case path of a file -> its whole path as the archive spells it (two spellings of one file are a clash)
+    files: HashMap<String, PathBuf>,
+}
 
 impl CaseGuard {
-    fn check(&mut self, rel: &Path) -> Result<(), String> {
-        let (mut key, mut spelt) = (String::new(), String::new());
-        for c in rel.components() {
-            let s = c.as_os_str().to_string_lossy();
+    /// The path to unpack `rel` to (its folders in their first spelling), or why the archive is refused.
+    fn place(&mut self, rel: &Path, is_dir: bool) -> Result<PathBuf, String> {
+        let parts: Vec<_> = rel.components().map(|c| c.as_os_str().to_owned()).collect();
+        let (mut key, mut out) = (String::new(), PathBuf::new());
+        for (i, s) in parts.iter().enumerate() {
+            let file = !is_dir && i + 1 == parts.len();
             key.push('/');
-            key.push_str(&s.to_lowercase());
-            spelt.push('/');
-            spelt.push_str(&s);
-            match self.0.get(&key) {
-                Some(prev) if *prev != spelt => return Err(format!("The archive holds paths that differ only in case ({}): not installed.", rel.display())),
-                Some(_) => {}
+            key.push_str(&s.to_string_lossy().to_lowercase());
+            match self.seen.get(&key) {
+                Some((_, was_file)) if file != *was_file => {
+                    return Err(format!("The archive holds a file and a folder of one name ({}): not installed.", rel.display()));
+                }
+                Some((spelt, _)) => {
+                    // a file met again: only the very same spelling (a duplicate entry) is let through, as before
+                    if file && self.files.get(&key).map(PathBuf::as_path) != Some(rel) {
+                        return Err(format!("The archive holds files whose paths differ only in case ({}): not installed.", rel.display()));
+                    }
+                    out = spelt.clone();
+                }
                 None => {
-                    self.0.insert(key.clone(), spelt.clone());
+                    out.push(s);
+                    self.seen.insert(key.clone(), (out.clone(), file));
+                    if file {
+                        self.files.insert(key.clone(), rel.to_path_buf());
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(out)
     }
 }
 
@@ -244,12 +267,15 @@ fn unpack_zip(archive: &Path, dest: &Path) -> Result<(), String> {
     // for the progress bar only: the sizes the entries claim (the copy itself is capped whatever they say)
     let claimed: u64 = (0..zip.len()).filter_map(|i| zip.by_index_raw(i).ok().map(|e| e.size())).fold(0u64, |a, b| a.saturating_add(b));
     set_progress("unpack", 0, claimed.min(MAX_BYTES));
+    // every path is placed before anything is unpacked, so a refused archive leaves nothing half written
     let mut guard = CaseGuard::default();
+    let mut placed: Vec<Option<PathBuf>> = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
         let e = zip.by_index_raw(i).map_err(|e| format!("Could not read the archive: {e}"))?;
-        if let (false, Some(rel)) = (e.is_symlink(), safe_rel(e.name())) {
-            guard.check(&rel)?;
-        }
+        placed.push(match (e.is_symlink(), safe_rel(e.name())) {
+            (false, Some(rel)) => Some(guard.place(&rel, e.is_dir())?),
+            _ => None,
+        });
     }
     let mut total = 0u64;
     for i in 0..zip.len() {
@@ -257,7 +283,7 @@ fn unpack_zip(archive: &Path, dest: &Path) -> Result<(), String> {
         if e.is_symlink() {
             continue;
         }
-        let Some(rel) = safe_rel(e.name()) else { return Err(format!("The archive holds an unsafe path ({}): not installed.", e.name())) };
+        let Some(rel) = placed[i].clone() else { return Err(format!("The archive holds an unsafe path ({}): not installed.", e.name())) };
         let out = dest.join(rel);
         if e.is_dir() {
             fs::create_dir_all(&out).map_err(|e| format!("Could not create a folder: {e}"))?;
@@ -283,9 +309,10 @@ fn unpack_7z(archive: &Path, dest: &Path) -> Result<(), String> {
             return Ok(true);
         }
         let Some(rel) = safe_rel(entry.name()) else { return fail(&mut why, format!("The archive holds an unsafe path ({}): not installed.", entry.name())) };
-        if let Err(m) = guard.check(&rel) {
-            return fail(&mut why, m);
-        }
+        let rel = match guard.place(&rel, entry.is_directory()) {
+            Ok(p) => p,
+            Err(m) => return fail(&mut why, m),
+        };
         let out = dest.join(rel);
         if entry.is_directory() {
             fs::create_dir_all(&out).map_err(|e| sevenz_rust2::Error::Io(e, "".into()))?;
@@ -633,11 +660,13 @@ fn extra_entries(src: &Path) -> Result<Vec<(std::ffi::OsString, PathBuf, bool)>,
         let ft = e.file_type().map_err(|e| e.to_string())?;
         let n = e.file_name().to_string_lossy().into_owned();
         let lower = n.to_lowercase();
-        if ft.is_symlink() || is_hidden(&e) || TEMP_FILES.contains(&lower.as_str()) {
+        let is_meta = META_FILES.contains(&lower.as_str());
+        // the launcher's own files and READMEs were copied whatever their attributes before: a hidden mod.json still counts
+        let named = is_meta || README_FILES.contains(&lower.as_str());
+        if ft.is_symlink() || (is_hidden(&e) && !named) || TEMP_FILES.contains(&lower.as_str()) {
             continue;
         }
         let is_part = lower == "romfs" || lower == "exefs";
-        let is_meta = META_FILES.contains(&lower.as_str());
         if !seen.insert(lower.clone()) {
             return Err(format!("The mod holds two entries named {n} that differ only in case: not installed."));
         }
@@ -664,7 +693,7 @@ fn extra_size(entries: &[(std::ffi::OsString, PathBuf, bool)], max_files: u64, m
     }
     if files > max_files || bytes > max_bytes {
         return Err(format!(
-            "it holds {files} files / {} MB besides romfs and exefs (the limit is {max_files} files / {} MB): not installed. Put it into mods/ by hand if it should be.",
+            "it holds {files} files / {} MB besides romfs and exefs (the room left in one install is {max_files} files / {} MB): not installed. Put it into mods/ by hand if it should be.",
             bytes / 1_000_000,
             max_bytes / 1_000_000
         ));
@@ -765,7 +794,9 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
     let _p = ProgressScope;
     // before anything is installed: every mod is still in the source and its extra content is within the budget (so a later pick
     // cannot fail for that after earlier ones are in); the total is what install_one copies, for the progress bar
+    // the budget holds for the picks together, not for each: a pack of many mods cannot copy many times the limit
     let mut total = 0u64;
+    let (mut extra_files, mut extra_bytes) = (0u64, 0u64);
     for (name, src) in &names {
         if !(child_ci(src, "romfs").is_some() || child_ci(src, "exefs").is_some()) {
             return Err(format!("{name}: that mod is not in the source any more."));
@@ -775,7 +806,13 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
                 total += tree_size(&d, false).map_err(|e| format!("{name}: {e}"))?.1;
             }
         }
-        total += extra_entries(src).and_then(|x| extra_size(&x, EXTRA_MAX_FILES, EXTRA_MAX_BYTES)).map_err(|e| format!("{name}: {e}"))?.1;
+        let left = (EXTRA_MAX_FILES - extra_files, EXTRA_MAX_BYTES - extra_bytes);
+        let (f, b) = extra_entries(src).and_then(|x| extra_size(&x, left.0, left.1)).map_err(|e| {
+            if extra_files == 0 && extra_bytes == 0 { format!("{name}: {e}") } else { format!("{name}, with the mods picked before it: {e}") }
+        })?;
+        extra_files += f;
+        extra_bytes += b;
+        total += b;
     }
     set_progress("install", 0, total);
     for (name, src) in &names {
@@ -948,25 +985,110 @@ mod tests {
     }
 
     #[test]
-    fn archives_with_paths_differing_only_in_case_are_refused() {
+    fn files_differing_only_in_case_are_refused_folders_merge() {
         let g = tmp("case");
         let mods = g.join("mods");
         let arc = g.join("c.zip");
-        for files in [
-            vec![("A/romfs/x.bin", &b"1"[..]), ("A/RomFS/y.bin", b"2")],
-            vec![("A/romfs/x.bin", b"1"), ("A/Data/f.txt", b"1"), ("A/data/g.txt", b"2")],
-            vec![("A/romfs/x.bin", b"1"), ("A/readme.md", b"1"), ("A/README.MD", b"2")],
+        // refused: two files at one path apart from case, or a file where a folder of that name is
+        for (files, why) in [
+            (vec![("A/romfs/x.bin", &b"1"[..]), ("A/readme.md", b"1"), ("A/README.MD", b"2")], "differ only in case"),
+            (vec![("A/romfs/a/x.bin", b"1"), ("A/romfs/A/X.BIN", b"2")], "differ only in case"),
+            // the same file name under two spellings of its folder
+            (vec![("A/romfs/x.bin", b"1"), ("A/Data/f.txt", b"1"), ("A/data/f.txt", b"2")], "differ only in case"),
+            (vec![("A/romfs/x.bin", b"1"), ("A/notes", b"1"), ("A/Notes/n.txt", b"2")], "a file and a folder"),
+            (vec![("A/romfs/x.bin", b"1"), ("A/x", b"1"), ("A/x/y", b"2")], "a file and a folder"),
         ] {
             zip_of(&arc, &files);
             let e = inspect(&mods, &arc).unwrap_err();
-            assert!(e.contains("differ only in case"), "{e}");
+            assert!(e.contains(why), "{e}");
             assert!(names_in(&mods).is_empty(), "no staging folder left");
         }
+        // (a duplicate entry with the very same spelling is let through by CaseGuard; the zip writer here cannot make one to test)
+        let mut g2 = CaseGuard::default();
+        assert!(g2.place(Path::new("A/romfs/x.bin"), false).is_ok() && g2.place(Path::new("A/romfs/x.bin"), false).is_ok());
+        // folders that differ only in case are one folder, spelt as the archive first spells it (as Windows merged them before)
+        zip_of(&arc, &[("A/romfs/x.bin", b"1"), ("A/RomFS/y.bin", b"2"), ("A/Data/f.txt", b"1"), ("A/data/g.txt", b"2"), ("A/Docs/a", b"1"), ("A/docs/b", b"2")]);
+        let pv = inspect(&mods, &arc).unwrap();
+        install(&mods, &pv.session, &[Pick { rel: pv.candidates[0].rel.clone(), name: "A".into() }]).unwrap();
+        let m = mods.join("A");
+        for f in ["romfs/x.bin", "romfs/y.bin", "Data/f.txt", "Data/g.txt", "Docs/a", "Docs/b"] {
+            assert!(m.join(f).is_file(), "{f}");
+        }
+        assert_eq!(names_in(&m), vec!["Data", "Docs", "romfs"]);
+        let _ = fs::remove_dir_all(&m);
         // companion files keep being installed in lower case, as the Windows lookup did
         zip_of(&arc, &[("A/romfs/x.bin", b"1"), ("A/README.MD", b"r"), ("A/Mod.JSON", b"{}"), ("A/Thumb.PNG", b"p"), ("A/License", b"l")]);
         let pv = inspect(&mods, &arc).unwrap();
         install(&mods, &pv.session, &[Pick { rel: pv.candidates[0].rel.clone(), name: "A".into() }]).unwrap();
         assert_eq!(names_in(&mods.join("A")), vec!["License", "mod.json", "readme.md", "romfs", "thumb.png"]);
+        let _ = fs::remove_dir_all(&g);
+    }
+
+    fn sevenz_of(path: &Path, files: &[(&str, &[u8])]) {
+        let mut w = sevenz_rust2::ArchiveWriter::create(path).unwrap();
+        for (n, b) in files {
+            w.push_archive_entry(sevenz_rust2::ArchiveEntry::new_file(n), Some(*b)).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn a_7z_archive_gets_the_same_case_rules() {
+        let g = tmp("case7z");
+        let mods = g.join("mods");
+        let arc = g.join("c.7z");
+        sevenz_of(&arc, &[("A/romfs/x.bin", b"1"), ("A/readme.md", b"1"), ("A/README.MD", b"2")]);
+        let e = inspect(&mods, &arc).unwrap_err();
+        assert!(e.contains("differ only in case"), "{e}");
+        assert!(names_in(&mods).is_empty(), "no staging folder left");
+        sevenz_of(&arc, &[("A/romfs/x.bin", b"1"), ("A/RomFS/y.bin", b"2"), ("A/Data/f.txt", b"1"), ("A/data/g.txt", b"2")]);
+        let pv = inspect(&mods, &arc).unwrap();
+        install(&mods, &pv.session, &[Pick { rel: pv.candidates[0].rel.clone(), name: "A".into() }]).unwrap();
+        for f in ["romfs/x.bin", "romfs/y.bin", "Data/f.txt", "Data/g.txt"] {
+            assert!(mods.join("A").join(f).is_file(), "{f}");
+        }
+        let _ = fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn the_extra_budget_is_for_all_picks_together() {
+        let g = tmp("budget2");
+        let mods = g.join("mods");
+        let pack = g.join("pack");
+        // two mods of 60% of the file budget each: each fits alone, both together do not
+        let n = EXTRA_MAX_FILES * 6 / 10;
+        for m in ["One", "Two"] {
+            fs::create_dir_all(pack.join(m).join("romfs")).unwrap();
+            fs::create_dir_all(pack.join(m).join("many")).unwrap();
+            for i in 0..n {
+                fs::write(pack.join(m).join("many").join(i.to_string()), b"").unwrap();
+            }
+        }
+        let pv = inspect(&mods, &pack).unwrap();
+        let picks: Vec<Pick> = pv.candidates.iter().map(|c| Pick { rel: c.rel.clone(), name: c.name.clone() }).collect();
+        assert_eq!(picks.len(), 2);
+        let e = install(&mods, &pv.session, &picks).unwrap_err();
+        assert!(e.contains("picked before it"), "{e}");
+        assert!(names_in(&mods).iter().all(|n| n.starts_with('.')), "nothing was installed");
+        cancel(&pv.session);
+        let _ = fs::remove_dir_all(&g);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_hidden_manifest_or_readme_is_still_installed() {
+        let g = tmp("hiddenmeta");
+        let mods = g.join("mods");
+        let src = g.join("s");
+        fs::create_dir_all(src.join("romfs")).unwrap();
+        fs::write(src.join("mod.json"), "{}").unwrap();
+        fs::write(src.join("README.md"), "r").unwrap();
+        fs::write(src.join("notes.txt"), "n").unwrap();
+        for f in ["mod.json", "README.md", "notes.txt"] {
+            assert!(std::process::Command::new("attrib").arg("+h").arg(src.join(f)).status().unwrap().success());
+        }
+        install_folder(&mods, &src, "H").unwrap();
+        assert_eq!(names_in(&mods.join("H")), vec!["mod.json", "readme.md", "romfs"]);
         let _ = fs::remove_dir_all(&g);
     }
 
