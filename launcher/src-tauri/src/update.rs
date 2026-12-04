@@ -95,7 +95,7 @@ pub(crate) fn system_tool(name: &str) -> PathBuf {
     if p.is_file() { p } else { PathBuf::from(name) }
 }
 
-fn curl() -> Command {
+pub(crate) fn curl() -> Command {
     let mut c = Command::new(system_tool(CURL));
     c.args(["--fail", "--location", "--silent", "--show-error", "--user-agent", AGENT]);
     crate::setup::quiet(&mut c);
