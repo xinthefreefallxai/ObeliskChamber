@@ -163,7 +163,7 @@
 .trinity-count { color: var(--t-faint); font-size: 10.5px; white-space: nowrap; }
 .trinity-count b { color: var(--t-dim); font-weight: 600; }
 
-.trinity-houses { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.trinity-houses { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; align-items: stretch; }   /* also a .row on wide windows (trinity-ui.js) */
 .trinity-house {
   position: relative;
   display: flex;

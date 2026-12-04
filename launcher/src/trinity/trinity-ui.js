@@ -31,7 +31,7 @@ const KINDS = ['runtime', 'launcher', 'standard', 'bridge'];
 
 // tabindex="0": a stop for the launcher's controller focus (menu.js), so a pad reaches and scrolls to each card and listing
 function hostCard(house) {
-  return `<article class="trinity-house" tabindex="0" data-tone="${esc(house.tone)}" style="--house-accent:${esc(house.accent)}">
+  return `<article class="trinity-house" tabindex="0" id="trinity-house-${esc(house.id)}" data-tone="${esc(house.tone)}" style="--house-accent:${esc(house.accent)}">
     <div class="trinity-house-top">
       <span class="trinity-monogram">${esc(house.monogram)}</span>
       <span class="trinity-status"><i></i>${esc(house.status)}</span>
@@ -48,7 +48,7 @@ function hostCard(house) {
 
 function listingRow(item) {
   const kind = KINDS.includes(item.kind) ? t(`trinityPage.kind.${item.kind}`) : item.kind;
-  return `<article class="trinity-listing" tabindex="0" data-kind="${esc(item.kind)}" data-hosts="${esc(item.hosts.join(' '))}" data-search="${esc(`${item.id} ${item.name} ${item.summary} ${item.kind} ${kind} ${item.hosts.map(labelForHost).join(' ')}`.toLowerCase())}">
+  return `<article class="trinity-listing" tabindex="0" id="trinity-listing-${esc(item.id)}" data-kind="${esc(item.kind)}" data-hosts="${esc(item.hosts.join(' '))}" data-search="${esc(`${item.id} ${item.name} ${item.summary} ${item.kind} ${kind} ${item.hosts.map(labelForHost).join(' ')}`.toLowerCase())}">
     <div class="trinity-listing-main">
       <div class="trinity-listing-id">${esc(item.id)}</div>
       <h3>${esc(item.name)}</h3>
@@ -135,7 +135,7 @@ export function renderTrinity(view) {
           <span class="trinity-panel-icon">${icon('key')}</span>
           <div><span class="trinity-kicker">${tx('prefixKicker')}</span><h2>${tx('prefixTitle')}</h2></div>
         </div>
-        <p class="trinity-panel-copy">${tx('prefixCopy')}</p>
+        <p class="trinity-panel-copy">${tx('prefixCopy').replace(/(^|[\s(（])(trinity\.|nxp\.)/g, '$1<code>$2</code>')}</p>
         <div class="trinity-prefix-table" tabindex="0">${prefixRows()}</div>
         <div class="trinity-checker">
           <label for="trinity-prefix-check">${tx('checkLabel')}</label>
@@ -186,6 +186,17 @@ export function renderTrinity(view) {
     view.querySelector('#trinity-registry')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     view.querySelector('#trinity-search')?.focus({ preventScroll: true });
   });
+
+  // The launcher cards sit side by side on a wide window: make them one .row there, so Left / Right move between them and
+  // Up / Down leave the row (menu.js). Stacked in one column on a narrow window, each card stays its own stop for Up / Down.
+  const houses = view.querySelector('.trinity-houses');
+  const wide = window.matchMedia('(min-width: 921px)');
+  const lay = () => {
+    if (!document.contains(houses)) return void wide.removeEventListener('change', lay);   // the page was left
+    houses.classList.toggle('row', wide.matches);
+  };
+  houses.classList.toggle('row', wide.matches);
+  wide.addEventListener('change', lay);
 
   search.addEventListener('input', applyFilter);
   view.querySelectorAll('[data-filter]').forEach((button) => {
