@@ -12,6 +12,8 @@ Copied by Trinity's `integrations/sync-trinity.ps1`: `catalog.json` and `prefixe
 Local changes, each marked "ObeliskChamber change" in `trinity-ui.js` and offered to Trinity:
 - the ObeliskChamber note is player-facing text, not a test note about the 0.3.2 package;
 - an `arrow-down` icon, which the Browse button asks for (upstream drew the fallback cube);
-- "The shared prefix proposal" in place of a reference to issue #165.
+- "The shared prefix proposal" in place of a reference to issue #165;
+- the filter buttons sit in a `.row`, so Left/Right move between them on a pad;
+- `../pages/trinity.js` fills the help box with `nav.trinityHelp`.
 
 Otherwise change these files in Trinity and copy them again with the sync script, then re-apply the local changes.

@@ -17,7 +17,7 @@ const HOST_COPY = {
   'obelisk-chamber': {
     intro: 'A framed panel in the manner of ObeliskChamber: title-screen navigation, angular controls and gold rules around the same shared catalog.',
     // ObeliskChamber change (not in Trinity aa1f627/4c1cf19): player-facing text instead of a test note.
-    note: 'Trinity Core runs here as a code mod: put its TrinityCore folder in the mods folder, and it shows on the Mods page.'
+    note: 'Trinity Core runs here as a code mod (Windows): put its TrinityCore folder, with Trinity.dll in its exefs folder, in the mods folder. It then shows on the Mods page. Releases: github.com/XiONDiGiTaL/Trinity.'
   },
   emblemweave: {
     intro: 'A native egui page in the existing EmblemWeave rail. The shared registry is read by the page, while the launcher keeps its own widgets and themes.',
@@ -138,7 +138,7 @@ export function renderTrinity(view, options = {}) {
       </div>
       <div class="trinity-toolbar">
         <label class="trinity-search">${icon('search')}<input id="trinity-search" type="search" placeholder="Search listings, launchers or prefixes" autocomplete="off" spellcheck="false"></label>
-        <div class="trinity-filters" role="group" aria-label="Filter listings">
+        <div class="trinity-filters row" role="group" aria-label="Filter listings">
           <button type="button" class="active" data-filter="all">All</button>
           <button type="button" data-filter="runtime">Runtime</button>
           <button type="button" data-filter="launcher">Launcher</button>
