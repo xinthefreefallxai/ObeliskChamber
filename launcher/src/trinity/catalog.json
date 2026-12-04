@@ -2,8 +2,8 @@
   "schema": "trinity-catalog/1",
   "id": "trinity",
   "name": "Trinity",
-  "version": "0.2.0",
-  "revision": "2026-11-25",
+  "version": "0.3.0",
+  "revision": "2026-11-30",
   "repo": "https://github.com/XiONDiGiTaL/Trinity",
   "summary": "One shared code-mod compatibility layer for EmblemWeave, fefw-recomp and ObeliskChamber, without erasing the character of any launcher.",
   "houses": [
@@ -11,13 +11,13 @@
       "id": "emblemweave",
       "name": "EmblemWeave",
       "monogram": "EW",
-      "host_api": "nxmod-api-4",
+      "host_api": "nxmod-api-4 (0.2.0); nxmod-api-6 (0.3.0)",
       "launcher": "egui / Rust",
       "prefix": "emblemweave.",
       "accent": "#3f80ff",
       "status": "Runtime verified",
       "tone": "ok",
-      "evidence": "The development build loaded an NXP panel, persisted settings and rendered it under F1 > Advanced > Mods.",
+      "evidence": "The 0.2.0 build loaded an NXP panel and persisted settings. The installed runtime loaded 0.3.0 on API 6 and an example provider/consumer exchanged a registry table; the panel was not drawn.",
       "adapter": "Native egui page and NXP host adapter",
       "listings": 5
     },
@@ -55,17 +55,17 @@
       "id": "trinity.core",
       "name": "Trinity Core",
       "kind": "runtime",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "status": "Runtime loaded",
       "tone": "warn",
       "hosts": ["emblemweave", "fefw-recomp", "obelisk-chamber"],
-      "summary": "The shared capability registry and NXP bridge. It loads in all three runtimes; panel drawing is verified only in EmblemWeave, and the Trinity panel capture is still pending."
+      "summary": "The shared NXP bridge and trinity.registry. 0.3.0 loaded on EmblemWeave API 6 with an example provider/consumer; panel drawing is still pending."
     },
     {
       "id": "trinity.hub",
       "name": "Trinity Hub",
       "kind": "launcher",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "status": "Runtime verified",
       "tone": "ok",
       "hosts": ["emblemweave", "fefw-recomp", "obelisk-chamber"],
@@ -75,7 +75,7 @@
       "id": "trinity.prefixes",
       "name": "Prefix Registry",
       "kind": "standard",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "status": "Implemented",
       "tone": "warn",
       "hosts": ["emblemweave", "fefw-recomp", "obelisk-chamber"],
@@ -95,11 +95,11 @@
       "id": "trinity.compat",
       "name": "Compatibility Bridge",
       "kind": "bridge",
-      "version": "0.2.0",
-      "status": "Loaded on API 3/4/5",
+      "version": "0.3.0",
+      "status": "Loaded on API 3/4/5/6",
       "tone": "warn",
       "hosts": ["emblemweave", "fefw-recomp", "obelisk-chamber"],
-      "summary": "Maps the existing NxModApi 3, 4 and 5 entry points onto NXP without forcing a host API version bump. Desktop plugin loading is verified on all three; gameplay is not."
+      "summary": "Maps the existing NxModApi 3, 4, 5 and 6 entry points onto NXP without forcing a host API version bump. Desktop plugin loading is verified on all three; gameplay is not."
     }
   ],
   "capabilities": [
@@ -122,6 +122,11 @@
       "id": "frame",
       "name": "Frame hook",
       "detail": "Optional per-frame work runs on the game's presenting thread."
+    },
+    {
+      "id": "registry",
+      "name": "Plugin interface registry",
+      "detail": "Versioned provider-owned tables with discovery, withdrawal, enumeration and generation tracking."
     }
   ]
 }

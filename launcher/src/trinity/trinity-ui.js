@@ -16,7 +16,8 @@ const HOST_COPY = {
   },
   'obelisk-chamber': {
     intro: 'A framed panel in the manner of ObeliskChamber: title-screen navigation, angular controls and gold rules around the same shared catalog.',
-    note: 'Built from the upstream launcher source. The packaged 0.3.2 runtime was not rebuilt for this test.'
+    // ObeliskChamber change (not in Trinity aa1f627/4c1cf19): player-facing text instead of a test note.
+    note: 'Trinity Core runs here as a code mod: put its TrinityCore folder in the mods folder, and it shows on the Mods page.'
   },
   emblemweave: {
     intro: 'A native egui page in the existing EmblemWeave rail. The shared registry is read by the page, while the launcher keeps its own widgets and themes.',
@@ -31,6 +32,8 @@ const ICONS = {
   terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
   arrow: '<path d="M5 12h14M14 7l5 5-5 5"/>',
+  // ObeliskChamber change: the Browse button asks for 'arrow-down', which upstream lacks (it drew the fallback cube).
+  'arrow-down': '<path d="M12 5v14M7 14l5 5 5-5"/>',
   check: '<path d="M20 6L9 17l-5-5"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M14 9l2 2"/>',
   compass: '<circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2.3 4.7-4.7 2.3 2.3-4.7 4.7-2.3Z"/>'
@@ -153,7 +156,7 @@ export function renderTrinity(view, options = {}) {
           <span class="trinity-panel-icon">${icon('key')}</span>
           <div><span class="trinity-kicker">Prefix registry</span><h2>Name the owner before the interface</h2></div>
         </div>
-        <p class="trinity-panel-copy">The issue #165 proposal, made concrete: a host claims one prefix, portable services use <code>trinity.</code>, and the ABI keeps <code>nxp.</code>. Existing symbols stay valid.</p>
+        <p class="trinity-panel-copy">The shared prefix proposal, made concrete: a host claims one prefix, portable services use <code>trinity.</code>, and the ABI keeps <code>nxp.</code>. Existing symbols stay valid.</p>
         <div class="trinity-prefix-table">${prefixRows()}</div>
         <div class="trinity-checker">
           <label for="trinity-prefix-check">Try an interface name</label>
