@@ -36,6 +36,12 @@
   letter-spacing: 0;
 }
 
+/* The panel frame stays put and only the content inside it scrolls, as on the Mods page: scrolled text never runs over the
+   frame's lines. */
+body[data-screen="panel"] #view > .trinity-page { overflow: hidden; }
+.trinity-page > .trinity-scroll { gap: 22px; }
+.trinity-scroll > * { flex: none; }
+
 .trinity-page *,
 .trinity-page *::before,
 .trinity-page *::after { box-sizing: border-box; }
@@ -73,7 +79,7 @@
   background-size: 52px 52px;
   mask-image: linear-gradient(90deg, #000, transparent 75%);
 }
-.trinity-hero-copy { position: relative; z-index: 1; min-width: 0; }
+.trinity-hero-copy { position: relative; z-index: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; text-align: center; }   /* centred under the logo */
 .trinity-eyebrow, .trinity-kicker {
   display: flex;
   align-items: center;
@@ -100,7 +106,7 @@
   font-size: 13.5px;
   line-height: 1.65;
 }
-.trinity-badges { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 18px; }
+.trinity-badges { display: flex; flex-wrap: wrap; justify-content: center; gap: 7px; margin-top: 18px; }
 .trinity-badges span {
   display: inline-flex;
   align-items: center;
@@ -122,17 +128,19 @@
   align-items: center;
   gap: 7px;
   width: fit-content;
+  min-height: 27px;
   margin-top: 16px;
-  padding: 0 0 2px;
-  border: 0;
-  border-bottom: 1px solid rgba(226, 189, 92, .35);
-  background: transparent;
+  padding: 4px 12px;
+  border: 1px solid rgba(226, 189, 92, .35);   /* a box like the badges, so the cursor points at it as at any other button */
+  border-radius: var(--t-radius-sm);
+  background: rgba(0, 0, 0, .18);
   color: var(--t-gold-soft);
   font: inherit;
   font-size: 11px;
   cursor: pointer;
 }
 .trinity-jump:hover { color: var(--t-text); border-color: var(--t-line-strong); }
+.trinity-jump:focus-visible { outline: none; color: var(--t-text); border-color: var(--t-gold); background: rgba(226, 189, 92, .12); }
 .trinity-jump .trinity-icon { width: 14px; height: 14px; }
 
 

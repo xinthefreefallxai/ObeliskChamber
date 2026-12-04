@@ -81,6 +81,7 @@ export function renderTrinity(view) {
   const listings = (n) => t(n === 1 ? 'trinityPage.listingOne' : 'trinityPage.listingMany', { count: n });
 
   view.innerHTML = `<div class="page trinity-page" data-trinity-host="obelisk-chamber"${current ? ` style="--t-host-accent:${esc(current.accent)}"` : ''}>
+   <div class="page-scroll trinity-scroll">
     <section class="trinity-hero">
       <div class="trinity-logo-row">
         <img class="trinity-logo" src="${logoUrl}" alt="Trinity">
@@ -161,6 +162,7 @@ export function renderTrinity(view) {
       <span>${tx('footerCatalog', { schema: catalog.schema, revision: catalog.revision })}</span>
       <span class="trinity-footer-link">github.com/XiONDiGiTaL/Trinity</span>
     </footer>
+   </div>
   </div>`;
 
   const search = view.querySelector('#trinity-search');
