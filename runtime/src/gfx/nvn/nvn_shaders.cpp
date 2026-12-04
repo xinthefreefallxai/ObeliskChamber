@@ -17,6 +17,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -1200,10 +1201,29 @@ static void retype_int_fetches(const std::string& hash, std::string& bytes) {
                 slots[0].set, slots[0].binding);
 }
 
+namespace {
+std::atomic<uint32_t> g_gpu_vendor{0};
+}
+
+void shaders_set_gpu_vendor(uint32_t vendor) { g_gpu_vendor.store(vendor, std::memory_order_relaxed); }
+
+// [nvn] edited_shaders = auto (the default): the edited modules on NVIDIA only. The lighting edit's A/B is from an RTX 3090 Ti
+// (4K DLAA: mean fps +2.4%, 1% low +6%); its pictures should be the same on AMD and Intel, its speed there is not measured.
+// true uses them on every GPU, false never.
+bool ShaderCache::edited_wanted() {
+    if (edited_always_) return true;
+    const uint32_t v = g_gpu_vendor.load(std::memory_order_relaxed);
+    if (v == 0x10de) return true;
+    static std::atomic<bool> noted{false};
+    if (v != 0 && !noted.exchange(true))
+        NXLOG_I("nvn", "edited shaders: not used on this GPU (vendor %04x; [nvn] edited_shaders = auto uses them on NVIDIA only, true on every GPU)", v);
+    return false;
+}
+
 bool ShaderCache::read_spv(const std::string& hash, std::string& out, int* source) {
-    // [nvn] edited_shaders: a module Set up's optional step made from this shader (decompiled, edited, compiled again) takes the
-    // translated one's place here, before every change the runtime makes to a module itself.
-    if (!edited_.empty() && edited_.count(hash)) {
+    // [nvn] edited_shaders: a module Set up's lighting shader step made from this shader (decompiled, edited, compiled again) takes
+    // the translated one's place here, before every change the runtime makes to a module itself.
+    if (!edited_.empty() && edited_.count(hash) && edited_wanted()) {
         if (read_file(edited_dir_ + "/" + hash + ".spv", out) && out.size() >= 20 && out.size() % 4 == 0 && std::memcmp(out.data(), "\x03\x02\x23\x07", 4) == 0) {
             if (source) *source = 3;
             static std::atomic<int> noted{0};
@@ -1420,9 +1440,13 @@ bool ShaderCache::open(const std::string& dir) {
     dir_ = dir;
     open_ = true;
     NXLOG_I("nvn", "shader cache %s: %zu records", dir.c_str(), lines_.size());
-    // [nvn] edited_shaders (default true): modules in <shader cache>/../edited (or [nvn] edited_shaders_dir) replace the translated
-    // shaders of the same hash. The folder exists only when Set up's "decompiled lighting shader" option made it; false ignores it.
-    if (nxrt::config_get_bool("nvn", "edited_shaders", true)) {
+    // [nvn] edited_shaders (default auto: NVIDIA only, see edited_wanted): modules in <shader cache>/../edited (or [nvn]
+    // edited_shaders_dir) replace the translated shaders of the same hash. Set up's lighting shader step fills the folder (for every
+    // player); false ignores it.
+    std::string em = nxrt::config_get_str("nvn", "edited_shaders", "auto");
+    for (auto& ch : em) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    edited_always_ = em == "true" || em == "1" || em == "on" || em == "yes";
+    if (em != "false" && em != "0" && em != "off" && em != "no") {
         edited_dir_ = nxrt::config_get_str("nvn", "edited_shaders_dir", "");
         if (edited_dir_.empty()) edited_dir_ = (std::filesystem::path(dir).parent_path() / "edited").string();
         std::error_code ec;

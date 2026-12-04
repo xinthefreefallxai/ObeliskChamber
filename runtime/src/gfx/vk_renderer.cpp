@@ -551,6 +551,7 @@ struct Renderer::Impl {
             hs.display_sdr_white_nits = di.valid ? di.sdr_white_nits : 80.0f;
             extras::hdr_resolve_levels(es.hdr, di.valid && di.hdr_enabled, di.valid ? di.max_nits : 0.0f, di.sdr_white_nits, &hs.paper_white_nits, &hs.peak_nits);
             hs.peak_ratio = wanted == extras::OutputKind::Sdr8 ? 1.0f : extras::peak_ratio(hs.peak_nits, hs.paper_white_nits, static_cast<float>(es.hdr.highlight_boost));
+            hs.ui_nits = static_cast<float>(es.hdr.ui_nits);
         }
         hs.output = extras::OutputKind::Sdr8;     // the swapchain sets the real one
         extras::hdr_set_state(hs);

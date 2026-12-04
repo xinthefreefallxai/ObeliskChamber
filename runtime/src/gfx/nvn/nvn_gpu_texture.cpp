@@ -2741,7 +2741,13 @@ void tex_residency_tick(Frame& f) {
     const bool cooldown = resid_pressure_pacing() && pct < 96;
     std::unordered_set<const Texture*> reg;
     pool_registered_textures(reg);
+    // A texture whose GPU transcode is still queued or in flight keeps its levels: the transcode's regions and copies were planned for
+    // them, and a demoted image (same TexGpu, fewer levels, a new drop) would take them on the wrong mips or out of bounds.
+    std::unordered_set<const Texture*> transcoding;
+    astc_gpu_pending_textures(transcoding);
     std::vector<std::pair<uint32_t, Texture*>> cand;
+    int held = 0;                   // textures this look would have demoted but kept for a pending transcode
+    static uint64_t held_total = 0;
     for (const Texture* ct : reg) {
         Texture* t = const_cast<Texture*>(ct);
         const TexGpu* g = t->gpu;
@@ -2749,6 +2755,7 @@ void tex_residency_tick(Frame& f) {
         if (cooldown && g->promoted_ms && now - g->promoted_ms < kPromoteCooldownMs) continue;   // made whole again a moment ago
         const uint32_t age = now - g->seen_ms.load(std::memory_order_relaxed);
         if (age < idle_ms || age > 0x80000000u) continue;
+        if (!transcoding.empty() && transcoding.count(ct)) { ++held; continue; }   // idle enough, but its transcode has not landed
         cand.emplace_back(age, t);
     }
     std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -2765,11 +2772,17 @@ void tex_residency_tick(Frame& f) {
         g_gauge_demoted_mb.add(static_cast<int64_t>(saved >> 20));
         g_gauge_demotions.add(1);
     }
+    held_total += static_cast<uint64_t>(held);
     static int logged = 0;
-    if (n && (logged++ < 40 || logged % 50 == 0))
+    static uint32_t held_logged_ms = 0;   // a look that only kept textures logs at most every 10 s (it can repeat every present over the line)
+    const bool held_only = !n && held && (held_logged_ms == 0 || now - held_logged_ms >= 10000u);
+    if (held_only) held_logged_ms = now ? now : 1;
+    if ((n && (logged++ < 40 || logged % 50 == 0)) || held_only)
         NXLOG_I(kTag, "residency: video memory at %d%% of the %.2f GiB budget: %d textures unused for %u s and more demoted (%.0f MB given back; %zu demoted "
-                      "in all, %d of %zu candidates)%s", pct, static_cast<double>(budget) / (1024.0 * 1024.0 * 1024.0), n, idle_ms / 1000,
-                static_cast<double>(freed) / (1024.0 * 1024.0), g_demoted.size(), n, cand.size(), urgent ? " [urgent]" : (trim ? " [trim: residency_trim_idle_s]" : ""));
+                      "in all, %d of %zu candidates; %d kept for a pending transcode, %llu times in all)%s", pct,
+                static_cast<double>(budget) / (1024.0 * 1024.0 * 1024.0), n, idle_ms / 1000, static_cast<double>(freed) / (1024.0 * 1024.0),
+                g_demoted.size(), n, cand.size(), held, static_cast<unsigned long long>(held_total),
+                urgent ? " [urgent]" : (trim ? " [trim: residency_trim_idle_s]" : ""));
 }
 
 // Once per present: the demoted textures a draw used again (everything once the marks are incomplete) are made whole, the most recently
@@ -3465,6 +3478,11 @@ VkFormat tex_vk_format(Texture* t) {
     return g ? g->format : VK_FORMAT_UNDEFINED;
 }
 
+bool tex_hdr_promoted(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    return g && g->promoted;
+}
+
 VkImageAspectFlags tex_aspect(Texture* t) {
     TexGpu* g = tex_or_null(t);
     return g ? g->aspect : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -3630,6 +3648,11 @@ VkFormat tex_attachment_format(Texture* t, VkFormat view_format) {
 bool tex_has_storage(Texture* t) {
     TexGpu* g = tex_or_null(t);
     return g && (g->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+}
+
+VkImageUsageFlags tex_usage(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    return g ? g->usage : 0;
 }
 
 VkFormat tex_storage_format(Texture* t, VkFormat requested) {
@@ -3858,7 +3881,7 @@ void log_texture_census(const char* why) {
                                               "storage reused by a newer texture", "orphan images", "shared images", "in no texture pool",
                                               "of those CPU-filled, not rendered", "pooled, not registered again for 60 s",
                                               "pooled, registered before the previous census", "duplicate copies (same shape and bytes)"};
-    static const bool hash_on = nxrt::config_get_int("diag", "load_census", 1) >= 2;
+    static const bool hash_on = nxrt::config_get_int("diag", "load_census", 0) >= 2;
     std::unordered_map<uint64_t, int> copies;   // shape and content hash -> textures seen
     static uint32_t prev_census_ms = 0;
     const uint32_t now_ms = texture_clock_ms();

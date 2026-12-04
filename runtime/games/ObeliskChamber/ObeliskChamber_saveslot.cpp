@@ -21,24 +21,35 @@
 // slot 55 redraws its text from slot 2 (GetText). The + menu is a grid (left / right move its cursor), hence the list there.
 //
 // Each row shows what the save's own header says (below): the chapter and the play time.
+// Notes (#277): Y on a row with a save opens the on-screen keyboard (services_api.h swkbdui, the one the game's own keyboard requests use)
+// for a name or note of that slot, kept as "note.txt" in the slot's folder (the game ignores it; a save to another slot starts that slot without a note). The
+// row's label and help line show it. [fefw] save_notes = false: no notes.
 //
 // Picking a slot for Save copies nothing: the change waits for the game's first write to a file of the save other than Global (the save
 // it then makes), so a prompt that is cancelled changes nothing. Saving to another slot copies the folder in use over it (the old
-// contents are kept as "<slot>.bak"). New Game moves to an empty folder at once, with only the Global file of the one in use.
+// contents are kept as "<slot>.bak"), with what the game wrote of this save before the
+// move. New Game moves to an empty folder at once: each slot is a playthrough of its own (#292).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cctype>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <map>
 #include <initializer_list>
 #include <mutex>
+#include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ObeliskChamber_game.h"
+
+#include <zstd.h>
+
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
@@ -46,6 +57,7 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/services.h"
+#include "nxrt/services_api.h"
 
 namespace nxrt::games::ObeliskChamber {
 namespace {
@@ -65,6 +77,9 @@ enum Pending { kPendNone, kPendSave };
 uint64_t g_base = 0;
 bool g_on = true, g_hooked = false, g_failed = false;
 bool g_tc_ok = false;   // [fefw] title_continue: SetCurrent is where it was expected
+bool g_notes = true;             // [fefw] save_notes
+std::atomic<bool> g_note_open{false};   // a note's keyboard question is open (one at a time)
+constexpr size_t kNoteMax = 40;  // characters
 
 std::mutex g_mu;                 // everything below: the game's threads (the path hook) and its main thread (the menus)
 std::string g_root;              // the account save's host folder (UTF-8), known from the first path the game asks for
@@ -74,6 +89,12 @@ bool g_had_save = false;         // the slot in use was seen with a save: when i
 Pending g_pending = kPendNone;   // what the game's next write to the save does first
 std::string g_target;
 Clock::time_point g_deadline;
+Clock::time_point g_pick_at{};          // when a slot was picked for Save ([fefw] save_prompt_files)
+bool g_prompt_armed = false;            // the next read of 000/Auto is the prompt box's (one read per Save or Load pick)
+std::string g_box_slot;                 // the slot that box is to show
+bool g_close_list = false;              // a save to another slot is done: the list closes (rows_close); rows refuse A meanwhile
+std::string g_new_row;                  // the Save tab's New Slot folder when the list was opened
+bool g_prompt_made = false;             // "<root>/prompt" may exist (prompt_drop removes it)
 Clock::time_point g_written_at{};       // the game's last write to the save
 std::string g_load_slot;               // the slot whose save the game's Continue prompt is showing for the Load list
 std::vector<std::string> g_cache;      // the slots, for the labels
@@ -141,7 +162,7 @@ std::string next_free() {
         std::snprintf(b, sizeof b, "%03d", i);
         if (!has_save(b)) return b;
     }
-    return "999";
+    return std::string();   // every folder holds a save
 }
 void set_active(const std::string& slot) {
     if (slot == g_active) return;
@@ -151,6 +172,70 @@ void set_active(const std::string& slot) {
     std::string err;
     if (!config_write("fefw", "save_slot", slot, &err)) NXLOG_W(kTag, "cannot write [fefw] save_slot: %s", err.c_str());
 }
+// ---- notes (#277) ---------------------------------------------------------------------------------------------------------------------
+constexpr const char* kNoteFile = "note.txt";
+constexpr const char* kHeroFile = "hero.txt";   // the name the player gave the hero in this slot's playthrough (keep_hero_name)
+// UTF-8 cut to at most n bytes without splitting a character.
+std::string utf8_cut(std::string s, size_t n) {
+    if (s.size() <= n) return s;
+    size_t k = n;
+    while (k > 0 && (static_cast<unsigned char>(s[k]) & 0xC0) == 0x80) --k;
+    s.resize(k);
+    return s;
+}
+// Writes (or, for "", removes) the slot's note. g_mu held.
+void write_note(const std::string& slot, const std::string& text) {
+    std::error_code ec;
+    const stdfs::path at = dir_of(slot) / kNoteFile;
+    if (text.empty()) {
+        stdfs::remove(at, ec);
+        NXLOG_I(kTag, "note of slot %s removed", slot.c_str());
+        return;
+    }
+    std::ofstream f(at, std::ios::binary | std::ios::trunc);
+    f << text << "\n";
+    if (!f) NXLOG_W(kTag, "cannot write the note of slot %s", slot.c_str());
+    else NXLOG_I(kTag, "note of slot %s: %s", slot.c_str(), text.c_str());
+}
+// The note as the keyboard gave it: one line, no control characters, at most kNoteMax characters.
+std::string clean_note(const std::string& in) {
+    std::string out;
+    size_t chars = 0;
+    if (in.size() >= 2 && ((static_cast<unsigned char>(in[0]) == 0xFF && static_cast<unsigned char>(in[1]) == 0xFE) ||
+                           (static_cast<unsigned char>(in[0]) == 0xFE && static_cast<unsigned char>(in[1]) == 0xFF)))
+        return out;   // a UTF-16 file (Notepad's "Unicode"): not read
+    for (size_t i = 0; i < in.size() && chars < kNoteMax;) {
+        const unsigned char ch = static_cast<unsigned char>(in[i]);
+        size_t len = ch < 0x80 ? 1 : (ch >> 5) == 6 ? 2 : (ch >> 4) == 14 ? 3 : (ch >> 3) == 30 ? 4 : 0;
+        for (size_t k = 1; len && k < len; ++k)   // every continuation byte there
+            if (i + k >= in.size() || (static_cast<unsigned char>(in[i + k]) & 0xC0) != 0x80) len = 0;
+        if (len == 0) {      // not UTF-8 (an ANSI file's "é"): a question mark
+            out += '?';
+            ++i;
+        } else if (ch < 0x20 || ch == 0x7f) {
+            out += ' ';
+            ++i;
+        } else {
+            out.append(in, i, len);
+            i += len;
+        }
+        ++chars;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+    return out;
+}
+// The slot's note, one line ("" for none), cleaned as the keyboard's is (it may be written by hand). g_mu held.
+std::string read_note(const std::string& slot) {
+    if (!g_notes || g_root.empty()) return {};
+    std::ifstream f(dir_of(slot) / kNoteFile, std::ios::binary);
+    if (!f) return {};
+    std::string line;
+    std::getline(f, line);
+    if (line.size() >= 3 && line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);   // a BOM from a text editor
+    return clean_note(utf8_cut(line, 160));
+}
+
 // A save file's header (not compressed; the same in Auto, Chapter_* and Route_*, read from the user's files): the magic 0xCDEFBCDD at 0,
 // then at 0x28 the route's number, the part and the chapter (Chapter_Kai_1_6: 1, 1, 6; Chapter_Ism_0_2: 9, 0, 2), at 0x54 the play time
 // (hours as 16 bits, minutes, seconds) and at 0x58 when it was saved (year as 16 bits, month, day, hour, minute, second).
@@ -177,7 +262,150 @@ SaveInfo read_info(const stdfs::path& file) {
     v.ok = v.minutes < 60 && v.seconds < 60 && v.month >= 1 && v.month <= 12 && v.day >= 1 && v.day <= 31 && v.hour < 24 && v.minute < 60;
     return v;
 }
-// "Kai 1-6": the route's name is the one in the slot's chapter file for that part and chapter ("Chapter_Kai_1_6"); without one, "Ch. 1-6".
+// ---- the routes' names ---------------------------------------------------------------------------------------------------------------------
+// The save's files name a route by a short code ("Chapter_Dit_1_4"); the game's name for its lord is the message MPID_<name> of
+// Msg/<language>/Person.msbt.zst (MsgStdBn), read from the RomFS the game sees, so it follows the game's language and no text of the
+// game is kept here. A code with no known label, or a file that does not read, keeps the code.
+struct RouteLabel {
+    const char* code;
+    const char* label;
+};
+constexpr RouteLabel kRouteLabels[] = {{"Ism", "MPID_Ishmal"},   {"Kai", "MPID_Kai"},    {"Dit", "MPID_Ditlih"},
+                                       {"Led", "MPID_Leda"},     {"Seo", "MPID_Seodola"}, {"Anh", "MPID_Anhatolyah"},
+                                       {"Bel", "MPID_Beltran"},  {"Orh", "MPID_Orhel"},  {"Tal", "MPID_Talimun"}};
+// The game's message folder for the console language ([system] language).
+const char* msg_folder() {
+    using L = services::Language;
+    switch (services::profile().language) {
+        case L::Japanese: return "JPja";
+        case L::French: return "EUfr";
+        case L::German: return "EUde";
+        case L::Italian: return "EUit";
+        case L::Spanish: return "EUes";
+        case L::Chinese: case L::SimplifiedChinese: return "CNzh";
+        case L::Korean: return "KRko";
+        case L::Taiwanese: case L::TraditionalChinese: return "TWzh";
+        case L::BritishEnglish: return "EUen";
+        case L::CanadianFrench: return "USfr";
+        case L::LatinAmericanSpanish: return "USes";
+        default: return "USen";
+    }
+}
+void put_utf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) out += static_cast<char>(cp);
+    else if (cp < 0x800) out += static_cast<char>(0xC0 | cp >> 6), out += static_cast<char>(0x80 | (cp & 0x3F));
+    else if (cp < 0x10000) out += static_cast<char>(0xE0 | cp >> 12), out += static_cast<char>(0x80 | (cp >> 6 & 0x3F)), out += static_cast<char>(0x80 | (cp & 0x3F));
+    else out += static_cast<char>(0xF0 | cp >> 18), out += static_cast<char>(0x80 | (cp >> 12 & 0x3F)), out += static_cast<char>(0x80 | (cp >> 6 & 0x3F)),
+         out += static_cast<char>(0x80 | (cp & 0x3F));
+}
+// The messages of an MsgStdBn file whose labels are wanted, as UTF-8 with the control tags left out. Empty on anything unexpected.
+std::map<std::string, std::string> msbt_texts(const std::vector<uint8_t>& b, const std::vector<std::string>& wanted) {
+    std::map<std::string, std::string> out;
+    if (b.size() < 0x20 || std::memcmp(b.data(), "MsgStdBn", 8) != 0) return out;
+    const bool be = b[8] == 0xFE && b[9] == 0xFF;
+    const int enc = b[0xC];   // 0 UTF-8, 1 UTF-16
+    auto u16 = [&](size_t at) -> uint32_t { return at + 2 > b.size() ? 0 : be ? (b[at] << 8 | b[at + 1]) : (b[at + 1] << 8 | b[at]); };
+    auto u32 = [&](size_t at) -> uint32_t {
+        return at + 4 > b.size() ? 0 : be ? (uint32_t(b[at]) << 24 | b[at + 1] << 16 | b[at + 2] << 8 | b[at + 3])
+                                         : (uint32_t(b[at + 3]) << 24 | b[at + 2] << 16 | b[at + 1] << 8 | b[at]);
+    };
+    size_t lbl = 0, txt = 0, lbl_n = 0, txt_n = 0;
+    size_t at = 0x20;
+    for (uint32_t i = 0, n = u16(0xE); i < n && at + 0x10 <= b.size(); ++i) {
+        const uint32_t size = u32(at + 4);
+        if (std::memcmp(&b[at], "LBL1", 4) == 0) lbl = at + 0x10, lbl_n = size;
+        if (std::memcmp(&b[at], "TXT2", 4) == 0) txt = at + 0x10, txt_n = size;
+        at = (at + 0x10 + size + 15) & ~size_t{15};
+    }
+    if (!lbl || !txt || lbl + lbl_n > b.size() || txt + txt_n > b.size()) return out;
+    const uint32_t groups = u32(lbl), msgs = u32(txt);
+    for (uint32_t g = 0; g < groups && g < 4096; ++g) {
+        uint32_t count = u32(lbl + 4 + 8 * g), p = u32(lbl + 8 + 8 * g);
+        for (uint32_t k = 0; k < count && lbl + p < lbl + lbl_n; ++k) {
+            const size_t len = b[lbl + p];
+            if (lbl + p + 1 + len + 4 > lbl + lbl_n) break;
+            const std::string name(reinterpret_cast<const char*>(&b[lbl + p + 1]), len);
+            const uint32_t idx = u32(lbl + p + 1 + len);
+            p += static_cast<uint32_t>(1 + len + 4);
+            if (idx >= msgs || std::find(wanted.begin(), wanted.end(), name) == wanted.end()) continue;
+            const size_t from = txt + u32(txt + 4 + 4 * idx), to = idx + 1 < msgs ? txt + u32(txt + 8 + 4 * idx) : txt + txt_n;
+            if (from > to || to > txt + txt_n) continue;
+            std::string text;
+            if (enc == 1) {
+                for (size_t q = from; q + 1 < to;) {
+                    uint32_t ch = u16(q);
+                    q += 2;
+                    if (ch == 0) break;
+                    if (ch == 0x0E) {          // a tag: group, type, parameter size, parameters
+                        const uint32_t psize = u16(q + 4);
+                        q += 6 + psize;
+                        continue;
+                    }
+                    if (ch == 0x0F) {          // a tag's end: group, type
+                        q += 4;
+                        continue;
+                    }
+                    if (ch >= 0xD800 && ch < 0xE000) {     // a surrogate: a pair makes one character, anything else is dropped
+                        const uint32_t lo = q + 1 < to ? u16(q) : 0;
+                        if (ch >= 0xDC00 || lo < 0xDC00 || lo >= 0xE000) continue;
+                        ch = 0x10000 + ((ch - 0xD800) << 10) + (lo - 0xDC00), q += 2;
+                    }
+                    put_utf8(text, ch);
+                }
+            } else if (enc == 0) {
+                for (size_t q = from; q < to && b[q] != 0; ++q) text += static_cast<char>(b[q]);
+            }
+            if (!text.empty()) out[name] = text;
+        }
+    }
+    return out;
+}
+// The route code's name in the game's language (the message of its label); the code itself when there is none. Any thread (it locks itself).
+std::string route_name(const std::string& code) {
+    static std::mutex mu;
+    static bool loaded = false;
+    static std::map<std::string, std::string> names;   // code -> name
+    std::lock_guard<std::mutex> lk(mu);
+    if (!loaded) {
+        loaded = true;
+        std::vector<std::string> wanted;
+        for (const RouteLabel& r : kRouteLabels) wanted.push_back(r.label);
+        std::map<std::string, std::string> texts;
+        for (const char* folder : {msg_folder(), "USen"}) {
+            std::vector<uint8_t> z;
+            if (!services::read_romfs_file(std::string("/Msg/") + folder + "/Person.msbt.zst", z, 16ull << 20)) continue;
+            const unsigned long long n = ZSTD_getFrameContentSize(z.data(), z.size());
+            if (n == ZSTD_CONTENTSIZE_ERROR || n == ZSTD_CONTENTSIZE_UNKNOWN || n > (16ull << 20)) continue;
+            std::vector<uint8_t> raw(static_cast<size_t>(n));
+            if (ZSTD_isError(ZSTD_decompress(raw.data(), raw.size(), z.data(), z.size()))) continue;
+            texts = msbt_texts(raw, wanted);
+            if (!texts.empty()) break;
+        }
+        for (const RouteLabel& r : kRouteLabels)
+            if (auto it = texts.find(r.label); it != texts.end()) names[r.code] = clean_note(it->second);
+        NXLOG_I(kTag, "route names from the game's Person messages (%s): %zu of %zu", msg_folder(), names.size(), std::size(kRouteLabels));
+    }
+    for (const auto& [k, v] : names)
+        if (k.size() == code.size() && std::equal(k.begin(), k.end(), code.begin(), [](char a, char c) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(c)); })) return v;
+    return code;
+}
+
+// The hero's route ("Ism") reads the name the player gave him in this slot's playthrough, once there is one (hero.txt); before the naming
+// scene, and in a slot from before this was kept, the game's default name.
+std::string slot_route_name(const std::string& slot, const std::string& code) {
+    if (code.size() == 3 && std::tolower(static_cast<unsigned char>(code[0])) == 'i' && std::tolower(static_cast<unsigned char>(code[1])) == 's' &&
+        std::tolower(static_cast<unsigned char>(code[2])) == 'm') {
+        std::ifstream f(dir_of(slot) / kHeroFile, std::ios::binary);
+        std::string line;
+        if (f && std::getline(f, line)) {
+            const std::string name = clean_note(line);
+            if (!name.empty()) return name;
+        }
+    }
+    return route_name(code);
+}
+// "<name> 1-6": the route is the one in the slot's chapter file for that part and chapter ("Chapter_Kai_1_6"), named as the game names it;
+// without such a file, "Ch. 1-6".
 std::string chapter_name(const std::string& slot, const SaveInfo& v) {
     char want[24], buf[64];
     std::snprintf(want, sizeof want, "_%d_%d", v.part, v.chapter);
@@ -188,7 +416,7 @@ std::string chapter_name(const std::string& slot, const SaveInfo& v) {
             continue;
         const std::string who = name.substr(8, name.size() - 8 - std::strlen(want));
         if (who.empty() || who.find('_') != std::string::npos) continue;
-        std::snprintf(buf, sizeof buf, "%.20s %d-%d", who.c_str(), v.part, v.chapter);
+        std::snprintf(buf, sizeof buf, "%s %d-%d", utf8_cut(slot_route_name(slot, who), 24).c_str(), v.part, v.chapter);
         return buf;
     }
     std::snprintf(buf, sizeof buf, "Ch. %d-%d", v.part, v.chapter);
@@ -223,8 +451,8 @@ std::string describe_by_files(const std::string& slot) {
         char who[24] = {};
         int a = 0, b = 0;
         if (std::sscanf(name.c_str(), "Chapter_%23[A-Za-z]_%d_%d", who, &a, &b) == 3) {
-            char buf[48];
-            std::snprintf(buf, sizeof buf, "%s %d-%d", who, a, b);
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "%s %d-%d", utf8_cut(slot_route_name(slot, who), 24).c_str(), a, b);
             chapter = buf;
         } else chapter = name.substr(8);
     }
@@ -270,9 +498,17 @@ void apply_pending() {
     }
     if (!slot_name(target) || target == g_active || g_root.empty()) return;
     const stdfs::path src = dir_of(g_active), dst = dir_of(target);
+    const stdfs::path bak = root_path() / (target + ".bak");
+    bool had_old = false;
     std::error_code ec;
+    // On a failure below the picked slot gets back what it held, and the save stays in the slot in use.
+    auto undo = [&] {
+        std::error_code e;
+        stdfs::remove_all(dst, e);
+        if (had_old) stdfs::rename(bak, dst, e);
+        if (e) NXLOG_W(kTag, "slot %s could not be put back (%s): its old contents are in %s", target.c_str(), e.message().c_str(), bak.string().c_str());
+    };
     if (stdfs::exists(dst, ec)) {      // the slot saved over: its old contents stay beside it
-        const stdfs::path bak = root_path() / (target + ".bak");
         stdfs::remove_all(bak, ec);
         ec.clear();
         stdfs::rename(dst, bak, ec);
@@ -280,21 +516,129 @@ void apply_pending() {
             NXLOG_W(kTag, "cannot set aside the old slot %s (%s): this save stays in %s", target.c_str(), ec.message().c_str(), g_active.c_str());
             return;
         }
+        had_old = true;
     }
     ec.clear();
     if (stdfs::exists(src, ec)) stdfs::copy(src, dst, stdfs::copy_options::recursive, ec);
     else stdfs::create_directories(dst, ec);
     if (ec) {
         NXLOG_W(kTag, "cannot copy slot %s to %s (%s): this save stays in %s", g_active.c_str(), target.c_str(), ec.message().c_str(), g_active.c_str());
+        undo();
         return;
     }
-    NXLOG_I(kTag, "saving to slot %s (a copy of slot %s): %s", target.c_str(), g_active.c_str(), dst.string().c_str());
+    // The copy above holds the slot's last committed save. What the game has written since (often Global, just before the file that
+    // brought us here) is still pending in the save's journal under the slot left: it moves with the save, so the new slot gets the
+    // game's new files and the slot left keeps its own save as it was (#292). Without this the commit would land the new Global in the
+    // slot left, beside its older Auto / Chapter_* / Route_* files, and the new slot would keep the old one.
+    // (A Global the game already committed is in the copy, and in the slot left: see [fefw] save_log and the fs commit lines.)
+    const int moved = services::save_move_pending(g_root, "/" + g_active, "/" + target);
+    if (moved < 0) {   // nothing moved: the save stays whole in the slot in use (slot `target` holds a copy of its last commit)
+        NXLOG_W(kTag, "Save: the game's pending writes cannot move from slot %s to %s: this save stays in %s", g_active.c_str(), target.c_str(), g_active.c_str());
+        undo();
+        return;
+    }
+    // A note names one save (Kai, Dec 3): the slot in use keeps its note, the new copy starts without one (the old one of the slot saved
+    // over stays in its .bak folder). The hero's name (hero.txt) goes along: it is the same playthrough.
+    stdfs::remove(dst / kNoteFile, ec);
+    ec.clear();
+    NXLOG_I(kTag, "saving to slot %s (a copy of slot %s, %d pending change(s) moved with it): %s", target.c_str(), g_active.c_str(), moved, dst.string().c_str());
     set_active(target);
+    // The list's "(in use)" mark is on the old slot, and after a save to the New Slot row that row holds this save: the rows are fixed
+    // while the list is open, so it closes once the save's prompt and steps are gone (rows_close), and opens again right.
+    g_close_list = true;
+}
+
+// The name the player gave the hero, as the game holds it: one std::string (libc++) at main + 0x2243348, filled by the naming scene
+// (0x7100c12480, after the game's keyboard; an empty answer gives the default name, MPID_Ishmal) and loaded back with a save. Empty
+// before the naming scene. Read when the game writes its save and kept beside it as hero.txt (one line), so that slot's rows on his route
+// show it; a save from before the naming scene writes none. g_mu held.
+// After New Game the string may still hold the playthrough played before it (the game may clear it only at its naming scene): it is
+// trusted again once a save sees it empty or different from what it held at New Game, or after a Continue / Load.
+constexpr uint64_t kHeroName = 0x2243348;
+bool g_hero_trusted = true;
+std::string g_hero_at_new_game;
+std::string hero_in_memory() {
+    const uint64_t at = g_base + kHeroName;
+    uint8_t b0 = 0;
+    if (!g_base || !rd(at, &b0)) return {};
+    std::string name;
+    if (b0 & 1) {      // long form: capacity | 1, size, data
+        uint64_t size = 0, data = 0;
+        if (!rd(at + 8, &size) || !rd(at + 16, &data) || size == 0 || size > 256 || !mem::is_mapped(data, size)) return {};
+        name.assign(reinterpret_cast<const char*>(data), static_cast<size_t>(size));
+    } else {           // short form: size * 2, then the characters in place
+        const size_t size = b0 >> 1;
+        if (size == 0 || size > 22) return {};
+        name.assign(reinterpret_cast<const char*>(at + 1), size);
+    }
+    return clean_note(name);
+}
+void keep_hero_name() {
+    if (!g_base || g_root.empty()) return;
+    const std::string name = hero_in_memory();
+    if (!g_hero_trusted) {
+        if (!name.empty() && name == g_hero_at_new_game) return;   // still the playthrough before New Game's: this slot shows the default
+        g_hero_trusted = true;
+        NXLOG_I(kTag, "the hero's name is this playthrough's from here on (slot %s)", g_active.c_str());
+    }
+    if (name.empty()) return;          // before the naming scene; a slot keeps a name it already has
+    const stdfs::path f = dir_of(g_active) / kHeroFile;
+    {
+        std::ifstream in(f, std::ios::binary);
+        std::string line;
+        if (in && std::getline(in, line) && clean_note(line) == name) return;   // unchanged
+    }
+    std::error_code ec;
+    stdfs::create_directories(dir_of(g_active), ec);
+    std::ofstream out(f, std::ios::binary | std::ios::trunc);
+    out << name << "\n";
+    if (out) NXLOG_I(kTag, "the hero's name in slot %s: \"%s\"", g_active.c_str(), name.c_str());
+}
+
+// ---- the Save prompt's box ([fefw] save_prompt_files) --------------------------------------------------------------------------------------
+constexpr const char* kPromptDir = "prompt";   // not a slot name: scan() and the slot copies never see it
+constexpr size_t kPlayIdAt = 0x67;              // the playthrough id in every save file's header (ReportInfo compares it): stream byte 67,
+                                                // the stream starting at 0x24 after the magic and its own header
+// Writes "<root>/prompt/Auto": slot `from`'s Auto with slot `id_of`'s playthrough id, through a temporary file renamed into place, so a
+// reader never sees half a file. g_mu held. False when either file is unreadable or the copy could not be written.
+bool prompt_copy(const std::string& from, const std::string& id_of) {
+    auto load = [](const stdfs::path& p, std::string* out) {
+        std::ifstream f(p, std::ios::binary);
+        if (!f) return false;
+        out->assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        return out->size() >= kPlayIdAt + 4 && static_cast<uint8_t>((*out)[0]) == 0xdd && static_cast<uint8_t>((*out)[1]) == 0xbc &&
+               static_cast<uint8_t>((*out)[2]) == 0xef && static_cast<uint8_t>((*out)[3]) == 0xcd;
+    };
+    std::string data, own;
+    if (!load(dir_of(from) / "Auto", &data) || !load(dir_of(id_of) / "Auto", &own)) return false;
+    std::memcpy(&data[kPlayIdAt], &own[kPlayIdAt], 4);
+    std::error_code ec;
+    const stdfs::path dir = root_path() / kPromptDir;
+    stdfs::create_directories(dir, ec);
+    g_prompt_made = true;
+    {
+        std::ofstream f(dir / "Auto.tmp", std::ios::binary | std::ios::trunc);
+        f.write(data.data(), static_cast<std::streamsize>(data.size()));
+        f.close();
+        if (!f) return false;
+    }
+    stdfs::rename(dir / "Auto.tmp", dir / "Auto", ec);
+    return !ec;
+}
+// The copy is removed once its one read is past: at the next pick, B, or the game's save. g_mu held.
+void prompt_drop() {
+    g_prompt_armed = false;
+    if (!g_prompt_made || g_root.empty()) return;
+    g_prompt_made = false;
+    std::error_code ec;
+    stdfs::remove_all(root_path() / kPromptDir, ec);
 }
 
 // services::SavePathHook: "/000/..." is the slot in use. Any guest thread.
 void path_hook(const std::string& host_root, std::string* path, bool write) {
     std::lock_guard<std::mutex> lk(g_mu);
+    static const bool log = config_get_bool("fefw", "save_log", false);   // [fefw] save_log (CONFIG_DEV.md)
+    if (log) NXLOG_I(kTag, "save %s %s (slot %s in use)", write ? "write" : "read", path->c_str(), g_active.c_str());
     if (g_root.empty()) {
         g_root = host_root;
         // the slot of the last run, when it still holds a save; else the first that does
@@ -304,6 +648,8 @@ void path_hook(const std::string& host_root, std::string* path, bool write) {
             else if (g_active != "000") set_active("000");
         }
         g_had_save = has_save(g_active);
+        g_prompt_made = true;      // a box copy a crashed run left behind
+        prompt_drop();
         NXLOG_I(kTag, "save slots: %zu in %s, slot %s in use", scan().size(), g_root.c_str(), g_active.c_str());
     }
     // "/vNNN/...": slot NNN itself, whatever slot is in use (the Load list asks the game to show another slot's save)
@@ -312,9 +658,33 @@ void path_hook(const std::string& host_root, std::string* path, bool write) {
         return;
     }
     if (path->size() < 4 || path->compare(0, 4, "/000") != 0 || (path->size() > 4 && (*path)[4] != '/')) return;
+    // [fefw] save_prompt_files (on; false: the box shows the save in use, as the game does): the box above the Save list's prompt and
+    // the Load list's Continue prompt (game::menu::ReportInfo, setup 0x16db6a0) reads "000/Auto"'s header for its picture, chapter and play time, but draws nothing
+    // unless the header's playthrough id (4 bytes at kPlayIdAt, the same in every file of one playthrough) matches the game's in memory.
+    // (The Load prompt reads "vNNN/Auto" twice for the load itself, then "000/Auto" for the box: the slot in use.) So for 2 minutes after
+    // a pick, and only until the game writes anything (a save starts with Global, then checks whether Auto exists: that check must see
+    // the slot in use), the box's read goes to a copy of the picked slot's Auto carrying the slot in use's id (prompt_copy). The copy is
+    // only read: the box reads the header into its own stack, and a save is written from the game's memory. Only the first such read
+    // after a pick goes there (one read per pick in Kai's Dec 3 runs), and the Continue prompt's Yes and No drop it before the game's own
+    // answer runs, so no later read of Auto, such as the load after Yes, gets the copy. Kai's runs (Dec 3) showed the right box on both tabs.
+    static const bool save_files = config_get_bool("fefw", "save_prompt_files", true);
+    if (write && (g_prompt_armed || g_prompt_made)) prompt_drop();
+    if (save_files && g_prompt_armed && !write && *path == "/000/Auto") {
+        g_prompt_armed = false;
+        if (g_box_slot != g_active && Clock::now() - g_pick_at <= std::chrono::minutes(2) && g_written_at < g_pick_at &&
+            has_save(g_box_slot) && has_save(g_active)) {
+            if (prompt_copy(g_box_slot, g_active)) {
+                if (log) NXLOG_I(kTag, "save read %s goes to slot %s's copy (the prompt's box)", path->c_str(), g_box_slot.c_str());
+                *path = std::string("/") + kPromptDir + "/Auto";
+                return;
+            }
+            NXLOG_I(kTag, "prompt's box: no copy of slot %s, it shows slot %s", g_box_slot.c_str(), g_active.c_str());
+        }
+    }
     if (write && path->size() > 4 && path->compare(4, std::string::npos, "/Global") != 0) {      // the game is writing its save
         if (g_pending != kPendNone) apply_pending();
         g_before_new.clear();        // the slot in use is the one to stay with
+        keep_hero_name();
     }
     if (write) {
         g_cache_ok = false;
@@ -326,6 +696,9 @@ void path_hook(const std::string& host_root, std::string* path, bool write) {
     if (!write && *path == "/000/Auto") {
         if (has_save(g_active)) g_had_save = true;
         else if (g_had_save) {
+            std::error_code ec;
+            stdfs::remove(dir_of(g_active) / kNoteFile, ec);   // the note goes with the save
+            stdfs::remove(dir_of(g_active) / kHeroFile, ec);   // and so does the hero's name
             g_had_save = false;
             const std::vector<std::string> all = scan();
             if (!all.empty()) {
@@ -462,6 +835,7 @@ void step_prev(::Ctx* c) { step(c, -1); }
 
 void on_saved_slot() {
     std::lock_guard<std::mutex> lk(g_mu);
+    g_hero_trusted = true;              // Continue / Delete: the name comes back from the slot's own save
     g_pending = kPendNone;
     g_load_slot.clear();
     back_to_saved();
@@ -478,20 +852,48 @@ void delete_acall(::Ctx* c) {
     on_saved_slot();
     pass(c, g_base + kDeleteA);
 }
-// New Game: the next free folder, with the Global file of the slot in use, is in use from here on. Backing out leaves an empty folder
-// that the next New Game takes again; Continue goes back to the slot before it.
+// New Game: the next free folder is in use from here on. Backing out leaves an empty folder that the next New Game takes again; Continue
+// goes back to the slot before it. The folder starts empty, as the console's save does after Delete Save: each slot is a playthrough of its
+// own. Up to 0.3.4 it got a copy of the Global file of the slot in use, which says which routes are done and that Part 2 is open, but none of
+// the Route_* files: Part 2 then started with no route data and went back to the Strife Obelisk, and Part 1 showed no characters (#292).
+// [fefw] new_game_global = true keeps that copy. Files left in the folder without a save are set aside first (<slot>.old-N).
 void newgame_acall(::Ctx* c) {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_pending = kPendNone;
+        g_load_slot.clear();
         const std::string target = g_root.empty() ? g_active : next_free();
-        if (target != g_active) {
+        if (target.empty()) {      // 000 to 999 all hold a save: New Game would play over one
+            NXLOG_W(kTag, "New Game: every slot from 000 to 999 holds a save; delete one first");
+            c->x[0] = 0;
+            return;
+        }
+        g_hero_trusted = false;                          // the name in memory is the last playthrough's until shown otherwise
+        g_hero_at_new_game = hero_in_memory();
+        if (!g_root.empty()) {
             const stdfs::path src = dir_of(g_active), dst = dir_of(target);
             std::error_code ec;
+            // Files left in a folder without a save (an earlier New Game backed out of, a save deleted by hand: Global, Chapter_*, Route_*,
+            // note.txt, hero.txt) are not this game's: the folder is set aside whole as <slot>.old-N, and the new game starts empty.
+            bool leftovers = false;
+            for (stdfs::directory_iterator it(dst, ec), end; !ec && it != end; it.increment(ec)) leftovers = true;
+            ec.clear();
+            if (leftovers) {
+                stdfs::path aside;
+                for (int n = 1; n < 1000; ++n) {
+                    aside = root_path() / (target + ".old-" + std::to_string(n));
+                    if (!stdfs::exists(aside, ec)) break;
+                }
+                stdfs::rename(dst, aside, ec);
+                if (ec) NXLOG_W(kTag, "New Game: slot %s holds files of an earlier game that cannot be set aside (%s)", target.c_str(), ec.message().c_str());
+                else NXLOG_I(kTag, "New Game: slot %s held files of an earlier game, set aside as %s", target.c_str(), aside.filename().string().c_str());
+                ec.clear();
+            }
             stdfs::create_directories(dst, ec);
             if (ec) NXLOG_W(kTag, "cannot make slot %s (%s): the new game uses slot %s", target.c_str(), ec.message().c_str(), g_active.c_str());
-            else {
-                if (stdfs::exists(src / "Global", ec) && !stdfs::exists(dst / "Global", ec)) stdfs::copy_file(src / "Global", dst / "Global", ec);
+            else if (target != g_active) {
+                static const bool copy_global = config_get_bool("fefw", "new_game_global", false);
+                if (copy_global && stdfs::exists(src / "Global", ec) && !stdfs::exists(dst / "Global", ec)) stdfs::copy_file(src / "Global", dst / "Global", ec);
                 if (has_save(g_active)) g_before_new = g_active;
                 set_active(target);
                 NXLOG_I(kTag, "New Game: slot %s in use", target.c_str());
@@ -553,8 +955,17 @@ void row_label(int i, char* out, size_t n) {
         std::lock_guard<std::mutex> lk(g_mu);
         saved = has_save(slot);
     }
-    if (!saved) std::snprintf(out, n, "New Slot");
-    else std::snprintf(out, n, "Slot %s%s", slot.c_str(), slot == g_row_active ? " (in use)" : "");
+    if (!saved) {
+        std::snprintf(out, n, "New Slot");
+        return;
+    }
+    std::string note;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        note = read_note(slot);
+    }
+    if (note.empty()) std::snprintf(out, n, "Slot %s%s", slot.c_str(), slot == g_row_active ? " (in use)" : "");
+    else std::snprintf(out, n, "Slot %s%s: %s", slot.c_str(), slot == g_row_active ? "*" : "", utf8_cut(note, 28).c_str());
 }
 void row_value(int i, char* out, size_t n) {
     const std::string slot = row_slot(i);
@@ -570,23 +981,71 @@ void row_value(int i, char* out, size_t n) {
 void row_help(int i, char* out, size_t n) {
     const std::string slot = row_slot(i);
     if (slot.empty()) return;
-    std::string when;
+    std::string when, note;
     bool saved = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         saved = has_save(slot);
-        if (saved) describe(slot, &when);
+        if (saved) describe(slot, &when), note = read_note(slot);
     }
-    const std::string at = when.empty() ? std::string() : "Saved " + when + ". ";
-    if (is_load_row(i)) std::snprintf(out, n, "%sLoads this slot. Progress since your last save is lost.", at.c_str());
-    else if (!saved) std::snprintf(out, n, "Saves to a new slot and keeps the slot in use as it is.");
+    // One line each (Kai, Dec 3): the slot's note and date, what A does, and what it costs.
+    std::string at = when.empty() ? std::string() : "Saved " + when + ".";
+    if (saved && g_notes) at = (note.empty() ? std::string() : "\"" + utf8_cut(note, 40) + "\"  ") + at + "  \xEE\x83\xA3 Note";
+    if (!at.empty()) at += "\n";
+    if (is_load_row(i)) std::snprintf(out, n, "%sLoads this slot.\nProgress since your last save is lost.", at.c_str());
+    else if (!saved) std::snprintf(out, n, "Saves to a new slot.\nThe slot in use stays as it is.");
     else if (slot == g_row_active) std::snprintf(out, n, "%sSaves to the slot in use.", at.c_str());
-    else std::snprintf(out, n, "%sSaves over this slot. Its old contents are kept in a .bak folder.", at.c_str());
+    else std::snprintf(out, n, "%sSaves over this slot.\nIts old contents are kept in a .bak folder.", at.c_str());
 }
+// Y on a row with a save: the on-screen keyboard asks for the slot's note on its own thread (the game keeps running; the keyboard holds
+// the input while it is open). OK writes it ("" removes it), cancel leaves it; the rows are drawn again.
+void row_y(int i) {
+    const std::string slot = row_slot(i);
+    std::string initial;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (slot.empty() || !has_save(slot)) return;
+        initial = read_note(slot);
+    }
+    if (!services::swkbdui::prompt_enabled()) {
+        NXLOG_W(kTag, "note: there is no on-screen keyboard in this run; write %s/%s by hand", slot.c_str(), kNoteFile);
+        return;
+    }
+    if (g_note_open.exchange(true)) return;
+    services::swkbdui::Request r;
+    r.title = "Fortune's Weave";
+    r.header = "Note for slot " + slot;
+    r.guide = "A name or note for this save";
+    r.ok_text = "OK";
+    r.initial = initial;
+    r.max_len = static_cast<uint32_t>(kNoteMax);
+    NXLOG_I(kTag, "note: the keyboard for slot %s", slot.c_str());
+    std::thread([slot, r] {
+        std::string text;
+        const bool ok = services::swkbdui::ask(r, &text);
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (ok) {
+                write_note(slot, clean_note(text));
+                g_written_at = Clock::now();      // the rows are drawn again (rows_dirty)
+            } else NXLOG_I(kTag, "note: cancelled, slot %s keeps its note", slot.c_str());
+        }
+        g_note_open = false;
+    }).detach();
+}
+
 // The rows' values are read from the files: they are drawn again for a moment after the game wrote to the save.
 bool rows_dirty() {
     std::lock_guard<std::mutex> lk(g_mu);
     return Clock::now() - g_written_at < std::chrono::seconds(3);
+}
+// The list closes after a save to another slot (apply_pending), once nothing is over it and the save's writes are 0.3 s past. Once.
+bool rows_close() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_close_list || Clock::now() - g_written_at < std::chrono::milliseconds(300)) return false;
+    g_close_list = false;
+    NXLOG_I(kTag, "Save: saved to slot %s, the list closes (it opens again with its rows as they are now)", g_active.c_str());
+    return true;
 }
 // B on the list, or on a prompt over it: a row picked for Save or Load is forgotten.
 void rows_back() {
@@ -594,6 +1053,7 @@ void rows_back() {
     if (g_pending == kPendSave) NXLOG_I(kTag, "Save: cancelled, slot %s is not saved to", g_target.c_str());
     g_pending = kPendNone;
     g_load_slot.clear();
+    prompt_drop();
 }
 
 // The + menu's root (the process the game's prompts are made under) from its Save entry.
@@ -637,7 +1097,7 @@ uint32_t load_pick(::Ctx* c, int i) {
     if (slot.empty() || !g_load_ok) return kPickRefused;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (!has_save(slot)) return kPickRefused;
+        if (g_close_list || !has_save(slot)) return kPickRefused;
     }
     if (!g_prompt_ok) return load_direct(c, i, slot);
     const uint64_t root = save_root();
@@ -651,6 +1111,10 @@ uint32_t load_pick(::Ctx* c, int i) {
         std::lock_guard<std::mutex> lk(g_mu);
         g_pending = kPendNone;
         g_load_slot = slot;
+        g_pick_at = Clock::now();
+        prompt_drop();
+        g_box_slot = slot;
+        g_prompt_armed = slot != g_active;
         NXLOG_I(kTag, "Load: the game's Continue prompt for slot %s", slot.c_str());
     }
     call(c, g_base + kContinuePrompt, {root, reinterpret_cast<uint64_t>(view), reinterpret_cast<uint64_t>(fn)});
@@ -661,11 +1125,13 @@ void prompt_yes(::Ctx* c) {
     bool from_list = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        prompt_drop();
         if (!g_load_slot.empty() && has_save(g_load_slot)) {
             from_list = true;
             g_pending = kPendNone;
             g_before_new.clear();
             set_active(g_load_slot);
+            g_hero_trusted = true;      // the name comes back from that slot's save
             NXLOG_I(kTag, "Load: yes, slot %s in use", g_load_slot.c_str());
         }
         g_load_slot.clear();
@@ -682,6 +1148,7 @@ void prompt_yes(::Ctx* c) {
 void prompt_no(::Ctx* c) {
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        prompt_drop();
         if (!g_load_slot.empty()) NXLOG_I(kTag, "Load: no, slot %s stays as it is", g_load_slot.c_str());
         g_load_slot.clear();
     }
@@ -694,16 +1161,22 @@ uint32_t row_pick(::Ctx* c, int i) {
     if (slot.empty() || !g_save_item || kind_of(g_save_item) != kSave) return kPickRefused;
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        if (g_close_list) return kPickRefused;      // the rows are out of date until the list opens again
         g_load_slot.clear();
         g_target = slot;
         g_pending = kPendSave;
         g_deadline = Clock::now() + kPrompt;      // the game's prompt may stay up for a while
+        g_pick_at = Clock::now();
+        prompt_drop();
+        g_box_slot = g_target;
+        g_prompt_armed = g_target != g_active;
         NXLOG_I(kTag, "Save: slot %s picked, the game's save prompt follows", g_target.c_str());
     }
     const uint32_t answer = static_cast<uint32_t>(call(c, g_base + kSaveA, {g_save_item}));
     if (answer != kPickDialog) {      // the game did not ask (it answered something else): nothing is armed
         std::lock_guard<std::mutex> lk(g_mu);
         g_pending = kPendNone;
+        prompt_drop();
         NXLOG_I(kTag, "Save: the game's Save entry answered %u, no prompt", answer);
     }
     return answer;
@@ -722,6 +1195,8 @@ void save_acall(::Ctx* c) {
             g_load_rows = static_cast<int>(g_rows.size());
             g_rows.insert(g_rows.begin(), next_free());
             g_row_active = g_active;
+            g_new_row = g_rows.front();
+            g_close_list = false;
         }
     }
     if (known && rd(item + 0x52, &ready) && ready == 1) {
@@ -738,6 +1213,8 @@ void save_acall(::Ctx* c) {
         list.pick = row_pick;
         list.back = rows_back;
         list.dirty = rows_dirty;
+        list.close = rows_close;
+        if (g_notes) list.y = row_y;
         g_save_item = item;
         g_load_armed = -1;
         if (optmenu_open_list(c, item, list)) {
@@ -765,6 +1242,7 @@ void saveslot_install(uint64_t base) {
     if (!g_on) return;
     const std::string slot = config_get_str("fefw", "save_slot", "000");
     if (slot_name(slot)) g_active = slot;
+    g_notes = config_get_bool("fefw", "save_notes", true);
     services::set_save_path_hook(&path_hook);      // before the game mounts its save data
 }
 

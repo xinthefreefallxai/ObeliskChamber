@@ -912,6 +912,25 @@ void hdr_group(UiHost& host, Menu& m) {
         }
         row(m, "Highlight boost", When::Live, "0 keeps the SDR look, 1 lets highlights reach the peak, 2 pushes them further.");
         if (slider(m, "##hb", &h.highlight_boost, 0.0, 2.0, 0.1, "%.2f")) apply(host, m);
+        // [hdr] gt_tonemap, sdr_gamma: the SDR-extended HDR by moistman7 in fefw-recomp (8c190fc, 27d07ad)
+        row(m, "SDR tone map to peak", When::Restart, "On and Auto: the game's SDR tone curve with its shoulder at the display's peak, so shadows and mid-tones keep the SDR look and highlights reach the peak. Off shows the SDR picture at paper white.");
+        if (check(m, "##gt", &h.gt_tonemap)) apply(host, m);
+        pending_note(h.gt_tonemap != m.boot.extras.hdr.gt_tonemap, m.boot.extras.hdr.gt_tonemap ? "On" : "Off");
+        row(m, "SDR range gamma", When::Live, "How the SDR range is decoded in HDR: the sRGB curve, or a power of 2.2 like a TV shows the console (deeper shadows).");
+        {
+            constexpr const char* kGammaNames[] = {"sRGB curve", "2.2 (TV)"};
+            int gi = h.sdr_gamma <= 0 ? 0 : h.sdr_gamma == 2.2 ? 1 : -1;
+            if (combo(m, "##sg", &gi, kGammaNames, 2)) {
+                h.sdr_gamma = gi == 1 ? 2.2 : 0.0;
+                apply(host, m);
+            }
+        }
+        // [hdr] ui_nits (by moistman7 in fefw-recomp)
+        row(m, "UI brightness", When::Live, "Nits of the white of menus, text and the HUD, apart from the 3D scene; 0 = the same as paper white. Needs the SDR tone map to peak.");
+        if (slider(m, "##ui", &h.ui_nits, 0, 500, 10, h.ui_nits <= 0 ? "same as paper white" : "%.0f nits")) {
+            if (h.ui_nits > 0 && h.ui_nits < 40) h.ui_nits = 40;
+            apply(host, m);
+        }
         end_rows();
     }
     const extras::HdrState hs = extras::hdr_state();

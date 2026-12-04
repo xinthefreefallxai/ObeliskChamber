@@ -43,6 +43,9 @@ pub const PACKAGE_STEPS: [(&str, &str); 3] = [
     ("ini", "Write ObeliskChamber.ini"),
 ];
 
+/// The game's program ID (as Set up's fefw_build.py PROGRAM_ID): a mods/ folder named after another title's ID is skipped.
+pub const PROGRAM_ID: u64 = 0x04007EF01F8AE000;
+
 /// Every path the setup and Play use, derived from the checkout (or the release package), the dump and the run folder.
 #[derive(Clone)]
 pub struct Paths {
@@ -55,7 +58,7 @@ pub struct Paths {
     pub game_dir: PathBuf,
     /// the release package's tools/ folder (tools/build/fefw_build.py next to the launcher); None in a checkout
     pub package: Option<PathBuf>,
-    /// Set up's "Experimental: decompiled lighting shader" box (the launcher's own config): after the shaders are translated,
+    /// The lighting shader edit (on for every player since its A/B; it was a Set up box): after the shaders are translated,
     /// tools/shaders/lighting_edit.py makes an edited copy of the lighting shader that the runtime uses ([nvn] edited_shaders)
     pub lighting_edit: bool,
 }
@@ -361,17 +364,17 @@ fn mods_exefs_stamp(p: &Paths) -> u64 {
     h.finish()
 }
 
-/// The last `fefw_build.py --check`: (done.json mtime and size, ObeliskChamber.exe mtime, the mods' exefs files) -> current. The tools
-/// do not change while the launcher runs and a finished build rewrites done.json, so one Python run per finished build and mod set is
-/// enough.
-type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64);
+/// The last `fefw_build.py --check`: (done.json mtime and size, ObeliskChamber.exe mtime, the mods' exefs files, the game's
+/// ObeliskChamber.ini mtime: Set up reads `[mods] exefs_order` there) -> current. The tools do not change while the launcher runs and a
+/// finished build rewrites done.json, so one Python run per finished build, mod set and ini is enough.
+type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>);
 static BUILD_CHECK: Mutex<Option<(CheckKey, bool)>> = Mutex::new(None);
 
 fn package_build_ok(p: &Paths) -> bool {
     let Some(tools) = &p.package else { return false };
     let done = p.in_game(&["build", "done.json"]);
     let (Ok(dm), true) = (fs::metadata(&done), p.exe().is_file()) else { return false };
-    let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()), mods_exefs_stamp(p));
+    let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()), mods_exefs_stamp(p), mtime(&p.in_game(&["ObeliskChamber.ini"])));
     if let Some((k, b)) = BUILD_CHECK.lock().unwrap().as_ref() {
         if *k == key {
             return *b;
@@ -517,7 +520,7 @@ fn lighting_stamp(p: &Paths) -> PathBuf {
     p.edited().join("setup.json")
 }
 
-/// The box is ticked and the tool ran on these shaders, or the box is clear and no edited module is left.
+/// The edit is wanted and the tool ran on these shaders, or it is not wanted and no edited module is left.
 fn lighting_ok(p: &Paths) -> bool {
     if p.lighting_edit {
         let have: serde_json::Value = serde_json::from_str(&fs::read_to_string(lighting_stamp(p)).unwrap_or_default()).unwrap_or_default();
@@ -533,9 +536,10 @@ fn edited_modules(p: &Paths) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Set up's optional step (experimental, off unless the box on the Set up page is ticked). It never stops Set up: when the tool
+/// Set up's lighting shader step (made for every player). It never stops Set up: when the tool
 /// cannot run or leaves the shader alone, the log says so and the game uses the translated shader.
 fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
+    // (lighting_edit is always true from the launcher now; false is left for tests and for a caller that wants the translated shader)
     if lighting_ok(p) {
         return Ok(true);
     }
@@ -545,18 +549,18 @@ fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
         }
         let _ = fs::remove_file(lighting_stamp(p));
         let _ = fs::remove_file(p.edited().join("edit.json"));
-        r.log(vec!["Decompiled lighting shader: the box is not ticked, so the edited shader was removed. The game uses the translated shader.".to_string()]);
+        r.log(vec!["Lighting shader edit: not wanted, so the edited shader was removed. The game uses the translated shader.".to_string()]);
         return Ok(true);
     }
     if !p.lighting_tool().is_file() {
-        r.log(vec![format!("Decompiled lighting shader: {} is missing, nothing was changed.", crate::dump::fwd(&p.lighting_tool()))]);
+        r.log(vec![format!("Lighting shader edit: {} is missing, nothing was changed.", crate::dump::fwd(&p.lighting_tool()))]);
     } else {
         let mut c = Command::new(p.python());
         c.arg("-I").arg(p.lighting_tool()).arg("--spirv").arg(p.spirv()).arg("--out").arg(p.edited());
-        match r.run("shaders", "Editing the lighting shader (experimental)", c, cwd) {
+        match r.run("shaders", "Editing the lighting shader", c, cwd) {
             Ok(true) => {}
             Ok(false) => return Ok(false),
-            Err(e) => r.log(vec![format!("Decompiled lighting shader: the tool did not finish ({}). The game uses the translated shader.", e.lines().next().unwrap_or(""))]),
+            Err(e) => r.log(vec![format!("Lighting shader edit: the tool did not finish ({}). The game uses the translated shader.", e.lines().next().unwrap_or(""))]),
         }
     }
     let _ = fs::create_dir_all(p.edited());
@@ -1122,13 +1126,78 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The file count of the complete RomFS of the supported version, as the game sets `[fs] romfs_files` (game-build/fefw/src/fefw_main.cpp).
+const ROMFS_FILES: u64 = 252_686;
+
+/// Files and bytes in the dump's RomFS folder (links not followed). `go` is asked every 4096 entries; false stops the count (None).
+fn romfs_count(dir: &Path, go: &dyn Fn(u64) -> bool) -> Option<(u64, u64)> {
+    let (mut files, mut bytes, mut seen) = (0u64, 0u64, 0u64);
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen % 4096 == 0 && !go(files) {
+                return None;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else if ft.is_file() {
+                files += 1;
+                bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    Some((files, bytes))
+}
+
+/// Stops Set up early when the dump's RomFS is clearly incomplete, the check the game makes at its start (src/services/fs.cpp: fewer
+/// than 95% of `[fs] romfs_files`), so a player hears it before a long build instead of at a crash. The count comes from the game's
+/// ini or the environment (NXRT_FS_ROMFS_FILES) if set, else the supported version's; 0 turns the check off. The count and size are
+/// logged either way, to compare dumps. After metrist38/fefw-recomp #300 (GPL-3), with the game's own threshold and setting.
+/// Ok(false): paused while counting.
+fn check_romfs(r: &Runner, p: &Paths) -> Result<bool, String> {
+    let set = std::env::var("NXRT_FS_ROMFS_FILES").ok().filter(|v| !v.is_empty()).or_else(|| {
+        let text = fs::read_to_string(crate::settings::game_ini(&p.game_dir)).ok()?;
+        crate::ini::Ini::parse(&text).get("fs", "romfs_files")
+    });
+    // as the game reads it (config_get_int): set but not a positive number turns the check off
+    let want = match set {
+        Some(s) => s.trim().parse::<i64>().ok().filter(|&n| n > 0).map(|n| n as u64).unwrap_or(0),
+        None => ROMFS_FILES,
+    };
+    if want == 0 {
+        r.log(vec!["RomFS check off ([fs] romfs_files)".into()]);
+        return Ok(true);
+    }
+    let step = if p.package.is_some() { PACKAGE_STEPS[0].0 } else { STEPS[0].0 };
+    r.progress(step, 0, want, "Checking the game's files (RomFS)");
+    let counted = romfs_count(&p.romfs, &|n| {
+        r.progress(step, n.min(want), want, "Checking the game's files (RomFS)");
+        !r.shared.cancel.load(Ordering::SeqCst)
+    });
+    let Some((files, bytes)) = counted else { return Ok(false) };
+    r.log(vec![format!("RomFS {}: {files} files, {bytes} bytes (complete: {want} files)", crate::dump::fwd(&p.romfs))]);
+    if files < want * 95 / 100 {
+        return Err(format!(
+            "The game's files are incomplete: the RomFS folder {} has {files} files, the complete RomFS of this version has {want}. Use the romfs of the update (updates/<version>/romfs, with the base game's files merged in), not the base game's, and make sure the dump or copy finished; then run Set up again. (To skip this check, set [fs] romfs_files = 0 in ObeliskChamber.ini.)",
+            crate::dump::fwd(&p.romfs)
+        ));
+    }
+    Ok(true)
+}
+
 /// Runs the whole setup on this thread. Returns the final progress (done, cancelled or error).
 pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress) + Sync), emit_log: &(dyn Fn(Vec<String>) + Sync)) -> Progress {
     let _ = fs::create_dir_all(p.repo.join("work"));
     let file = fs::OpenOptions::new().create(true).append(true).open(p.log()).ok();
     let r = Runner { shared, emit, emit_log, log_file: Mutex::new(file), log_path: p.log() };
     r.log(vec![format!("--- setup: dump exefs {}, romfs {}", crate::dump::fwd(&p.exefs), crate::dump::fwd(&p.romfs))]);
-    let end = match run_steps(&r, p, jobs) {
+    let end = match check_romfs(&r, p).and_then(|go| if go { run_steps(&r, p, jobs) } else { Ok(false) }) {
         Ok(true) => Progress { state: "done".into(), message: "Setup finished. Press Play.".into(), ..Default::default() },
         Ok(false) => Progress { state: "cancelled".into(), message: "Paused. Set up continues where it stopped.".into(), ..Default::default() },
         Err(e) => {
@@ -1143,6 +1212,17 @@ pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn romfs_count_counts_files_and_bytes() {
+        let d = std::env::temp_dir().join(format!("oc-romfs-count-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("a/b")).unwrap();
+        fs::write(d.join("a/x.bin"), b"123").unwrap();
+        fs::write(d.join("a/b/y.bin"), b"45").unwrap();
+        assert_eq!(romfs_count(&d, &|_| true), Some((2, 5)));
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn progress_lines() {

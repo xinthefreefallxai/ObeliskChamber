@@ -7,6 +7,9 @@ mod cpu;
 mod dump;
 mod ini;
 mod locale;
+mod mod_browse;
+mod mod_install;
+mod mods;
 mod nup;
 mod pipelines;
 mod play;
@@ -47,8 +50,6 @@ struct Config {
     lang: String,
     /// Draw the launcher with the game's own menu art, read from the dump when the launcher starts (read_game_layout).
     game_art: bool,
-    /// Set up's "Experimental: decompiled lighting shader" box (setup.rs lighting_step). Off unless the player ticks it.
-    lighting_edit: bool,
     /// "Build pipelines before play" (pipelines.rs, S1): Play first builds the recorded pipelines when a build is due. Off unless ticked.
     build_pipelines: bool,
     /// The graphics drivers the last pipeline build that ended ran with (pipelines::driver_fingerprint; Windows only). Kept after a build
@@ -56,6 +57,10 @@ struct Config {
     pipelines_driver: String,
     /// pipelines::log_stamp of the ObeliskChamber.log a build was last started for (one build per cold session).
     pipelines_cold_log: u64,
+    /// The Mods page's Browse tab (mod_browse.rs: GameBanana, on the player's request). Off unless ticked.
+    mods_browse: bool,
+    /// An https URL of a curated mod list (index.json in the format of metrist38/fefw-mods) shown first in Browse. Empty: none.
+    mods_registry: String,
 }
 
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -137,7 +142,9 @@ fn paths(cfg: &Config) -> Result<setup::Paths, String> {
         dlc: report.dlc_dir.map(PathBuf::from),
         game_dir,
         package: package_tools(),
-        lighting_edit: cfg.lighting_edit,
+        // the edited lighting shader is made for every player (it was a Set up box, off by default, until its A/B: desktop 4K +2.4% mean
+        // fps, +6% 1% low, the pictures the same by eye); the game uses it on NVIDIA only by default ([nvn] edited_shaders = auto), false goes back
+        lighting_edit: true,
     })
 }
 
@@ -648,6 +655,167 @@ fn open_mods_dir(app: AppHandle) -> Result<(), String> {
     play::open_with_shell(&dir)
 }
 
+// ---- the Mods page (mods.rs) ----
+
+/// The run folder whose mods/ the game reads.
+fn mods_game_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let cfg = load_config(app);
+    Ok(game_dir_of(&cfg, &need_repo(&cfg)?))
+}
+
+/// Changes to the mods wait while the game (it holds their files and reads mod.ini at its start) or Set up (it reads the patches) runs.
+fn mods_may_change(app: &AppHandle, state: &setup::Shared) -> Result<(), String> {
+    if play::busy(app) {
+        return Err("The game is running: close it first, then change the mods.".into());
+    }
+    if state.progress.lock().unwrap().state == "running" {
+        return Err("Set up is running: wait for it, then change the mods.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn mods_list(app: AppHandle) -> Result<mods::Snapshot, String> {
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::list(&dir)).await.map_err(|e| e.to_string())
+}
+
+// The changes run off the main thread: a rename or a delete of a large mod must not freeze the window.
+#[tauri::command]
+async fn mods_set_parts(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder: String, romfs: bool, exefs: bool) -> Result<String, String> {
+    mods_may_change(&app, &state)?;
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::set_parts(&dir, &folder, romfs, exefs)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mods_reorder(app: AppHandle, state: State<'_, Arc<setup::Shared>>, order: Vec<String>) -> Result<std::collections::BTreeMap<String, String>, String> {
+    mods_may_change(&app, &state)?;
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::reorder(&dir, &order)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mods_delete(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder: String) -> Result<(), String> {
+    mods_may_change(&app, &state)?;
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::delete(&dir, &folder)).await.map_err(|e| e.to_string())?
+}
+
+/// Chooses a mod archive (.zip, .7z) for the installer.
+#[tauri::command]
+async fn mods_pick_archive(app: AppHandle) -> Option<String> {
+    app.dialog().file().set_title("Choose a mod archive").add_filter("Mod archive", &["zip", "7z"]).blocking_pick_file().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Chooses a mod folder for the installer.
+#[tauri::command]
+async fn mods_pick_folder(app: AppHandle) -> Option<String> {
+    app.dialog().file().set_title("Choose a mod folder").blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Looks into an archive or a folder for mods (mod_install.rs): unpacks an archive into a staging folder inside mods/.
+#[tauri::command]
+async fn mods_inspect(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path: String) -> Result<mod_install::Preview, String> {
+    mods_may_change(&app, &state)?;
+    let mods_dir = mods_game_dir(&app)?.join("mods");
+    tauri::async_runtime::spawn_blocking(move || mod_install::inspect(&mods_dir, Path::new(&path))).await.map_err(|e| e.to_string())?
+}
+
+/// Installs the picked mods of an inspected source; `win`: the new mods are moved to the top of the order (they win clashes).
+#[tauri::command]
+async fn mods_install(app: AppHandle, state: State<'_, Arc<setup::Shared>>, session: String, picks: Vec<mod_install::Pick>, win: bool) -> Result<mod_install::Installed, String> {
+    mods_may_change(&app, &state)?;
+    let game_dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut done = mod_install::install(&game_dir.join("mods"), &session, &picks)?;
+        if win && !done.names.is_empty() {
+            let tops: Vec<String> = mods::list(&game_dir).mods.into_iter().filter(|m| m.top_level).map(|m| m.folder).collect();
+            let mut order: Vec<String> = done.names.iter().filter(|n| tops.contains(n)).cloned().collect();
+            order.extend(tops.into_iter().filter(|f| !done.names.contains(f)));
+            // installed either way: a reorder that cannot be done is said, not an error of the install
+            if let Err(e) = mods::reorder(&game_dir, &order) {
+                done.note = Some(e);
+            }
+        }
+        Ok(done)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn browse_on(app: &AppHandle) -> Result<Config, String> {
+    let cfg = load_config(app);
+    if !cfg.mods_browse {
+        return Err("Browsing mods is off: turn it on in Settings, Launcher.".into());
+    }
+    Ok(cfg)
+}
+
+/// A page of mods from GameBanana (and the curated list, if set). Sends only the page, the sort and the search text.
+#[tauri::command]
+async fn mods_browse(app: AppHandle, source: String, sort: String, query: String, page: u32) -> Result<mod_browse::BrowsePage, String> {
+    let cfg = browse_on(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mod_browse::browse_mods(&cfg.mods_registry, &source, &sort, &query, page)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mods_browse_detail(app: AppHandle, source: String, id: String) -> Result<mod_browse::BrowseModDetail, String> {
+    let cfg = browse_on(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mod_browse::fetch_mod_detail(&cfg.mods_registry, &source, &id)).await.map_err(|e| e.to_string())?
+}
+
+/// Downloads one file of a mod and looks into it as the installer does ("mods-download" events give the progress); the Mods page then
+/// shows the same install panel as for an archive the player picked.
+#[tauri::command]
+async fn mods_download(app: AppHandle, state: State<'_, Arc<setup::Shared>>, item: mod_browse::BrowseModItem, file: mod_browse::BrowseFile) -> Result<mod_install::Preview, String> {
+    browse_on(&app)?;
+    mods_may_change(&app, &state)?;
+    let mods_dir = mods_game_dir(&app)?.join("mods");
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        mod_browse::download_and_inspect(&mods_dir, &item, &file, |p| {
+            let _ = app2.emit("mods-download", p);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Opens a mod's page in the browser (https only).
+#[tauri::command]
+fn mods_open_page(url: String) -> Result<(), String> {
+    if !page_url_ok(&url) {
+        return Err("Only https pages can be opened.".into());
+    }
+    play::open_with_shell(Path::new(&url))
+}
+
+/// The page address goes to explorer.exe (xdg-open on Linux) as one argument: https, and only the characters a plain web address
+/// needs. No spaces, quotes, commas (explorer.exe splits its arguments on them) or anything a shell would read.
+fn page_url_ok(url: &str) -> bool {
+    url.len() <= 2048
+        && url.starts_with("https://")
+        && url.len() > "https://".len()
+        && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+;=%".contains(&b))
+}
+
+/// What a running download, unpack or install is doing (the Mods page asks while it waits), or nothing.
+#[tauri::command]
+fn mods_progress() -> Option<mod_install::Progress> {
+    mod_install::progress()
+}
+
+#[tauri::command]
+fn mods_cancel_install(session: String) {
+    mod_install::cancel(&session);
+}
+
+#[tauri::command]
+fn mods_open(app: AppHandle, folder: String) -> Result<(), String> {
+    play::open_with_shell(&mods::dir_of(&mods_game_dir(&app)?, &folder)?)
+}
+
 #[tauri::command]
 fn open_setup_log(app: AppHandle) -> Result<(), String> {
     let cfg = load_config(&app);
@@ -795,6 +963,21 @@ fn main() {
             open_game_file,
             open_game_dir,
             open_mods_dir,
+            mods_list,
+            mods_set_parts,
+            mods_reorder,
+            mods_delete,
+            mods_open,
+            mods_pick_archive,
+            mods_pick_folder,
+            mods_inspect,
+            mods_install,
+            mods_cancel_install,
+            mods_progress,
+            mods_browse,
+            mods_browse_detail,
+            mods_download,
+            mods_open_page,
             open_setup_log,
             check_update,
             update_status,
@@ -806,4 +989,20 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running the launcher");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_url_ok;
+
+    #[test]
+    fn only_plain_https_pages_open() {
+        assert!(page_url_ok("https://gamebanana.com/mods/501234"));
+        assert!(page_url_ok("https://example.org/a?b=1&c=%20#x"));
+        assert!(!page_url_ok("http://gamebanana.com/mods/1"));
+        assert!(!page_url_ok("https://"));
+        assert!(!page_url_ok("https://a.com/x,/select,C:\\Windows"));
+        assert!(!page_url_ok("https://a.com/x \"y\""));
+        assert!(!page_url_ok("https://a.com/x\\y"));
+    }
 }

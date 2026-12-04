@@ -62,8 +62,7 @@ fn fail(reason: &str) -> i32 {
     1
 }
 
-/// The launcher's own options that change what Set up builds (its Settings page: build processes, the decompiled lighting shader
-/// box), read from its launcher.json in the app config folder as Tauri keeps it, without Tauri. A player who uses both launchers
+/// The launcher's own options that change what Set up builds (its Settings page: build processes), read from its launcher.json in the app config folder as Tauri keeps it, without Tauri. A player who uses both launchers
 /// then gets the same build from either; without the file, the defaults.
 fn launcher_options(cfg: &mut Config) {
     const ID: &str = "io.github.goldoire.fefw-launcher";   // tauri.conf.json "identifier"
@@ -76,7 +75,6 @@ fn launcher_options(cfg: &mut Config) {
     let Ok(text) = std::fs::read_to_string(file) else { return };
     let Ok(own) = serde_json::from_str::<Config>(&text) else { return };
     cfg.jobs = own.jobs;
-    cfg.lighting_edit = own.lighting_edit;
 }
 
 /// Prints the last progress line again every few minutes while a step prints nothing (the lift of main runs for a long time without a

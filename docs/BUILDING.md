@@ -8,6 +8,9 @@ For development. Players should use the zip on the Releases page instead. You ne
   the version first and say so.
 - CMake 3.25+, Ninja, Git, [uv](https://docs.astral.sh/uv/) (it fetches Python 3.13), .NET 10 SDK, PowerShell 7 (or Windows PowerShell)
 - for the launcher: Rust (stable) and Node.js 20+
+- for a release package (`make-release.ps1`): the Vulkan SDK (`VULKAN_SDK` set): its `spirv-cross.exe` and `glslang.exe` go into the
+  package for Set up's lighting shader step, and the script stops without them. In a checkout, Set up finds them through `VULKAN_SDK`
+  too; without them the step logs that it can't run and the game uses the translated shader.
 - NASM 2.14+ (on PATH, or `NX_TOOLCHAIN\bin`, or `-DNXRT_NASM=<nasm.exe>`): the movie decoder's assembly. Without it the runtime still
   builds, but the decoder is C only and 1440p movies fall behind their sound; CMake warns and the log says "C only". A release runtime
   must have it: configure with `-DNXRT_DAV1D_ASM=ON` (a missing NASM then fails the configure), and `make-release.ps1` refuses a

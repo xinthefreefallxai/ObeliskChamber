@@ -147,30 +147,9 @@ Pass P;
 struct LastEnd { bool valid = false; uint32_t ncolor = 0; Target color[8]; Target depth; const char* fn = nullptr; int line = 0; };
 LastEnd g_last_end;
 
-// [nvn] prep_ahead (default off). A draw in the middle of a pass that samples a texture still in an attachment layout splits the pass for the
-// layout change (prepare_textures, ~21 passes a frame on the map). Frames repeat their passes, so the textures that split a pass are learned
-// per target set (the pass's attachments) and moved to their sampled layout before the next pass on those targets begins. A miss changes
-// nothing: the draw still prepares what it needs and splits the pass as before. Entries not used for kPrepAheadAge presents are dropped.
-constexpr size_t kPrepAheadPerKey = 8;
-constexpr uint64_t kPrepAheadAge = 600;
-constexpr size_t kPrepAheadKeys = 512;
-struct PrepAhead {
-    Ref<Texture> tex[kPrepAheadPerKey];
-    uint32_t n = 0;
-    uint64_t used = 0;          // the present count when the entry last learned or prepared
-};
-// never destroyed: its texture references must not be released by static destructors after the device is gone
-std::unordered_map<uint64_t, PrepAhead>& g_prep_ahead = *new std::unordered_map<uint64_t, PrepAhead>;
-std::atomic<uint64_t> g_prep_ahead_done{0};     // textures moved ahead of a pass
-std::atomic<uint64_t> g_prep_ahead_learned{0};  // textures learned from a split
-}  // namespace (prep ahead state)
-uint64_t prep_ahead_done() { return g_prep_ahead_done.load(std::memory_order_relaxed); }
-uint64_t prep_ahead_learned() { return g_prep_ahead_learned.load(std::memory_order_relaxed); }
-namespace {
-bool prep_ahead_on() {
-    static const bool on = config_get_bool("nvn", "prep_ahead", false);
-    return on;
-}
+// (A draw that samples a texture still in an attachment layout splits the pass. Moving the textures that split a pass to their sampled
+// layout before the next pass on the same targets, [nvn] prep_ahead, cut pass breaks 81 -> 63 a frame but measured GPU 9.74 vs 9.80 ms at
+// 4K, no gain, and was removed.)
 // [nvn] pass_labels (default 0; a profiling aid for GPU capture tools such as Nsight GPU Trace). 1: every render pass and every compute
 // dispatch of the replay gets a Vulkan debug label of its own, inside the game's own debug groups, so a capture splits a command list by
 // pass. A pass is "pNNN WxH cN:format dFormat" (Vulkan format numbers; NNN counts the frame's passes, so the same pass has the same name
@@ -219,16 +198,6 @@ void pass_labels_resume(VkCommandBuffer cb, int was) {
 void pass_label_end(VkCommandBuffer cb) {
     pass_labels_suspend(cb);
     g_fs_label_of = nullptr;
-}
-uint64_t target_key(uint32_t ncolor, const Target* color, const Target& depth) {
-    uint64_t h = 0xcbf29ce484222325ull ^ ncolor;
-    auto mix = [&h](const Target& t) {
-        const uint64_t v[4] = {reinterpret_cast<uintptr_t>(t.tex), t.level, (static_cast<uint64_t>(t.layer) << 32) | t.layers, static_cast<uint64_t>(t.view_format)};
-        for (uint64_t x : v) { h ^= x + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); }
-    };
-    for (uint32_t i = 0; i < ncolor && i < 8; ++i) mix(color[i]);
-    mix(depth);
-    return h;
 }
 // [nvn] pass_barriers = tracked (S38). A pass whose draws can only have written its attachments (no storage buffers or images, no stream-out)
 // does not end with a barrier: its written attachments are remembered here, and the next command that could depend on them gets one. A
@@ -410,6 +379,16 @@ void gpu_wrote(uint64_t addr, uint64_t size, int use) {
 const ProgLayout* g_pl = nullptr;
 const ProgLayout* g_last_draw_pl = nullptr;
 bool g_alpha_draw = false;       // this draw uses the alpha-test layout: build_key sets the key's alpha_func
+bool g_gain_draw = false;        // [hdr] ui_nits: the scene's draw into the window texture: alpha-test layout, the scene gain pushed (hdr_gain_shader)
+bool g_pipe_gain = false;        // the bound pipeline is a scene-gain variant (its key's scene_gain; kept with g_pipe like g_pipe_xfb)
+// [hdr] ui_nits, per frame (render thread; replay_frame_presented starts the next frame). The settings are read once per frame, not per draw.
+// By moistman7 in fefw-recomp (63667db, 13e27c9).
+bool g_ui_split = false;         // extras::hdr_ui_split for this frame
+float g_ui_gain = 1.0f;          // extras::hdr_scene_gain for this frame
+bool g_scene_drawn = false;      // the tone-map draw ran and the scene has not reached a target of the window's kind yet
+bool g_tonemap_frame = false;    // the tone-map draw ran in this frame
+bool g_gain_frame = false;       // a draw of this frame got the scene gain
+bool g_tonemap_seen = false;     // the tone-map draw ran in some frame (the game's tone map is recognised at all)
 VkPipeline g_pipe = VK_NULL_HANDLE;
 VkPrimitiveTopology g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 void vrs_reset();     // the fragment shading rate set in the command buffer is unknown again ([nvn] shading_rate)
@@ -993,34 +972,6 @@ bool ensure_pass(bool depth_ro = false, bool writes = false) {
         }
     }
     maybe_split();
-    if (prep_ahead_on() && !g_prep_ahead.empty()) {
-        Target col[8];
-        for (uint32_t i = 0; i < S.ncolor && i < 8; ++i) col[i] = make_target(S.color_tex[i].get(), S.color_view[i], S.color_has_view[i]);
-        const auto it = g_prep_ahead.find(target_key(S.ncolor, col, make_target(S.depth_tex.get(), S.depth_view, S.depth_has_view)));
-        if (it != g_prep_ahead.end()) {
-            PrepAhead& e = it->second;
-            const uint64_t now_p = counters().presents.load(std::memory_order_relaxed);
-            e.used = now_p;
-            for (uint32_t i = 0; i < e.n; ++i) {
-                Texture* t = e.tex[i].get();
-                if (!t || !tex_gpu(t) || t->cpu_dirty.load(std::memory_order_relaxed)) continue;   // an upload stays with the draw
-                const VkImageLayout want = tex_sampled_layout(t);
-                if (tex_layout(t) == want) continue;
-                bool attached = same_image(t, S.depth_tex.get());
-                for (uint32_t c = 0; c < S.ncolor && !attached; ++c) attached = same_image(t, S.color_tex[c].get());
-                if (attached) continue;                    // this pass renders to it: it stays an attachment
-                tex_transition(t, *F, want);
-                g_prep_ahead_done.fetch_add(1, std::memory_order_relaxed);
-            }
-            // drop entries unused for a while (their textures may be gone from the game)
-            static uint64_t swept = 0;
-            if (now_p - swept > kPrepAheadAge) {
-                swept = now_p;
-                for (auto i2 = g_prep_ahead.begin(); i2 != g_prep_ahead.end();)
-                    i2 = now_p - i2->second.used > kPrepAheadAge ? g_prep_ahead.erase(i2) : std::next(i2);
-            }
-        }
-    }
     if (gpass_on()) gpass_stamp(*F, "gap", 0);      // copies, dispatches, barriers and layout changes since the previous pass
     g_pass_draws = 0;
     g_pass_verts = 0;
@@ -1819,21 +1770,6 @@ void prepare_textures(const ProgLayout& pl) {
     // layout change (a render target sampled after it was drawn into).
     bool upload = false;
     for (Texture* t : need) upload = upload || !t->gpu || t->cpu_dirty.load(std::memory_order_relaxed);
-    if (!upload && need_storage.empty() && P.open && prep_ahead_on()) {
-        // the pass is split only for these layout changes: remember them for the next pass on the same targets
-        const uint64_t key = target_key(P.ncolor, P.color, P.depth);
-        if (g_prep_ahead.size() < kPrepAheadKeys || g_prep_ahead.count(key)) {
-            PrepAhead& e = g_prep_ahead[key];
-            e.used = counters().presents.load(std::memory_order_relaxed);
-            for (Texture* t : need) {
-                bool known = false;
-                for (uint32_t i = 0; i < e.n && !known; ++i) known = e.tex[i].get() == t;
-                if (known || e.n >= kPrepAheadPerKey) continue;
-                e.tex[e.n++] = Ref<Texture>::share(t);
-                g_prep_ahead_learned.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-    }
     if (upload) end_pass(true);             // reason: upload
     else if (!need_storage.empty()) end_pass(true);   // reason: storage image
     else end_pass(true);                    // reason: layout change only
@@ -3241,6 +3177,12 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     }
     // The game's alpha test (alpha_test_wanted, begin_draw chose the alpha-test layout): the fragment shader variant; the reference is a push constant.
     if (g_alpha_draw && key.stage[1] && !key.no_out && !key.dual_src && !key.xfb && key.color_format[0] != 0) key.alpha_func = static_cast<uint8_t>(S.color.alpha_test);
+    if (g_gain_draw) {   // [hdr] ui_nits only: the alpha-test layout begin_draw chose, also when the gain is ruled out
+        key.alpha_layout = 1;
+        if (key.stage[1] && !key.no_out && !key.dual_src && !key.xfb && key.color_format[0] != 0) {
+            key.scene_gain = 1;
+        }
+    }
     return true;
 }
 
@@ -3723,9 +3665,30 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     const ProgLayout* pl = g_pl;
     if (!pl) return false;
     g_alpha_draw = false;
+    g_gain_draw = false;
+    // [hdr] ui_nits: the scene keeps paper white. The gain goes on the scene's last pass before the UI: the frame's first draw after the
+    // tone-map draw into a target of the window's kind (an 8-bit sRGB target kept as float, or a window texture), or the tone-map draw itself
+    // when it writes there (no pass in between). Not on a tone map followed by other passes: those (anti-aliasing, sharpening) are not
+    // linear. Fortune's Weave: tone map -> R11G11B10F, then its post pass writes the HUD-less scene: the gain's draw. Whether a draw got it
+    // is kept per frame (replay_frame_presented).
+    bool gain_wanted = false;
+    if (g_ui_split && S.stage[kFragment] && !S.stage[kTessCtl] && !g_xfb_active && S.ncolor > 0) {
+        const bool window_kind = S.color_tex[0] && (S.color_tex[0]->is_display || tex_hdr_promoted(S.color_tex[0].get()));
+        if (hdr_tonemap_shader(S.stage[kFragment])) {
+            g_tonemap_frame = g_tonemap_seen = true;
+            g_scene_drawn = !window_kind;
+            gain_wanted = window_kind;
+        } else if (g_scene_drawn && window_kind) {
+            g_scene_drawn = false;
+            gain_wanted = true;
+        }
+    }
     if (alpha_test_wanted()) {
         const ProgLayout* ap = alpha_layout_cached(*pl);
         if (ap != pl) { pl = ap; g_alpha_draw = true; }
+    } else if (gain_wanted && hdr_gain_shader(S.stage[kFragment])) {
+        const ProgLayout* ap = alpha_layout_cached(*pl);   // the same push constant range carries the scene gain
+        if (ap != pl) { pl = ap; g_gain_draw = true; }
     }
     if (pl != g_last_draw_pl) {   // another layout than the last draw's (the alpha test came or went): the sets and the pipeline are bound again
         g_last_draw_pl = pl;
@@ -3801,6 +3764,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         build_key(key, topo);
         g_pipe = graphics_pipeline(key, *pl);
         g_pipe_xfb = key.xfb != 0;
+        g_pipe_gain = key.scene_gain != 0;
         g_pipe_topo = topo;
         g_key_attr_count = key.attr_count;
         g_key_dummy_binding = key.dummy_binding;
@@ -3969,6 +3933,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     rs_mark(kRsSets);
     if (g_alpha_draw) vkCmdPushConstants(F->cb, pl->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof S.alpha_ref, &S.alpha_ref);
+    if (g_gain_draw) {   // [hdr] ui_nits: the scene keeps paper white while the output pass maps 1.0 to the UI's white
+        vkCmdPushConstants(F->cb, pl->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof g_ui_gain, &g_ui_gain);
+        if (g_pipe_gain) g_gain_frame = true;   // the frame's verdict counts only a draw whose pipeline really scales (not ruled out)
+    }
     if (pl->push_bytes && g_gen_tcs) {
         // the pass-through control shader's tessellation levels (NVN's fixed SetInner/OuterTessellationLevels), every draw: cheap, and
         // the layout may have changed since the last push
@@ -6410,13 +6378,15 @@ void run_list(const CmdList& list, int depth) {
 
 }  // namespace
 
-// [diag] load_census (default on): what is alive by kind and size (game pools, their imports and mirrors, texture images, video memory), logged
-// as nvn.census lines when a load starts and 20 s after it ends (the scene has streamed in by then). Once per load: a walk of the live textures
-// and pools on the render thread, a few milliseconds. 2: also hashes the stored bytes of every CPU-filled texture to count duplicate copies
-// (the same asset loaded twice), about a second per census; 0: off.
+// [diag] load_census (default off): what is alive by kind and size (game pools, their imports and mirrors, texture images, video memory), logged
+// as nvn.census lines when a load starts and 1,200 presents after it ends (the scene has streamed in by then). Once per load: a walk of the live
+// textures and pools on the render thread, a few milliseconds, and a QueryWorkingSetEx walk of the heap that holds the working-set lock, so write
+// faults and write-watch arming wait behind it: a stutter in play (laptop, 5 runs a side: frames over 20 ms within 3 s of a census 22 with it,
+// 1 without). A diagnostic for memory reports, off for players and timing runs. 1: on; 2: also hashes the stored bytes of every CPU-filled texture to count duplicate
+// copies (the same asset loaded twice), about a second per census.
 enum class CensusEvent { Tick, LoadStart, LoadEnd };
 void load_census(CensusEvent ev, uint64_t present) {
-    static const bool on = nxrt::config_get_int("diag", "load_census", 1) != 0;
+    static const bool on = nxrt::config_get_int("diag", "load_census", 0) != 0;
     static uint64_t due = 0;
     static int loads = 0;
     if (!on) return;
@@ -6637,6 +6607,17 @@ void replay_set_shading_rate(const char* spec) {
 }
 
 void replay_request_trace() { g_trace_req.store(true); }
+
+void replay_frame_presented(bool again) {
+    if (again) return;   // the same frame shown again: its verdict stands
+    // The UI's white is ui_nits when the scene got the gain, or when the frame drew no scene (a 2D screen: all of it is UI) in a game whose
+    // tone map was recognised. Otherwise (the scene missed the gain: alpha test, no patch, a copy or compute as the last pass) paper white.
+    extras::hdr_set_ui_white_frame(g_ui_split && (g_gain_frame || (g_tonemap_seen && !g_tonemap_frame)));
+    g_scene_drawn = g_tonemap_frame = g_gain_frame = false;
+    const extras::HdrState hs = extras::hdr_state();
+    g_ui_split = extras::hdr_ui_split(hs);
+    g_ui_gain = extras::hdr_scene_gain(hs);
+}
 
 void trace_dump_targets() {
     for (const TraceSnap& sn : g_trace_snaps) {

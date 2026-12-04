@@ -473,7 +473,60 @@ def find_mod_dirs(root, include_off=False):
 
     if os.path.isdir(root):
         walk(root, '', 0)
+    if exefs_order(os.path.dirname(os.path.abspath(root))) == 'eden':
+        return sorted(out, key=lambda t: t[0])     # name bytes (str order is code-point order, the UTF-8 byte order), as on Eden
     return sorted(out, key=lambda t: t[0].lower())
+
+
+def game_setting(game, section, key, default):
+    """A setting Set up takes from the game's ObeliskChamber.ini (the runtime's own file; runtime/docs/CONFIG.md lists the key), read
+    the way the runtime reads it (src/diag/config.cpp parse_line: sections and keys ignore case, `;`/`#` lines and comments after
+    whitespace, a quoted value taken verbatim), or from the environment as NXRT_<SECTION>_<KEY>, which wins when set. Missing,
+    unreadable or empty: the default."""
+    env = os.environ.get('NXRT_%s_%s' % (section.upper(), key.upper()))
+    if env is not None:
+        return env.strip() or default
+    try:
+        with open(os.path.join(game, 'ObeliskChamber.ini'), 'rb') as f:
+            text = f.read().decode('utf-8', errors='replace')
+    except OSError:
+        return default
+    cur, value = '', None
+    for line in text.lstrip('\ufeff').splitlines():
+        s = line.strip()
+        if not s or s[0] in ';#':
+            continue
+        if s[0] == '[':
+            close = s.find(']')
+            if close >= 0:
+                cur = s[1:close].strip().lower()
+            continue
+        eq = s.find('=')
+        if eq < 0 or cur != section.lower() or s[:eq].strip().lower() != key.lower():
+            continue
+        rest = s[eq + 1:]
+        r = rest.lstrip(' \t')
+        if r.startswith('"'):
+            close = r.find('"', 1)
+            v = r[1:close] if close >= 0 else r[1:].strip()
+        else:
+            cut = len(rest)
+            for i in range(1, len(rest)):
+                if rest[i] in ';#' and rest[i - 1] in ' \t':
+                    cut = i
+                    break
+            v = rest[:cut].strip()
+        value = v                                    # the last one wins, as in the runtime
+    return value if value else default
+
+
+def exefs_order(game):
+    """[mods] exefs_order (A/B, default lower): the order the installed mods' exefs patches are applied in, the later winning where
+    two write the same bytes. `lower`: by name ignoring case (as before). `eden`: by name bytes, case first (`B` before `a`), as
+    Fortune's Eden 1.7.6.13 does (src/core/file_sys/patch_manager.cpp, PatchExeFS: patch_dirs sorted by GetName() <, applied in that
+    order), so a mod pack tested there gets the same bytes."""
+    v = game_setting(game, 'mods', 'exefs_order', 'lower').lower()
+    return 'eden' if v == 'eden' else 'lower'
 
 
 def bid_matches(text, build_id):

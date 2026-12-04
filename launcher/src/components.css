@@ -407,7 +407,7 @@ html.game-art-settings .field .step[data-step="1"] { transform: scaleX(-1); }
 html.game-art-cursor #cursor { width: 52px; height: 52px; margin: -10px 0 0 -6px; filter: none; }
 html.game-art-cursor #cursor img { display: block; width: 100%; height: 100%; }
 html.game-art-menus .field .btn:not(.quiet) { --btn-height: 40px; }
-html.game-art-menus .card .row, html.game-art-menus .page > .row { flex-wrap: wrap; }
+html.game-art-menus .card .row, html.game-art-menus .page > .row, html.game-art-menus .page-scroll > .row { flex-wrap: wrap; }
 html.game-art-menus .btn:not(.quiet) svg { display: none; }      /* the plaque carries its own mark */
 html.game-art-menus .card .btn:not(.quiet) { --btn-height: 42px; }
 
@@ -422,7 +422,7 @@ html.game-art-menus .card .btn:not(.quiet) { --btn-height: 42px; }
 .field .hint[data-status] { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 1.3; }
 .field .hint[data-status]:has(.status-warn) { -webkit-line-clamp: 5; }   /* room for the list of unused Streamline files */
 .page { gap: var(--space-3); }
-.page > .banner { padding: var(--space-2) var(--space-3); font-size: var(--font-size-sm); line-height: 1.35; }
+.page > .banner, .page > .page-scroll > .banner { padding: var(--space-2) var(--space-3); font-size: var(--font-size-sm); line-height: 1.35; }
 .tabs { padding-bottom: var(--space-1); }
 body[data-screen="panel"] #view { padding-top: var(--space-3); padding-bottom: var(--space-2); }
 body[data-screen="panel"] #help { min-height: 0; padding-block: var(--space-2); font-size: var(--font-size-sm); }
@@ -445,3 +445,39 @@ body[data-screen="title"] .card .btn { min-height: 30px; font-size: var(--font-s
 html.game-art-menus body[data-screen="title"] .card .btn:not(.quiet) { --btn-height: 32px; }
 html.game-art-menus body[data-screen="title"] .card { border-width: 20px 26px; }
 body[data-screen="title"] .page > p.faint { font-size: var(--font-size-xs); margin: 0; }
+
+/* ----- Mods page (pages/mods.js) ----- */
+.mod-card .mod-head { display: flex; gap: var(--space-4); align-items: flex-start; }
+.mod-thumb { flex: 0 0 auto; width: 128px; height: 72px; object-fit: cover; border: 1px solid var(--color-border); background: rgba(8, 25, 29, 0.55); }
+.mod-thumb.none { display: flex; align-items: center; justify-content: center; color: var(--color-text-faint, var(--color-text-dim)); }
+.mod-title { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; flex: 1 1 auto; }
+.mod-title h3 { margin: 0; display: flex; align-items: center; gap: var(--space-3); font-size: var(--font-size-lg, var(--font-size-md)); overflow-wrap: anywhere; }
+.mod-rank { flex: 0 0 auto; min-width: 2em; text-align: center; padding: 0 var(--space-2); border: 1px solid var(--color-border-strong); color: var(--color-accent); font-size: var(--font-size-sm); }
+.mod-title .chips { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
+.mod-meta { font-size: var(--font-size-sm); overflow-wrap: anywhere; }
+.mod-desc { margin: 0; }
+.mod-card.mod-off { opacity: 0.6; }
+.mod-card.mod-off:focus-within { opacity: 1; }
+.clash summary { cursor: pointer; }
+.clash .notes { margin-top: var(--space-2); }
+.install-card .fields { max-height: none; }
+.install-pick { align-items: flex-start; gap: var(--space-4); }
+.install-pick .pick-check:focus-within { background: rgba(60, 54, 24, 0.85); box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.5), 0 0 0 1px var(--color-select-border); }
+.install-pick > .pick-check { flex: 0 0 150px; width: 150px; display: inline-flex; align-items: center; gap: var(--space-2); cursor: pointer; color: var(--color-text); min-height: 28px; padding: 0 var(--space-2); box-sizing: border-box; }
+.install-name .chips { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
+.install-name { display: flex; flex-direction: column; gap: var(--space-2); flex: 1 1 auto; min-width: 0; }
+.install-name input[type="text"] { width: 100%; }
+.install-pick.mod-off { opacity: 0.55; }
+/* the Browse tab (pages/mods.js) */
+.browse-bar > input[type="text"] { flex: 2 1 240px; }
+.browse-bar > select { flex: 0 1 180px; }
+.browse-file { align-items: flex-start; gap: var(--space-4); }
+.browse-file progress { width: 100%; }
+/* the Mods page scrolls below its tabs (layout.css keeps a page with tabs still) */
+.page > .page-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--space-3); padding: 2px var(--space-2) 2px 2px; scrollbar-color: var(--color-border-strong) transparent; }
+.work-card progress { width: 100%; }
+/* a chip without an icon as tall as one with */
+.mod-card .chips .chip, .install-name .chips .chip { min-height: calc(var(--icon-size) + 6px); box-sizing: border-box; }
+.mod-long { margin: 0; white-space: pre-line; max-height: 18em; overflow-y: auto; }
+.mod-shots { display: flex; gap: var(--space-2); overflow-x: auto; padding-bottom: var(--space-1); }
+.mod-shots img { flex: 0 0 auto; height: 150px; border: 1px solid var(--color-border); }

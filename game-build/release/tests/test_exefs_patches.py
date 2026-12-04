@@ -273,6 +273,65 @@ class ModSites(unittest.TestCase):
         self.assertEqual([n for n, _ in fb.find_mod_dirs(os.path.join(self.game, 'mods'))], ['on'])
 
 
+class ExefsOrder(Base):
+    """[mods] exefs_order: with `eden`, mods are applied in name-byte order as on Fortune's Eden (patch_manager.cpp PatchExeFS), so
+    of mods `B` and `a` writing the same byte, `a` (applied last) wins; by default (`lower`) `B` wins."""
+    def setUp(self):
+        super().setUp()
+        self.game = tempfile.mkdtemp()
+        for name, val in (('B', 0x0B), ('a', 0x0A)):
+            d = os.path.join(self.game, 'mods', name, 'exefs')
+            os.makedirs(d)
+            ips = b'PATCH' + (0x100 + 0x10).to_bytes(3, 'big') + (1).to_bytes(2, 'big') + bytes([val]) + b'EOF'
+            with open(os.path.join(d, BID.upper() + '.ips'), 'wb') as f:
+                f.write(ips)
+        self._env = os.environ.pop('NXRT_MODS_EXEFS_ORDER', None)
+
+    def tearDown(self):
+        os.environ.pop('NXRT_MODS_EXEFS_ORDER', None)
+        if self._env is not None:
+            os.environ['NXRT_MODS_EXEFS_ORDER'] = self._env
+        shutil.rmtree(self.game, ignore_errors=True)
+        super().tearDown()
+
+    def winner(self):
+        patches, left, _ = fb.collect_exefs_patches(self.game, BID)
+        self.assertEqual(left, {})
+        _, _, segs = self.apply(patches)
+        return segs[0][1][0x10]
+
+    def test_default_is_ignoring_case(self):
+        self.assertEqual([n for n, _ in fb.find_mod_dirs(os.path.join(self.game, 'mods'))], ['a', 'B'])
+        self.assertEqual(self.winner(), 0x0B)
+
+    def test_eden_is_name_bytes(self):
+        os.environ['NXRT_MODS_EXEFS_ORDER'] = 'eden'
+        self.assertEqual([n for n, _ in fb.find_mod_dirs(os.path.join(self.game, 'mods'))], ['B', 'a'])
+        self.assertEqual(self.winner(), 0x0A)
+
+    def write_ini(self, text):
+        with open(os.path.join(self.game, 'ObeliskChamber.ini'), 'w', encoding='utf-8') as f:
+            f.write(text)
+
+    def test_eden_from_the_ini(self):
+        self.write_ini('[mods]\nexefs_order = eden ; as Eden\n')
+        self.assertEqual([n for n, _ in fb.find_mod_dirs(os.path.join(self.game, 'mods'))], ['B', 'a'])
+        self.assertEqual(self.winner(), 0x0A)
+
+    def test_ini_read_as_the_runtime_reads_it(self):
+        for text in ('\ufeff[Mods]\nExefs_Order = eden\n', 'stray line\nx = 1\n[mods]\nexefs_order = "eden"\n',
+                     '[mods]\nexefs_order = lower\nexefs_order = eden # the last wins\n'):
+            self.write_ini(text)
+            self.assertEqual(fb.exefs_order(self.game), 'eden', text)
+        self.write_ini('[fs]\nexefs_order = eden\n')                  # another section
+        self.assertEqual(fb.exefs_order(self.game), 'lower')
+
+    def test_environment_beats_the_ini(self):
+        self.write_ini('[mods]\nexefs_order = eden\n')
+        os.environ['NXRT_MODS_EXEFS_ORDER'] = 'lower'
+        self.assertEqual(fb.exefs_order(self.game), 'lower')
+
+
 class PchtxtBytes(unittest.TestCase):
     def test_little_endian_writes_bytes_as_typed(self):
         """@little-endian is the usual header of a pchtxt; Eden, Ryujinx and EmblemWeave write the bytes as typed either way."""

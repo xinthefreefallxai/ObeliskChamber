@@ -119,6 +119,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     NXFT("present");
     nxrt::HitchTimer ht_present(nxrt::kHpRenderPresent);
     CaptureEnd capture_end;
+    replay_frame_presented(again);   // the frame's [hdr] ui_nits verdict, before the output pass and the overlay read it
     gfx::Renderer* rend = renderer();
     PresentPass* pp = present_pass();
     if (!w || index < 0 || static_cast<size_t>(index) >= w->textures.size()) return;
@@ -211,8 +212,11 @@ void present_on_render_thread(Window* w, int index, bool again) {
             prm.src_linear = hs.scene_hdr;
             prm.src_pq = hs.game_pq && hs.output == extras::OutputKind::Hdr10;
             prm.out = hs.output;
-            prm.paper_white_nits = hs.paper_white_nits;
+            prm.paper_white_nits = extras::hdr_output_white_nits(hs);   // the UI's white with [hdr] ui_nits, when this frame's scene got the gain
             prm.peak_nits = hs.peak_nits;
+            // [hdr] sdr_gamma: the game's SDR range on a TV's power curve instead of the sRGB curve (HDR scene only; by moistman7 in fefw-recomp, 27d07ad)
+            prm.sdr_gamma = hs.scene_hdr ? static_cast<float>(extras::settings().hdr.sdr_gamma) : 0.0f;
+            prm.scene_gain = prm.paper_white_nits > 0 ? hs.paper_white_nits / prm.paper_white_nits : 1.0f;   // the 2.2 re-decode works on the game's own signal
             prm.fsr1 = extras::upscale_mode() == extras::UpscaleMode::Fsr1;
             prm.nis = extras::upscale_mode() == extras::UpscaleMode::Nis;
             prm.sharpness = extras::upscale_sharpness();

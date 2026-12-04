@@ -29,7 +29,7 @@ void install_host_placement();                    // [sched] render_place / plac
 // [kernel] occupancy (occupancy.cpp): which of the game's pools run while main is blocked. Hooks are no-ops unless it is on.
 extern bool g_occ_on;
 void occ_block(const KThread& t, int kind);      // g_k held, the thread is about to block (kind as block_on_wake)
-void occ_unblock(const KThread& t);              // g_k held, it is running again
+void occ_unblock(KThread& t);                    // g_k held, it is running again
 void occ_name(KThread& t, const char* game_name);   // nn::os::SetThreadName: the pool the thread belongs to
 bool occupancy_wanted();
 void install_occupancy();

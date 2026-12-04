@@ -36,6 +36,9 @@ layout(push_constant) uniform PushConstants {
     vec4 p;      // x: mode (0 copy, 1 linear to sRGB, 2 linear to HDR10, 3 linear to scRGB), y: paper white nits, z: peak nits,
                  // w: 1 = apply the picture controls in adj
     vec4 adj;    // picture controls: x contrast, y saturation, z black level, w gamma (neutral 1, 1, 0, 1)
+    vec4 g;      // x: the SDR display gamma for HDR output ([hdr] sdr_gamma; 0 = the sRGB curve, unchanged), y: the scene gain G of this
+                 // frame (paper white / output white, 1 without [hdr] ui_nits), z: gamut expansion 0..1 ([hdr] gamut_expand; 0 = off),
+                 // w: dither step = one code value of the target (1/1023 for 10-bit, 1/255 for 8-bit; 0 = no dither)
 } pc;
 
 // Picture controls on a display-encoded signal (0..1 in SDR; above 1 for HDR highlights): black level, contrast around mid grey, saturation
@@ -69,6 +72,49 @@ vec3 pq_encode(vec3 nits) {
     return pow((vec3(PQ_C1) + PQ_C2 * ym) / (vec3(1.0) + PQ_C3 * ym), vec3(PQ_M2));
 }
 
+// HDR output: the game's colour targets decode with the sRGB curve, but on the console its picture is shown by a TV, which displays the
+// SDR signal on a power curve (about 2.2). Re-decode each channel's SDR range with that power so shadows sit where the console puts them
+// (the sRGB curve lifts the darkest shades several times over). x / G is the game's own 0..1 signal; above 1 (the HDR highlights) it is
+// left alone, and 1 maps to 1 so paper white does not move.
+vec3 display_gamma(vec3 rgb) {
+    float gam = pc.g.x, G = max(pc.g.y, 1e-4);
+    if (gam <= 0.0) return rgb;
+    vec3 x = abs(rgb) / G;   // a negative channel (a colour outside BT.709, [hdr] wide_gamut) is re-decoded by its size and keeps its sign
+    vec3 d = sign(rgb) * G * pow(srgb_oetf(x), vec3(gam));
+    return vec3(x.r <= 1.0 ? d.r : rgb.r, x.g <= 1.0 ? d.g : rgb.g, x.b <= 1.0 ? d.b : rgb.b);
+}
+
+// BT.709 -> BT.2020, optionally with gamut expansion: saturated colours are partly re-read as if their primaries were DCI-P3 (a wider
+// gamut with the same D65 white), so they reach past BT.709; near-neutral colours (greys, skin, most UI) are left alone, and the
+// BT.2020 luminance is kept so nothing gets brighter or darker. amount 0 is the exact conversion (the console's colours).
+vec3 to_bt2020(vec3 rgb, float amount) {
+    vec3 exact = vec3(dot(vec3(0.6274, 0.3293, 0.0433), rgb),
+                      dot(vec3(0.0691, 0.9195, 0.0114), rgb),
+                      dot(vec3(0.0164, 0.0880, 0.8956), rgb));
+    if (amount <= 0.0) return exact;
+    vec3 c = max(rgb, vec3(0.0));
+    float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+    float sat = mx > 1e-6 ? (mx - mn) / mx : 0.0;
+    float w = amount * smoothstep(0.2, 0.8, sat);
+    if (w <= 0.0) return exact;
+    vec3 wide = vec3(dot(vec3(0.753833, 0.198597, 0.047570), c),
+                     dot(vec3(0.045744, 0.941777, 0.012479), c),
+                     dot(vec3(-0.001210, 0.017601, 0.983608), c));
+    const vec3 Y2020 = vec3(0.2627, 0.6780, 0.0593);
+    float ye = dot(Y2020, exact), yw = dot(Y2020, wide);
+    if (yw > 1e-6) wide *= ye / yw;
+    return mix(exact, max(wide, vec3(0.0)), w);
+}
+
+// Triangular-PDF noise of +-1 code value from the pixel position (a fixed pattern, so a still picture does not shimmer): breaks the
+// visible steps of a smooth gradient into fine grain once the signal is quantised to the target's 10 (or 8) bits.
+vec3 dither(vec3 c, float step) {
+    vec2 p = floor(gl_FragCoord.xy);
+    float a = fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+    float b = fract(sin(dot(p, vec2(39.3468, 11.1353))) * 24634.6345);
+    return c + (a + b - 1.0) * step;
+}
+
 void main() {
     vec2 local = (v_dst - pc.pic.xy) / pc.pic.zw;
     if (any(lessThan(local, vec2(0.0))) || any(greaterThan(local, vec2(1.0)))) {
@@ -83,6 +129,7 @@ void main() {
 
     int mode = int(pc.p.x + 0.5);
     bool adjust = pc.p.w > 0.5;
+    if (mode >= 2) rgb = display_gamma(rgb);
     if (adjust && mode >= 2) rgb = pow(picture(pow(max(rgb, vec3(0.0)), vec3(1.0 / 2.2))), vec3(2.2));   // HDR: on a 2.2 power curve
     vec3 outc;
     if (mode == 1) {
@@ -90,17 +137,22 @@ void main() {
         if (adjust) outc = clamp(picture(outc), 0.0, 1.0);
     } else if (mode == 2) {
         // scene-linear BT.709 with 1.0 = paper white -> BT.2020 -> nits, limited to the peak, then PQ
-        vec3 r2020 = vec3(dot(vec3(0.6274, 0.3293, 0.0433), rgb),
-                          dot(vec3(0.0691, 0.9195, 0.0114), rgb),
-                          dot(vec3(0.0164, 0.0880, 0.8956), rgb));
+        vec3 r2020 = to_bt2020(rgb, pc.g.z);
         vec3 nits = clamp(min(r2020 * pc.p.y, vec3(pc.p.z)), 0.0, 10000.0);
         outc = pq_encode(nits);
     } else if (mode == 3) {
+        if (pc.g.z > 0.0) {   // expanded colours go past BT.709: back to scRGB's BT.709 primaries (negative components carry them)
+            vec3 r2020 = to_bt2020(rgb, pc.g.z);
+            rgb = vec3(dot(vec3(1.660491, -0.587641, -0.072850), r2020),
+                       dot(vec3(-0.124550, 1.132900, -0.008349), r2020),
+                       dot(vec3(-0.018151, -0.100579, 1.118730), r2020));
+        }
         outc = min(rgb * pc.p.y, vec3(pc.p.z)) / 80.0;   // scRGB: 1.0 = 80 nits, limited to the peak like HDR10
     } else {
         outc = rgb;                  // mode 0 (and any other value): the texel unchanged
         if (adjust) outc = clamp(picture(outc), 0.0, 1.0);
     }
+    if (pc.g.w > 0.0 && (mode == 1 || mode == 2)) outc = clamp(dither(outc, pc.g.w), 0.0, 1.0);
     o_color = vec4(outc, 1.0);
 }
 """
@@ -304,7 +356,7 @@ HEADER = """// GENERATED by scripts/gen_extras_shaders.py: do not edit
 // kOutEncodeFrag: fragment shader for a graphics pipeline that writes the swapchain (or the frame image).
 //   Descriptors: set 0, binding 0, COMBINED_IMAGE_SAMPLER (sampler2D u_src), fragment stage. The source is a linear-filtered
 //     game picture; the same sampler setup as the present pass.
-//   Push constants: 80 bytes, VK_SHADER_STAGE_FRAGMENT_BIT.
+//   Push constants: 96 bytes, VK_SHADER_STAGE_FRAGMENT_BIT.
 //     offset 0   vec4 pic   picture rectangle in destination UV: x, y, w, h (0, 0, 1, 1 when the picture fills the target)
 //     offset 16  vec4 crop  source crop in texels: x, y, w, h
 //     offset 32  vec4 src   x, y: whole source size in texels; z: 1 = flip the picture vertically, 0 = no flip
@@ -322,6 +374,10 @@ HEADER = """// GENERATED by scripts/gen_extras_shaders.py: do not edit
 //                           (modes 0 and 1: the output signal, clamped to [0,1] after; modes 2 and 3: rgb^(1/2.2) before the encode,
 //                           ^2.2 after): c = b < 0 ? (c + b) / (1 + b) : b + c (1 - b); c = (c - 0.5) x + 0.5;
 //                           c = l + (c - l) y with l the Rec. 709 luma of c; c = max(c, 0)^(1/g)
+//     offset 80  vec4 g     x: modes 2 and 3, the SDR display gamma ([hdr] sdr_gamma): each channel at or below paper white is
+//                             re-decoded with this power instead of the sRGB curve (0 = unchanged); y: scene gain (1);
+//                             z: gamut expansion (0 = the exact BT.709 to BT.2020 conversion); w: dither step (0 = off).
+//                             By moistman7 in fefw-recomp (27d07ad, GPL-3.0); this runtime sets only x.
 //   Output: location 0, vec4, alpha always 1. Letterbox bars are (0, 0, 0, 1) in every mode.
 //
 // kOverlayCompositeFrag: fragment shader that draws the ImGui overlay on an HDR swapchain image. Used with kOutVert.

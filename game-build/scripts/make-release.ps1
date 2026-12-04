@@ -136,18 +136,18 @@ Mirror "$root\recomp\nxrecomp" 'tools\build\recomp\nxrecomp' @('*__pycache__*', 
 Mirror "$root\recomp\include\nxrecomp" 'tools\build\recomp\include\nxrecomp'
 foreach ($f in 'CMakeLists.txt', 'config.py', 'main.sites', 'hot.txt', 'inline.txt') { Put "$root\recomp\games\fefw\$f" "tools\build\recomp\games\fefw\$f" }
 Put "$root\tools\shaders\ampere\extract_corpus.py" 'tools\shaders\extract_corpus.py'
-# Set up's optional "decompiled lighting shader" step (experimental, off unless the player ticks the box): the tool, and
-# spirv-cross and glslang from the Vulkan SDK on this PC. Without the SDK the package is made without the two programs and the
-# step then says it cannot run; nothing else depends on them.
+# Set up's lighting shader step (made for every player): the tool, and spirv-cross and glslang from the Vulkan SDK on this PC.
+# The step can't run without the two programs, so a package is not made without them.
 Put "$root\tools\shaders\lighting_edit.py" 'tools\shaders\lighting_edit.py'
 $sdkBin = if ($env:VULKAN_SDK) { Join-Path $env:VULKAN_SDK 'Bin' } else { '' }
-if ($sdkBin -and (Test-Path (Join-Path $sdkBin 'spirv-cross.exe')) -and (Test-Path (Join-Path $sdkBin 'glslang.exe'))) {
+$glslang = if ($sdkBin -and (Test-Path (Join-Path $sdkBin 'glslang.exe'))) { 'glslang.exe' } elseif ($sdkBin -and (Test-Path (Join-Path $sdkBin 'glslangValidator.exe'))) { 'glslangValidator.exe' } else { '' }
+if ($sdkBin -and (Test-Path (Join-Path $sdkBin 'spirv-cross.exe')) -and $glslang) {
     Put (Join-Path $sdkBin 'spirv-cross.exe') 'tools\shaders\bin\spirv-cross.exe'
-    Put (Join-Path $sdkBin 'glslang.exe') 'tools\shaders\bin\glslang.exe'
+    Put (Join-Path $sdkBin $glslang) "tools\shaders\bin\$glslang"
     Put "$root\tools\shaders\licenses\LICENSE.SPIRV-Cross.Apache-2.0" 'licenses\LICENSE.SPIRV-Cross.Apache-2.0.txt'
     Put "$root\tools\shaders\licenses\LICENSE.glslang.txt" 'licenses\LICENSE.glslang.txt'
 } else {
-    Write-Warning "VULKAN_SDK has no Bin\spirv-cross.exe and Bin\glslang.exe: the package is made without them, so Set up's decompiled lighting shader option will do nothing"
+    throw "VULKAN_SDK has no Bin\spirv-cross.exe and Bin\glslang.exe: Set up's lighting shader step needs them in the package. Install the Vulkan SDK (or set VULKAN_SDK) and make the package again."
 }
 (Get-Content -Raw "$root\game-build\release\README.txt").Replace('@VERSION@', $Version) | Set-Content -NoNewline (Join-Path $pkg 'README.txt')
 # RecompLauncher reads it from the top of the zip, next to the programs (recomplauncher.json in the checkout; its docs/DEVELOPERS.md)

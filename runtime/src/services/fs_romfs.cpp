@@ -487,11 +487,27 @@ void mark_from_mod(Node& n) {
     for (Node& k : n.kids) mark_from_mod(k);
 }
 
+// [fs] mod_name_case (A/B, default ignore): how a mod's file or folder name is matched to the game's. `ignore`: the exact name,
+// else one differing only in ASCII case (as before). `exact`: the exact name only, as Fortune's Eden 1.7.6.13 does (its layered
+// RomFS merges by exact name: src/core/file_sys/vfs/vfs_layered.cpp GetFiles/GetSubdirectories, vfs_cached.cpp GetFile): a mod's
+// `Data/x` then sits beside the game's `data/` as a folder of its own, which the game never opens.
+bool mod_names_exact() {   // read at each merge (layout builds only), so a test can switch it
+    std::string s = nxrt::config_get_str("fs", "mod_name_case", "ignore");
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) {
+        if (s != "ignore" && s != "exact") NXLOG_W("mods", "[fs] mod_name_case = %s: not ignore or exact, ignore is used", s.c_str());
+        if (s == "exact") NXLOG_I("mods", "romfs: mod file and folder names match the game's exactly, case included, as on Eden ([fs] mod_name_case = exact)");
+    }
+    return s == "exact";
+}
+
 // Lays the overlay directory `add` over `base`. `taken` counts the files taken from the overlay.
 bool merge(Node& base, Node& add, uint32_t& taken, std::string& msg) {
+    const bool exact = mod_names_exact();
     for (Node& k : add.kids) {
         auto it = std::find_if(base.kids.begin(), base.kids.end(), [&](const Node& b) { return b.name == k.name; });
-        if (it == base.kids.end())
+        if (it == base.kids.end() && !exact)
             it = std::find_if(base.kids.begin(), base.kids.end(), [&](const Node& b) { return same_name_nocase(b.name, k.name); });
         if (it == base.kids.end()) {
             if (!repath(k, base.path, msg)) return false;

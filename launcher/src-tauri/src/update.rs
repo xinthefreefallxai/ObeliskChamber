@@ -86,7 +86,7 @@ pub fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
     Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
 }
 
-fn system_tool(name: &str) -> PathBuf {
+pub(crate) fn system_tool(name: &str) -> PathBuf {
     if !cfg!(windows) {
         return PathBuf::from(name.trim_end_matches(".exe")); // curl and tar from PATH
     }
@@ -142,7 +142,7 @@ pub fn check(current: &str, package: bool) -> Result<Check, String> {
     Ok(Check { current: current.to_string(), latest: Some(rel), newer, package })
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut f = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut h = Sha256::new();

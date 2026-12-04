@@ -6,6 +6,14 @@
 // If main's waits mostly see every worker of a pool busy, the pool is saturated and more workers would shorten them; if they see one or
 // two, main waits on a chain of jobs and more workers cannot help.
 // The guest threads also take the game's names (Basic_Worker1, ...) in the log while this is on.
+// Wait split: each wait of main that a pool thread ends (timed from main's block to the wake call) is split by when the waker last
+// stopped being blocked in a kernel wait. After main began waiting: the waker was blocked at some point during main's wait ("before" =
+// main's block to the waker's last unblock, "while" = from then to the wake). That covers a worker woken to start the job, and also one
+// that blocked briefly mid-job (a contended lock), so it is not purely queueing. Not blocked during main's wait: the waker ran the whole
+// time, which may include another job before main's (queueing behind it). Waits in WaitSynchronization and SleepThread do not pass
+// occ_block / occ_unblock, so a pool thread asleep in one of those counts as not blocked. Main's waits are also counted by length,
+// whoever ends them, timeouts included, timed to main taking the kernel lock back (so wake latency is in it). Spins count as blocked for
+// both sides (occ_block is called before block_on_wake spins). Every period: one line each.
 #include <windows.h>
 
 #include <atomic>
@@ -38,6 +46,13 @@ int64_t g_main_t0 = 0;                     // g_k: when main blocked (QPC)
 std::atomic<uint64_t> g_k_contended{0}, g_k_wait_ticks{0};   // g_k acquisitions that found it held, and the time they waited
 struct Waker { uint64_t n[3] = {}, ticks[3] = {}; };
 std::unordered_map<std::string, Waker> g_wakers;   // g_k: who woke main, per kind, and how long main had been blocked
+// g_k: the wait split. [0] the waker was blocked during main's wait, [1] it was not, [2] woken by a thread outside the pools.
+struct Split { uint64_t n[3] = {}, before[3] = {}, during[3] = {}; };
+Split g_split;
+constexpr int kLenBins = 5;
+constexpr double kLenBoundUs[kLenBins - 1] = {10, 50, 200, 1000};
+uint64_t g_len_n[kLenBins] = {}, g_len_ticks[kLenBins] = {};   // g_k: main's waits by length
+double g_qpc_per_us = 0;
 
 int64_t qpc() {
     LARGE_INTEGER c;
@@ -130,6 +145,24 @@ void sampler() {
             NXLOG_I("kernel", "kernel lock (g_k) in %llds: %llu contended acquisitions, %.1f ms waiting in all (%.1f us each)", static_cast<long long>(g_period_s),
                     (unsigned long long)nc, wt * 1000.0 / f.QuadPart, nc ? wt * 1e6 / f.QuadPart / nc : 0.0);
         }
+        {   // the wait split and main's waits by length
+            Split sp;
+            uint64_t ln[kLenBins], lt[kLenBins];
+            AcquireSRWLockExclusive(&detail::g_k);
+            sp = g_split;
+            g_split = Split{};
+            for (int i = 0; i < kLenBins; i++) ln[i] = g_len_n[i], lt[i] = g_len_ticks[i], g_len_n[i] = 0, g_len_ticks[i] = 0;
+            ReleaseSRWLockExclusive(&detail::g_k);
+            auto ms = [&](uint64_t t) { return t * 1000.0 / f.QuadPart; };
+            NXLOG_I("kernel", "main's waits in %llds, by the thread that woke main (to the wake): a pool thread that was blocked during main's wait %llu "
+                    "(%.1f ms until its last unblock, %.1f ms after it); one not blocked during it %llu (%.1f ms); a thread outside the pools %llu (%.1f ms)",
+                    static_cast<long long>(g_period_s), (unsigned long long)sp.n[0], ms(sp.before[0]), ms(sp.during[0]),
+                    (unsigned long long)sp.n[1], ms(sp.during[1]), (unsigned long long)sp.n[2], ms(sp.during[2]));
+            NXLOG_I("kernel", "main's waits in %llds by length (to main running, timeouts included): <10us %llu (%.1f ms), 10-50us %llu (%.1f ms), 50-200us %llu (%.1f ms), "
+                    "200us-1ms %llu (%.1f ms), >1ms %llu (%.1f ms)", static_cast<long long>(g_period_s),
+                    (unsigned long long)ln[0], ms(lt[0]), (unsigned long long)ln[1], ms(lt[1]), (unsigned long long)ln[2], ms(lt[2]),
+                    (unsigned long long)ln[3], ms(lt[3]), (unsigned long long)ln[4], ms(lt[4]));
+        }
         for (Hist& y : h) y = Hist{};
         total = 0;
     }
@@ -151,10 +184,23 @@ void occ_block(const KThread& t, int kind) {
     else g_blocked[t.occ_group].fetch_add(1, std::memory_order_relaxed);
 }
 
-void occ_unblock(const KThread& t) {
+void occ_unblock(KThread& t) {
     if (t.occ_group <= 0) return;
-    if (t.occ_group == 1) g_main_kind.store(-1, std::memory_order_relaxed);
-    else g_blocked[t.occ_group].fetch_sub(1, std::memory_order_relaxed);
+    const int64_t now = qpc();
+    t.occ_t_run = now;
+    if (t.occ_group == 1) {
+        if (g_main_kind.load(std::memory_order_relaxed) >= 0 && g_main_t0) {
+            const uint64_t d = static_cast<uint64_t>(std::max<int64_t>(0, now - g_main_t0));
+            const double us = d / g_qpc_per_us;
+            int b = 0;
+            while (b < kLenBins - 1 && us >= kLenBoundUs[b]) b++;
+            g_len_n[b]++;
+            g_len_ticks[b] += d;
+        }
+        g_main_kind.store(-1, std::memory_order_relaxed);
+    } else {
+        g_blocked[t.occ_group].fetch_sub(1, std::memory_order_relaxed);
+    }
 }
 
 void occ_name(KThread& t, const char* game_name) {
@@ -182,12 +228,30 @@ void occ_main_woken() {
     KThread* w = current_thread();
     const char* name = w ? w->name.c_str() : log_thread_name();
     Waker& x = g_wakers[name && *name ? name : "host"];
+    const int64_t now = qpc();
     x.n[k]++;
-    x.ticks[k] += static_cast<uint64_t>(qpc() - g_main_t0);
+    x.ticks[k] += static_cast<uint64_t>(now - g_main_t0);
+    // the wait split: was the waker blocked at any point during main's wait?
+    if (w && w->occ_group >= 2) {
+        if (w->occ_t_run > g_main_t0) {
+            g_split.n[0]++;
+            g_split.before[0] += static_cast<uint64_t>(w->occ_t_run - g_main_t0);
+            g_split.during[0] += static_cast<uint64_t>(now - w->occ_t_run);
+        } else {
+            g_split.n[1]++;
+            g_split.during[1] += static_cast<uint64_t>(now - g_main_t0);
+        }
+    } else {
+        g_split.n[2]++;
+        g_split.during[2] += static_cast<uint64_t>(now - g_main_t0);
+    }
 }
 
 void install_occupancy() {
     if (!occupancy_wanted()) return;
+    LARGE_INTEGER fq;
+    QueryPerformanceFrequency(&fq);
+    g_qpc_per_us = static_cast<double>(fq.QuadPart) / 1e6;   // before g_occ_on: occ_unblock divides by it
     g_occ_on = true;
     std::thread(sampler).detach();
     NXLOG_I("kernel", "[kernel] occupancy: pool occupancy while main is blocked, logged every %lld s", static_cast<long long>(g_period_s));

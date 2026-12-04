@@ -256,8 +256,8 @@ NXTEST(rom_storage_with_mods) {
     stdfs::remove_all(mods / "zz-exefs-only" / "romfs", ec);
     stdfs::create_directories(mods / "zz-exefs-only" / "exefs", ec);
     stdfs::create_directories(mods / "contents" / other / "x" / "romfs", ec);
-    Fixture::write(mods / "01-first" / "romfs" / "A.BIN", "first");      // case differs from the game's a.bin
-    Fixture::write(mods / "02-second" / "romfs" / "a.bin", "second");    // sorted last: wins
+    Fixture::write(mods / "01-first" / "romfs" / "A.BIN", "first");      // case differs from the game's a.bin; sorted first: wins
+    Fixture::write(mods / "02-second" / "romfs" / "a.bin", "second");    // wins with [fs] mod_priority = last
     Fixture::write(mods / "_off" / "romfs" / "a.bin", "off");
     Fixture::write(mods / "contents" / other / "x" / "romfs" / "a.bin", "other title");
     nxrt::config_set("fs", "mods", mods.string().c_str());
@@ -265,7 +265,18 @@ NXTEST(rom_storage_with_mods) {
     Session s = open_fsp();
     Session st = s.sub(s.call(200));
     REQUIRE(st.valid());
-    CHECK_EQ(first_root_file(st), std::string("second"));
+    // [fs] mod_priority = first (the default since c23fbb1, as on Eden): the mod whose folder sorts first by name bytes wins a clash
+    CHECK_EQ(first_root_file(st), std::string("first"));
+    // mod_priority = last: the old rule, the mod sorted last wins
+    nxrt::config_set("fs", "mod_priority", "last");
+    nxrt::services::reset_all();
+    {
+        Session sl = open_fsp();
+        Session stl = sl.sub(sl.call(200));
+        REQUIRE(stl.valid());
+        CHECK_EQ(first_root_file(stl), std::string("second"));
+    }
+    nxrt::config_set("fs", "mod_priority", "first");
     // without mods the game's file is served
     nxrt::config_set("fs", "mods", (f.dir / "no_mods").string().c_str());
     nxrt::services::reset_all();

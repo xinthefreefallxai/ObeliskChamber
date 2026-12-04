@@ -22,6 +22,7 @@
 #include <windows.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -29,12 +30,15 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "nxrt/pgo.h"
+#include "nxrt/boot_gpu.h"
 #include "nxrt/config.h"
 #include "nxrt/cpu_info.h"
 #include "nxrt/diag.h"
@@ -118,6 +122,108 @@ bool file_exists(const std::string& p) {
 bool dir_exists(const std::string& p) {
     const DWORD a = GetFileAttributesW(widen_utf8(p).c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// [boot] gpu_thread (C1, a shorter start; off by default). The Vulkan device (with Streamline and its DLSS checks when DLSS is chosen), the
+// renderer and the NVN back end are made on their own thread while the main thread loads, registers and links the game's modules and the
+// game starts. The game's first graphics call (nvnBootstrapLoader, nv::InitializeGraphics, the display HLEs: nxrt/boot_gpu.h) waits for
+// them. Play mode starts on the main thread without graphics, and its graphics half (the F1 overlay and the rest, play::attach_graphics)
+// is added on the main thread at its first wait: the window's events stay on that thread, as before. Desktop log (0.3.4): Streamline
+// 1.33 s and the device 1.14 s ran before the game's modules loaded; the game then took about 1.9 s to its first graphics call.
+struct GpuBoot {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;          // the worker has finished (device, renderer and back end made)
+    bool attached = false;      // the main thread took on play::attach_graphics
+    bool attached_done = false; // and it has returned
+    bool gave_up = false;       // another thread stopped waiting for it once (later calls do not wait again)
+    bool headless = false;
+    nxrt::play::DisplayConfig disp;
+    DWORD main_tid = 0;
+    double started = 0;
+    std::unique_ptr<nxrt::gfx::Device> device;
+    std::unique_ptr<nxrt::gfx::Renderer> renderer;
+};
+GpuBoot& g_gpu_boot = *new GpuBoot;   // never destroyed: the detached worker may outlive static destruction on an early exit
+
+void gpu_boot_run() {
+    GpuBoot& b = g_gpu_boot;
+    nxrt::gfx::DeviceDesc dd;
+    dd.headless = b.headless ? 1 : 0;
+    std::string err;
+    auto dev = nxrt::gfx::Device::create(dd, &err);
+    if (!dev) die("graphics device: %s", err.c_str());
+    nxrt::gfx::RendererDesc rd;
+    rd.headless_width = static_cast<uint32_t>(nxrt::config_get_int("boot", "headless_width", 1280));
+    rd.headless_height = static_cast<uint32_t>(nxrt::config_get_int("boot", "headless_height", 720));
+    if (!b.headless) rd.present_mode = b.disp.present_mode;
+    auto rend = nxrt::gfx::Renderer::create(*dev, rd, &err);
+    if (!rend) die("renderer: %s", err.c_str());
+    nxrt::nvn::BackendDesc bd;
+    bd.device = dev.get();
+    bd.renderer = rend.get();
+    if (!b.headless) {
+        bd.limiter = nxrt::play::limiter();
+        bd.keep_aspect = b.disp.keep_aspect;
+    }
+    if (!nxrt::nvn::install_backend(bd)) die("NVN back end failed to start (see the log)");
+    NXLOG_I("boot", "NVN back end running on %s (%s; made on its own thread in %.2f s, [boot] gpu_thread)", dev->gpu().name.c_str(),
+            b.headless ? "headless" : "window", nxrt::log_uptime() - b.started);
+    std::lock_guard<std::mutex> lk(b.mu);
+    b.device = std::move(dev);
+    b.renderer = std::move(rend);
+    b.done = true;
+    b.cv.notify_all();
+}
+
+// boot_gpu_wait's host half: blocks until the worker is done, then publishes the device and renderer; on the main thread it also adds play
+// mode's graphics half and clears the wait, so later calls cost one atomic load.
+void gpu_boot_wait() {
+    GpuBoot& b = g_gpu_boot;
+    std::unique_lock<std::mutex> lk(b.mu);
+    const bool on_main = GetCurrentThreadId() == b.main_tid;
+    if (!b.done) {
+        const double t0 = nxrt::log_uptime();
+        // the main thread owns the window: it keeps answering its messages while the worker makes the surface and swapchain
+        while (!b.cv.wait_for(lk, std::chrono::milliseconds(10), [&] { return b.done; }))
+            if (on_main && !b.headless) {
+                lk.unlock();
+                nxrt::platform::pump_events();
+                lk.lock();
+            }
+        NXLOG_I("boot", "gpu_thread: the game's first graphics call (thread %lu%s) waited %.2f s for the device", GetCurrentThreadId(),
+                on_main ? ", main" : "", nxrt::log_uptime() - t0);
+    }
+    if (b.device) {
+        g_gfx_device = std::move(b.device);
+        g_gfx_renderer = std::move(b.renderer);
+    }
+    if (!on_main) {
+        // play mode's graphics half is added on the main thread; a first call from another thread waits for it (up to 2 s, in case the
+        // main thread is itself waiting on this one) so frames are not presented while the overlay and the limiter hook go in
+        if (b.gave_up) return;
+        b.cv.wait_for(lk, std::chrono::seconds(2), [&] { return b.attached_done; });
+        if (!b.attached_done && !b.gave_up) {
+            b.gave_up = true;
+            NXLOG_W("boot", "gpu_thread: thread %lu went on before the main thread attached play mode's graphics", GetCurrentThreadId());
+        }
+        return;
+    }
+    if (b.attached) return;
+    b.attached = true;
+    lk.unlock();
+    nxrt::play::StartOptions po;
+    po.device = g_gfx_device.get();
+    po.renderer = g_gfx_renderer.get();
+    po.window = !b.headless;
+    po.overlay = !b.headless;
+    nxrt::play::attach_graphics(po);
+    nxrt::boot_gpu_set_wait(nullptr);
+    {
+        std::lock_guard<std::mutex> lk2(b.mu);
+        b.attached_done = true;
+    }
+    b.cv.notify_all();
 }
 
 // The game's own files cannot be read: says so (message box, stderr, the log and ObeliskChamber_fatal.txt, which the launcher shows) and ends with
@@ -521,7 +627,9 @@ int fefw_run(int argc, char** argv) {
 
     nxrt::InitOptions opt;
     opt.ini_path = ini;
-    opt.log_path = logp;
+    // No --log and no [log] path in the ini: ObeliskChamber.log, the name the launcher's reports and the F1 page look for. Before, only an
+    // ini the launcher created had [log] path set, so a run folder with an older or hand-made ini wrote the runtime's nxrt.log.
+    opt.log_path = logp ? logp : "ObeliskChamber.log";
     opt.app_build = FEFW_BUILD_ID;   // the log's first line and the crash reports name the build
     if (!nxrt::init(opt)) die("runtime start-up failed (address-space layout)");
     for (const auto& kv : boot_opts) nxrt::config_set("boot", kv.first.c_str(), kv.second.c_str());
@@ -560,33 +668,49 @@ int fefw_run(int argc, char** argv) {
                 wd.height = disp.height;
                 if (!nxrt::platform::create_window(wd)) die("cannot create the game window (Vulkan 1.3 driver needed; the reason is in the log)");
             }
-            nxrt::gfx::DeviceDesc dd;
-            dd.headless = headless ? 1 : 0;
-            std::string err;
-            g_gfx_device = nxrt::gfx::Device::create(dd, &err);
-            if (!g_gfx_device) die("graphics device: %s", err.c_str());
-            nxrt::gfx::RendererDesc rd;
-            rd.headless_width = static_cast<uint32_t>(nxrt::config_get_int("boot", "headless_width", 1280));
-            rd.headless_height = static_cast<uint32_t>(nxrt::config_get_int("boot", "headless_height", 720));
-            if (!headless) rd.present_mode = disp.present_mode;
-            g_gfx_renderer = nxrt::gfx::Renderer::create(*g_gfx_device, rd, &err);
-            if (!g_gfx_renderer) die("renderer: %s", err.c_str());
-            nxrt::nvn::BackendDesc bd;
-            bd.device = g_gfx_device.get();
-            bd.renderer = g_gfx_renderer.get();
-            if (!headless) {
-                bd.limiter = nxrt::play::limiter();
-                bd.keep_aspect = disp.keep_aspect;
+            if (nxrt::config_get_bool("boot", "gpu_thread", false)) {
+                GpuBoot& b = g_gpu_boot;
+                b.headless = headless;
+                b.disp = disp;
+                b.main_tid = GetCurrentThreadId();
+                b.started = nxrt::log_uptime();
+                nxrt::boot_gpu_set_wait(&gpu_boot_wait);
+                std::thread(&gpu_boot_run).detach();   // done is signalled under the mutex; nothing joins it (an early exit must not)
+                NXLOG_I("boot", "gpu_thread: the graphics device is made on its own thread while the game's modules load ([boot] gpu_thread)");
+                nxrt::play::StartOptions po;   // graphics half later (gpu_boot_wait, on this thread)
+                po.window = !headless;
+                po.overlay = !headless;
+                nxrt::play::start(po);
+                play_started = true;
+            } else {
+                nxrt::gfx::DeviceDesc dd;
+                dd.headless = headless ? 1 : 0;
+                std::string err;
+                g_gfx_device = nxrt::gfx::Device::create(dd, &err);
+                if (!g_gfx_device) die("graphics device: %s", err.c_str());
+                nxrt::gfx::RendererDesc rd;
+                rd.headless_width = static_cast<uint32_t>(nxrt::config_get_int("boot", "headless_width", 1280));
+                rd.headless_height = static_cast<uint32_t>(nxrt::config_get_int("boot", "headless_height", 720));
+                if (!headless) rd.present_mode = disp.present_mode;
+                g_gfx_renderer = nxrt::gfx::Renderer::create(*g_gfx_device, rd, &err);
+                if (!g_gfx_renderer) die("renderer: %s", err.c_str());
+                nxrt::nvn::BackendDesc bd;
+                bd.device = g_gfx_device.get();
+                bd.renderer = g_gfx_renderer.get();
+                if (!headless) {
+                    bd.limiter = nxrt::play::limiter();
+                    bd.keep_aspect = disp.keep_aspect;
+                }
+                if (!nxrt::nvn::install_backend(bd)) die("NVN back end failed to start (see the log)");
+                NXLOG_I("boot", "NVN back end running on %s (%s)", g_gfx_device->gpu().name.c_str(), headless ? "headless" : "window");
+                nxrt::play::StartOptions po;
+                po.device = g_gfx_device.get();
+                po.renderer = g_gfx_renderer.get();
+                po.window = !headless;
+                po.overlay = !headless;
+                nxrt::play::start(po);
+                play_started = true;
             }
-            if (!nxrt::nvn::install_backend(bd)) die("NVN back end failed to start (see the log)");
-            NXLOG_I("boot", "NVN back end running on %s (%s)", g_gfx_device->gpu().name.c_str(), headless ? "headless" : "window");
-            nxrt::play::StartOptions po;
-            po.device = g_gfx_device.get();
-            po.renderer = g_gfx_renderer.get();
-            po.window = !headless;
-            po.overlay = !headless;
-            nxrt::play::start(po);
-            play_started = true;
         }
     }
     if (!play_started) {

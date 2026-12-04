@@ -73,6 +73,12 @@ public:
     uint32_t list_dir(const std::string& path, std::vector<DirItem>* out);   // sorted by name
     uint32_t file_times(const std::string& path, FileTimes* out);
     uint32_t commit();                                  // journalled volumes; a no-op for direct ones
+    // Journalled volumes: hands the uncommitted changes below folder `from` ("/001": files written, files and folders deleted) to folder
+    // `to` ("/002"), so the next commit applies them there; `from` is left as it was at the last commit. Pending changes below `to` are
+    // dropped first. For a save path hook that moves the game's save to another folder of the save data while the game is writing it
+    // (services.h save_move_pending). Returns the number of changes moved (files and deletions); -1 on failure, with every change still
+    // pending under `from` (pending changes below `to` are dropped all the same).
+    int move_pending(const std::string& from, const std::string& to);
     uint64_t used_bytes();                              // files in the visible tree
     uint64_t capacity() const { return capacity_; }
     void set_capacity(uint64_t c) { capacity_ = c; }

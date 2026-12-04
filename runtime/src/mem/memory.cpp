@@ -317,8 +317,11 @@ bool init(const Config& cfg) {
     return true;
 }
 
+void kernel_unpin_all();   // below, with the table
+
 void shutdown() {
     std::lock_guard lk(g_state_mu);
+    kernel_unpin_all();       // the kernel region is released below
     {
         std::lock_guard hl(g_heap_mu);
         for (auto& [view, rec] : g_aliases) {
@@ -528,9 +531,37 @@ uint64_t alloc_kernel(uint64_t size, uint64_t align) {
     return a;
 }
 
+// Kernel-region blocks that stay committed read-write for the life of the process (fefw_hle.cpp's small-allocation slots, through
+// nx_small_chunk): is_mapped answers them from this table instead of VirtualQuery. A mod that checks pointers with is_mapped (Appearance
+// Studio, through the mod API) made a syscall for every small allocation it looked at, and stalled the main thread 170-410 ms about once a
+// second (desktop, Dec 3 2026). One bit per 64 KiB.
+namespace {
+constexpr uint64_t kPinnedGran = 64ull << 10;
+std::atomic<uint64_t> g_kernel_pinned[kKernelSize / kPinnedGran / 64];
+
+bool kernel_pinned(uint64_t start, uint64_t end) {
+    if (start < kKernelBase || end > kKernelBase + kKernelSize || start >= end) return false;
+    for (uint64_t g = (start - kKernelBase) / kPinnedGran, g1 = (end - 1 - kKernelBase) / kPinnedGran; g <= g1; ++g)
+        if (!(g_kernel_pinned[g / 64].load(std::memory_order_acquire) >> (g % 64) & 1)) return false;
+    return true;
+}
+
+}  // namespace
+
+void kernel_mark_pinned(uint64_t addr, uint64_t size) {
+    if (addr < kKernelBase || size == 0 || size > kKernelBase + kKernelSize - addr || (addr | size) % kPinnedGran) return;   // whole granules only
+    for (uint64_t g = (addr - kKernelBase) / kPinnedGran, g1 = (addr + size - kKernelBase) / kPinnedGran; g < g1; ++g)
+        g_kernel_pinned[g / 64].fetch_or(1ull << (g % 64), std::memory_order_release);
+}
+
+void kernel_unpin_all() {
+    for (auto& w : g_kernel_pinned) w.store(0, std::memory_order_relaxed);
+}
+
 bool is_mapped(uint64_t addr, uint64_t size) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
+    if (kernel_pinned(start, end)) return true;
     {
         std::lock_guard hk(g_heap_mu);
         if (in_heap_view(start, end)) {

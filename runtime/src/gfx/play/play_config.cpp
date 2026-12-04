@@ -525,6 +525,16 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
             if (k == "peak_nits") return set_zero_or_real(200.0, 10000.0, &h.peak_nits);
             if (k == "paper_white_nits") return set_zero_or_real(80.0, 500.0, &h.paper_white_nits);
             if (k == "highlight_boost") return set_real(0.0, 2.0, &h.highlight_boost);
+            if (k == "gt_tonemap") return set_bool(&h.gt_tonemap);
+            if (k == "ui_nits") return set_zero_or_real(40.0, 500.0, &h.ui_nits);
+            if (k == "sdr_gamma") {   // srgb (or 0, off) = the sRGB curve, else a power 1.8 .. 2.6
+                const std::string w = lower(v);
+                if (w == "srgb" || w == "0" || w == "off") {
+                    h.sdr_gamma = 0;
+                    return true;
+                }
+                return set_real(1.8, 2.6, &h.sdr_gamma);
+            }
             break;
         }
         case Sec::Upscale: {
@@ -990,6 +1000,9 @@ std::string format_settings(const Settings& s) {
     kv("peak_nits", num_exact(s.extras.hdr.peak_nits));
     kv("paper_white_nits", num_exact(s.extras.hdr.paper_white_nits));
     kv("highlight_boost", num_exact(s.extras.hdr.highlight_boost));
+    kv("gt_tonemap", flag(s.extras.hdr.gt_tonemap));
+    kv("sdr_gamma", s.extras.hdr.sdr_gamma > 0 ? num_exact(s.extras.hdr.sdr_gamma) : std::string("srgb"));
+    kv("ui_nits", num_exact(s.extras.hdr.ui_nits));
 
     o += "\n[upscale]\n";
     kv("mode", kUpscaleWords[static_cast<int>(s.extras.upscale.mode)]);

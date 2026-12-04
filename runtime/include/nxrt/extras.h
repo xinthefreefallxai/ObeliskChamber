@@ -34,6 +34,13 @@ struct HdrSettings {
     double peak_nits = 0;            // 0 = the display's reported peak (1000 when it reports none), else 200..10000
     double paper_white_nits = 0;     // 0 = Windows' SDR content brightness when HDR is on there (203 otherwise), else 80..500
     double highlight_boost = 1.0;    // 0 = the game's SDR look up to its own white, 1 = highlights reach the peak (0 .. 2)
+    // Fire Emblem Fortune's Weave's SDR tone map with its shoulder moved to the display's peak (spirv_hdr_tonemap_gt; by moistman7
+    // in fefw-recomp, 8c190fc). Off by default: the HDR scene then shows the game's SDR picture at paper white, as before. Restart to apply.
+    bool gt_tonemap = false;
+    double sdr_gamma = 0;            // HDR output: the power the game's SDR range is shown with, like a TV (0 = the sRGB curve, else 1.8..2.6)
+    // 0 = the UI's white is paper white (as before), else 40..500: the UI's own white; the 3D scene keeps paper white (by moistman7 in
+    // fefw-recomp, 63667db)
+    double ui_nits = 0;
 };
 
 // Nis: NVIDIA Image Scaling v1.0.3 (spatial, any GPU). Fsr3, Dlss, Dlaa, Xess: temporal (Dlaa = DLSS at the input size).
@@ -150,6 +157,7 @@ struct HdrState {
     float paper_white_nits = 203;
     float peak_nits = 1000;
     float peak_ratio = 1;            // asymptote of the extended shoulder, in paper-white units (1 = the game's own SDR curve)
+    float ui_nits = 0;               // [hdr] ui_nits: 0 = off (the UI's white is paper white); else the UI's white (hdr_ui_split)
     bool display_hdr = false;        // Windows reports HDR on for the monitor (informational)
     float display_peak_nits = 0;
     float display_sdr_white_nits = 80;
@@ -178,6 +186,18 @@ void hdr_note_window_hdr(int color_space, const float* display, const float* con
 bool hdr_mode_native();
 // HdrMode::Native is in effect: an HDR10 swapchain, and the game is told the display is HDR (core/switch2.cpp).
 inline bool hdr_game_pq() { const HdrState s = hdr_state(); return s.game_pq && s.output == OutputKind::Hdr10; }
+
+// UI brightness ([hdr] ui_nits; by moistman7 in fefw-recomp). The output pass maps 1.0 of the window texture to ui_nits, and the scene's
+// last pass before the UI (the first draw after the HDR tone-map draw into a target of the window's kind, or the tone-map draw itself when it
+// writes there) multiplies its colour by hdr_scene_gain, so the 3D scene keeps paper white.
+// hdr_ui_split: ui_nits is set, the HDR scene runs and the swapchain carries HDR (the setting does nothing on an SDR swapchain).
+bool hdr_ui_split(const HdrState& hs);
+float hdr_scene_gain(const HdrState& hs);   // paper_white_nits / ui_nits; 1 when hdr_ui_split is false
+// The replay's verdict for the frame being presented (render thread, once per game present): true when its scene got the gain, or when it
+// drew no 3D scene at all (a 2D screen, which is all UI). hdr_output_white_nits is ui_nits only for such a frame and paper white otherwise,
+// so a frame whose scene missed the gain is never brightened. The output pass and the engine overlay both read it.
+void hdr_set_ui_white_frame(bool on);
+float hdr_output_white_nits(const HdrState& hs);
 
 // Resolves the numbers the settings leave at 0 ("auto") against what the display reports.
 void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_peak_nits, float display_sdr_white_nits, float* paper, float* peak);

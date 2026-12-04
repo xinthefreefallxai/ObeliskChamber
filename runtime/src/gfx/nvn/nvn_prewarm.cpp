@@ -315,6 +315,9 @@ uint64_t digest_of(const uint64_t h[3], const uint8_t* rest) {
 // The record of a key; false when it cannot be recorded (tessellation, a stage the cache has no hash for).
 bool rec_of(const GraphicsKey& key, Rec* r) {
     if (key.tess[0] || key.tess[1]) return false;
+    // [hdr] ui_nits: the record stops at the tessellation stages, so the layout and scene-gain fields after them are not in it, and such a
+    // key would be prewarmed as the plain key (unpatched fragment shader, other layout). Only set with ui_nits on.
+    if (key.alpha_layout || key.scene_gain) return false;
     std::memset(r, 0, sizeof *r);
     for (int i = 0; i < 3; ++i) r->h[i] = key.stage[i] ? parse_hash(key.stage[i]->hash) : 0;
     if (!r->h[0]) return false;

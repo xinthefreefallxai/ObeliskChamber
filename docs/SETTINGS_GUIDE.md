@@ -4,8 +4,13 @@ This guide covers the settings a player might want to change, says what each one
 For most people the defaults are right. The launcher's **Settings**, the **F1** menu and **+ > System > Recomp Options** in the
 game cover the common ones, so you rarely need to edit a file by hand.
 
-Every setting, including the developer and test keys left out here, is listed in
-[runtime/docs/CONFIG.md](../runtime/docs/CONFIG.md).
+This is one of three settings documents:
+
+- **This guide:** what a player might change, by topic.
+- **[runtime/docs/CONFIG.md](../runtime/docs/CONFIG.md):** the full reference. It lists every setting with its default and what it does,
+  grouped by topic (mods, frame rate, shaders, textures, GPU memory, CPU and threads...).
+- **[runtime/docs/CONFIG_DEV.md](../runtime/docs/CONFIG_DEV.md):** keys for logging, profiling, measuring and testing. You only need them
+  when a developer asks for a log with one of them.
 
 ## Where settings live
 
@@ -34,6 +39,24 @@ Most `auto` defaults look at your hardware and write what they chose to `Obelisk
 | **An HDR TV or monitor** | `[hdr] mode = native` | The game's own HDR picture, as on a Switch 2 on an HDR TV |
 | **A 120 Hz or faster display** | `[fefw] fps120 = 1` (F1 > Frame rate) | `frame_fixes` keeps capes, hair, physics, dialogue typing and the map at their real speed at 60 and 120 fps |
 | **Linux / Steam Deck** | The **Low** preset, or **Medium** with a lower render scale | The Deck's GPU is in the integrated-GPU group above |
+
+## Mods
+
+Mods go in the `mods` folder of the game folder (`[fs] mods`), one folder per mod, in the layout the emulators use
+(`mods/<name>/romfs`, `mods/<name>/exefs`). The launcher's **Mods** page and **DLC / Mods** on the title screen switch them on and off.
+The defaults handle mods made for Eden, yuzu, fefw-recomp and EmblemWeave the way those do, so most players change nothing here.
+
+| Key | Default | What it does | Change it if... |
+|---|---|---|---|
+| `[fs] mods` | `mods` | The mods folder | You keep mods elsewhere |
+| `[fs] mod_priority` | `first` | When two mods have the same file, the mod whose folder name sorts first wins, as on Eden | A mod pack was made for the old order: `last` |
+| `[fs] dll_mods` | `true` | Code mods (`*.dll` in a mod's `exefs/`) are loaded | `false` to rule out code mods while hunting a crash |
+| `[fefw] mod_menu` | `true` | **DLC / Mods** on the title screen | `false` for the game's own DLC entry |
+| `[gfx] mods_key` | `F8` | Shows the Mods window, where code mods put their panels | Another mod uses F8 |
+| `[memory] unmapped_access` | `zero` | A mod that reads memory nothing is mapped at reads zeros, as on the emulators, instead of crashing | Leave it |
+
+Being tested (off by default, for mods that behave differently here than on Eden): `[fs] mod_name_case = exact`,
+`[mods] exefs_order = eden` and `[memory] unmapped_eden = true`. CONFIG.md explains each one.
 
 ## Graphics presets
 
@@ -89,7 +112,9 @@ the seven keys below. If you change one of them yourself, the menus show **Custo
 | `[fefw] frame_fixes_skip` | empty | Groups to leave alone: `dt`, `shader`, `physics`, `cloth`, `quake`, `anim`, `map`, `ui`, `text` | You're narrowing down a problem for a report |
 | `[fefw] cloth_gravity` | `match` | How gravity and wind on capes and hair are scaled at 60 and 120 fps. `match` keeps hair and capes hanging where they hang at 30 fps. `accel` is the rule up to 0.3.1, where a high ponytail or braid stood up (#160) | Set `accel` only to compare |
 | `[fefw] smooth_step` | on with fps60 / fps120 | Spreads the game's catch-up time over frames | Leave it |
+| `[fefw] portrait_smooth` | `0` | Talk portraits move every frame at 60 and 120 fps instead of in 30 Hz steps (head and body; blinks and mouth shapes are image swaps and look the same). Needs Set up after updating; read at start | You play at 60 or 120 and want smoother talk portraits |
 | `[fefw] cursor_real_time` | `1` | The map cursor keeps its speed when the game runs below its target | Leave it |
+| `[fefw] real_step` | `move` | Units walking, the map camera and other map movement keep their speed when the game runs below its target (e.g. 80 fps with `fps120`), instead of slowing down. `ui` (fades, timers) and `demo` (cutscenes, combat effects) can be added as a comma list, or `all`. Needs Set up after updating | `off` only to compare; add `ui,demo` to try those too |
 | `[nvn] dynres`, `dynres_target`, `dynres_min` | `false`, `0`, `0.7` | Dynamic resolution: lowers the render size in 10 % steps when the frame rate drops below the target. Needs an output size other than Console. F1 > Display | Slower GPUs that hold the target most of the time but dip in busy areas |
 | `[latency] mode` (`controls.ini`) | `off` | NVIDIA Reflex or AMD Anti-Lag 2 | You want lower input delay. Needs a restart |
 
@@ -105,6 +130,9 @@ the seven keys below. If you change one of them yourself, the menus show **Custo
 | `[dlss] frame_gen` (`ObeliskChamber.ini`) | `0` | Frame generation: `dlss` (RTX 40+) or `fsr3` | You have a 120 Hz+ display and the files |
 | `[hdr] mode` | `auto` | `off`; `auto` (the game's SDR picture made into HDR when Windows has HDR on); `on`; `native`, the game's own HDR picture as on a Switch 2 with an HDR TV | You have an HDR display: `native`. The game's own Brightness options then work |
 | `[hdr] peak_nits` / `paper_white_nits` | `0` / `0` | `0` takes your display's peak and Windows' SDR brightness | Your display reports wrong levels. With `native` the game may need a restart to see a change |
+| `[hdr] gt_tonemap` | `0` | `1`: the game's own tone curve, its highlights rolled off up to your display's peak instead of stopping at paper white. Only with `mode = on` or `auto` | Highlights look flat or clipped in `on`/`auto` |
+| `[hdr] sdr_gamma` | `srgb` | `2.2`: the SDR range on a 2.2 power curve (deeper shadows, like a Switch on a TV) instead of sRGB. Only with `mode = on` or `auto` | Dark scenes look washed out in `on`/`auto` |
+| `[hdr] ui_nits` | `0` | Menu, text and HUD brightness in nits (40 to 500), apart from the 3D scene; `0` keeps them at paper white. Only with `mode = on` or `auto` | Menus are too bright or too dim in `on`/`auto` |
 
 ## Loading and texture streaming (`[nvn]`, `ObeliskChamber.ini`)
 
@@ -138,8 +166,7 @@ are tuned; change them only if you know what you're testing.
 | `compile_eco` | `auto` | Shader build threads go to the efficiency cores on Intel 12th gen+ style CPUs | Leave it |
 | `compile_pace_ms` / `compile_pace_after_ms` | `8` / `20` | When a frame runs late, background shader work steps aside so the game gets the cores. Never for work a draw waits for | A small CPU with load stutter: raise `compile_pace_ms`. `0` turns it off |
 
-**Experimental: decompiled lighting shader (launcher > Set up).** A box on the Set up page, off by default. When it is ticked, Set up
-takes your translated copy of the game's lighting shader (the most expensive single draw of a frame), decompiles it, removes work that
+**Lighting shader edit (made by Set up for everyone).** Set up takes your translated copy of the game's lighting shader (the most expensive single draw of a frame), decompiles it, removes work that
 does not change the picture, and compiles it again:
 
 - reflection probes that do not reach a pixel are skipped (the result is the same);
@@ -147,10 +174,14 @@ does not change the picture, and compiles it again:
   filter could change.
 
 Measured on an RTX 3090 Ti at 4K DLAA: the lighting pass went from about 1.85 ms to about 1.3 ms, and a walk through the town gained
-2 to 3% in frames per second with no visible difference. It has been tested on one graphics card and one area of the game, so treat it
-as a test. Ticking or clearing the box takes effect the next time you press Set up (a few seconds; nothing else is rebuilt). The edited
-shader is written to `shader_cache/edited` beside the translated ones, which stay as they are. To compare without running Set up, set
-`[nvn] edited_shaders = false` in `ObeliskChamber.ini`. If the option does nothing, the Set up log says why: the tool leaves alone a
+2 to 3% in frames per second with no visible difference. It used to be an
+experimental box on the Set up page; it is now made for every player (existing installs get it the next time Set up runs, in a few
+seconds; nothing else is rebuilt). It has been measured on NVIDIA only, so by default the game uses it on NVIDIA GPUs only; on AMD and Intel
+it should give the same picture, but the speed gain is not measured (`[nvn] edited_shaders = true` in `ObeliskChamber.ini` uses it on
+any GPU). The edited shader is written to `shader_cache/edited` beside the translated ones, which stay as they are. To go back to the
+translated shader (to compare, or if lighting looks wrong), set `[nvn] edited_shaders = false`. Linux: the step needs native
+`spirv-cross` and `glslang` on the PATH; without them it does nothing.
+If the edit does nothing, the Set up log says why: the tool leaves alone a
 shader it was not written for (another game version, or `[setup] intel_shaders`).
 
 **NVIDIA: the driver's shader cache size.** Besides the game's own caches (`pipeline_cache.bin` and the shader pack), NVIDIA's driver keeps
@@ -223,6 +254,8 @@ when `ObeliskChamber.ini` doesn't set the same key.
 | `[fefw] native_options` | `true` | Recomp Options is a screen in the game's own style. `false` opens the F1 menu instead | You prefer the F1 menu |
 | `[fefw] system_menu_quit` | `true` | **Quit Game** under **+ > System**, after the game's own yes / no prompt (cursor on No) | `false` to hide it |
 | `[fefw] save_slots` / `save_slot` | `true` / `000` | Several save slots, picked on the title screen | `false` for the game's single save |
+| `[fefw] save_notes` | `true` | In **+ > Save**, Y on a slot gives it a name or note (shown on the row) | `false` to turn it off |
+| `[fefw] new_game_global` | `false` | With save slots, New Game starts an empty slot: each slot is a playthrough of its own. `true` copies the Global file of the slot in use into the new slot, as up to 0.3.4 | Leave it: `true` brings back the Part 2 bug of #292 |
 | `[fefw] mod_menu` | `true` | **DLC / Mods** on the title screen | `false` for the game's own DLC entry |
 | `[fefw] prompt_glyphs` | `1` | Button glyphs in the game's text follow your controller (PlayStation, Xbox, keyboard) | `0` for the Switch glyphs |
 | `[fefw] pager_dpad` | `small` | A D-pad for the tutorial's page-turn glyphs with a PlayStation or Xbox pad | Taste |
@@ -232,19 +265,8 @@ when `ObeliskChamber.ini` doesn't set the same key.
 | `[audio] channels` | `2` | `6` for 5.1 speakers | You have 5.1 |
 | `[audio] mute_unfocused` | `0` | `1` silences the game when its window isn't focused | Taste |
 
-## Diagnostics: for bug reports and testing
+## Logs for bug reports
 
-Leave these at their defaults unless you're testing or someone asked for a log with them.
-
-| Key | Default | What it does |
-|---|---|---|
-| `[fefw] clock_log` | `10` | Logs how fast the game's clock runs against real time (`1.000x` is right) |
-| `[prof] gpu_stats` | `0` | `N`: GPU time per frame, draws and barriers in the log every N frames |
-| `[prof] hitch_ms` | `0` | Logs a breakdown of every frame slower than N ms |
-| `[nvn] replay_stats` | `0` | Render-thread time per frame in the log |
-| `[nvn] rt_check` | `0` | Checks every skipped slot of the held-result short path. Costs 15 to 25 fps: testing only |
-| `[nvn] out_prog_ab` | `0` | Switches the held-result short path on and off in alternate stats windows |
-| `[fefw] ultrawide_map_diag` | `0` | Logs world map vertices left wide on an ultrawide output |
-| `[dlss] test_fail_after_s` | `0` | Fakes one DLSS failure after N seconds, to watch it recover |
-| `[gfx] validation` | `false` | Loads the Vulkan validation layer (needs the Vulkan SDK) |
-| `[gfx] log_fps` | `false` | One line a second with the frame rate |
+The game writes `ObeliskChamber.log` in the game folder. Attach it to a bug report, together with `ObeliskChamber_crash.txt` or
+`ObeliskChamber_freeze.txt` when there is one. `[log] level = debug` writes more, if a developer asks for it. The keys for profiling,
+tracing and testing are in [runtime/docs/CONFIG_DEV.md](../runtime/docs/CONFIG_DEV.md).

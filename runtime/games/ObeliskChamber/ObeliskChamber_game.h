@@ -50,6 +50,10 @@ struct ClockInfo {
 ClockInfo clock_info();
 void set_clock_log(int period_s);   // live
 
+// ObeliskChamber_realstep.cpp: [fefw] real_step (off by default), the time manager's real step for 60 / target at the game's per-frame sites
+void realstep_install(uint64_t base);
+void realstep_remove();
+
 // ObeliskChamber_frame.cpp: per-frame amounts kept at their real speed at 60 and 120 fps ([fefw] frame_fixes, frame_fixes_skip)
 void frame_install(uint64_t base);
 void frame_step(float step, int target);   // once per frame (the time manager's step, frames of 1/59.94 s; the target frame rate)
@@ -97,6 +101,7 @@ void crowd_remove();
 std::string wide_mode();                             // [fefw] ultrawide: "auto" or "off"
 bool wide_aspect(int w, int h);                      // wider than 16:9 (by more than 1 %)
 void wide_install(uint64_t base, int out_w, int out_h);
+void portrait_install(uint64_t base);                // [fefw] portrait_full (talk portraits wider on wide outputs)
 void wide_remove();
 struct WideInfo {
     bool active = false;
@@ -156,6 +161,8 @@ struct OptList {
     void (*back)() = nullptr;          // B on a row: the list is closing
     bool (*dirty)() = nullptr;         // true while the rows' values may have changed: they are drawn again (a few times a second)
     int (*side)(::Ctx* c, int row, int dir) = nullptr;   // left (-1) / right (+1) on a row, on the game thread: nonzero = its value changed
+    void (*y)(int row) = nullptr;      // Y on the current row (no prompt over the list), once per press, on the game thread
+    bool (*close)() = nullptr;         // asked each frame while no prompt (or step after one) is over the list: true closes it
     uint64_t fn[5] = {};               // internal: the tab label function object
 };
 bool optmenu_open_list(::Ctx* c, uint64_t item, const OptList& list);

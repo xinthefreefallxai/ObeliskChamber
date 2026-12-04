@@ -1,6 +1,6 @@
 [package]
 name = "fefw-launcher"
-version = "0.3.2"
+version = "0.3.4"
 description = "Launcher for the fefw static recompilation: set up from your own dump, build, configure and play"
 edition = "2021"
 authors = ["Goldoire"]
@@ -16,6 +16,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zstd = "0.13"
 sha2 = "0.10"
+# the Mods page's installer (mod_install.rs), as metrist38/fefw-recomp #273
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "util"] }
 
 [profile.release]
 opt-level = "s"

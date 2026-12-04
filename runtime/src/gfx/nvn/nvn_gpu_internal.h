@@ -148,9 +148,6 @@ enum SiteKind { kSiteBarrier = 0, kSitePassEnd = 1, kSiteReopen = 2, kSiteNarrow
 void site_count(int kind, const char* fn, int line);
 // The counts since the previous call, per frame over `frames`, the largest first: "fn:line 12.3, fn:line 4.0, ..." (at most `top`).
 std::string site_report(int kind, double frames, int top);
-// [nvn] prep_ahead: textures moved to their sampled layout ahead of a pass, and textures learned from a pass split (totals; nvn_replay.cpp).
-uint64_t prep_ahead_done();
-uint64_t prep_ahead_learned();
 // Full memory barriers this thread recorded into `cb` so far: a change since a point in its recording means one lies between.
 uint64_t memory_barrier_count(VkCommandBuffer cb);
 // [nvn] pass_barriers = tracked (S38): image_barrier derives its stage and access masks from the two layouts instead of all commands and
@@ -322,6 +319,7 @@ extern bool g_tex_write_quiet;                    // set while a memoised dispat
 void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level);   // a sparse texture: bind the mapped tiles a copy writes
 VkImage tex_image(Texture* t);
 VkFormat tex_vk_format(Texture* t);
+bool tex_hdr_promoted(Texture* t);   // an 8-bit sRGB render target kept as RGBA16F for the HDR scene (hdr_promote_target)
 VkImageAspectFlags tex_aspect(Texture* t);
 VkExtent3D tex_extent(Texture* t, uint32_t level = 0);
 uint32_t tex_levels(Texture* t);
@@ -357,6 +355,7 @@ VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint
 VkFormat tex_attachment_format(Texture* t, VkFormat view_format);
 // The image can be bound as a storage image (created with NVN_TEXTURE_FLAGS_IMAGE).
 bool tex_has_storage(Texture* t);
+VkImageUsageFlags tex_usage(Texture* t);   // the image's usage flags (0: no image)
 VkFormat tex_storage_format(Texture* t, VkFormat requested);   // the view format a storage binding uses: the UNORM partner of an sRGB image
 // The layout a texture is sampled in: SHADER_READ_ONLY_OPTIMAL, or DEPTH_STENCIL_READ_ONLY_OPTIMAL for depth and stencil formats (so
 // the same layout serves a depth texture that is also the read-only depth attachment of the pass).
@@ -420,6 +419,9 @@ void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists);
 void replay_end_submit(Frame& f);
 void replay_abort_submit();     // after a recording threw (its command buffer is discarded)
 void replay_request_trace();      // trace the next whole presented frame (any thread)
+// Render thread, at each present before the output pass: ends the frame's [hdr] ui_nits bookkeeping (extras::hdr_set_ui_white_frame) and
+// reads the settings for the next frame. again: the last frame shown once more (nothing changes).
+void replay_frame_presented(bool again);
 void replay_set_shading_rate(const char* spec);   // [nvn] shading_rate rules from a menu (any thread); "off" or empty: none
 void replay_shutdown();           // destroys pipelines and layouts (render thread, device idle)
 

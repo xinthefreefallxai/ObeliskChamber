@@ -10,6 +10,7 @@ import * as settings from './pages/settings.js';
 import * as setup from './pages/setup.js';
 import * as about from './pages/about.js';
 import * as trinity from './pages/trinity.js';
+import * as mods from './pages/mods.js';
 import { upd, notify, checkNow, available } from './update.js';
 import { initMenu, setKeys, setHelp, confirmBox, focusStart, resetViewFocus } from './menu.js';
 import { applyGameArt } from './gameart.js';
@@ -22,6 +23,7 @@ const TITLE = 'play';
 const PAGES = {
   play: { mod: play, key: 'nav.play', help: 'nav.playHelp', icon: 'play' },
   setup: { mod: setup, key: 'nav.setup', help: 'nav.setupHelp', icon: 'hammer' },
+  mods: { mod: mods, key: 'nav.mods', help: 'nav.modsHelp', icon: 'package' },
   settings: { mod: settings, key: 'nav.settings', help: 'nav.settingsHelp', icon: 'settings' },
   about: { mod: about, key: 'nav.about', help: 'nav.aboutHelp', icon: 'info' },
   trinity: { mod: trinity, key: 'nav.trinity', help: 'nav.trinityHelp', icon: 'sparkles' },

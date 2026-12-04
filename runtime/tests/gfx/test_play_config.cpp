@@ -115,7 +115,9 @@ bool same_settings(const Settings& a, const Settings& b) {
         return false;
     const nxrt::extras::Settings &ea = a.extras, &eb = b.extras;
     if (!(ea.hdr.mode == eb.hdr.mode && ea.hdr.format == eb.hdr.format && ea.hdr.peak_nits == eb.hdr.peak_nits &&
-          ea.hdr.paper_white_nits == eb.hdr.paper_white_nits && ea.hdr.highlight_boost == eb.hdr.highlight_boost))
+          ea.hdr.paper_white_nits == eb.hdr.paper_white_nits && ea.hdr.highlight_boost == eb.hdr.highlight_boost &&
+          ea.hdr.gt_tonemap == eb.hdr.gt_tonemap && ea.hdr.sdr_gamma == eb.hdr.sdr_gamma &&
+          ea.hdr.ui_nits == eb.hdr.ui_nits))
         return false;
     if (!(ea.upscale.mode == eb.upscale.mode && ea.upscale.sharpness == eb.upscale.sharpness && ea.upscale.fsr_dll == eb.upscale.fsr_dll &&
           ea.upscale.dlss_dll == eb.upscale.dlss_dll && ea.upscale.xess_dll == eb.upscale.xess_dll &&
@@ -1102,6 +1104,29 @@ NXTEST(extras_numbers_range_and_auto) {
     CHECK(s.extras.upscale.sharpness == 0.0);
     REQUIRE_MSG(parse_settings("[upscale]\nsharpness = 1\n", &s, &err), err);
     CHECK(s.extras.upscale.sharpness == 1.0);
+}
+
+// [hdr] gt_tonemap, sdr_gamma (the SDR-extended HDR by moistman7 in fefw-recomp): off and the sRGB curve by default, srgb / 2.2 round trip.
+NXTEST(extras_hdr_gt_keys) {
+    Settings d;
+    CHECK(!d.extras.hdr.gt_tonemap);
+    CHECK(d.extras.hdr.sdr_gamma == 0.0);
+    Settings s;
+    std::string err;
+    REQUIRE_MSG(parse_settings("[hdr]\ngt_tonemap = 1\nsdr_gamma = 2.2\n", &s, &err), err);
+    CHECK(s.extras.hdr.gt_tonemap);
+    CHECK(s.extras.hdr.sdr_gamma == 2.2);
+    CHECK(format_settings(s).find("gt_tonemap = 1\nsdr_gamma = 2.2\n") != std::string::npos);
+    REQUIRE_MSG(parse_settings("[hdr]\nsdr_gamma = srgb\n", &s, &err), err);
+    CHECK(s.extras.hdr.sdr_gamma == 0.0);
+    CHECK(format_settings(s).find("sdr_gamma = srgb\n") != std::string::npos);
+    CHECK(!parse_settings("[hdr]\nsdr_gamma = 3\n", &s, &err));
+    // [hdr] ui_nits: 0 (the UI's white is paper white) or 40..500
+    CHECK(d.extras.hdr.ui_nits == 0.0);
+    REQUIRE_MSG(parse_settings("[hdr]\nui_nits = 120\n", &s, &err), err);
+    CHECK(s.extras.hdr.ui_nits == 120.0);
+    CHECK(format_settings(s).find("ui_nits = 120\n") != std::string::npos);
+    CHECK(!parse_settings("[hdr]\nui_nits = 20\n", &s, &err));
 }
 
 NXTEST(extras_bad_enum_words_name_the_allowed_ones) {

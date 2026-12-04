@@ -9,6 +9,7 @@
 //   hid sampling thread                                      PlaySource::poll (200 Hz): reads the pad snapshot and asks the binding engine for the
 //                                                            keyboard and mouse contribution at that instant
 #include "nxrt/pgo.h"
+#include "nxrt/boot_gpu.h"
 #include "nxrt/gauge.h"
 #include "nxrt/extras.h"
 #include "nxrt/lowlat.h"
@@ -41,6 +42,7 @@
 #include "nxrt/kernel.h"
 #include "nxrt/svc.h"
 #include "nxrt/config.h"
+#include "nxrt/diag.h"
 #include "nxrt/jc2_mouse.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/hooks.h"
@@ -498,6 +500,7 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
     nvn::backend_flush_caches();                    // the pipeline cache; this path does not shut the back end down
     nxrt::load_log_flush();                         // a load still open: its breakdown line
     nxrt::session_log("session at exit");          // the whole session's frame times (fps, 1% and 0.1% lows)
+    nxrt::prof_sampler_stop();                     // the sampling profiler's last samples (TerminateProcess skips the runtime's shutdown)
     nxrt::log_flush();
     nxrt::profile_flush();                          // profile-guided builds: the counters (TerminateProcess skips the profile runtime's atexit)
     if (tt::enabled() && !tt::finished()) tt::end_run(code, verdict, message);     // writes result.json, then terminates
@@ -786,6 +789,7 @@ void poll_pads(uint64_t now) {
 thread_local bool t_in_update = false;
 
 int update_hook(::Ctx*, uint64_t, void*) {
+    boot_gpu_wait();   // [boot] gpu_thread: the graphics half of play mode at the latest by the first frame (one atomic load once done)
     G& st = g();
     ft::mark("main.update");
     struct InUpdate {
@@ -1285,6 +1289,9 @@ extras::Settings merge_env(const extras::Settings& from_file) {
     if (config_has("hdr", "peak_nits")) r.hdr.peak_nits = env.hdr.peak_nits;
     if (config_has("hdr", "paper_white_nits")) r.hdr.paper_white_nits = env.hdr.paper_white_nits;
     if (config_has("hdr", "highlight_boost")) r.hdr.highlight_boost = env.hdr.highlight_boost;
+    if (config_has("hdr", "gt_tonemap")) r.hdr.gt_tonemap = env.hdr.gt_tonemap;
+    if (config_has("hdr", "sdr_gamma")) r.hdr.sdr_gamma = env.hdr.sdr_gamma;
+    if (config_has("hdr", "ui_nits")) r.hdr.ui_nits = env.hdr.ui_nits;
     if (config_has("upscale", "mode")) r.upscale.mode = env.upscale.mode;
     if (config_has("upscale", "sharpness")) r.upscale.sharpness = env.upscale.sharpness;
     if (config_has("upscale", "dlss_preset")) r.upscale.dlss_preset = env.upscale.dlss_preset;
@@ -1391,46 +1398,25 @@ std::string settings_path() {
     return g().path;
 }
 
-bool start(const StartOptions& opt) {
-    G& st = g();
-    load();
-    if (st.started) return true;
-    st.renderer = opt.renderer;
-    st.device = opt.device;
-    st.window = opt.window && platform::has_window();
-    apply_frame_cap(st.settings);                      // the display's refresh rate is known now (vsync cap)
-    kernel::sched_set_process_priority(st.window);     // a person is playing: keep the frame out of the background load
-    st.pump_thread = std::this_thread::get_id();
-    g_pump_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
-    st.engine = std::make_unique<Engine>(st.settings);
-    st.engine->set_context(Ctx::Menu, now_ns());
-    st.source_owner = std::make_unique<PlaySource>(st.engine.get());
-    st.source = std::shared_ptr<hid::InputSource>(st.source_owner.get(), [](hid::InputSource*) {});   // owned by G
-    hid::set_input_source(st.source);
-    hid::set_vibration_sink(&vib_sink, nullptr);
-    haptic::configure(static_cast<haptic::Mode>(st.settings.pad.haptic), st.settings.pad.haptic_strength, st.settings.pad.rumble_scale, st.settings.pad.rumble);
-    tt::set_mouse_sink(&test_mouse_sink);
-    tt::set_key_sink(&key_sink);
-    if (st.renderer) tt::set_screenshot_provider(&screenshot_provider, nullptr);
-    if (const std::string script = config_get_str("play", "selftest", ""); !script.empty()) {
-        std::string err;
-        if (!st.selftest.parse(script, &err)) {
-            NXLOG_E(kTag, "[play] selftest: %s", err.c_str());
-            nxrt::log_flush();
-            TerminateProcess(GetCurrentProcess(), 2);
-        }
-        NXLOG_I(kTag, "selftest script: %s", script.c_str());
-    }
+// The graphics half of start(): the screenshot provider, the frame limiter's pre-frame hook, the present mode, the F1 overlay and the
+// on-screen keyboard prompt. start() runs it in place when it gets a renderer. With [boot] gpu_thread the device is made on its own
+// thread while the game's modules load, so start() gets none and attach_graphics() runs this later, on the same thread as start().
+void place_window(G& st) {
+    if (st.window && st.settings.display.monitor > 0) platform::move_to_display(st.settings.display.monitor);
+    if (st.window && st.settings.display.window_mode != "windowed") set_window_mode(st.settings.display.window_mode);
+}
 
+void attach_graphics_now(G& st, bool overlay) {
+    if (st.renderer) tt::set_screenshot_provider(&screenshot_provider, nullptr);
     if (st.renderer) {
         st.limiter.set_pre_frame_hook(&pre_frame, nullptr);
         if (!st.renderer->headless()) st.renderer->set_present_mode(present_mode_for(st.settings.display));
         // [applet] swkbd_prompt = force makes the overlay for the on-screen keyboard even where the host asked for none (headless test runs)
         const bool swkbd_force = config_get_str("applet", "swkbd_prompt", "true") == "force";
-        if ((opt.overlay || swkbd_force) && opt.device) {
+        if ((overlay || swkbd_force) && st.device) {
             gfx::Overlay::Context oc;
-            oc.device = opt.device;
-            oc.renderer = opt.renderer;
+            oc.device = st.device;
+            oc.renderer = st.renderer;
             oc.limiter = &st.limiter;
             oc.has_window = st.window;
             std::string err;
@@ -1455,12 +1441,45 @@ bool start(const StartOptions& opt) {
         const bool force = config_get_str("applet", "swkbd_prompt", "true") == "force";
         services::swkbdui::enable_prompt(st.overlay && (force || (st.window && config_get_bool("applet", "swkbd_prompt", true))));
     }
+}
+
+bool start(const StartOptions& opt) {
+    G& st = g();
+    load();
+    if (st.started) return true;
+    st.renderer = opt.renderer;
+    st.device = opt.device;
+    st.window = opt.window && platform::has_window();
+    apply_frame_cap(st.settings);                      // the display's refresh rate is known now (vsync cap)
+    kernel::sched_set_process_priority(st.window);     // a person is playing: keep the frame out of the background load
+    st.pump_thread = std::this_thread::get_id();
+    g_pump_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    st.engine = std::make_unique<Engine>(st.settings);
+    st.engine->set_context(Ctx::Menu, now_ns());
+    st.source_owner = std::make_unique<PlaySource>(st.engine.get());
+    st.source = std::shared_ptr<hid::InputSource>(st.source_owner.get(), [](hid::InputSource*) {});   // owned by G
+    hid::set_input_source(st.source);
+    hid::set_vibration_sink(&vib_sink, nullptr);
+    haptic::configure(static_cast<haptic::Mode>(st.settings.pad.haptic), st.settings.pad.haptic_strength, st.settings.pad.rumble_scale, st.settings.pad.rumble);
+    tt::set_mouse_sink(&test_mouse_sink);
+    tt::set_key_sink(&key_sink);
+    if (const std::string script = config_get_str("play", "selftest", ""); !script.empty()) {
+        std::string err;
+        if (!st.selftest.parse(script, &err)) {
+            NXLOG_E(kTag, "[play] selftest: %s", err.c_str());
+            nxrt::log_flush();
+            TerminateProcess(GetCurrentProcess(), 2);
+        }
+        NXLOG_I(kTag, "selftest script: %s", script.c_str());
+    }
+
+    attach_graphics_now(st, opt.overlay);
     // the window keeps answering while the game boots or loads (no frame boundary for seconds), and the on-screen keyboard works while the
     // game waits for it (keyboard_service; also headless with swkbd_prompt = force, which has an overlay and no window)
     if (st.window || st.overlay) svc_set_busy_hook(&busy_pump);
     kernel::set_blocked_hook(GetCurrentThreadId(), &keyboard_service);
-    if (st.window && st.settings.display.monitor > 0) platform::move_to_display(st.settings.display.monitor);
-    if (st.window && st.settings.display.window_mode != "windowed") set_window_mode(st.settings.display.window_mode);
+    // [boot] gpu_thread: with no renderer yet the swapchain is being made on another thread; the window moves after attach_graphics
+    if (st.renderer) place_window(st);
 
     const GamePlay* gp = game_play();
     {   // display options: the internal resolution comes from the window as it is now (after the window mode change above)
@@ -1481,6 +1500,23 @@ bool start(const StartOptions& opt) {
     st.started = true;
     NXLOG_I(kTag, "play mode started (%s, overlay %s, base 0x%llx, game %s, frame hook %u)", st.window ? "window" : "no window", st.overlay ? "on" : "off",
             static_cast<unsigned long long>(st.base), game::info().id, st.hook_update);
+    return true;
+}
+
+bool attach_graphics(const StartOptions& opt) {
+    G& st = g();
+    if (!st.started || st.renderer || !opt.renderer) return false;
+    if (std::this_thread::get_id() != st.pump_thread) {
+        NXLOG_E(kTag, "attach_graphics: called on another thread than start(); the overlay is not made");
+        return false;
+    }
+    st.device = opt.device;
+    st.renderer = opt.renderer;
+    attach_graphics_now(st, opt.overlay);
+    if (st.overlay) svc_set_busy_hook(&busy_pump);
+    place_window(st);   // after the swapchain exists, as without gpu_thread (the renderer follows the resize)
+    apply_frame_cap(st.settings);
+    NXLOG_I(kTag, "play mode: graphics attached (overlay %s)", st.overlay ? "on" : "off");
     return true;
 }
 

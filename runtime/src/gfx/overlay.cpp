@@ -880,7 +880,12 @@ void Overlay::Impl::draw_keyboard(double now_s) {
     if (fired(3, kKbDirBits[3])) move_h(1);
     const int sel = kb_key_at(rows[kb_row], kb_unit, nullptr);
     if (fresh & hid::btn(hid::kBtnA)) closed = kb_press(rows[kb_row][sel]);
-    if (!closed && fired(4, hid::btn(hid::kBtnB))) kb_backspace();
+    // B deletes; a fresh press on empty text cancels, like a console keyboard (held B only deletes, so it never closes by repeat)
+    if (!closed && (fresh & hid::btn(hid::kBtnB)) && kb_text.empty()) {
+        closed = kb_finish(false);
+    } else if (!closed && fired(4, hid::btn(hid::kBtnB))) {
+        kb_backspace();
+    }
     if (!closed && (fresh & hid::btn(hid::kBtnY))) kb_insert(U" ");
     if (!closed && (fresh & hid::btn(hid::kBtnX))) kb_shift = (kb_shift + 1) % 3;
     if (!closed && (fresh & hid::btn(hid::kBtnL)) && kb_caret > 0) --kb_caret;
@@ -993,7 +998,7 @@ void Overlay::Impl::draw_keyboard(double now_s) {
             // where a Switch pad has them
             const bool lab = kb_by_label.load(std::memory_order_relaxed);
             ImGui::PushTextWrapPos(0.f);
-            ImGui::TextDisabled("Pad: %s type, %s delete, %s space, %s shift, L/R move, + OK, - cancel", lab ? "A" : "A (right)", lab ? "B" : "B (bottom)",
+            ImGui::TextDisabled("Pad: %s type, %s delete (cancel when empty), %s space, %s shift, L/R move, + OK, - cancel", lab ? "A" : "A (right)", lab ? "B" : "B (bottom)",
                                 lab ? "Y" : "Y (left)", lab ? "X" : "X (top)");
             ImGui::TextDisabled("Keyboard: type, Enter OK, Esc cancel, Ctrl+V paste");
             ImGui::PopTextWrapPos();
@@ -1408,7 +1413,8 @@ void Overlay::draw(const FrameInfo& f) {
         const extras::HdrState hs = extras::hdr_state();
         s.composite.begin_overlay(f.cmd);
         render_into(s.composite.target_view(), VK_ATTACHMENT_LOAD_OP_CLEAR);
-        s.composite.composite(f.cmd, f.view, f.format, f.extent, s.ctx.renderer->output_kind(), hs.paper_white_nits, hs.peak_nits);
+        // UI white: [hdr] ui_nits when set and this frame's scene got the gain, else paper white
+        s.composite.composite(f.cmd, f.view, f.format, f.extent, s.ctx.renderer->output_kind(), extras::hdr_output_white_nits(hs), hs.peak_nits);
     } else {
         render_into(f.view, VK_ATTACHMENT_LOAD_OP_LOAD);
     }

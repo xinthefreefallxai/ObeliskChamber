@@ -736,6 +736,11 @@ NXTEST(unmapped_accesses_find_the_base_register_of_the_faulting_instruction) {
         {{0xc4, 0xe2, 0x69, 0x90, 0x04, 0x88}, -1},    // vpgatherdd xmm0, [rax+xmm1*4], xmm2: refused
         {{0xd9, 0x28}, -1},                            // fldcw [rax]: refused
         {{0xd9, 0x38}, 0},                             // fnstcw [rax]
+        {{0xf0, 0x49, 0x0f, 0xc7, 0x08}, 8},           // lock cmpxchg16b [r8] (128-bit STXP)
+        {{0xf0, 0x48, 0x0f, 0xc7, 0x0e}, 6},           // lock cmpxchg16b [rsi]
+        {{0xf0, 0x48, 0x0f, 0xc7, 0x0a}, -1},          // lock cmpxchg16b [rdx]: rdx is used implicitly: refused
+        {{0xf0, 0x48, 0x0f, 0xc7, 0x0b}, -1},          // lock cmpxchg16b [rbx]: refused
+        {{0xf0, 0x48, 0x0f, 0xc7, 0x09}, -1},          // lock cmpxchg16b [rcx]: refused
     };
     for (const Case& t : cases) {
         std::vector<uint8_t> code = t.code;
@@ -756,5 +761,28 @@ NXTEST(unmapped_accesses_find_the_base_register_of_the_faulting_instruction) {
         std::vector<uint8_t> code = t.code;
         code.resize(16, 0x90);
         CHECK(mem::unmapped_keeps_base_for_test(code.data()) == t.keep);
+    }
+    // The effective address ([memory] unmapped_eden works it out for a #GP, which reports no address).
+    struct Ea { std::vector<uint8_t> code; bool ok; uint64_t ea; };
+    uint64_t regs[16];
+    for (int r = 0; r < 16; ++r) regs[r] = 0x1000ull * (r + 1);   // rax 0x1000, rcx 0x2000, ..., r8 0x9000
+    const Ea eas[] = {
+        {{0x48, 0x8b, 0x00}, true, 0x1000},                            // mov rax, [rax]
+        {{0x48, 0x8b, 0x41, 0x08}, true, 0x2008},                      // mov rax, [rcx+8]
+        {{0x48, 0x8b, 0x41, 0xf8}, true, 0x1ff8},                      // mov rax, [rcx-8]
+        {{0x48, 0x8b, 0x81, 0x00, 0x01, 0x00, 0x00}, true, 0x2100},    // mov rax, [rcx+0x100]
+        {{0x4a, 0x8b, 0x04, 0xc0}, true, 0x1000 + 0x9000 * 8},         // mov rax, [rax+r8*8]
+        {{0x4a, 0x8b, 0x44, 0x81, 0x10}, true, 0x2000 + 0x9000 * 4 + 0x10},   // mov rax, [rcx+r8*4+0x10]
+        {{0x41, 0x8b, 0x45, 0x00}, true, 0xe000},                      // mov eax, [r13+0]
+        {{0x62, 0xf1, 0x7c, 0x48, 0x10, 0x42, 0x01}, false, 0},        // vmovups zmm0, [rdx+disp8*64]: not worked out
+        {{0x48, 0x8b, 0x05, 0, 0, 0, 0}, false, 0},                    // RIP-relative: not ours
+    };
+    for (const Ea& t : eas) {
+        std::vector<uint8_t> code = t.code;
+        code.resize(16, 0x90);
+        uint64_t ea = 0;
+        const bool ok = mem::unmapped_effective_address_for_test(code.data(), regs, &ea);
+        CHECK(ok == t.ok);
+        if (ok) CHECK(ea == t.ea);
     }
 }

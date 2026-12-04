@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "../src/services/fs_romfs.h"
+#include "nxrt/config.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(svc_fs_romfs)
@@ -799,6 +800,25 @@ NXTEST(romfs_overlays_replace_and_add) {
                      {"/top.txt", false, pattern(11, 7)}});
     uint64_t off = 0, sz = 0;
     CHECK(!img.file_extent("/data/unit.bin", &off, &sz));   // the game's spelling is kept
+}
+
+// [fs] mod_name_case = exact: names match the game's exactly, as on Eden (its layered RomFS merges by exact name). The mod's
+// differently-cased data/unit.bin becomes a folder and file of its own beside the game's; the game's own file is unchanged. The
+// same-case top.txt still replaces the game's.
+NXTEST(romfs_overlays_exact_case) {
+    TempTree base, mod1;
+    write_host(base.root, {{"/Data/Unit.bin", false, pattern(100, 1)}, {"/top.txt", false, pattern(7, 3)}});
+    write_host(mod1.root, {{"/data/unit.bin", false, pattern(300, 4)}, {"/top.txt", false, pattern(9, 6)}});
+    nxrt::config_set("fs", "mod_name_case", "exact");
+    RomfsImage img;
+    std::string err;
+    const std::vector<std::string> overlays{utf8(mod1.root)};
+    const bool built = img.build(utf8(base.root), &err, overlays);
+    nxrt::config_set("fs", "mod_name_case", "ignore");
+    REQUIRE(built);
+    check_tree(img, {{"/Data/Unit.bin", false, pattern(100, 1)},
+                     {"/data/unit.bin", false, pattern(300, 4)},
+                     {"/top.txt", false, pattern(9, 6)}});
 }
 
 // [fs] prescan: trees read ahead on the background thread give the same image as reading the folders in build(), each is taken once,

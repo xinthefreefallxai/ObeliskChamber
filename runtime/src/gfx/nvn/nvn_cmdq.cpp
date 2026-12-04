@@ -74,31 +74,10 @@ void wake_worker() {
     if (g_q->sleeping.load(std::memory_order_seq_cst)) WakeByAddressSingle(&g_q->pub);
 }
 
-constexpr size_t kRewindAt = size_t{1} << 20;   // [nvn] replay_ring_rewind: rewind only past 1 MB into the ring
-uint64_t g_rewinds = 0;      // [nvn] replay_ring_rewind: pads written (the 10 s line)
-bool g_rewind_due = false;   // producer (render thread): the last sync found the ring empty
-
 // Room for a record of `payload` bytes; returns where the payload goes. q_commit() publishes it.
 uint8_t* q_begin(Exec exec, size_t payload) {
     Queue& q = *g_q;
     const size_t total = align16(sizeof(Hdr) + payload);
-    if (g_rewind_due) {   // [nvn] replay_ring_rewind: the ring was empty at the last sync; a pad the worker skips takes us to offset 0
-        g_rewind_due = false;
-        // Only once the ring has walked far enough (kRewindAt): until the worker steps over the pad, the room left is `at`; a small `at`
-        // made the next submission's first records wait for the worker (thousands of ring-full waits per 10 s in the first A/B). The pad
-        // is published at once, so the worker steps over it while this submission records.
-        const size_t at = static_cast<size_t>(q.head % kRingBytes);
-        if (at >= kRewindAt) {
-            Hdr* p = reinterpret_cast<Hdr*>(q.mem + at);
-            p->exec = nullptr;
-            p->size = static_cast<uint32_t>(kRingBytes - at);
-            q.head += kRingBytes - at;
-            ++g_rewinds;
-            q.unpublished = 0;
-            q.pub.store(q.head, std::memory_order_seq_cst);
-            wake_worker();
-        }
-    }
     uint64_t pos = q.head % kRingBytes;
     const size_t pad = pos + total > kRingBytes ? kRingBytes - static_cast<size_t>(pos) : 0;
     // the consumer's tail is read only when the space it was last known to leave runs out (it is written by the worker: reading it for
@@ -184,22 +163,11 @@ void worker_main() {
     diag_unregister_thread();
 }
 
-// [nvn] replay_ring_rewind (B3, default off until A/B): once a sync finds the ring empty, the next record starts at offset 0 again (a pad
-// record the worker skips covers the rest of the ring), so every submission's records reuse the same cache lines and pages at the start
-// of the 32 MB ring instead of walking through all of it. The sync only marks it; q_begin writes the pad in front of the next record, so
-// a sync with no record after it never waits for the worker to step over a pad. Read once.
-bool ring_rewind_on() {
-    static const bool on = config_get_bool("nvn", "replay_ring_rewind", false);
-    return on;
-}
 void do_sync() {
     Queue& q = *g_q;
     const uint64_t want = q.head;
     if (q.unpublished) q_publish();
-    if (q.tail.load(std::memory_order_acquire) >= want) {
-        if (ring_rewind_on()) g_rewind_due = q.tail.load(std::memory_order_acquire) == q.head;
-        return;
-    }
+    if (q.tail.load(std::memory_order_acquire) >= want) return;
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; q.tail.load(std::memory_order_acquire) < want; ++i) {
         if (i < 4000) _mm_pause();
@@ -210,7 +178,6 @@ void do_sync() {
     }
     ++q.syncs;
     q.sync_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
-    if (ring_rewind_on()) g_rewind_due = q.tail.load(std::memory_order_acquire) == q.head;
 }
 
 // ---- the real entry points ------------------------------------------------------------------------------------------------------
@@ -700,12 +667,11 @@ void maybe_log_stats() {
     const double secs = std::chrono::duration<double>(now - g_stat_t0).count();
     if (secs < 10.0) return;
     NXLOG_I(kTag, "deferred recording: %.1f s, %llu submissions: %.0f records/s (%.1f MB/s), %llu waits for the worker (%.2f ms/s waited), "
-            "worker busy %.1f ms/s, %llu ring-full waits, %llu calls run directly (unknown pNext), %llu ring rewinds ([nvn] replay_ring_rewind)",
+            "worker busy %.1f ms/s, %llu ring-full waits, %llu calls run directly (unknown pNext)",
             secs, static_cast<unsigned long long>(g_stat_scopes), q.records / secs, q.bytes / secs / 1048576.0, static_cast<unsigned long long>(q.syncs),
             q.sync_ns / 1e6 / secs, q.worker_ns.exchange(0) / 1e6 / secs, static_cast<unsigned long long>(q.full_waits),
-            static_cast<unsigned long long>(q.fallbacks), static_cast<unsigned long long>(g_rewinds));
+            static_cast<unsigned long long>(q.fallbacks));
     q.records = q.bytes = q.syncs = q.sync_ns = q.full_waits = q.fallbacks = 0;
-    g_rewinds = 0;
     g_stat_scopes = 0;
     g_stat_t0 = now;
 }
@@ -766,7 +732,6 @@ void install() {
 #undef CMDQ_WRAP_SYNC
     }
     q.head = q.rec_start = q.tail_seen = 0;
-    g_rewind_due = false;
     q.unpublished = 0;
     g_batch = static_cast<uint32_t>(std::clamp<int64_t>(config_get_int("nvn", "replay_batch", 16), 1, 256));
     q.pub.store(0);

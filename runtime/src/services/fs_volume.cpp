@@ -603,6 +603,69 @@ uint64_t Volume::used_bytes() {
     return p_->used("/");
 }
 
+int Volume::move_pending(const std::string& from, const std::string& to) {
+    if (!journal_ || read_only_) return 0;
+    if (from == "/" || to == "/" || from == to) return -1;
+    auto inside = [](const std::string& path, const std::string& dir) {   // `path` is `dir` or below it
+        return path.compare(0, dir.size(), dir) == 0 && (path.size() == dir.size() || path[dir.size()] == '/');
+    };
+    if (inside(to, from) || inside(from, to)) return -1;
+    Impl& s = *p_;
+    std::lock_guard<std::mutex> lk(s.mu);
+    std::error_code ec;
+    const stdfs::path wf = s.wpath(from), wt = s.wpath(to);
+    // `to` starts from its committed state
+    stdfs::remove_all(wt, ec);
+    for (auto it = s.tomb.begin(); it != s.tomb.end();) it = inside(*it, to) ? s.tomb.erase(it) : std::next(it);
+    // Files written below `from`, one by one: a file the game still holds open can be renamed (open_host shares delete) and its handle
+    // keeps writing into the new place; the folder holding it cannot be renamed. All or nothing: a rename that fails puts the ones done
+    // back, so on -1 every change is still pending under `from`.
+    std::vector<stdfs::path> files, dirs;
+    if (stdfs::exists(wf, ec)) {
+        for (stdfs::recursive_directory_iterator it(wf, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code e2;
+            (it->is_directory(e2) ? dirs : files).push_back(stdfs::relative(it->path(), wf, e2));
+        }
+        if (ec) return -1;
+    }
+    stdfs::create_directories(wt, ec);
+    for (const stdfs::path& d : dirs) stdfs::create_directories(wt / d, ec);
+    for (size_t i = 0; i < files.size(); ++i) {
+        std::error_code e2;
+        stdfs::rename(wf / files[i], wt / files[i], e2);
+        if (e2) {
+            NXLOG_E("fs", "moving the pending %s/%s to %s failed: %s", from.c_str(), to_u8(files[i]).c_str(), to.c_str(), e2.message().c_str());
+            bool back = true;
+            for (size_t j = 0; j < i; ++j) {
+                std::error_code e3;
+                stdfs::rename(wt / files[j], wf / files[j], e3);
+                if (e3) {
+                    back = false;
+                    NXLOG_E("fs", "putting the pending %s/%s back failed: %s (it stays below %s)", from.c_str(), to_u8(files[j]).c_str(), e3.message().c_str(), to.c_str());
+                }
+            }
+            if (back) stdfs::remove_all(wt, ec);   // a file that did not go back is kept rather than lost
+            return -1;
+        }
+    }
+    // deletions below `from` become deletions below `to`
+    int n = static_cast<int>(files.size());
+    std::vector<std::string> moved_tombs;
+    for (auto it = s.tomb.begin(); it != s.tomb.end();) {
+        if (inside(*it, from)) {
+            moved_tombs.push_back(to + it->substr(from.size()));
+            it = s.tomb.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const std::string& t : moved_tombs)
+        if (s.committed_visible(t)) s.tomb.insert(t);
+    n += static_cast<int>(moved_tombs.size());
+    stdfs::remove_all(wf, ec);   // only folders are left: `from` reads its committed state again
+    return n;
+}
+
 uint32_t Volume::commit() {
     if (!p_->journal) return 0;
     if (read_only_) return 0;
@@ -658,7 +721,7 @@ uint32_t Volume::commit() {
     s.tomb.clear();
     stdfs::remove_all(s.work, ec);
     stdfs::create_directories(s.work, ec);
-    NXLOG_D("fs", "commit %s: %d changes", to_u8(s.root).c_str(), changes);
+    NXLOG_I("fs", "commit %s: %d changes", to_u8(s.root).c_str(), changes);
     return 0;
 }
 

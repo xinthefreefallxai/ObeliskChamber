@@ -53,6 +53,8 @@ bool decommit(uint64_t addr, uint64_t size);
 bool protect(uint64_t addr, uint64_t size, Prot p);
 uint64_t alloc_kernel(uint64_t size, uint64_t align = kPage);   // committed RW memory from the kernel region (bump allocator)
 bool is_mapped(uint64_t addr, uint64_t size);                // every byte of the range is committed and accessible (VirtualQuery)
+// Marks a kernel-region block that stays committed read-write until exit (64 KiB granularity): is_mapped answers it without VirtualQuery.
+void kernel_mark_pinned(uint64_t addr, uint64_t size);
 // [memory] unmapped_access = zero (default): guest reads of unmapped addresses below 4 GiB return 0 (and writes there land in zeroed
 // memory) instead of crashing, as on the yuzu-family emulators (src/mem/unmapped.cpp). unmapped_release gives back the zeroed granules
 // that overlap a range about to be reserved.
@@ -60,6 +62,9 @@ void unmapped_install();
 void unmapped_release(uint64_t addr, uint64_t size);
 int unmapped_base_register_for_test(const uint8_t* code);
 bool unmapped_keeps_base_for_test(const uint8_t* code);   // the redirect keeps what the instruction wrote to the base register   // the memory operand's base register (0..15), -1 if it can't be moved
+bool unmapped_effective_address_for_test(const uint8_t* code, const uint64_t regs[16], uint64_t* ea);   // base + index*scale + disp of the memory operand
+void unmapped_set_eden_for_test(bool on);   // [memory] unmapped_eden after unmapped_install (tests)
+bool unmapped_knows_lifted_for_test(uint64_t host_fn);   // the fault handler's list of lifted functions holds it (tests)
 
 // ---- heap section ---------------------------------------------------------------------------------------------------
 // One pagefile-backed section (SEC_RESERVE, nothing is charged until committed) with a primary view at kHeapBase. Under Wine

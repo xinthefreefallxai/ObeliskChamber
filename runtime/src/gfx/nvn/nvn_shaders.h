@@ -270,6 +270,9 @@ struct ShaderInfo {
     // A generated stage that reads push constants (the pass-through tessellation control shader: its levels), bytes from offset 0; the
     // program's pipeline layout then has that range for this stage. 0 = none (every translated shader).
     uint32_t push_bytes = 0;
+    // [hdr] ui_nits: what the replay found out about this fragment shader (hdr_tonemap_shader, hdr_gain_shader in nvn_pipeline.cpp), kept
+    // so that each is worked out once. Render thread only; 0 = nothing known yet.
+    mutable uint8_t hdr_ui = 0;
 };
 
 // Builds a ShaderInfo from a code block, its control section and the SPIR-V words (no I/O). `resources` = the
@@ -392,6 +395,8 @@ private:
     std::string dir_;
     std::string edited_dir_;                                                // [nvn] edited_shaders: the folder of edited modules (open)
     std::unordered_set<std::string> edited_;                                // hashes that have <edited_dir_>/<hash>.spv (set in open, then read only)
+    bool edited_always_ = false;                                            // [nvn] edited_shaders = true (auto: NVIDIA only, edited_wanted)
+    bool edited_wanted();
     bool open_ = false;
     std::string results_;                                                   // results.tsv, read once
     int resources_col_ = -1;                                                // column index of "resources"
@@ -406,5 +411,9 @@ private:
 // if that is empty, the first of ./shader_cache/spirv and <executable folder>/shader_cache/spirv that has a
 // results.tsv. A failed open is logged once and every find returns null.
 ShaderCache& shader_cache();
+
+// The GPU's PCI vendor id (0x10de NVIDIA), set when the device is brought up: [nvn] edited_shaders = auto uses the edited modules on
+// NVIDIA only, the one vendor they were measured on.
+void shaders_set_gpu_vendor(uint32_t vendor);
 
 }  // namespace nxrt::nvn::be
