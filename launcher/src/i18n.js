@@ -33,11 +33,11 @@ export const langName = (code) => (langs.find((l) => l.code === code) || {}).nam
 
 /**
  * A piece of interface text. `vars` fills {placeholders}.
- * Falls back to English, then to the key itself, so a missing entry is visible but harmless.
+ * Falls back to English (also for an empty entry), then to the key itself, so a missing entry is visible but harmless.
  */
 export function t(key, vars) {
   let s = table[key];
-  if (s === undefined) s = en.strings[key];
+  if (s === undefined || s === '') s = en.strings[key];   // a pack made from template.json keeps "" for what it has not translated yet
   if (s === undefined) return key;
   if (vars) s = s.replace(/\{(\w+)\}/g, (m, k) => (vars[k] === undefined ? m : String(vars[k])));
   return s;

@@ -1,19 +1,15 @@
 /**
- * Trinity screen adapter for ObeliskChamber's Tauri launcher.
- *
- * ObeliskChamber treats non-title screens as framed panels. The shared surface
- * detects the host id and drops its radii and soft edges to match that frame.
- *
- * ObeliskChamber change (not in Trinity's adapter): a card above the shared surface for the bundled Trinity Core code mod:
- * installed version, the bundled one, and a check for / install of the latest release (trinity.rs).
+ * The launcher's Trinity page (ours; see ../trinity/README.md). It draws the shared surface from ../trinity/trinity-ui.js and adds
+ * a card above it for the bundled Trinity Core code mod: the installed version, the bundled one, and a check for and install of
+ * the latest release (src-tauri/src/trinity.rs).
  */
 import { renderTrinity } from '../trinity/trinity-ui.js';
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
 import { t } from '../i18n.js';
 
 export async function render(view, ctx) {
-  const page = renderTrinity(view, { host: 'obelisk-chamber' });
-  ctx?.help?.(t('nav.trinityHelp'));   // ObeliskChamber change: fill the help box, as the other pages do
+  const page = renderTrinity(view);
+  ctx?.help?.(t('nav.trinityHelp'));
   const card = document.createElement('div');
   card.className = 'card trinity-core-card';
   page?.querySelector('.trinity-hero')?.after(card);
