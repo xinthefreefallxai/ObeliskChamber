@@ -29,6 +29,7 @@ export const zh = {
     'trinity.checking': '正在向 GitHub 查询最新的 Trinity 版本…',
     'trinity.updateTo': '安装 {version}',
     'trinity.updating': '正在下载并校验 Trinity Core {version}…',
+    'trinity.duplicates': '模组文件夹中有多个已开启的 Trinity Core（{folders}）：游戏会逐个加载。请在模组页面中只保留一个。',
     'nav.restartUpdate': '重启以更新',
     'nav.updateTo': '更新到 {version}',
     'window.title': 'Obelisk Chamber',

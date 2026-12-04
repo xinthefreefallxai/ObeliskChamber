@@ -29,8 +29,10 @@ export async function render(view, ctx) {
   }
 
   function newer() {
-    const have = status?.installed?.version;
-    if (!latest || !have) return !!latest && !!status?.ready;
+    if (!latest || !status?.ready) return false;
+    if (!status.installed) return true;                 // none installed (or the player removed it): offer the latest
+    const have = status.installed.version;
+    if (!have) return false;                            // a hand-placed copy without plugin.json: left alone
     const p = (s) => s.split('.').map((n) => parseInt(n, 10) || 0);
     const [a, b] = [p(latest.version), p(have)];
     for (let k = 0; k < 3; k++) if ((a[k] ?? 0) !== (b[k] ?? 0)) return (a[k] ?? 0) > (b[k] ?? 0);
@@ -46,6 +48,7 @@ export async function render(view, ctx) {
         ${status?.bundled ? `<p class="dim">${esc(t('trinity.bundled', { version: status.bundled }))}</p>` : ''}
         ${latest ? `<p class="dim">${esc(upToDate ? t('trinity.latestSame', { version: latest.version }) : t('trinity.latestNewer', { version: latest.version }))}</p>` : ''}
         ${busy ? `<p class="dim">${esc(busy)}</p>` : ''}
+        ${status?.duplicates?.length ? `<div class="banner warn">${esc(t('trinity.duplicates', { folders: status.duplicates.join(', ') }))}</div>` : ''}
         ${error ? `<div class="banner warn">${esc(error)}</div>` : ''}
       </div>
       <div class="row wrap">

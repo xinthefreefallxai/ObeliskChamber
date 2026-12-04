@@ -159,7 +159,7 @@ pub fn game_setting(game_dir: &Path, section: &str, key: &str) -> Option<String>
 }
 
 /// mod.ini as the runtime reads it (common.cpp read_mod_state): a missing file or line means on.
-fn read_state(dir: &Path) -> (bool, bool) {
+pub(crate) fn read_state(dir: &Path) -> (bool, bool) {
     let (mut romfs, mut exefs) = (true, true);
     if let Ok(text) = fs::read_to_string(dir.join("mod.ini")) {
         for line in text.lines() {

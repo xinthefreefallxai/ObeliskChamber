@@ -515,6 +515,9 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
     if state.progress.lock().unwrap().state == "running" {
         return Err("Setup is running. Wait for it or pause it first.".into());
     }
+    if trinity::updating() {
+        return Err("Trinity Core is being updated: wait a moment, then press Play.".into());
+    }
     let cfg = load_config(&app);
     let p = paths(&cfg)?;
     if !setup::complete(&p) {
@@ -669,20 +672,28 @@ struct TrinityStatus {
     bundled: Option<String>,
     /// what ensure_installed did just now, if anything
     message: Option<String>,
-    /// false before Set up has chosen a run folder: nothing can be installed yet
+    /// false until Set up has finished: nothing is installed before that
     ready: bool,
+    /// the folders when more than one switched-on copy is in mods/ (the game would load each)
+    duplicates: Vec<String>,
 }
 
 /// The Trinity page's status. Installs the bundled copy first when that is due and nothing holds the mods.
 #[tauri::command]
 async fn trinity_status(app: AppHandle, state: State<'_, Arc<setup::Shared>>) -> Result<TrinityStatus, String> {
     let bundled = trinity::bundled(&exe_dir()).map(|b| b.version);
-    let Ok(dir) = mods_game_dir(&app) else { return Ok(TrinityStatus { installed: None, bundled, message: None, ready: false }) };
-    let mods = dir.join("mods");
+    let cfg = load_config(&app);
+    // before Set up has finished, the run folder may not be the one the game will use: nothing is installed yet
+    let Some(p) = paths(&cfg).ok().filter(setup::complete) else {
+        return Ok(TrinityStatus { installed: None, bundled, message: None, ready: false, duplicates: Vec::new() });
+    };
+    let mods = p.mods();
     let may = mods_may_change(&app, &state).is_ok();
     tauri::async_runtime::spawn_blocking(move || {
         let message = if may { trinity::ensure_installed(&exe_dir(), &mods)? } else { None };
-        Ok(TrinityStatus { installed: trinity::find_installed(&mods), bundled, message, ready: true })
+        let all = trinity::find_all(&mods);
+        let duplicates = if all.iter().filter(|i| i.enabled).count() > 1 { all.iter().filter(|i| i.enabled).map(|i| i.folder.clone()).collect() } else { Vec::new() };
+        Ok(TrinityStatus { installed: all.into_iter().next(), bundled, message, ready: true, duplicates })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -698,11 +709,15 @@ async fn trinity_check() -> Result<trinity::Release, String> {
 #[tauri::command]
 async fn trinity_update(app: AppHandle, state: State<'_, Arc<setup::Shared>>) -> Result<String, String> {
     mods_may_change(&app, &state)?;
-    let dir = mods_game_dir(&app)?;
+    let p = paths(&load_config(&app))?;
+    if !setup::complete(&p) {
+        return Err("Set up is not finished: open Setup and press Set up first.".into());
+    }
+    let (mods, dir) = (p.mods(), p.game_dir.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let rel = trinity::latest()?;
         // scratch space beside mods/, so the final step is a rename on one drive
-        trinity::install_release(&rel, &dir.join("mods"), &dir.join("trinity-update"))
+        trinity::install_release(&rel, &mods, &dir.join("trinity-update"))
     })
     .await
     .map_err(|e| e.to_string())?

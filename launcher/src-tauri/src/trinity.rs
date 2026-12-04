@@ -20,6 +20,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const REPO: &str = "XiONDiGiTaL/Trinity";
@@ -30,6 +31,16 @@ const HOST_ID: &str = "obelisk-chamber";
 const SETTINGS: &str = ".nxp-settings.ini";
 const ASSET_SUFFIX: &str = "-windows-x64.zip";
 const SUMS: &str = "SHA256SUMS";
+/// Written in mods/ once the bundled copy has been installed: a copy the player deleted afterwards is not put back.
+const MARKER: &str = ".trinity-bundled";
+/// Where release downloads may come from (curl follows GitHub's redirect to its download host from there).
+const DOWNLOAD_PREFIX: &str = "https://github.com/XiONDiGiTaL/Trinity/releases/download/";
+
+/// Set while an online update downloads: a second one, and Play, wait for it.
+static UPDATING: AtomicBool = AtomicBool::new(false);
+pub fn updating() -> bool {
+    UPDATING.load(Ordering::SeqCst)
+}
 /// Limits on what an archive may unpack to (the 0.3.0 archive is 17 files and about 200 KB).
 const MAX_ENTRIES: usize = 256;
 const MAX_ENTRY_BYTES: u64 = 32 << 20;
@@ -71,8 +82,13 @@ pub fn is_trinity_folder(name: &str) -> bool {
 
 /// The installed copy: an enabled one first if there are several.
 pub fn find_installed(mods: &Path) -> Option<Installed> {
-    let mut found: Vec<Installed> = fs::read_dir(mods)
-        .ok()?
+    find_all(mods).into_iter().next()
+}
+
+/// Every Trinity Core folder in mods/, enabled ones first. More than one enabled means the game loads Trinity twice.
+pub fn find_all(mods: &Path) -> Vec<Installed> {
+    let Ok(rd) = fs::read_dir(mods) else { return Vec::new() };
+    let mut found: Vec<Installed> = rd
         .flatten()
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .filter_map(|e| {
@@ -82,7 +98,8 @@ pub fn find_installed(mods: &Path) -> Option<Installed> {
             }
             let dir = e.path();
             Some(Installed {
-                enabled: !(folder.starts_with('-') || folder.starts_with('_')),
+                // switched off by name, or by the Mods page (mod.ini exefs = off)
+                enabled: !(folder.starts_with('-') || folder.starts_with('_')) && crate::mods::read_state(&dir).1,
                 version: read_manifest(&dir.join("plugin.json")).map(|m| m.version).filter(|v| !v.is_empty()),
                 has_dll: dir.join("exefs").join(DLL).is_file(),
                 folder,
@@ -91,7 +108,7 @@ pub fn find_installed(mods: &Path) -> Option<Installed> {
         })
         .collect();
     found.sort_by_key(|i| (!i.enabled, i.folder.clone()));
-    found.into_iter().next()
+    found
 }
 
 /// The copy the release package carries (plugins/TrinityCore/ beside the launcher; plugins/TrinityCore/exefs/ as Trinity's own
@@ -117,39 +134,55 @@ pub fn bundled(launcher_dir: &Path) -> Option<Bundled> {
 fn write_file(to: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = to.with_extension("trinity-tmp");
     fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    #[cfg(windows)]
-    let _ = fs::remove_file(to); // rename does not replace an existing file on every Windows file system
     fs::rename(&tmp, to).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("cannot write {}: {e}", to.display())
     })
 }
 
-/// Copies the bundled copy into mods/ when none is installed or the installed one is older. Ok(Some(message)) when a file changed.
+/// Puts the bundled copy in mods/ when none is installed (and none was removed by the player since the launcher last installed one)
+/// or the installed one is older. Ok(Some(message)) when it changed something. Skips quietly while an online update runs.
 pub fn ensure_installed(launcher_dir: &Path, mods: &Path) -> Result<Option<String>, String> {
     let Some(b) = bundled(launcher_dir) else { return Ok(None) };
-    let target = match find_installed(mods) {
-        None => mods.join(FOLDER),
-        Some(i) => match i.version.as_deref().and_then(version_of) {
-            // a folder with no readable manifest was put there by hand: not ours to replace
-            None => return Ok(None),
-            Some(have) if have >= version_of(&b.version).unwrap() && i.has_dll => return Ok(None),
-            Some(_) => i.dir,
-        },
-    };
-    let exefs = target.join("exefs");
-    fs::create_dir_all(&exefs).map_err(|e| format!("cannot create {}: {e}", exefs.display()))?;
-    let read = |p: &Path| fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()));
-    write_file(&exefs.join(DLL), &read(&b.dll)?)?;
-    for name in ["LICENSE", "README.md"] {
-        let p = b.dir.join(name);
-        if p.is_file() {
-            write_file(&target.join(name), &read(&p)?)?;
-        }
+    if updating() {
+        return Ok(None);
     }
-    // the manifest last: it is what says which version is there
-    write_file(&target.join("plugin.json"), &read(&b.dir.join("plugin.json"))?)?;
-    Ok(Some(format!("Trinity Core {} installed in mods/{}", b.version, target.file_name().unwrap_or_default().to_string_lossy())))
+    let _g = crate::mods::write_lock();
+    let want = version_of(&b.version).unwrap();
+    match find_installed(mods) {
+        // installed once and since deleted by the player: theirs to bring back (the Trinity page's Install)
+        None if mods.join(MARKER).exists() => return Ok(None),
+        None => {}
+        Some(i) => match i.version.as_deref().and_then(version_of) {
+            // no readable manifest: put there by hand, not ours to replace
+            None => return Ok(None),
+            Some(have) if have >= want => return Ok(None),
+            Some(_) => {}
+        },
+    }
+    // a complete folder first, then one swap (as an online update)
+    let work = mods.parent().unwrap_or(mods).join("trinity-update");
+    let _ = fs::remove_dir_all(&work);
+    let stage = work.join(FOLDER);
+    let result = (|| {
+        let exefs = stage.join("exefs");
+        fs::create_dir_all(&exefs).map_err(|e| format!("cannot create {}: {e}", exefs.display()))?;
+        let copy = |from: &Path, to: &Path| fs::copy(from, to).map(|_| ()).map_err(|e| format!("cannot copy {}: {e}", from.display()));
+        copy(&b.dll, &exefs.join(DLL))?;
+        for name in ["plugin.json", "LICENSE", "README.md"] {
+            let p = b.dir.join(name);
+            if p.is_file() {
+                copy(&p, &stage.join(name))?;
+            }
+        }
+        fs::create_dir_all(mods).map_err(|e| format!("cannot create {}: {e}", mods.display()))?;
+        swap_in(mods, &stage, &b.version)
+    })();
+    let _ = fs::remove_dir_all(&work);
+    result?;
+    let _ = fs::write(mods.join(MARKER), &b.version);
+    let folder = find_installed(mods).map(|i| i.folder).unwrap_or_else(|| FOLDER.into());
+    Ok(Some(format!("Trinity Core {} installed in mods/{folder}", b.version)))
 }
 
 // ---- the online path ----
@@ -221,7 +254,7 @@ fn listed_digest(sums: &str, name: &str) -> Option<String> {
 }
 
 fn download(url: &str, to: &Path) -> Result<(), String> {
-    if !url.starts_with("https://github.com/") && !url.starts_with("https://objects.githubusercontent.com/") {
+    if !url.starts_with(DOWNLOAD_PREFIX) {
         return Err(format!("Not a GitHub download: {url}"));
     }
     let out = crate::update::curl()
@@ -247,12 +280,23 @@ fn unpack(zip_path: &Path, stage: &Path) -> Result<String, String> {
         return Err("The Trinity archive has too many files.".into());
     }
     let mut total = 0u64;
+    let mut seen = std::collections::HashSet::new();
     for i in 0..zip.len() {
         let mut e = zip.by_index(i).map_err(|e| format!("The Trinity archive cannot be read: {e}"))?;
         let raw = e.name().replace('\\', "/");
         let rel = Path::new(&raw);
-        if raw.starts_with('/') || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
-            return Err(format!("The Trinity archive has an unsafe path: {raw}"));
+        let bad_name = |c: Component| match c {
+            Component::Normal(n) => {
+                let n = n.to_string_lossy();
+                let stem = n.split('.').next().unwrap_or("").to_ascii_uppercase();
+                n.contains([':', '<', '>', '"', '|', '?', '*']) || n.ends_with(['.', ' '])
+                    || ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+                    || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
+            }
+            _ => true,
+        };
+        if raw.starts_with('/') || rel.components().any(bad_name) || !seen.insert(raw.trim_end_matches('/').to_ascii_lowercase()) {
+            return Err(format!("The Trinity archive has an unsafe or repeated path: {raw}"));
         }
         let Ok(inner) = rel.strip_prefix(FOLDER) else { continue };
         if inner.as_os_str().is_empty() {
@@ -266,10 +310,6 @@ fn unpack(zip_path: &Path, stage: &Path) -> Result<String, String> {
         if e.size() > MAX_ENTRY_BYTES {
             return Err(format!("The Trinity archive has an oversized file: {raw}"));
         }
-        total += e.size();
-        if total > MAX_TOTAL_BYTES {
-            return Err("The Trinity archive is too large.".into());
-        }
         if let Some(p) = to.parent() {
             fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
@@ -277,6 +317,10 @@ fn unpack(zip_path: &Path, stage: &Path) -> Result<String, String> {
         (&mut e).take(MAX_ENTRY_BYTES + 1).read_to_end(&mut buf).map_err(|e| format!("The Trinity archive cannot be read: {e}"))?;
         if buf.len() as u64 > MAX_ENTRY_BYTES {
             return Err(format!("The Trinity archive has an oversized file: {raw}"));
+        }
+        total += buf.len() as u64;
+        if total > MAX_TOTAL_BYTES {
+            return Err("The Trinity archive is too large.".into());
         }
         fs::write(&to, &buf).map_err(|e| format!("cannot write {}: {e}", to.display()))?;
     }
@@ -314,19 +358,25 @@ pub fn swap_in(mods: &Path, stage: &Path, version: &str) -> Result<String, Strin
     let target = installed.as_ref().map(|i| i.dir.clone()).unwrap_or_else(|| mods.join(FOLDER));
     let mut backup = None;
     if target.exists() {
-        if let Ok(s) = fs::read(target.join(SETTINGS)) {
-            fs::write(stage.join(SETTINGS), s).map_err(|e| format!("cannot keep the Trinity settings: {e}"))?;
+        // the player's files at the top of the folder (the settings file, notes) come along; the release's own files and exefs/ don't
+        for e in fs::read_dir(&target).map_err(|e| e.to_string())?.flatten() {
+            let to = stage.join(e.file_name());
+            if e.file_type().map(|t| t.is_file()).unwrap_or(false) && !to.exists() {
+                fs::copy(e.path(), &to).map_err(|err| format!("cannot keep {}: {err}", e.path().display()))?;
+            }
         }
         let removed = mods.parent().unwrap_or(mods).join("mods-removed");
         fs::create_dir_all(&removed).map_err(|e| format!("cannot create {}: {e}", removed.display()))?;
-        let old = installed.as_ref().and_then(|i| i.version.clone()).unwrap_or_else(|| "unknown".into());
+        let old = installed.as_ref().and_then(|i| i.version.as_deref()).and_then(version_of).map(|(a, b, c)| format!("{a}.{b}.{c}")).unwrap_or_else(|| "unknown".into());
         let b = removed.join(format!("{FOLDER}-{old}-{}", now()));
-        fs::rename(&target, &b).map_err(|e| format!("cannot move the old Trinity Core aside (is the game running?): {e}"))?;
+        fs::rename(&target, &b).map_err(|e| format!("cannot move the old Trinity Core aside (the game may be running, or mods/ is on another drive than the folder beside it): {e}"))?;
         backup = Some(b);
     }
     if let Err(e) = fs::rename(stage, &target) {
         if let Some(b) = &backup {
-            let _ = fs::rename(b, &target);
+            if let Err(e2) = fs::rename(b, &target) {
+                return Err(format!("cannot put the new Trinity Core in place ({e}), nor the old one back ({e2}): it is in {}", b.display()));
+            }
         }
         return Err(format!("cannot put the new Trinity Core in place: {e}"));
     }
@@ -335,6 +385,21 @@ pub fn swap_in(mods: &Path, stage: &Path, version: &str) -> Result<String, Strin
 
 /// Downloads, checks and installs `rel`. `work` is a scratch folder on the same drive as `mods` (the swap is a rename).
 pub fn install_release(rel: &Release, mods: &Path, work: &Path) -> Result<String, String> {
+    if UPDATING.swap(true, Ordering::SeqCst) {
+        return Err("Trinity Core is already being updated.".into());
+    }
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            UPDATING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _clear = Clear;
+    if let Some(have) = find_installed(mods).and_then(|i| i.version).as_deref().and_then(version_of) {
+        if have >= version_of(&rel.version).unwrap_or_default() {
+            return Err(format!("Trinity Core {} is already installed.", rel.version));
+        }
+    }
     let _ = fs::remove_dir_all(work);
     fs::create_dir_all(work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
     let result = (|| {
@@ -353,9 +418,13 @@ pub fn install_release(rel: &Release, mods: &Path, work: &Path) -> Result<String
         let stage = work.join(FOLDER);
         let version = unpack(&zip_path, &stage)?;
         fs::create_dir_all(mods).map_err(|e| format!("cannot create {}: {e}", mods.display()))?;
+        let _g = crate::mods::write_lock();
         swap_in(mods, &stage, &version)
     })();
     let _ = fs::remove_dir_all(work);
+    if result.is_ok() {
+        let _ = fs::write(mods.join(MARKER), &rel.version);
+    }
     result
 }
 
@@ -452,6 +521,44 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_the_player_deleted_is_not_put_back() {
+        let root = tmp("deleted");
+        let (launcher, mods) = (root.join("launcher"), root.join("mods"));
+        bundle(&launcher, "0.3.0", b"dll030");
+        assert!(ensure_installed(&launcher, &mods).unwrap().is_some());
+        fs::remove_dir_all(mods.join(FOLDER)).unwrap();
+        assert!(ensure_installed(&launcher, &mods).unwrap().is_none());
+        assert!(!mods.join(FOLDER).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_newer_copy_missing_its_dll_is_not_downgraded() {
+        let root = tmp("nodll");
+        let (launcher, mods) = (root.join("launcher"), root.join("mods"));
+        bundle(&launcher, "0.3.0", b"dll030");
+        fs::create_dir_all(mods.join(FOLDER)).unwrap();
+        fs::write(mods.join(FOLDER).join("plugin.json"), manifest("0.4.0")).unwrap();
+        assert!(ensure_installed(&launcher, &mods).unwrap().is_none());
+        assert!(!mods.join(FOLDER).join("exefs").join(DLL).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switched_off_on_the_mods_page_stays_off_through_an_update() {
+        let root = tmp("modini");
+        let (launcher, mods) = (root.join("launcher"), root.join("mods"));
+        bundle(&launcher, "0.3.0", b"dll030");
+        install(&mods, FOLDER, "0.2.0", b"dll020");
+        fs::write(mods.join(FOLDER).join("mod.ini"), "romfs = on\nexefs = off\n").unwrap();
+        assert!(!find_installed(&mods).unwrap().enabled);
+        assert!(ensure_installed(&launcher, &mods).unwrap().is_some());
+        let i = find_installed(&mods).unwrap();
+        assert_eq!((i.enabled, i.version.as_deref()), (false, Some("0.3.0")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn no_bundle_means_nothing_happens() {
         let root = tmp("none");
         assert!(ensure_installed(&root.join("launcher"), &root.join("mods")).unwrap().is_none());
@@ -514,6 +621,9 @@ mod tests {
             ("traversal", vec![("TrinityCore/../../evil.dll", b"x"), ("TrinityCore/plugin.json", m.as_bytes())]),
             ("no dll", vec![("TrinityCore/plugin.json", m.as_bytes())]),
             ("other plugin", vec![("TrinityCore/exefs/Trinity.dll", b"x"), ("TrinityCore/plugin.json", br#"{"id":"someone.else","version":"1.0.0","hosts":["obelisk-chamber"]}"#)]),
+            ("stream", vec![("TrinityCore/exefs/Trinity.dll:evil", b"x"), ("TrinityCore/exefs/Trinity.dll", b"x"), ("TrinityCore/plugin.json", m.as_bytes())]),
+            ("reserved", vec![("TrinityCore/exefs/CON.dll", b"x"), ("TrinityCore/exefs/Trinity.dll", b"x"), ("TrinityCore/plugin.json", m.as_bytes())]),
+            ("case twin", vec![("TrinityCore/exefs/Trinity.dll", b"x"), ("TrinityCore/exefs/trinity.DLL", b"y"), ("TrinityCore/plugin.json", m.as_bytes())]),
             ("not our host", vec![("TrinityCore/exefs/Trinity.dll", b"x"), ("TrinityCore/plugin.json", br#"{"id":"org.xion.trinity.core","version":"1.0.0","hosts":["emblemweave"]}"#)]),
         ];
         for (what, entries) in cases {
