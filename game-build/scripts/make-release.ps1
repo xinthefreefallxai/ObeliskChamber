@@ -164,6 +164,24 @@ $tables = Get-ChildItem "$root\locales" -Filter '*.ini' -File -ErrorAction Silen
 if ($tables) { foreach ($t in $tables) { Put $t.FullName "locales\$($t.Name)" } }
 Put "$root\locales\README.md" 'locales\README.md'
 
+# --- Trinity Core (XiON's shared plugin layer), pinned in game-build\release\trinity.json and checked against the official SHA256SUMS
+# digest recorded there. Flat in plugins\TrinityCore (the package check refuses folders named exefs); the launcher copies it into
+# the game's mods\TrinityCore\exefs at Play when none is installed or the installed one is older, and can update it from Trinity's
+# releases (launcher\src-tauri\src\trinity.rs).
+$trin = Get-Content -Raw "$root\game-build\release\trinity.json" | ConvertFrom-Json
+$zipTrin = Fetch $trin.url "Trinity-v$($trin.version)-windows-x64.zip" $trin.sha256
+$tx = Join-Path $cache "trinity-$($trin.version)"
+if (Test-Path $tx) { Remove-Item -Recurse -Force $tx }
+[IO.Compression.ZipFile]::ExtractToDirectory($zipTrin, $tx)
+$tcore = Join-Path $tx 'TrinityCore'
+Need (Join-Path $tcore 'exefs\Trinity.dll') 'Trinity.dll in the Trinity archive'
+if ((Get-Content -Raw (Join-Path $tcore 'plugin.json') | ConvertFrom-Json).version -ne $trin.version) { throw "the Trinity archive is not version $($trin.version)" }
+Put (Join-Path $tcore 'exefs\Trinity.dll') 'plugins\TrinityCore\Trinity.dll'
+Put (Join-Path $tcore 'plugin.json') 'plugins\TrinityCore\plugin.json'
+Put (Join-Path $tcore 'LICENSE') 'plugins\TrinityCore\LICENSE'
+Put (Join-Path $tcore 'README.md') 'plugins\TrinityCore\README.md'
+Put (Join-Path $tcore 'LICENSE') 'licenses\LICENSE.Trinity.txt'
+
 # --- the shader translator, self-contained (no .NET install needed on the player's PC)
 $harness = Join-Path $Out 'harness'
 # Always rebuild: reusing Out/harness can silently ship an older translator after

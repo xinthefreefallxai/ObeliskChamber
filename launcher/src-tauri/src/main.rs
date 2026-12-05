@@ -17,6 +17,7 @@ mod prepare;
 mod settings;
 mod setup;
 mod steam;
+mod trinity;
 mod update;
 
 use serde::{Deserialize, Serialize};
@@ -514,12 +515,19 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
     if state.progress.lock().unwrap().state == "running" {
         return Err("Setup is running. Wait for it or pause it first.".into());
     }
+    if trinity::updating() {
+        return Err("Trinity Core is being updated: wait a moment, then press Play.".into());
+    }
     let cfg = load_config(&app);
     let p = paths(&cfg)?;
     if !setup::complete(&p) {
         return Err("Setup is not finished: open Setup and press Set up.".into());
     }
     settings::ensure_play_paths(&p.game_dir, &p)?;
+    // the bundled Trinity Core (trinity.rs): installed or brought up to the bundled version before the game reads its mods
+    if let Err(e) = trinity::ensure_installed(&exe_dir(), &p.mods()) {
+        eprintln!("[trinity] {e}");
+    }
     if cfg.build_pipelines {
         let driver = pipelines::driver_fingerprint();
         let why = pipelines::reasons(&p.game_dir, &p.exe(), &cfg.pipelines_driver, driver.as_deref(), cfg.pipelines_cold_log);
@@ -653,6 +661,66 @@ fn open_mods_dir(app: AppHandle) -> Result<(), String> {
     let dir = game_dir_of(&cfg, &need_repo(&cfg)?).join("mods");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     play::open_with_shell(&dir)
+}
+
+// ---- Trinity Core (trinity.rs) ----
+
+#[derive(Serialize)]
+struct TrinityStatus {
+    installed: Option<trinity::Installed>,
+    /// the version the release package carries, if any
+    bundled: Option<String>,
+    /// what ensure_installed did just now, if anything
+    message: Option<String>,
+    /// false until Set up has finished: nothing is installed before that
+    ready: bool,
+    /// the folders when more than one switched-on copy is in mods/ (the game would load each)
+    duplicates: Vec<String>,
+}
+
+/// The Trinity page's status. Installs the bundled copy first when that is due and nothing holds the mods.
+#[tauri::command]
+async fn trinity_status(app: AppHandle, state: State<'_, Arc<setup::Shared>>) -> Result<TrinityStatus, String> {
+    let bundled = trinity::bundled(&exe_dir()).map(|b| b.version);
+    let cfg = load_config(&app);
+    // before Set up has finished, the run folder may not be the one the game will use: nothing is installed yet
+    let Some(p) = paths(&cfg).ok().filter(setup::complete) else {
+        return Ok(TrinityStatus { installed: None, bundled, message: None, ready: false, duplicates: Vec::new() });
+    };
+    let mods = p.mods();
+    let may = mods_may_change(&app, &state).is_ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let message = if may { trinity::ensure_installed(&exe_dir(), &mods)? } else { None };
+        let all = trinity::find_all(&mods);
+        let duplicates = if all.iter().filter(|i| i.enabled).count() > 1 { all.iter().filter(|i| i.enabled).map(|i| i.folder.clone()).collect() } else { Vec::new() };
+        Ok(TrinityStatus { installed: all.into_iter().next(), bundled, message, ready: true, duplicates })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The latest Trinity release on GitHub.
+#[tauri::command]
+async fn trinity_check() -> Result<trinity::Release, String> {
+    tauri::async_runtime::spawn_blocking(trinity::latest).await.map_err(|e| e.to_string())?
+}
+
+/// Downloads, checks and installs the latest Trinity release into mods/ (the game must not be running).
+#[tauri::command]
+async fn trinity_update(app: AppHandle, state: State<'_, Arc<setup::Shared>>) -> Result<String, String> {
+    mods_may_change(&app, &state)?;
+    let p = paths(&load_config(&app))?;
+    if !setup::complete(&p) {
+        return Err("Set up is not finished: open Setup and press Set up first.".into());
+    }
+    let (mods, dir) = (p.mods(), p.game_dir.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let rel = trinity::latest()?;
+        // scratch space beside mods/, so the final step is a rename on one drive
+        trinity::install_release(&rel, &mods, &dir.join("trinity-update"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---- the Mods page (mods.rs) ----
@@ -968,6 +1036,9 @@ fn main() {
             mods_reorder,
             mods_delete,
             mods_open,
+            trinity_status,
+            trinity_check,
+            trinity_update,
             mods_pick_archive,
             mods_pick_folder,
             mods_inspect,

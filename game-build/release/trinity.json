@@ -1,0 +1,6 @@
+{
+  "comment": "Trinity Core (XiON, github.com/XiONDiGiTaL/Trinity) bundled in the release package as plugins/TrinityCore; the launcher installs it into mods/ (launcher/src-tauri/src/trinity.rs). sha256 is the official release's SHA256SUMS entry for the archive.",
+  "version": "0.3.0",
+  "url": "https://github.com/XiONDiGiTaL/Trinity/releases/download/v0.3.0/Trinity-v0.3.0-windows-x64.zip",
+  "sha256": "ed4c7797f73d120bbf1cbf7c0f0f0757543b0e7dd2312b83184d0950b94e26a0"
+}
