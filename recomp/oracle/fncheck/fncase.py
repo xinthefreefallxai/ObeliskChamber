@@ -6,7 +6,9 @@ A file holds a JSON header and memory regions, each a run of whole 4 KiB pages:
     b'NXFC' | u32 version (1) | u32 header length | header (UTF-8 JSON) | zero padding to 16 bytes | the regions' bytes, in order
 
 Header keys:
-    kind      'case' (an entry state) or 'base' (memory shared by every case of a recording: the module's segments)
+    kind      'case' (an entry state), 'base' (memory shared by every case of a recording: the module's segments) or
+              'modules' (the other modules' code, laid over the base when a check follows imports)
+    modules   base: [[name, base, size]] of every module in load order (fncheck.py link_imports)
     fn        guest address of the function (case)
     regs      x (31 values), sp, v (32 values, each a 32-digit hex string, high half first), nzcv (4 bits), fpcr, fpsr,
               tpidr, tpidrro (case)

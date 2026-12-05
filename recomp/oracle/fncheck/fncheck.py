@@ -105,7 +105,12 @@ def run_lifted(runner, base, case, work, timeout=20):
     try:
         runs = pack_input(base, case, inp)
         try:
-            r = subprocess.run([runner, inp, out, str(timeout)], capture_output=True, text=True, timeout=timeout + 10)
+            env = dict(os.environ)
+            if base[0].get('_follow'):          # --modules: the runner follows imports, in the recording's load order like link_imports
+                env['FNC_MODULE_ORDER'] = ','.join(m[0] for m in base[0]['modules'])
+            else:
+                env.pop('FNC_MODULE_ORDER', None)
+            r = subprocess.run([runner, inp, out, str(timeout)], capture_output=True, text=True, timeout=timeout + 10, env=env)
             code, err = r.returncode, (r.stderr or '').strip()
         except subprocess.TimeoutExpired:
             code, err = 21, 'timeout'
@@ -118,6 +123,134 @@ def run_lifted(runner, base, case, work, timeout=20):
         for p in (inp, out):
             if os.path.exists(p):
                 os.remove(p)
+
+
+# ---- imports: calls into the other modules (sdk, subsdk*, rtld) ----------------------------------------------------------
+
+DT_NULL, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_JMPREL, DT_PLTRELSZ = 0, 4, 5, 6, 23, 2
+R_AARCH64_JUMP_SLOT = 1026
+
+
+def _rd(mem, addr, n):
+    out = b''
+    while n:
+        page = mem.pages.get(addr & ~(PAGE - 1))
+        if page is None:
+            raise KeyError(addr)
+        o = addr & (PAGE - 1)
+        k = min(n, PAGE - o)
+        out += page[o:o + k]
+        addr, n = addr + k, n - k
+    return out
+
+
+def _wr64(mem, addr, value):
+    a = addr & ~(PAGE - 1)
+    page = bytearray(mem.pages[a])
+    struct.pack_into('<Q', page, addr - a, value)
+    mem.pages[a] = bytes(page)
+
+
+def _dynamic(mem, base):
+    """The dynamic section of the module image at `base` (Horizon layout: u32 at +4 = offset of MOD0, MOD0 +4 = offset of
+    _DYNAMIC from MOD0). Returns {tag: value}, the values made absolute where they are addresses."""
+    mod0 = base + struct.unpack('<I', _rd(mem, base + 4, 4))[0]
+    if _rd(mem, mod0, 4) != b'MOD0':
+        raise ValueError('no MOD0 at %#x' % mod0)
+    p = mod0 + struct.unpack('<i', _rd(mem, mod0 + 4, 4))[0]
+    dyn = {}
+    while True:
+        tag, val = struct.unpack('<qQ', _rd(mem, p, 16))
+        if tag == DT_NULL:
+            return dyn
+        dyn.setdefault(tag, val)
+        p += 16
+
+
+def _symbols(mem, base):
+    """(dynamic, [(name, value or None)]) of the module at `base`; value None: not a definition the runner's DynSym.defined
+    would call (undefined, TLS, absolute)."""
+    d = _dynamic(mem, base)
+    symtab, strtab = base + d[DT_SYMTAB], base + d[DT_STRTAB]
+    n = struct.unpack('<I', _rd(mem, base + d[DT_HASH] + 4, 4))[0] if DT_HASH in d else (strtab - symtab) // 24
+    tab = []
+    for i in range(n):
+        st_name, info, _, shndx, value, _ = struct.unpack('<IBBHQQ', _rd(mem, symtab + 24 * i, 24))
+        end = strtab + st_name
+        sname = b''
+        while True:
+            chunk = _rd(mem, end, min(64, PAGE - (end & (PAGE - 1))))
+            z = chunk.find(b'\0')
+            if z >= 0:
+                sname += chunk[:z]
+                break
+            sname += chunk
+            end += len(chunk)
+        ok = shndx != 0 and shndx != 0xfff1 and (info & 0xf) != 6 and sname     # defined; not SHN_ABS, not STT_TLS
+        tab.append((sname, base + value if ok else None))
+    return d, tab
+
+
+def link_imports(mem, modules):
+    """The PLT bindings of every module ([(slot address, target)]), as runner.cpp's host_import resolves them: the calling
+    module's own definition first (the lifter calls those directly), else the first module in load order that defines the
+    symbol. `modules`: the base header's [[name, base, size]]. Returns (bindings, slots left unbound)."""
+    syms = {}
+    for name, base, size in modules:
+        try:
+            syms[base] = _symbols(mem, base)
+        except (KeyError, ValueError, struct.error):
+            continue                            # not readable in this recording: its slots stay as recorded
+    exports = {}
+    for name, base, size in modules:
+        for sname, value in syms.get(base, (None, []))[1]:
+            if value is not None and sname not in exports:
+                exports[sname] = value
+    binds, left = [], 0
+    for name, base, size in modules:
+        if base not in syms or DT_JMPREL not in syms[base][0]:
+            continue
+        d, tab = syms[base]
+        own = {n: v for n, v in tab if v is not None}
+        rel = base + d[DT_JMPREL]
+        try:
+            for i in range(d.get(DT_PLTRELSZ, 0) // 24):
+                off, info, _ = struct.unpack('<QQq', _rd(mem, rel + 24 * i, 24))
+                k = info >> 32
+                if (info & 0xffffffff) != R_AARCH64_JUMP_SLOT or k >= len(tab):
+                    left += 1
+                    continue
+                target = own.get(tab[k][0]) or exports.get(tab[k][0])
+                if target is None:
+                    left += 1
+                    continue
+                binds.append((base + off, target))
+        except (KeyError, struct.error):
+            continue
+    return binds, left
+
+
+def apply_bindings(mem, binds):
+    """Writes the bindings into the slots `mem` holds (a base, or a case whose pages replace the base's)."""
+    for slot, target in binds:
+        if slot & ~(PAGE - 1) in mem.pages:
+            _wr64(mem, slot, target)
+
+
+def load_base(path, modules_path=''):
+    """base.fnc, with modules.fnc's code laid in and the imports bound when modules_path is given. The header then carries
+    '_binds' (applied to each case too, check_case) and '_follow' (the runner follows imports)."""
+    hdr, mem = fncase.read(path)
+    if modules_path:
+        mh, mm = fncase.read(modules_path)
+        if mh.get('rec') != hdr.get('rec'):
+            raise SystemExit('%s is from another recording than %s' % (modules_path, path))
+        mem = mem.overlay(mm)
+        binds, left = link_imports(mem, hdr.get('modules', []))
+        apply_bindings(mem, binds)
+        hdr['_binds'], hdr['_follow'] = binds, True
+        print('imports: %d PLT slots bound, %d left unbound' % (len(binds), left))
+    return hdr, mem
 
 
 # ---- comparison ---------------------------------------------------------------------------------------------------------
@@ -156,8 +289,12 @@ def compare(ur, lr, opt=None, limit=8):
     return d[:limit] + (['... %d more' % (len(d) - limit)] if len(d) > limit else [])
 
 
+CALLER_SAVED = ['x%d:' % i for i in range(1, 19)] + ['v%d:' % i for i in list(range(8)) + list(range(16, 32))]
+
+
 def check_case(runner, base, case_path, work, steps):
     case = fncase.read(case_path)
+    apply_bindings(case[1], base[0].get('_binds', ()))    # a case's copy of a PLT page would bring the recorded slots back
     ur = uc_replay.replay(base, case, steps)
     if ur[0]['status'] == 'incomplete':
         return case[0]['fn'], 'incomplete', [ur[0]['detail']]
@@ -166,9 +303,13 @@ def check_case(runner, base, case_path, work, steps):
     lr = run_lifted(runner, base, case, work)
     if lr[0]['status'] == 'unmappable':       # the runner could not map the recording on this PC: no verdict on the lifter
         return case[0]['fn'], 'unmappable', [lr[0]['detail']]
-    d = compare(ur, lr)
+    d = compare(ur, lr, limit=10 ** 6)
+    if d and lr[0]['detail'].startswith('imports ') and all(x.startswith(tuple(CALLER_SAVED)) for x in d):
+        # only registers a call may clobber, after the call followed an import: the linked sdk has native string routines
+        # (config.py inline_replace) that leave them as they were, where Unicorn runs the guest's. No verdict.
+        return case[0]['fn'], 'import-regs', d[:8]
     if d:
-        return case[0]['fn'], 'differ', d
+        return case[0]['fn'], 'differ', d[:8] + (['... %d more' % (len(d) - 8)] if len(d) > 8 else [])
     if ur[0]['status'] == 'done':
         return case[0]['fn'], 'equal', []
     return case[0]['fn'], ur[0]['status'], [ur[0]['detail']]
@@ -179,7 +320,7 @@ def report(results, out=sys.stdout):
     per = collections.defaultdict(collections.Counter)
     for _, fn, v, _ in results:
         per[fn][v] += 1
-    kinds = ('equal', 'differ', 'incomplete', 'leaves', 'trap', 'timeout', 'unmappable')
+    kinds = ('equal', 'differ', 'incomplete', 'leaves', 'trap', 'timeout', 'unmappable', 'import-regs')
     out.write('%-14s %s\n' % ('function', ' '.join('%10s' % k for k in kinds)))
     for fn in sorted(per):
         out.write('%#-14x %s\n' % (fn, ' '.join('%10d' % per[fn][k] for k in kinds)))
@@ -194,7 +335,7 @@ def report(results, out=sys.stdout):
 
 
 def cmd_check(a):
-    base = fncase.read(a.base)
+    base = load_base(a.base, a.modules)
     paths = sorted(glob.glob(os.path.join(a.cases, '**', '*.fnc'), recursive=True))
     # the recorder writes base.fnc into the same folder as the cases: keep only files of kind 'case'
     paths = [p for p in paths if os.path.abspath(p) != os.path.abspath(a.base) and fncase.read_header(p).get('kind') == 'case']
@@ -233,7 +374,7 @@ def module_words(mem, pages):
 
 def cmd_seeds(a):
     import bisect
-    base = fncase.read(a.base)
+    base = load_base(a.base, a.modules)
     bh, bm = base
     paths = sorted(glob.glob(os.path.join(a.cases, '**', '*.fnc'), recursive=True))
     paths = [p for p in paths if os.path.abspath(p) != os.path.abspath(a.base) and fncase.read_header(p).get('kind') == 'case']
@@ -242,6 +383,7 @@ def cmd_seeds(a):
 
     def one(path):
         case = fncase.read(path)
+        apply_bindings(case[1], base[0].get('_binds', ()))
         ur = uc_replay.replay(base, case, a.steps)
         if ur[0]['status'] != 'incomplete':
             return case[0]['fn'], None, []
@@ -429,6 +571,8 @@ def main():
     c.add_argument('--cases', required=True)
     c.add_argument('--runner', required=True)
     c.add_argument('--work', default='')
+    c.add_argument('--modules', default='', help="the recording's modules.fnc: follow calls into the other modules (the runner "
+                   'must be built with them, FNC_EXTRA_MODULES)')
     c.add_argument('--filter', default='')
     c.add_argument('--jobs', type=int, default=max(2, (os.cpu_count() or 8) // 2))
     c.add_argument('--steps', type=int, default=uc_replay.DEFAULT_STEPS)
@@ -436,6 +580,7 @@ def main():
     d.add_argument('--base', required=True)
     d.add_argument('--cases', required=True)
     d.add_argument('--out', required=True)
+    d.add_argument('--modules', default='')
     d.add_argument('--jobs', type=int, default=max(2, (os.cpu_count() or 8) // 2))
     d.add_argument('--steps', type=int, default=uc_replay.DEFAULT_STEPS)
     s = sp.add_parser('show')

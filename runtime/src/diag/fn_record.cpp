@@ -3,11 +3,16 @@
 // For each listed guest function the first [diag] fn_record_calls calls are saved at entry, in fncheck's file format
 // (recomp/oracle/fncheck/fncase.py): every register, and the memory the call may touch:
 //   * base.fnc, once: every readable page of the main module as it is at the first recorded call (code, read-only data, data),
-//     and the data pages of the other modules (sdk, subsdk*, rtld; not their code, so a call into them still counts as leaving);
+//     and the data pages of the other modules (sdk, subsdk*, rtld), with the module list (name, base, size) in its header;
+//   * modules.fnc, once: the other modules' code pages (fncheck.py check --modules follows calls into them; without it such a
+//     call counts as leaving);
 //   * per call: the modules' writable pages that differ from base.fnc, the stack from 64 KiB below SP to 16 KiB above it,
 //     the thread's TLS blocks, and the pages reachable from the registers, from the function's seed slots and from those pages
 //     by following pointers into the heap, the alias views, the stacks and the SDK modules, [diag] fn_record_depth levels deep
-//     (default 4) and up to [diag] fn_record_pages pages a call (default 1024).
+//     (default 4) and up to [diag] fn_record_pages pages a call (default 1024). Each pointer saves its own page and the one at
+//     +0x200; a pointer in a register or seed slot also [diag] fn_record_below bytes below it (default 0; for code that
+//     indexes backwards from an argument). [diag] fn_record_ms (default 100) caps the time a call spends here before the
+//     search stops (the game thread waits meanwhile); each case's note gives that time.
 // Seed slots ([diag] fn_record_seeds, written by `fncheck.py seeds` from an earlier recording's incomplete calls): lines
 // `<function> <address>` naming a module word (a global) whose value the function follows, so the object it points to at
 // the call is recorded although no register points into it.
@@ -33,6 +38,9 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <chrono>
+#include <algorithm>
 #include <vector>
 
 #include "nxrt/config.h"
@@ -60,6 +68,8 @@ struct Recorder {
     std::unordered_map<uint64_t, std::vector<uint64_t>> seeds;       // function -> module words to follow ([diag] fn_record_seeds)
     int depth = 4;
     size_t max_pages = 1024;
+    int64_t max_ms = 100;                                            // [diag] fn_record_ms: time cap of one call's pointer search
+    uint64_t below = 0;                                              // bytes below each pointer also saved ([diag] fn_record_below)
     uint64_t files = 0, failures = 0;
     uint64_t rec = 0;                                                // this run's id, in base.fnc and every case
 };
@@ -71,15 +81,21 @@ bool read_page(uint64_t addr, uint8_t* out) {
     return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr), out, kPage, &n) && n == kPage;
 }
 
-uint32_t page_flags(uint64_t addr) {
+// One VirtualQuery: false when the page is not committed and readable (reserved, free, PAGE_NOACCESS, a guard page);
+// otherwise true with its fncase flags.
+bool page_info(uint64_t addr, uint32_t* flags) {
     MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return 0;
+    *flags = 0;
+    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        return false;
     const DWORD p = mbi.Protect & 0xff;
-    uint32_t f = 0;
+    uint32_t& f = *flags;
     if (p == PAGE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY) f |= kW;
     if (p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE || p == PAGE_EXECUTE_WRITECOPY) f |= kX;
-    return f;
+    return true;
 }
+
 
 // A value worth following: inside a guest range whose pages are not already in base.fnc.
 bool chase_target(uint64_t v) {
@@ -119,6 +135,7 @@ bool write_file(const std::string& path, const std::string& head_fields, const P
     h += "]}";
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
+    std::setvbuf(f, nullptr, _IOFBF, 1 << 20);
     const uint32_t ver = 1, len = static_cast<uint32_t>(h.size());
     std::fwrite("NXFC", 1, 4, f);
     std::fwrite(&ver, 4, 1, f);
@@ -137,20 +154,29 @@ void take_base(Recorder& r) {
     if (!m) { NXLOG_W("fncheck", "fn_record: no main module at 0x%llx", static_cast<unsigned long long>(mem::kMainBase)); return; }
     r.main_base = m->base();
     r.main_size = m->size();
-    Pages p;
+    Pages p, code;
     size_t main_pages = 0;
+    std::string mods;                          // "modules": [[name, base, size], ...] in load order (import resolution, fncheck.py)
     for (Module* mod : modules()) {
         const bool is_main = mod == m;
+        mods += std::string(mods.empty() ? "" : ",") + "[\"" + mod->name() + "\"," + dec(mod->base()) + "," + dec(mod->size()) + "]";
         for (uint64_t a = mod->base(); a < mod->base() + mod->size(); a += kPage) {
-            const uint32_t fl = page_flags(a);
-            if (!is_main && (fl & kX)) continue;     // other modules' code stays out: Unicorn reports a call there as leaving
+            uint32_t fl;
+            if (!page_info(a, &fl)) continue;
+            if (!is_main && (fl & kX)) {             // other modules' code goes to modules.fnc: a check that uses it follows imports
+                code.add(a, fl);
+                continue;
+            }
             if (!p.add(a, fl)) continue;
             main_pages += is_main ? 1 : 0;
             if (fl & kW) r.base_rw[a] = p.m[a].first;
         }
     }
     const std::string path = r.dir + "\\base.fnc";
-    if (!write_file(path, "\"kind\":\"base\",\"rec\":" + dec(r.rec) +
+    const std::string code_path = r.dir + "\\modules.fnc";
+    if (!write_file(code_path, "\"kind\":\"modules\",\"rec\":" + dec(r.rec) + ",\"note\":\"the code pages of the modules other than main\"", code))
+        NXLOG_W("fncheck", "fn_record: cannot write %s (imports cannot be followed)", code_path.c_str());
+    if (!write_file(path, "\"kind\":\"base\",\"rec\":" + dec(r.rec) + ",\"modules\":[" + mods + "]" +
                               ",\"note\":\"main's pages and the other modules' data pages at the first recorded call\"", p)) {
         NXLOG_W("fncheck", "fn_record: cannot write %s: the calls recorded in this run cannot be checked", path.c_str());
         return;
@@ -168,20 +194,35 @@ int record(::Ctx* c, uint64_t addr, void* user) {
     const int64_t k = n->load(std::memory_order_relaxed);
     if (k >= r.calls) return 0;
     n->store(k + 1, std::memory_order_relaxed);
+    const auto t0 = std::chrono::steady_clock::now();   // the note's time: the whole stall after the lock, but the file write
     if (!r.base_done) take_base(r);
 
     Pages p;
     std::vector<uint8_t> cur(kPage);
-    for (const auto& [a, b] : r.base_rw)       // module pages that changed since base.fnc
-        if (read_page(a, cur.data()) && std::memcmp(cur.data(), b.data(), kPage) != 0) p.m.emplace(a, std::make_pair(cur, kW));
+    for (const auto& [a, b] : r.base_rw)       // module pages that changed since base.fnc (ReadProcessMemory: the SDK can make
+        if (read_page(a, cur.data()) && std::memcmp(cur.data(), b.data(), kPage) != 0)   // static data no-access, svc_memory.cpp)
+            p.m.emplace(a, std::make_pair(cur, kW));
     const uint64_t sp = c->x[31];
     for (uint64_t a = (sp - kStackBelow) & ~(kPage - 1); a < sp + kStackAbove; a += kPage) p.add(a, kW);
     std::deque<std::pair<uint64_t, int>> todo;
     size_t chased = 0;                         // pages the pointer search added: the cap counts these alone
+    std::unordered_set<uint64_t> tried;        // pages probed in this call, saved or not: each is queried once (a pointer-dense
+                                               // page names the same unreadable pages hundreds of times)
+    bool out_of_time = false;                  // [diag] fn_record_ms: the call's game thread waits while the search runs
     auto seed = [&](uint64_t v, int depth, uint64_t span = 0x200) {
-        if (!chase_target(v)) return;
-        for (uint64_t a = v & ~(kPage - 1); a <= ((v + span) & ~(kPage - 1)) && chased < r.max_pages; a += kPage)
-            if (!p.m.count(a) && p.add(a, kW)) { todo.emplace_back(a, depth); ++chased; }
+        if (!chase_target(v) || out_of_time) return;
+        auto take = [&](uint64_t a) {          // with the page's own flags: an SDK code page must stay executable for Unicorn
+            a &= ~(kPage - 1);
+            if (chased >= r.max_pages || !tried.insert(a).second || p.m.count(a)) return;
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(r.max_ms)) { out_of_time = true; return; }
+            uint32_t fl;
+            if (!page_info(a, &fl)) return;    // unreadable: no ReadProcessMemory
+            if (fl & kX) { p.add(a, fl); return; }     // code: saved, not searched for pointers, not counted
+            if (p.add(a, kW)) { todo.emplace_back(a, depth); ++chased; }
+        };
+        for (uint64_t a = v & ~(kPage - 1); a <= ((v + span) & ~(kPage - 1)); a += kPage) take(a);   // the pointer's own pages first
+        if (depth == 1)                        // [diag] fn_record_below: registers and seed slots only, so the page budget
+            for (uint64_t k = kPage; k <= r.below && k <= v; k += kPage) take(v - k);   // still reaches deeper objects
     };
     seed(c->tpidr, 1);
     seed(c->tpidrro, 1);
@@ -217,7 +258,8 @@ int record(::Ctx* c, uint64_t addr, void* user) {
     h << "],\"nzcv\":" << ((c->N << 3) | (c->Z << 2) | (c->C << 1) | c->V) << ",\"fpcr\":" << c->fpcr << ",\"fpsr\":" << c->fpsr
       << ",\"tpidr\":" << c->tpidr << ",\"tpidrro\":" << c->tpidrro << "},\"note\":\"call " << (k + 1) << ", thread "
       << GetCurrentThreadId() << ", " << p.m.size() << " pages, "
-      << (chased >= r.max_pages ? "pointer search capped" : "pointer search complete")
+      << (out_of_time ? "pointer search stopped by fn_record_ms" : chased >= r.max_pages ? "pointer search capped" : "pointer search complete")
+      << ", " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() << " ms"
       << "\"";
     char name[64];
     std::snprintf(name, sizeof name, "\\%llx_%03lld.fnc", static_cast<unsigned long long>(addr), static_cast<long long>(k));
@@ -260,6 +302,9 @@ void fn_record_install() {
     r->calls = config_get_int("diag", "fn_record_calls", 50);
     r->depth = static_cast<int>(config_get_int("diag", "fn_record_depth", 4));
     r->max_pages = static_cast<size_t>(config_get_int("diag", "fn_record_pages", 1024));
+    r->max_ms = std::max<int64_t>(1, config_get_int("diag", "fn_record_ms", 100));
+    const int64_t below = config_get_int("diag", "fn_record_below", 0);
+    r->below = below < 0 ? 0 : below > 0x40000 ? 0x40000 : static_cast<uint64_t>(below);   // at most 256 KiB
     const std::string seeds = config_get_str("diag", "fn_record_seeds", "");
     if (!seeds.empty()) {
         std::ifstream f(seeds);
