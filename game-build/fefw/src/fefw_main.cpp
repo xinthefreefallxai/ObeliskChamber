@@ -646,6 +646,16 @@ int fefw_run(int argc, char** argv) {
     NXLOG_I("boot", "ObeliskChamber.exe build: %s", fefw_cpu::build_name(g_cpu_needs));
     nxrt::cpu::set_game_build(fefw_cpu::build_name(g_cpu_needs));   // the F1 menu's Debug page shows it
     NXLOG_I("boot", "CPU: %s", nxrt::cpu::summary_line().c_str());
+    {   // the native replacements' environment switches (fefw_hle.cpp reads them itself and announces only on stderr), so a run's log
+        // shows which were set
+        static const char* const kHleSwitches[] = {"FEFW_HLE_CULL", "FEFW_HLE_CULL_SCREEN", "FEFW_HLE_CULL_LOOPS", "FEFW_HLE_OBJECT_PASSES",
+                                                   "FEFW_HLE_PHYSX_RAYCAST", "FEFW_HLE_PHYSX_SWEEP", "FEFW_HLE_G3D_BONES", "FEFW_HLE_SMALL_ALLOC",
+                                                   "FEFW_HLE_SMALL_ALLOC_MB", "FEFW_HLE_ZSTD"};
+        std::string set;
+        for (const char* name : kHleSwitches)
+            if (const char* v = std::getenv(name)) set += std::string(set.empty() ? "" : " ") + name + "=" + v;
+        NXLOG_I("boot", "native replacement switches set: %s", set.empty() ? "none (defaults)" : set.c_str());
+    }
     NXLOG_I("boot", "power: %s", nxrt::cpu::power_line().c_str());
     NXLOG_I("boot", "%s (update %s): exefs '%s', main '%s', romfs '%s'", nxrt::game::info().title, nxrt::game::info().version, exefs.c_str(),
             main_nso.c_str(), romfs.c_str());

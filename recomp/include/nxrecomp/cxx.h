@@ -121,6 +121,17 @@ raw:
 extern "C" void nx_hle_zstd_multiframe(Ctx *NX_NOESC c, void (*orig)(Ctx *));
 extern "C" void nx_hle_cull_view_box(Ctx *NX_NOESC c, void (*orig)(Ctx *));          // FEFW_HLE_CULL: 0 lifted, 1 native, 2 both compared
 extern "C" void nx_hle_cull_cylinder_box(Ctx *NX_NOESC c, void (*orig)(Ctx *));
+extern "C" void nx_hle_cull_screen_area(Ctx *NX_NOESC c, void (*orig)(Ctx *));       // FEFW_HLE_CULL_SCREEN: 0 lifted (default), 1 native,
+extern "C" void nx_hle_cull_occlusion_box(Ctx *NX_NOESC c, void (*orig)(Ctx *));     // 2 both compared
+extern "C" void nx_hle_cull_depth_tiles(Ctx *NX_NOESC c, void (*orig)(Ctx *));
+extern "C" void nx_hle_cull_visibility_job(Ctx *NX_NOESC c, void (*orig)(Ctx *));   // FEFW_HLE_CULL_LOOPS: 0 lifted (default), 1 native
+extern "C" void nx_hle_cull_range(Ctx *NX_NOESC c, void (*orig)(Ctx *));
+extern "C" void nx_hle_object_pass_a(Ctx *NX_NOESC c, void (*orig)(Ctx *));         // FEFW_HLE_OBJECT_PASSES: 0 lifted (default), 1 native
+extern "C" void nx_hle_object_pass_b(Ctx *NX_NOESC c, void (*orig)(Ctx *));
+extern "C" void nx_hle_object_pass_c(Ctx *NX_NOESC c, void (*orig)(Ctx *));
+extern "C" void nx_hle_physx_raycast(Ctx *NX_NOESC c, void (*orig)(Ctx *));         // FEFW_HLE_PHYSX_RAYCAST: 0 lifted (default), 1 native
+extern "C" void nx_hle_physx_raycast_inflated(Ctx *NX_NOESC c, void (*orig)(Ctx *)); // FEFW_HLE_PHYSX_SWEEP: 0 lifted (default), 1 native
+extern "C" void nx_hle_g3d_bone_axes(Ctx *NX_NOESC c, void (*orig)(Ctx *));          // FEFW_HLE_G3D_BONES: 0 lifted (default), 1 native
 // nn::mem::StandardAllocator (sdk): requests of 64 bytes or less from native slots (FEFW_HLE_SMALL_ALLOC=1), the rest to the original
 extern "C" void nx_hle_sa_allocate_aligned(Ctx *NX_NOESC c, void (*orig)(Ctx *));
 extern "C" void nx_hle_sa_free(Ctx *NX_NOESC c, void (*orig)(Ctx *));

@@ -56,6 +56,28 @@ class Config(GameConfig):
         # cull_verify.log; game-build/fefw/src/fefw_hle.cpp)
         0x71019786c0: ('nx_hle_cull_view_box(c, NX_ORIG);', (0xad400420, 0xb940f408, 0x34000288, 0x3dc00402)),
         0x7101980580: ('nx_hle_cull_cylinder_box(c, NX_ORIG);', (0x3942c008, 0x36000608, 0x3dc01c07, 0xad400021)),
+        # three more culling leaves of main (on-screen area of a box, a box against the coarse depth tiles, and that tile test): native
+        # versions behind FEFW_HLE_CULL_SCREEN (unset / 0: the lifted originals, 1: native, 2: both, compared into cull_verify.log;
+        # game-build/fefw/src/fefw_hle.cpp)
+        0x7101978d50: ('nx_hle_cull_screen_area(c, NX_ORIG);', (0xad400025, 0xad448c04, 0x4f859086, 0xad458801)),
+        0x710196c9e0: ('nx_hle_cull_occlusion_box(c, NX_ORIG);', (0x3dc00020, 0x3dc00802, 0xaa0003e8, 0x6e20e441)),
+        0x710196d100: ('nx_hle_cull_depth_tiles(c, NX_ORIG);', (0x39405028, 0x36000068, 0x2a1f03e0, 0xd65f03c0)),
+        # the two loops that run those tests over the scene's objects (the visibility job and range culling): native behind
+        # FEFW_HLE_CULL_LOOPS=1 (unset / 0: the lifted originals; game-build/fefw/src/fefw_hle.cpp)
+        0x710197ee60: ('nx_hle_cull_visibility_job(c, NX_ORIG);', (0xd503237f, 0xa9ba7bfd, 0xa9016ffc, 0xa90267fa)),
+        0x7100a83340: ('nx_hle_cull_range(c, NX_ORIG);', (0xd503237f, 0xd10203ff, 0xa9027bfd, 0xa9036ffc)),
+        # the three per-frame passes over each world object: native behind FEFW_HLE_OBJECT_PASSES=1 (unset / 0: the lifted originals;
+        # game-build/fefw/src/fefw_hle.cpp)
+        0x7100a9d840: ('nx_hle_object_pass_a(c, NX_ORIG);', (0xd503237f, 0xa9bd7bfd, 0xf9000bf5, 0xa9024ff4)),
+        0x7100a9e0c0: ('nx_hle_object_pass_b(c, NX_ORIG);', (0xd503237f, 0xa9be7bfd, 0xa9014ff4, 0x910003fd)),
+        0x7100a9ea60: ('nx_hle_object_pass_c(c, NX_ORIG);', (0xd503237f, 0xa9bd7bfd, 0xf9000bf5, 0xa9024ff4)),
+        # PhysX's AABB tree walk for a ray (scene queries): native behind FEFW_HLE_PHYSX_RAYCAST=1 (unset / 0: the lifted original;
+        # game-build/fefw/src/fefw_hle.cpp)
+        0x7100525000: ('nx_hle_physx_raycast(c, NX_ORIG);', (0xd503237f, 0xfc190fe8, 0xa9017bfd, 0xa9026ffc)),
+        0x7100524940: ('nx_hle_physx_raycast_inflated(c, NX_ORIG);', (0xd503237f, 0xfc190fe8, 0xa9017bfd, 0xa9026ffc)),   # swept shapes: FEFW_HLE_PHYSX_SWEEP=1
+        # nn::g3d linked into main: each bone's axes from two of them (cross product, normalised): native behind FEFW_HLE_G3D_BONES=1 (unset / 0:
+        # the lifted original; game-build/fefw/src/fefw_hle.cpp)
+        0x71005f4620: ('nx_hle_g3d_bone_axes(c, NX_ORIG);', (0x79401408, 0x34001488, 0xd503237f, 0xd10203ff)),
         # nnSdk's nn::mem::StandardAllocator: requests of 64 bytes or less from native slots behind FEFW_HLE_SMALL_ALLOC=1, the rest to
         # the lifted originals (game-build/fefw/src/fefw_hle.cpp). Allocate(size) is two instructions (alignment 16, then a branch to
         # Allocate(size, alignment)), so it needs no entry of its own.
