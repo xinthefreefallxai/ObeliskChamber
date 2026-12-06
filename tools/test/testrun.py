@@ -125,6 +125,9 @@ def one_launch(cfg, case, case_dir, exe, run_tag):
         # next night is cold again) and a pipeline cache file of the run's own, so the run folder's cache gets nothing from it
         env['NXRT_NVN_SPIRV_SALT'] = '{run}_' + stamp()
         env['NXRT_NVN_PIPELINE_CACHE'] = os.path.join(case_dir, 'pipeline_cache.bin')
+    if 'PROF.SAMPLE_OUT' not in [str(k).strip().upper() for k in case.get('ini', {})]:   # the runtime ignores case and spaces in keys
+        # the sampling profiler's stacks ([prof] sample_hz / hitch_ms) into the case folder (launch.py); it writes nothing when off
+        env['NXRT_PROF_SAMPLE_OUT'] = 'prof_samples.folded'
     env.update(case.get('env', {}))
     no_mods(case, env, case_dir)
     ref_dirs = ref_runs(case) if case.get('suite') else []

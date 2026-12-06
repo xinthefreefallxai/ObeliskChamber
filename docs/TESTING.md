@@ -59,7 +59,7 @@ Then the case's checks read what the run left behind, the result is compared wit
 when it fails: passing on a rerun is "flaky", not "pass".
 
 Output: `work\tests\runs\<time>_<suite>\` with `report.md` (read this), `summary.json` (for tools) and one folder per case: the log,
-`run_events.jsonl`, `frames.csv`, `env.txt` (every variable the run had), the ini copy, the save copy, the screenshots and the script's
+`run_events.jsonl`, `frames.csv`, `prof_samples.folded` (when the sampling profiler is on; the runner sets `[prof] sample_out` there over the base ini unless the case sets it), `env.txt` (every variable the run had), the ini copy, the save copy, the screenshots and the script's
 `tt\result.json`.
 
 ## Suites
@@ -156,7 +156,7 @@ game profile is worth saying so in the report. Build it in a worktree or with `-
 comes out plain without a warning), from docs/PGO.md:
 
 ```
-set NX_RT_FLAGS=-fprofile-instr-use=C:\pgo\rt.profdata -flto=thin
+set NX_RT_FLAGS=-fprofile-instr-use=C:\pgo\rt.profdata
 set NX_EXTRA_FLAGS=-fprofile-instr-use=C:\pgo\fefw.profdata -flto=thin
 set NX_LTO_JOBS=8
 recomp\scripts\build_game.cmd fefw
@@ -166,6 +166,9 @@ pwsh -File game-build\scripts\build_fefw.ps1 -BuildDir <its own folder>
 - The test exe links the runtime statically, so `NX_RT_FLAGS` must be set for this `build_fefw.ps1` run; the release DLL (`-Target
   fefw_rt`) is a different build and isn't used by it. Check the configure output for `fefw: runtime profile ... (id ...)` and
   `fefw: ThinLTO link`.
+- ThinLTO goes on the game code only, not in `NX_RT_FLAGS`: with `-flto=thin` in both, the static link fails (`lld-link: linking
+  module flags 'ProfileSummary': IDs have conflicting values`), because the runtime and game bitcode carry different profiles (desktop,
+  Dec 6). The runtime still gets its profile; only the release DLL is built with the runtime's own ThinLTO.
 - No `-march=native` (`/clang:-march=native`) or other instruction-set flag beyond the `-mfma` the build already adds, and never an
   instrumented build (`-fprofile-instr-generate`) for timing.
 - Both sides use the same profile files: name them, and each side's commit, in the report. A side whose runtime changed since the

@@ -304,5 +304,34 @@ class Warmup(unittest.TestCase):
             testrun.one_launch = real
 
 
+class CaseFiles(unittest.TestCase):
+    def test_relative_output_files_go_into_the_case_folder(self):
+        from testlib import launch
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        def popen(cmd, cwd=None, env=None):
+            seen.update(env)
+            raise Stop()
+        real = launch.subprocess.Popen
+        launch.subprocess.Popen = popen
+        d = tempfile.mkdtemp()
+        try:
+            with self.assertRaises(Stop):
+                launch.run({'run_dir': d}, 'exe', 'ini', d, {'NXRT_DIAG_FRAME_CSV': 'frames.csv', 'NXRT_PROF_SAMPLE_OUT': 'prof_samples.folded'},
+                           60, 'tag')
+            self.assertEqual(seen['NXRT_PROF_SAMPLE_OUT'], os.path.join(d, 'prof_samples.folded'))
+            self.assertEqual(seen['NXRT_DIAG_FRAME_CSV'], os.path.join(d, 'frames.csv'))
+            seen.clear()
+            with self.assertRaises(Stop):
+                launch.run({'run_dir': d}, 'exe', 'ini', d, {'NXRT_PROF_SAMPLE_OUT': os.path.join(d, 'x', 'p.folded')}, 60, 'tag')
+            self.assertEqual(seen['NXRT_PROF_SAMPLE_OUT'], os.path.join(d, 'x', 'p.folded'))
+        finally:
+            launch.subprocess.Popen = real
+            shutil.rmtree(d)
+
+
 if __name__ == '__main__':
     unittest.main()

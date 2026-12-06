@@ -39,6 +39,11 @@ def game_running(exe_name='ObeliskChamber.exe'):
         return False
 
 
+# Output files the game writes relative to its working folder (the run folder): given relative, they go into the case folder instead,
+# so back-to-back runs don't overwrite each other's (frame times, sampling profiler stacks).
+CASE_FILES = ('NXRT_DIAG_FRAME_CSV', 'NXRT_PROF_SAMPLE_OUT')
+
+
 def run(cfg, exe, ini, case_dir, env_extra, timeout_s, run_tag):
     """One launch. Returns a dict: exit code (None when stopped at the timeout), seconds, paths of the log and the run record."""
     log = os.path.join(case_dir, 'ObeliskChamber.log')
@@ -60,8 +65,9 @@ def run(cfg, exe, ini, case_dir, env_extra, timeout_s, run_tag):
             env.pop(k, None)                               # the runtime counts an empty variable as not set anyway
         else:
             env[k] = v
-    if 'NXRT_DIAG_FRAME_CSV' in env and not os.path.isabs(env['NXRT_DIAG_FRAME_CSV']):
-        env['NXRT_DIAG_FRAME_CSV'] = os.path.join(case_dir, env['NXRT_DIAG_FRAME_CSV'])
+    for k in CASE_FILES:        # a relative output file goes into the case folder, not the run folder every run shares
+        if k in env and not os.path.isabs(env[k]):
+            env[k] = os.path.join(case_dir, env[k])
     with open(os.path.join(case_dir, 'env.txt'), 'w', encoding='utf-8') as f:
         for k in sorted(env):
             if k.startswith('NXRT_'):

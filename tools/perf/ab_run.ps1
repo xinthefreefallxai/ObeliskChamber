@@ -97,7 +97,7 @@ function Run-One([int]$v, [string]$label) {
     $log = Join-Path $Out ("{0}.log" -f $label)
     $shots = Join-Path $Out ("shots_{0}" -f $label)
     $saved = @{}
-    foreach ($n in $allNames + @("NXRT_TEST_SCRIPT", "NXRT_TEST_OUT", "NXRT_TEST_SHOT_DIR", "NXRT_LOG", "NXRT_INPUT_JC2_MOUSE", "NXRT_GFX_SCREENSHOT_THUMB", "NXRT_FS_MODS")) {
+    foreach ($n in $allNames + @("NXRT_TEST_SCRIPT", "NXRT_TEST_OUT", "NXRT_TEST_SHOT_DIR", "NXRT_LOG", "NXRT_INPUT_JC2_MOUSE", "NXRT_GFX_SCREENSHOT_THUMB", "NXRT_FS_MODS", "NXRT_PROF_SAMPLE_OUT")) {
         $saved[$n] = [Environment]::GetEnvironmentVariable($n)
     }
     try {
@@ -115,6 +115,11 @@ function Run-One([int]$v, [string]$label) {
         [Environment]::SetEnvironmentVariable("NXRT_LOG", $log)     # an ini's [log] path wins over --log; the environment wins over both
         # the PC mouse over the game window would wake the Joy-Con 2 mouse and move the menus' cursor under the route's presses
         if (-not $vars[$v].Contains("NXRT_INPUT_JC2_MOUSE")) { [Environment]::SetEnvironmentVariable("NXRT_INPUT_JC2_MOUSE", "off") }
+        # the sampling profiler's stacks ([prof] sample_hz / hitch_ms) per run, not one prof_samples.folded in the run folder each run
+        # overwrites; nothing is written when the profiler is off
+        if (-not $vars[$v].Contains("NXRT_PROF_SAMPLE_OUT")) {
+            [Environment]::SetEnvironmentVariable("NXRT_PROF_SAMPLE_OUT", (Join-Path $Out ("prof_{0}.folded" -f $label)))
+        }
         if (-not $vars[$v].Contains("NXRT_GFX_SCREENSHOT_THUMB")) { [Environment]::SetEnvironmentVariable("NXRT_GFX_SCREENSHOT_THUMB", "true") }
         Write-Host ("{0} ({1}) ..." -f $label, $name) -NoNewline
         $t0 = Get-Date

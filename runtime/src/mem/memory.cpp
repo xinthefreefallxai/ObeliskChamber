@@ -225,7 +225,7 @@ bool lazy_try(uint64_t a) {
 // crash handler (seen once at boot on the laptop, 2026-11-23: a write by the game's allocator to a page that was read-write and committed
 // in the crash report, no write-tracker owner). So a fault on a committed heap page whose protection now allows the access runs again.
 LONG CALLBACK lazy_fault(EXCEPTION_POINTERS* ep) {
-    if (!g_lazy || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || ep->ExceptionRecord->NumberParameters < 2)
+    if (!g_lazy || nxrt::stack_walk_faulting() || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || ep->ExceptionRecord->NumberParameters < 2)
         return EXCEPTION_CONTINUE_SEARCH;
     const ULONG_PTR kind = ep->ExceptionRecord->ExceptionInformation[0];
     const uint64_t a = ep->ExceptionRecord->ExceptionInformation[1];
