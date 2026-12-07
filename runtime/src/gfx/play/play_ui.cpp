@@ -990,7 +990,23 @@ void picture_group(Page& p) {
         ImGui::EndCombo();
     }
     tip("Sharper textures at a slant. Game default keeps what the game asks for; the other entries are a minimum on every filtering sampler.");
-    if (slider("Texture LOD bias", &d.lod_bias, -2.0, 2.0, "%.2f")) custom();
+    {
+        // Applied when the slider is let go, not on every value of a drag: each bias value makes a new Vulkan sampler for every game
+        // sampler drawn with it, kept for the session (a few long drags went past NVIDIA's ~4000 samplers; filtering was wrong after).
+        static bool dragging = false;
+        static double drag_value = 0.0;
+        double v = dragging ? drag_value : d.lod_bias;
+        const bool changed = slider("Texture LOD bias", &v, -2.0, 2.0, "%.2f");
+        const bool active = ImGui::IsItemActive();
+        if (active) { dragging = true; drag_value = v; }
+        if (ImGui::IsItemDeactivatedAfterEdit() || (changed && !active)) {
+            dragging = false;
+            d.lod_bias = v;
+            custom();
+        } else if (!active) {
+            dragging = false;
+        }
+    }
     tip("Negative values pick sharper texture levels, positive values softer ones.");
     if (opts & kDisplayOptBloom) {
         if (ImGui::Checkbox("Bloom", &d.bloom)) mark(p);
