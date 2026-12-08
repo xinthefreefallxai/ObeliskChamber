@@ -2752,9 +2752,8 @@ void present() {
 // [nvn] tex_set_memo (default off): a set made only of sampled textures (combined image samplers) is kept across submissions and frames
 // keyed by what the game bound (the texture handles, and the integer sampler variant), with the image infos its bindings got. When the
 // same handles come back, the kept image infos serve if nothing under them moved: the texture and sampler pools hold the same entries at
-// those ids (pool version, or no change to those ids since), no image's views were dropped and no image record made (tex_view_epoch), the
-// anisotropy and LOD bias settings are the same, and each texture still has the same image, is not a colour attachment of the pass and
-// is not the upscaled scene. The layout is read again (it moves); the residency marks are left as tex_sampled_view leaves them. That skips
+// those ids (pool version, or no change to those ids since), the anisotropy and LOD bias settings are the same, and each texture still
+// has the same image record with the same views (tex_view_gen), is not a colour attachment of the pass and is not the upscaled scene. The layout is read again (it moves); the residency marks are left as tex_sampled_view leaves them. That skips
 // the pool lookups under their locks, the view request, tex_sampled_view's checks and sampler_for for every binding of the set. The
 // descriptor set itself is still found or made per submission as before, from the same image infos (the same key). Draws that sample a
 // feedback or 3D copy (g_fb_use, g_vol3d_use) and [nvn] debug_null_format take the full path. With [nvn] rt_check a hit is checked
@@ -2766,20 +2765,21 @@ struct Bind {
     uint8_t int_comp = 0;
     bool fb_check = false;        // a graphics stage: a colour attachment of the pass gets the dummy (checked again on a hit)
     Texture* tex = nullptr;
-    const void* gpu = nullptr;    // tex->gpu when kept
+    Ref<Texture> keep;            // tex, held: a texture made at a freed one's address cannot pass for it
+    uint64_t gen = 0;             // tex_view_gen(tex) when kept
     VkDescriptorImageInfo ii{};
 };
 struct Entry {
     Ref<TexturePool> tp;          // held: a pool made at a freed one's address cannot pass for it
     Ref<SamplerPool> sp;
-    uint64_t tv = 0, sv = 0, epoch = 0;
+    uint64_t tv = 0, sv = 0;
     int aniso = 0;
     float bias = 0;
     const ProgLayout* pl = nullptr;
     uint32_t set = 0;
     std::vector<Bind> b;
 };
-enum Why { kHit, kNew, kEpoch, kTuning, kPool, kImage, kLayout, kFeedback, kUpscale, kNotKept, kWhyN };
+enum Why { kHit, kNew, kTuning, kPool, kImage, kLayout, kFeedback, kUpscale, kNotKept, kMoved, kWhyN };
 struct St {
     std::unordered_map<uint64_t, Entry> map;
     uint64_t n[kWhyN] = {};
@@ -2789,6 +2789,7 @@ struct St {
     std::vector<uint64_t> handles;
     std::vector<uint8_t> int_comps;
     std::vector<Bind> rec;
+    std::vector<TexResolved> rec_r;   // what each kept binding resolved to (checked against the pools when kept)
     bool rec_ok = false;
 };
 St& st() {
@@ -2848,15 +2849,18 @@ Entry* lookup(const ProgLayout& pl, uint32_t set, bool& eligible) {
     if (e.pl != &pl || e.set != set || e.b.size() != c.handles.size()) { ++c.n[kNew]; return nullptr; }
     for (size_t i = 0; i < e.b.size(); ++i)
         if (e.b[i].handle != c.handles[i] || e.b[i].int_comp != c.int_comps[i]) { ++c.n[kNew]; return nullptr; }
-    if (e.tp.get() != S.tpool.get() || e.sp.get() != S.spool.get()) { ++c.n[kPool]; return nullptr; }
-    if (e.epoch != tex_view_epoch()) { ++c.n[kEpoch]; return nullptr; }
+    if (e.tp.get() != S.tpool.get() || e.sp.get() != S.spool.get()) {   // other pools bound: let go of the old ones
+        ++c.n[kPool];
+        c.map.erase(it);
+        return nullptr;
+    }
     if (e.aniso != nxrt::gfx::tuning().anisotropy.load(std::memory_order_relaxed) || e.bias != nxrt::gfx::tuning().lod_bias.load(std::memory_order_relaxed)) {
         ++c.n[kTuning];
         return nullptr;
     }
     if (!pool_same(*e.tp, e.tv, e.b, true) || !pool_same(*e.sp, e.sv, e.b, false)) { ++c.n[kPool]; return nullptr; }
     for (Bind& x : e.b) {
-        if (x.tex->gpu != x.gpu) { ++c.n[kImage]; return nullptr; }
+        if (tex_view_gen(x.tex) != x.gen) { ++c.n[kImage]; return nullptr; }
         const VkImageLayout lay = tex_layout(x.tex);
         if (lay == VK_IMAGE_LAYOUT_UNDEFINED) { ++c.n[kLayout]; return nullptr; }
         if (x.fb_check && is_color_feedback(x.tex)) { ++c.n[kFeedback]; return nullptr; }
@@ -2866,23 +2870,37 @@ Entry* lookup(const ProgLayout& pl, uint32_t set, bool& eligible) {
     ++c.n[kHit];
     return &e;
 }
-// After the full path of an eligible set: keep it when every binding got its texture's own view.
+// After the full path of an eligible set: keep it when every binding got its texture's own view, and the pools still hold, at those ids,
+// what the bindings resolved to (the game may register between the draw's resolve and here: then the versions read below would cover a
+// change the kept infos do not have, so the set is not kept).
 void store(const ProgLayout& pl, uint32_t set) {
     St& c = st();
-    if (!c.rec_ok || c.rec.size() != c.handles.size()) { ++c.n[kNotKept]; return; }
-    if (c.map.size() >= 65536) { c.map.clear(); ++c.cleared; }   // bounded: begins again (also lets go of old pools)
+    if (!c.rec_ok || c.rec.size() != c.handles.size() || c.rec_r.size() != c.rec.size()) { ++c.n[kNotKept]; return; }
+    uint64_t tv = 0, sv = 0;
+    {
+        std::shared_lock<std::shared_mutex> lt(S.tpool->lock);
+        std::shared_lock<std::shared_mutex> ls(S.spool->lock);
+        for (size_t i = 0; i < c.rec.size(); ++i) {
+            const Bind& x = c.rec[i];
+            const TexResolved& r = c.rec_r[i];
+            TexResolved now;
+            now.sid0 = r.sid0;
+            if (static_cast<int>(x.tid) < S.tpool->count) {
+                const TexturePool::Entry& te = S.tpool->entries[x.tid];
+                if (te.used && te.tex) { now.tex = te.tex.get(); now.view = te.view; now.has_view = te.has_view; }
+            }
+            if (static_cast<int>(x.sid) < S.spool->count && S.spool->used[x.sid]) { now.smp = S.spool->entries[x.sid]; now.has_sampler = true; }
+            if (!same_resolved(now, r)) { ++c.n[kMoved]; return; }
+        }
+        tv = S.tpool->version;
+        sv = S.spool->version;
+    }
+    if (c.map.size() >= 16384) { c.map.clear(); ++c.cleared; }   // bounded: begins again
     Entry& e = c.map[c.key];
     e.tp = S.tpool;
     e.sp = S.spool;
-    {
-        std::shared_lock<std::shared_mutex> lk(S.tpool->lock);
-        e.tv = S.tpool->version;
-    }
-    {
-        std::shared_lock<std::shared_mutex> lk(S.spool->lock);
-        e.sv = S.spool->version;
-    }
-    e.epoch = tex_view_epoch();
+    e.tv = tv;
+    e.sv = sv;
     e.aniso = nxrt::gfx::tuning().anisotropy.load(std::memory_order_relaxed);
     e.bias = nxrt::gfx::tuning().lod_bias.load(std::memory_order_relaxed);
     e.pl = &pl;
@@ -2893,10 +2911,11 @@ void present() {
     St& c = st();
     if (++c.frames < 600) return;
     const double n = static_cast<double>(c.frames), m = c.sets ? static_cast<double>(c.sets) : 1.0;
-    NXLOG_I(kTag, "tex_set_memo, per frame over %llu presents: %.1f texture-only sets, %.1f served (%.0f%%); not served: new %.1f, epoch %.1f, "
-                  "tuning %.1f, pool %.1f, image %.1f, layout %.1f, feedback %.1f, upscale %.1f; not kept %.1f; %zu kept (cleared %llu times)",
-            static_cast<unsigned long long>(c.frames), c.sets / n, c.n[kHit] / n, 100.0 * c.n[kHit] / m, c.n[kNew] / n, c.n[kEpoch] / n, c.n[kTuning] / n,
-            c.n[kPool] / n, c.n[kImage] / n, c.n[kLayout] / n, c.n[kFeedback] / n, c.n[kUpscale] / n, c.n[kNotKept] / n, c.map.size(),
+    NXLOG_I(kTag, "tex_set_memo, per frame over %llu presents: %.1f texture-only sets, %.1f served (%.0f%%); not served: new %.1f, "
+                  "tuning %.1f, pool %.1f, image %.1f, layout %.1f, feedback %.1f, upscale %.1f; not kept %.1f (pool moved meanwhile %.1f); %zu kept "
+                  "(cleared %llu times)",
+            static_cast<unsigned long long>(c.frames), c.sets / n, c.n[kHit] / n, 100.0 * c.n[kHit] / m, c.n[kNew] / n, c.n[kTuning] / n,
+            c.n[kPool] / n, c.n[kImage] / n, c.n[kLayout] / n, c.n[kFeedback] / n, c.n[kUpscale] / n, c.n[kNotKept] / n, c.n[kMoved] / n, c.map.size(),
             static_cast<unsigned long long>(c.cleared));
     std::fill(std::begin(c.n), std::end(c.n), 0);
     c.sets = c.frames = 0;
@@ -2938,6 +2957,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
     if (tm) {
         tm_hit = texmemo::lookup(pl, set, tm_eligible);
         texmemo::st().rec.clear();
+        texmemo::st().rec_r.clear();
         texmemo::st().rec_ok = tm_eligible && !tm_hit;
     }
     const bool tm_fast = tm_hit && !rt_check();      // rt_check: the full path runs and is compared with the kept infos
@@ -3218,9 +3238,11 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
                     x.int_comp = int_comp;
                     x.fb_check = d.nvn_stage != kCompute;
                     x.tex = r.tex;
-                    x.gpu = r.tex->gpu;
+                    x.keep = Ref<Texture>::share(r.tex);
+                    x.gen = tex_view_gen(r.tex);
                     x.ii = ii;
-                    c.rec.push_back(x);
+                    c.rec.push_back(std::move(x));
+                    c.rec_r.push_back(r);                    // the pool view and sampler it was resolved from (no copy substituted: eligible)
                 }
             }
             iinfo.push_back(ii);
