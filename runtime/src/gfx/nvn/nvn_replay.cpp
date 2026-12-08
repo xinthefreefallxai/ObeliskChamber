@@ -2829,6 +2829,8 @@ Entry* lookup(const ProgLayout& pl, uint32_t set, bool& eligible) {
     c.int_comps.clear();
     uint64_t key = (1469598103934665603ull ^ reinterpret_cast<uint64_t>(&pl)) * 1099511628211ull;
     key = (key ^ set) * 1099511628211ull;
+    key = (key ^ reinterpret_cast<uint64_t>(S.tpool.get())) * 1099511628211ull;   // two pools in turn keep an entry each
+    key = (key ^ reinterpret_cast<uint64_t>(S.spool.get())) * 1099511628211ull;
     for (const BindingDesc& d : pl.bindings) {
         if (d.set != set) continue;
         if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) return nullptr;
@@ -2912,7 +2914,7 @@ void present() {
     if (++c.frames < 600) return;
     const double n = static_cast<double>(c.frames), m = c.sets ? static_cast<double>(c.sets) : 1.0;
     NXLOG_I(kTag, "tex_set_memo, per frame over %llu presents: %.1f texture-only sets, %.1f served (%.0f%%); not served: new %.1f, "
-                  "tuning %.1f, pool %.1f, image %.1f, layout %.1f, feedback %.1f, upscale %.1f; not kept %.1f (pool moved meanwhile %.1f); %zu kept "
+                  "tuning %.1f, pool %.1f, image %.1f, layout %.1f, feedback %.1f, upscale %.1f; not kept %.1f, pool moved before keeping %.1f; %zu kept "
                   "(cleared %llu times)",
             static_cast<unsigned long long>(c.frames), c.sets / n, c.n[kHit] / n, 100.0 * c.n[kHit] / m, c.n[kNew] / n, c.n[kTuning] / n,
             c.n[kPool] / n, c.n[kImage] / n, c.n[kLayout] / n, c.n[kFeedback] / n, c.n[kUpscale] / n, c.n[kNotKept] / n, c.n[kMoved] / n, c.map.size(),
