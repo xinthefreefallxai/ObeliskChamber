@@ -2634,6 +2634,37 @@ namespace setcensus {
 struct St {
     std::unordered_set<uint64_t> cur, prev, ocur, oprev;
     uint64_t sets = 0, hits = 0, misses = 0, same_frame = 0, prev_frame = 0, ofs_frame = 0, ofs_prev = 0, upload_sets = 0, frames = 0;
+    // time in build_set by binding kind (TSC ticks), and the window's TSC and clock at its start (ticks to ns)
+    static constexpr int kKinds = 13;
+    uint64_t tk[kKinds] = {}, nk[kKinds] = {};
+    uint64_t tsc0 = 0, self = 0;    // self: note()'s own time, taken out of the tail
+    std::chrono::steady_clock::time_point t0{};
+};
+// binding kinds for the time split: buffers by NVN source, then images
+int kind_of(VkDescriptorType t, NvnSource src) {
+    if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+        switch (src) {
+            case NvnSource::SupportBuffer: return 0;
+            case NvnSource::DriverConstants: return 1;
+            case NvnSource::ConstantData: return 2;
+            case NvnSource::UniformBlock: return 3;
+            case NvnSource::StorageBuffer: return 4;
+            case NvnSource::UniformAsStorage: return 5;
+            case NvnSource::PushConstants: return 6;
+            default: return 11;
+        }
+    }
+    if (t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) return src == NvnSource::HandleInUniform ? 8 : 7;
+    if (t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) return 9;
+    if (t == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || t == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) return 10;
+    return 11;
+}
+struct KindTimer {   // one binding's time, or (kind 12) the set's tail: cache lookup, allocation and writes
+    bool on;
+    int k;
+    uint64_t t;
+    KindTimer(bool o, int kind) : on(o), k(kind), t(o ? __rdtsc() : 0) {}
+    ~KindTimer();
 };
 St& st() {
     static St s;
@@ -2648,8 +2679,17 @@ bool on() {
     }();
     return v;
 }
+KindTimer::~KindTimer() {
+    if (!on) return;
+    St& c = st();
+    c.tk[k] += __rdtsc() - t;
+    c.nk[k]++;
+}
 void note(uint64_t key, uint64_t okey, bool uploads, bool hit) {
     St& c = st();
+    const uint64_t t = __rdtsc();
+    struct Self { St& c; uint64_t t; ~Self() { c.self += __rdtsc() - t; } } self{c, t};
+    if (!c.tsc0) { c.tsc0 = t; c.t0 = std::chrono::steady_clock::now(); }   // the first window's start
     ++c.sets;
     if (hit) { ++c.hits; return; }
     ++c.misses;
@@ -2674,6 +2714,31 @@ void present() {
                   "upload copies: this frame %.1f (%.0f%%), previous frame %.1f (%.0f%%)",
             static_cast<unsigned long long>(c.frames), c.sets / n, c.hits / n, c.misses / n, c.upload_sets / n, c.same_frame / n, 100.0 * c.same_frame / m,
             c.prev_frame / n, 100.0 * c.prev_frame / m, c.ofs_frame / n, 100.0 * c.ofs_frame / m, c.ofs_prev / n, 100.0 * c.ofs_prev / m);
+    // time by binding kind, us per frame (count per frame)
+    const auto now = std::chrono::steady_clock::now();
+    const uint64_t tsc = __rdtsc();
+    if (c.tsc0 && tsc > c.tsc0) {
+        const double ns_per_tick = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - c.t0).count()) / static_cast<double>(tsc - c.tsc0);
+        static const char* kName[St::kKinds] = {"support", "driver c0", "const data", "uniform block", "storage buf", "ubo as storage", "push const",
+                                                "sampler bind", "handle in ubo", "storage image", "texel buf", "other", "set tail"};
+        char buf[1024];
+        int len = 0;
+        double sum = 0;
+        c.tk[12] = c.tk[12] > c.self ? c.tk[12] - c.self : 0;
+        for (int i = 0; i < St::kKinds; ++i) {
+            if (!c.nk[i]) continue;
+            const double us = static_cast<double>(c.tk[i]) * ns_per_tick / 1000.0 / n;
+            sum += us;
+            len += std::snprintf(buf + len, sizeof buf - static_cast<size_t>(len), "%s%s %.0f us (%.0f)", len ? ", " : "", kName[i], us, c.nk[i] / n);
+            if (len >= static_cast<int>(sizeof buf) - 64) break;
+        }
+        NXLOG_I(kTag, "set build time per frame by binding kind (count): %s; total %.0f us", buf, sum);
+    }
+    c.t0 = now;
+    c.tsc0 = tsc;
+    std::fill(std::begin(c.tk), std::end(c.tk), 0);
+    std::fill(std::begin(c.nk), std::end(c.nk), 0);
+    c.self = 0;
     c.sets = c.hits = c.misses = c.same_frame = c.prev_frame = c.ofs_frame = c.ofs_prev = c.upload_sets = c.frames = 0;
 }
 }  // namespace setcensus
@@ -2707,6 +2772,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
     for (const BindingDesc& d : pl.bindings) {
         if (d.set != set) continue;
         const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+        const setcensus::KindTimer kt(census, census ? setcensus::kind_of(d.type, b.nvn.source) : 0);   // [nvn] set_reuse_census
         VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstBinding = d.binding;
         w.descriptorCount = 1;
@@ -3035,6 +3101,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
         g_rs.set_writes += writes.size();
         return VK_NULL_HANDLE;
     }
+    const setcensus::KindTimer kt_tail(census, 12);   // [nvn] set_reuse_census: from here to the return
     const VkDescriptorSet hit = g_set_cache.find(key);
     if (census) setcensus::note(key, okey, uploads, hit != VK_NULL_HANDLE);   // [nvn] set_reuse_census
     if (hit) { ++g_rs.set_hits; return hit; }
