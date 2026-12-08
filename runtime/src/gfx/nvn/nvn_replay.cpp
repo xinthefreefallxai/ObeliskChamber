@@ -939,6 +939,84 @@ void maybe_split() {
     g_split_draws = 0;
 }
 
+// [nvn] chunk_ceiling = 1 (measurement only): the ceiling of recording a frame on several threads in contiguous chunks cut at render pass
+// starts (the TotK recomp's parallel recording model). The render thread's replay time inside submissions is cut into segments at each
+// vkCmdBeginRendering; at each present the best split of the frame's segments into 2, 3 and 4 contiguous chunks gives the longest chunk,
+// the critical path if every chunk ran on its own thread with no setup cost (a lower bound: each chunk needs its state set up again).
+// One log line every 600 presents.
+namespace chunkc {
+bool g_on = false;
+bool on() {
+    static const bool v = [] {
+        g_on = nxrt::config_get_bool("nvn", "chunk_ceiling", false);
+        if (g_on) NXLOG_I(kTag, "chunk_ceiling on: replay time cut at render pass starts, best 2/3/4-chunk split per frame (a line every 600 presents)");
+        return g_on;
+    }();
+    return v;
+}
+struct St {
+    std::vector<uint64_t> seg;
+    uint64_t t0 = 0;
+    uint64_t frames = 0, segs = 0;
+    double total = 0, crit[3] = {}, largest = 0;
+};
+St& st() {
+    static St s;
+    return s;
+}
+uint64_t now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+void begin() { st().t0 = now_ns(); }
+void cut() {   // a pass starts, or the submission ends
+    St& c = st();
+    if (!c.t0) return;
+    const uint64_t t = now_ns();
+    c.seg.push_back(t - c.t0);
+    c.t0 = t;
+}
+void end() { cut(); st().t0 = 0; }
+// The smallest possible longest chunk when `v` is cut into at most k contiguous chunks (binary search on the answer, greedy check).
+uint64_t best_split(const std::vector<uint64_t>& v, int k) {
+    uint64_t lo = 0, hi = 0;
+    for (uint64_t x : v) { lo = std::max(lo, x); hi += x; }
+    while (lo < hi) {
+        const uint64_t mid = lo + (hi - lo) / 2;
+        int chunks = 1;
+        uint64_t run = 0;
+        for (uint64_t x : v) {
+            if (run + x > mid) { ++chunks; run = 0; }
+            run += x;
+        }
+        if (chunks <= k) hi = mid; else lo = mid + 1;
+    }
+    return lo;
+}
+void present() {
+    St& c = st();
+    if (!c.seg.empty()) {
+        uint64_t total = 0, largest = 0;
+        for (uint64_t x : c.seg) { total += x; largest = std::max(largest, x); }
+        c.total += static_cast<double>(total);
+        c.largest += static_cast<double>(largest);
+        for (int k = 2; k <= 4; ++k) c.crit[k - 2] += static_cast<double>(best_split(c.seg, k));
+        c.segs += c.seg.size();
+        c.frames++;
+        c.seg.clear();
+    }
+    if (c.frames < 600) return;
+    const double n = static_cast<double>(c.frames);
+    NXLOG_I(kTag, "chunk ceiling, per frame over %llu presents: replay inside submissions %.2f ms in %.0f segments (largest %.2f ms); longest chunk "
+                  "with 2 / 3 / 4 threads %.2f / %.2f / %.2f ms (x%.2f / x%.2f / x%.2f, no per-chunk setup counted)",
+            static_cast<unsigned long long>(c.frames), c.total / n / 1e6, static_cast<double>(c.segs) / n, c.largest / n / 1e6, c.crit[0] / n / 1e6,
+            c.crit[1] / n / 1e6, c.crit[2] / n / 1e6, c.crit[0] ? c.total / c.crit[0] : 0.0, c.crit[1] ? c.total / c.crit[1] : 0.0,
+            c.crit[2] ? c.total / c.crit[2] : 0.0);
+    c.frames = c.segs = 0;
+    c.total = c.largest = 0;
+    c.crit[0] = c.crit[1] = c.crit[2] = 0;
+}
+}  // namespace chunkc
+
 // Starts a pass on the current render targets if none is open for them. False when there is nothing to render to. `writes`: the program
 // writes images or buffers, so a draw without render targets still has an effect; it gets a pass without attachments over its viewports
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
@@ -1061,6 +1139,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false) {
     }
     (void)last;
     gstamp("pass setup");
+    if (chunkc::g_on) chunkc::cut();     // [nvn] chunk_ceiling
     vkCmdBeginRendering(F->cb, &ri);
     P.open = true;
     if (pass_labels_on()) {
@@ -6551,6 +6630,7 @@ void note_frame_for_pacing() {
 }
 
 void replay_begin_submit(Frame& f) {
+    if (chunkc::on()) chunkc::begin();   // [nvn] chunk_ceiling
     gpl_note_presents(counters().presents.load(std::memory_order_relaxed));   // [nvn] gpl_async defers draws only while frames are flowing
     note_frame_for_pacing();
     rs_report();
@@ -6696,6 +6776,7 @@ void replay_request_trace() { g_trace_req.store(true); }
 void replay_frame_presented(bool again) {
     if (again) return;   // the same frame shown again: its verdict stands
     if (setcensus::g_on || setcensus::on()) setcensus::present();   // [nvn] set_reuse_census
+    if (chunkc::g_on) chunkc::present();                           // [nvn] chunk_ceiling
     // The UI's white is ui_nits when the scene got the gain, or when the frame drew no scene (a 2D screen: all of it is UI) in a game whose
     // tone map was recognised. Otherwise (the scene missed the gain: alpha test, no patch, a copy or compute as the last pass) paper white.
     extras::hdr_set_ui_white_frame(g_ui_split && (g_gain_frame || (g_tonemap_seen && !g_tonemap_frame)));
@@ -6738,6 +6819,7 @@ void fb_sweep(uint64_t serial) {
 }
 
 void replay_end_submit(Frame& f) {
+    struct ChunkEnd { ~ChunkEnd() { if (chunkc::g_on) chunkc::end(); } } chunk_end;   // [nvn] chunk_ceiling: after everything below
     F = &f;
     covl::flush();
     cs_close();
