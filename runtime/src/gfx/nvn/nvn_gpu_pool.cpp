@@ -1445,7 +1445,8 @@ VkBuffer mirror_src(Mirror& m, uint64_t page, uint64_t* base) {
     return c->buffer;
 }
 
-// [nvn] storage_read_copy diagnostics: draws' storage buffers (graphics stages) and whether the device copy could serve them. No side effects.
+// [nvn] storage_read_copy diagnostics: draws' storage buffers (graphics stages) and whether the device copy could serve them. Its mirror_for may make
+// the pool's copy (the only call that does for a bind that storage_read_copy does not read from the copy).
 // [0] vertex stage, [1] other graphics stages; per row: served by the copy, read from the pool (host memory), not eligible.
 void storage_probe(uint64_t gpu_address, uint64_t size, bool vertex) {
     const int s = vertex ? 0 : 1;

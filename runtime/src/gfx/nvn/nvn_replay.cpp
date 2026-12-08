@@ -3122,11 +3122,14 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
                         }
                         bool served = false;
                         if (d.nvn_stage != kCompute && !g_shadowing && br.ok) {
-                            if (!storage_probe_skip()) storage_probe(bind.addr, bi.range, d.nvn_stage == kVertex);   // diagnostics only
                             // [nvn] storage_read_copy = 1: a vertex shader's storage buffer is read from the device copy when it is valid; 2: any graphics stage.
                             // Assumes the shader does not write the buffer (the pages stay valid: no gpu_wrote).
                             static const int sto_mode = static_cast<int>(nxrt::config_get_int("nvn", "storage_read_copy", 2));
-                            if (sto_mode && (d.nvn_stage == kVertex || sto_mode >= 2)) {
+                            const bool sto_read = sto_mode && (d.nvn_stage == kVertex || sto_mode >= 2);
+                            // [nvn] storage_probe_skip: only where resolve_read follows with the same lookups (the probe's mirror_for may make the
+                            // pool's copy; without the read it is the only call that does)
+                            if (!(sto_read && storage_probe_skip())) storage_probe(bind.addr, bi.range, d.nvn_stage == kVertex);
+                            if (sto_read) {
                                 const BufRef rr = resolve_read(bind.addr, bi.range, kReadStorage);
                                 if (rr.ok && rr.buffer != br.buffer) {
                                     bi.buffer = rr.buffer;
