@@ -4570,9 +4570,8 @@ struct State {
     uint64_t skipped = 0, ran = 0, ran_changed = 0, unsupported = 0, frames = 0, frames_all_skipped = 0;
     bool frame_ran = false, frame_had = false;
     uint64_t log_at = 0;
-    std::vector<std::vector<uint8_t>> last_parts, cur_parts;     // per key word: Part, for the log
-    std::vector<std::vector<uint16_t>> last_bind, cur_bind;      // per key word: binding index
-    std::vector<std::vector<uint8_t>> last_ubo, cur_ubo;         // first 1 KiB of the first uniform block, for the detail lines
+    // per dispatch, only while detail lines are left: the first 1 KiB of each uniform block, by binding index (0xffff: no block)
+    std::vector<std::vector<std::pair<uint16_t, std::vector<uint8_t>>>> last_ubo, cur_ubo;
     uint64_t why[kParts] = {};
     int details = 0;
 };
@@ -4585,6 +4584,8 @@ uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
     for (; i + 8 <= n; i += 8) {
         uint64_t w;
         std::memcpy(&w, b + i, 8);
+        w *= 0xff51afd7ed558ccdull;          // mix the word first, so a difference in one word cannot be cancelled by the next
+        w ^= w >> 32;
         h = (h ^ w) * 0x9e3779b97f4a7c15ull;
         h ^= h >> 29;
     }
@@ -4624,10 +4625,6 @@ void frame_boundary(uint64_t p) {
     g.frame_had = g.frame_ran = false;
     g.last.swap(g.cur);
     g.cur.clear();
-    g.last_parts.swap(g.cur_parts);
-    g.cur_parts.clear();
-    g.last_bind.swap(g.cur_bind);
-    g.cur_bind.clear();
     g.last_ubo.swap(g.cur_ubo);
     g.cur_ubo.clear();
     g.idx = 0;
@@ -4657,7 +4654,7 @@ struct KeyOut {
     std::vector<uint64_t> k;
     std::vector<uint8_t> part;
     std::vector<uint16_t> bind;
-    std::vector<uint8_t> ubo;
+    std::vector<std::pair<uint16_t, std::vector<uint8_t>>> ubo;     // only while detail lines are left
     void put(uint64_t v, Part p, uint16_t b) { k.push_back(v); part.push_back(p); bind.push_back(b); }
 };
 
@@ -4691,7 +4688,7 @@ bool make_key(const ShaderInfo& cs, const ProgLayout& pl, uint32_t x, uint32_t y
             if (!resolve_buffer(bd->addr, n).ok) return false;
             const uint8_t* src = static_cast<const uint8_t*>(host_ptr(bd->addr));
             o.put(fnv(src, static_cast<size_t>(n)), kUbo, bi);
-            if (o.ubo.empty()) o.ubo.assign(src, src + std::min<uint64_t>(n, 1024));
+            if (g.details < 8) o.ubo.emplace_back(bi, std::vector<uint8_t>(src, src + std::min<uint64_t>(n, 1024)));
         } else if (d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
             add_tex(o, resolve_texture(d), bi);
         } else if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
@@ -4713,9 +4710,16 @@ void note_why(const ShaderInfo& cs, const ProgLayout& pl, size_t idx, const KeyO
     if (g.details >= 8) return;
     ++g.details;
     std::string extra;
-    if (p == kUbo && idx < g.last_ubo.size()) {
-        const auto& a = g.last_ubo[idx];
-        const auto& b = o.ubo;
+    const uint16_t cb = i < o.bind.size() ? o.bind[i] : 0xffff;
+    const std::vector<uint8_t>* pa = nullptr;
+    const std::vector<uint8_t>* pb = nullptr;
+    if (p == kUbo && idx < g.last_ubo.size()) {       // the same binding's block in both frames
+        for (const auto& u : g.last_ubo[idx]) if (u.first == cb) pa = &u.second;
+        for (const auto& u : o.ubo) if (u.first == cb) pb = &u.second;
+    }
+    if (pa && pb) {
+        const auto& a = *pa;
+        const auto& b = *pb;
         int shown = 0;
         for (size_t w = 0; w + 4 <= std::min(a.size(), b.size()) && shown < 8; w += 4) {
             uint32_t x, y;
@@ -4749,8 +4753,6 @@ bool check(const ShaderInfo& cs, const ProgLayout& pl, uint32_t x, uint32_t y, u
     if (indirect || !make_key(cs, pl, x, y, z, o)) {
         ++g.unsupported;
         g.cur.push_back({});      // keeps the order; an empty key never matches
-        g.cur_parts.push_back({});
-        g.cur_bind.push_back({});
         g.cur_ubo.push_back({});
         g.skipping = false;
         g.frame_ran = true;
@@ -4761,8 +4763,6 @@ bool check(const ShaderInfo& cs, const ProgLayout& pl, uint32_t x, uint32_t y, u
     const bool same = g.skipping && idx < g.last.size() && !g.last[idx].empty() && g.last[idx] == o.k;
     if (!same && g.skipping) note_why(cs, pl, idx, o);
     g.cur.push_back(std::move(o.k));
-    g.cur_parts.push_back(std::move(o.part));
-    g.cur_bind.push_back(std::move(o.bind));
     g.cur_ubo.push_back(std::move(o.ubo));
     if (same) { ++g.skipped; return true; }
     if (g.skipping && idx < g.last.size()) ++g.ran_changed;
