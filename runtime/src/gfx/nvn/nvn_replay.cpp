@@ -2632,6 +2632,19 @@ PushSet0 g_push0;
 std::vector<std::unique_ptr<PushSet0>> g_push_stack;   // bind_sets takes set 0's writes out of g_push0 at once, into the one of its depth
 size_t g_bind_depth = 0;
 
+// [nvn] storage_probe_skip (default off): a draw's storage buffer bind skips storage_probe, which only counts for the pool mirror stats
+// line whether the device copy could serve it (its own pool lookup, mirror lookup and page check, ~2,000-3,000 binds a frame). The
+// resolve_read that follows (storage_read_copy) makes the same lookups and the same mirror, so the binding is the same; that stats line's
+// storage counts stay 0.
+bool storage_probe_skip() {
+    static const bool on = [] {
+        const bool o = nxrt::config_get_bool("nvn", "storage_probe_skip", false);
+        if (o) NXLOG_I(kTag, "storage_probe_skip on: draws' storage buffer binds are not probed for the pool mirror stats line");
+        return o;
+    }();
+    return on;
+}
+
 // [nvn] set_reuse_census = 1 (measurement only): how many of the descriptor sets a frame makes (misses of the per-submission set cache)
 // have the same contents as a set made in the previous frame or earlier in this one (a set kept for the whole frame, or across frames,
 // keyed by its inputs, would serve them: the Cemu model), and how many would match if uniform/storage buffer offsets were left out (dynamic
@@ -3109,7 +3122,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
                         }
                         bool served = false;
                         if (d.nvn_stage != kCompute && !g_shadowing && br.ok) {
-                            storage_probe(bind.addr, bi.range, d.nvn_stage == kVertex);
+                            if (!storage_probe_skip()) storage_probe(bind.addr, bi.range, d.nvn_stage == kVertex);   // diagnostics only
                             // [nvn] storage_read_copy = 1: a vertex shader's storage buffer is read from the device copy when it is valid; 2: any graphics stage.
                             // Assumes the shader does not write the buffer (the pages stay valid: no gpu_wrote).
                             static const int sto_mode = static_cast<int>(nxrt::config_get_int("nvn", "storage_read_copy", 2));
