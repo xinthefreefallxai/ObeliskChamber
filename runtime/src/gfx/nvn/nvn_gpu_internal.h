@@ -88,6 +88,7 @@ struct Frame {
     // Host-visible memory valid until the submission has completed: small per-draw data (support buffer, driver constants,
     // inline uniform data). align is a power of two.
     UploadAlloc upload(VkDeviceSize size, VkDeviceSize align);
+    VkBuffer upload_buffer() const;   // the slot's upload buffer ([nvn] set_reuse_census: bindings into it are per-submission copies)
     // A staging buffer for texture data (own buffer when large). Freed when the submission has completed.
     UploadAlloc staging(VkDeviceSize size);
     // A staging buffer somebody else made and filled (background texture preparation): freed like the ones above when the submission has completed.

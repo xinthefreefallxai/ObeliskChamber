@@ -785,6 +785,8 @@ Slot& acquire_slot() {
 }  // namespace
 
 // ---- Frame ---------------------------------------------------------------------------------------------------------------
+VkBuffer Frame::upload_buffer() const { return slot ? static_cast<const Slot*>(slot)->upload.buffer : VK_NULL_HANDLE; }
+
 UploadAlloc Frame::upload(VkDeviceSize size, VkDeviceSize align) {
     Slot& s = *static_cast<Slot*>(slot);
     if (align == 0) align = 16;

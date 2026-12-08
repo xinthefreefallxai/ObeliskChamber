@@ -2547,6 +2547,58 @@ PushSet0 g_push0;
 std::vector<std::unique_ptr<PushSet0>> g_push_stack;   // bind_sets takes set 0's writes out of g_push0 at once, into the one of its depth
 size_t g_bind_depth = 0;
 
+// [nvn] set_reuse_census = 1 (measurement only): how many of the descriptor sets a frame makes (misses of the per-submission set cache)
+// have the same contents as a set made in the previous frame or earlier in this one (a set kept for the whole frame, or across frames,
+// keyed by its inputs, would serve them: the Cemu model), and how many would match if uniform/storage buffer offsets were left out (dynamic
+// offsets). One log line every 600 presents, per frame. Pair it with [nvn] replay_stats for the time the miss path takes.
+namespace setcensus {
+struct St {
+    std::unordered_set<uint64_t> cur, prev, ocur, oprev;
+    uint64_t sets = 0, hits = 0, misses = 0, same_frame = 0, prev_frame = 0, ofs_frame = 0, ofs_prev = 0, upload_sets = 0, frames = 0;
+};
+St& st() {
+    static St s;
+    return s;
+}
+bool g_on = false;
+bool on() {
+    static const bool v = [] {
+        g_on = nxrt::config_get_bool("nvn", "set_reuse_census", false);
+        if (g_on) NXLOG_I(kTag, "set_reuse_census on: descriptor set misses checked against the sets of this and the previous frame (a line every 600 presents)");
+        return g_on;
+    }();
+    return v;
+}
+void note(uint64_t key, uint64_t okey, bool uploads, bool hit) {
+    St& c = st();
+    ++c.sets;
+    if (hit) { ++c.hits; return; }
+    ++c.misses;
+    if (uploads) ++c.upload_sets;
+    if (c.cur.count(key)) ++c.same_frame;
+    else if (c.prev.count(key)) ++c.prev_frame;
+    else if (c.ocur.count(okey)) ++c.ofs_frame;
+    else if (c.oprev.count(okey)) ++c.ofs_prev;
+    c.cur.insert(key);
+    c.ocur.insert(okey);
+}
+void present() {
+    St& c = st();
+    c.prev.swap(c.cur);
+    c.cur.clear();
+    c.oprev.swap(c.ocur);
+    c.ocur.clear();
+    if (++c.frames < 600) return;
+    const double n = static_cast<double>(c.frames), m = c.misses ? static_cast<double>(c.misses) : 1.0;
+    NXLOG_I(kTag, "set reuse census, per frame over %llu presents: %.1f sets (%.1f cache hits), %.1f made (%.1f bind the upload buffer). Of those "
+                  "made, equal to a set made earlier: this frame %.1f (%.0f%%), previous frame %.1f (%.0f%%); equal but for buffer offsets and "
+                  "upload copies: this frame %.1f (%.0f%%), previous frame %.1f (%.0f%%)",
+            static_cast<unsigned long long>(c.frames), c.sets / n, c.hits / n, c.misses / n, c.upload_sets / n, c.same_frame / n, 100.0 * c.same_frame / m,
+            c.prev_frame / n, 100.0 * c.prev_frame / m, c.ofs_frame / n, 100.0 * c.ofs_frame / m, c.ofs_prev / n, 100.0 * c.ofs_prev / m);
+    c.sets = c.hits = c.misses = c.same_frame = c.prev_frame = c.ofs_frame = c.ofs_prev = c.upload_sets = c.frames = 0;
+}
+}  // namespace setcensus
+
 VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
     if (t_set_scratch.size() <= t_set_depth) t_set_scratch.push_back(std::make_unique<SetScratch>());
     SetScratch& sc = *t_set_scratch[t_set_depth];
@@ -2564,7 +2616,14 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
     iinfo.reserve(nb);
     tinfo.reserve(nb);
     uint64_t key = 1469598103934665603ull + set;
-    auto mix = [&](uint64_t v) { key = (key ^ v) * 1099511628211ull; };
+    // [nvn] set_reuse_census: okey is the same without uniform/storage buffer offsets (what dynamic offsets would leave out), and with a
+    // binding into the submission's upload buffer (push constants, the support buffer, copied uniform data) as "an upload of this size":
+    // that buffer is one per submission slot, so its handle never repeats in the next submissions
+    const bool census = setcensus::on();
+    uint64_t okey = key;
+    bool uploads = false;
+    const VkBuffer upbuf = census ? F->upload_buffer() : VK_NULL_HANDLE;
+    auto mix = [&](uint64_t v) { key = (key ^ v) * 1099511628211ull; okey = (okey ^ v) * 1099511628211ull; };
     mix(reinterpret_cast<uint64_t>(pl.layout));
     for (const BindingDesc& d : pl.bindings) {
         if (d.set != set) continue;
@@ -2734,7 +2793,11 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
             }
             binfo.push_back(bi);
             w.pBufferInfo = &binfo.back();
-            mix(reinterpret_cast<uint64_t>(bi.buffer)); mix(bi.offset); mix(bi.range);
+            key = (key ^ reinterpret_cast<uint64_t>(bi.buffer)) * 1099511628211ull;
+            if (census && bi.buffer && bi.buffer == upbuf) { uploads = true; okey = (okey ^ 0x55504c44ull) * 1099511628211ull; }
+            else okey = (okey ^ reinterpret_cast<uint64_t>(bi.buffer)) * 1099511628211ull;
+            key = (key ^ bi.offset) * 1099511628211ull;
+            mix(bi.range);
         } else if (d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
             const uint8_t int_comp = int_sampler_for(pl, d);    // the integer sampler variant of a compute shader (do_dispatch)
             const int component = int_comp ? int_comp : b.image.component == ScalarType::Sint ? 2 : b.image.component == ScalarType::Uint ? 3 : 1;
@@ -2893,7 +2956,9 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
         g_rs.set_writes += writes.size();
         return VK_NULL_HANDLE;
     }
-    if (const VkDescriptorSet hit = g_set_cache.find(key)) { ++g_rs.set_hits; return hit; }
+    const VkDescriptorSet hit = g_set_cache.find(key);
+    if (census) setcensus::note(key, okey, uploads, hit != VK_NULL_HANDLE);   // [nvn] set_reuse_census
+    if (hit) { ++g_rs.set_hits; return hit; }
     if (rs_on()) {   // replay_stats: what differs from the last set made for this layout
         struct D { uint32_t binding, type; uint64_t a, b, c; };
         static std::unordered_map<VkDescriptorSetLayout, std::vector<D>> last;
@@ -6630,6 +6695,7 @@ void replay_request_trace() { g_trace_req.store(true); }
 
 void replay_frame_presented(bool again) {
     if (again) return;   // the same frame shown again: its verdict stands
+    if (setcensus::g_on || setcensus::on()) setcensus::present();   // [nvn] set_reuse_census
     // The UI's white is ui_nits when the scene got the gain, or when the frame drew no scene (a 2D screen: all of it is UI) in a game whose
     // tone map was recognised. Otherwise (the scene missed the gain: alpha test, no patch, a copy or compute as the last pass) paper white.
     extras::hdr_set_ui_white_frame(g_ui_split && (g_gain_frame || (g_tonemap_seen && !g_tonemap_frame)));
