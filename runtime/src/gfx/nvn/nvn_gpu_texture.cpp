@@ -73,6 +73,10 @@ uint32_t resid_ms() {
     return v ? v : resid_clock();      // before the first submission
 }
 
+// [nvn] tex_set_memo (nvn_replay.cpp): bumped whenever an image's views are dropped (image remade, defragmented, moved) and whenever an
+// image record is made, so a sampled view kept from an earlier set is known to still be the one tex_sampled_view would give.
+std::atomic<uint64_t> g_view_epoch{1};
+
 struct TexGpu {
     bool promoted = false;                              // HDR scene pipeline: an 8-bit sRGB render target kept as RGBA16F (src/gfx/extras/hdr_nvn.h)
     gfx::Image img;                                     // the image; created without a view (views are cached below)
@@ -774,6 +778,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     RtPhase ht_image(nxrt::kHpRenderImage);
     if (ht_image.on) g_rt_images.fetch_add(1, std::memory_order_relaxed);
     auto* g = new TexGpu();
+    g_view_epoch.fetch_add(1, std::memory_order_relaxed);   // [nvn] tex_set_memo: a new record (its address may be an old one's)
     { std::lock_guard<std::mutex> lk(g_live_mu); g_live_set.insert(g); }
     g_gauge_textures_live.add(1);
     t->gpu = g;
@@ -2064,6 +2069,7 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
     std::vector<VkImageView> views;
     for (auto& kv : g->views) views.push_back(kv.second);
     g->views.clear();
+    g_view_epoch.fetch_add(1, std::memory_order_relaxed);   // [nvn] tex_set_memo
     g->last_view = VK_NULL_HANDLE;
     defer_destroy_vk([old, views]() mutable {
         for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
@@ -2163,6 +2169,7 @@ uint64_t tex_demote(Texture* t, TexGpu* g, Frame& f) {
     std::vector<VkImageView> views;
     for (auto& kv : g->views) views.push_back(kv.second);
     g->views.clear();
+    g_view_epoch.fetch_add(1, std::memory_order_relaxed);   // [nvn] tex_set_memo
     g->last_view = VK_NULL_HANDLE;
     g->last_key = {};
     defer_destroy_vk([old, views]() mutable {
@@ -2235,6 +2242,7 @@ uint64_t tex_move(Texture* t, TexGpu* g, Frame& f) {
     std::vector<VkImageView> views;
     for (auto& kv : g->views) views.push_back(kv.second);
     g->views.clear();
+    g_view_epoch.fetch_add(1, std::memory_order_relaxed);   // [nvn] tex_set_memo
     g->last_view = VK_NULL_HANDLE;
     g->last_key = {};
     defer_destroy_vk([old, views]() mutable {
@@ -2326,6 +2334,7 @@ bool tex_remake_from_bc5(Texture* t, TexGpu* g) {
     std::vector<VkImageView> views;
     for (auto& kv : g->views) views.push_back(kv.second);
     g->views.clear();
+    g_view_epoch.fetch_add(1, std::memory_order_relaxed);   // [nvn] tex_set_memo
     g->last_view = VK_NULL_HANDLE;
     g->last_key = {};
     g->sampled_formats.clear();
@@ -2452,6 +2461,7 @@ static bool tex_move_at(Texture* t, TexGpu* g, Frame& f, VmaAllocation dst, std:
     old_images.push_back(g->img.image);
     for (auto& kv : g->views) old_views.push_back(kv.second);
     g->views.clear();
+    g_view_epoch.fetch_add(1, std::memory_order_relaxed);   // [nvn] tex_set_memo
     g->last_view = VK_NULL_HANDLE;
     g->last_key = {};
     g->img.image = ni;
@@ -3672,6 +3682,16 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
     }
     if (!g->last_sampled_ok) return bad_view(*t, "view format does not support sampling");
     return view_for(*g, req.type, bl, nl, bly, nly, fmt, asp, req.swizzle);
+}
+
+uint64_t tex_view_epoch() { return g_view_epoch.load(std::memory_order_relaxed); }
+
+// What tex_sampled_view notes about a use, for a binding served from [nvn] tex_set_memo: the residency marks.
+void tex_note_sampled(Texture* t) {
+    TexGpu* g = t ? t->gpu : nullptr;
+    if (!g || g->failed) return;
+    g->sampled_at.store(static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed)) + 1, std::memory_order_relaxed);
+    if (!g_resid_pool_view) g->seen_ms.store(resid_ms(), std::memory_order_relaxed);
 }
 
 uint8_t tex_int_sampler_component(Texture* t, VkFormat requested) {
