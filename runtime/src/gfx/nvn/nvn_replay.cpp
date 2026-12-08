@@ -943,7 +943,11 @@ void maybe_split() {
 // starts (the TotK recomp's parallel recording model). The render thread's replay time inside submissions is cut into segments at each
 // vkCmdBeginRendering; at each present the best split of the frame's segments into 2, 3 and 4 contiguous chunks gives the longest chunk,
 // the critical path if every chunk ran on its own thread with no setup cost (a lower bound: each chunk needs its state set up again).
-// One log line every 600 presents.
+// One log line every 600 presents. The same split is also given cut only at quiet pass starts: no compute result held for a later read
+// (out_any), no dispatch or update barrier owed (g_cs_open, g_wm_open), no pass writes pending (g_pending): the points where a chunk could
+// begin without the state an earlier chunk leaves open.
+bool chunk_quiet();   // defined after the dispatch and update barrier trackers
+void census_pass_start();   // [nvn] set_reuse_census (defined with it)
 namespace chunkc {
 bool g_on = false;
 bool on() {
@@ -956,9 +960,11 @@ bool on() {
 }
 struct St {
     std::vector<uint64_t> seg;
+    std::vector<uint8_t> quiet;   // quiet[i]: the cut after seg[i] is at a quiet pass start
+    std::vector<uint64_t> qseg;   // scratch: the segments merged between quiet cuts
     uint64_t t0 = 0;
-    uint64_t frames = 0, segs = 0;
-    double total = 0, crit[3] = {}, largest = 0;
+    uint64_t frames = 0, segs = 0, qsegs = 0;
+    double total = 0, crit[3] = {}, largest = 0, qcrit[3] = {}, qlargest = 0;
 };
 St& st() {
     static St s;
@@ -968,14 +974,16 @@ uint64_t now_ns() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 void begin() { st().t0 = now_ns(); }
-void cut() {   // a pass starts, or the submission ends
+void cut_as(bool quiet) {
     St& c = st();
     if (!c.t0) return;
     const uint64_t t = now_ns();
     c.seg.push_back(t - c.t0);
+    c.quiet.push_back(quiet ? 1 : 0);
     c.t0 = t;
 }
-void end() { cut(); st().t0 = 0; }
+void cut() { cut_as(chunk_quiet()); }   // a pass starts
+void end() { cut_as(true); st().t0 = 0; }   // the submission ends: a chunk boundary in any case (its own command buffer)
 // The smallest possible longest chunk when `v` is cut into at most k contiguous chunks (binary search on the answer, greedy check).
 uint64_t best_split(const std::vector<uint64_t>& v, int k) {
     uint64_t lo = 0, hi = 0;
@@ -1000,9 +1008,21 @@ void present() {
         c.total += static_cast<double>(total);
         c.largest += static_cast<double>(largest);
         for (int k = 2; k <= 4; ++k) c.crit[k - 2] += static_cast<double>(best_split(c.seg, k));
+        c.qseg.clear();
+        uint64_t run = 0;
+        for (size_t i = 0; i < c.seg.size(); ++i) {
+            run += c.seg[i];
+            if (c.quiet[i] || i + 1 == c.seg.size()) { c.qseg.push_back(run); run = 0; }
+        }
+        uint64_t qlargest = 0;
+        for (uint64_t x : c.qseg) qlargest = std::max(qlargest, x);
+        c.qlargest += static_cast<double>(qlargest);
+        for (int k = 2; k <= 4; ++k) c.qcrit[k - 2] += static_cast<double>(best_split(c.qseg, k));
         c.segs += c.seg.size();
+        c.qsegs += c.qseg.size();
         c.frames++;
         c.seg.clear();
+        c.quiet.clear();
     }
     if (c.frames < 600) return;
     const double n = static_cast<double>(c.frames);
@@ -1011,9 +1031,14 @@ void present() {
             static_cast<unsigned long long>(c.frames), c.total / n / 1e6, static_cast<double>(c.segs) / n, c.largest / n / 1e6, c.crit[0] / n / 1e6,
             c.crit[1] / n / 1e6, c.crit[2] / n / 1e6, c.crit[0] ? c.total / c.crit[0] : 0.0, c.crit[1] ? c.total / c.crit[1] : 0.0,
             c.crit[2] ? c.total / c.crit[2] : 0.0);
-    c.frames = c.segs = 0;
-    c.total = c.largest = 0;
+    NXLOG_I(kTag, "chunk ceiling at quiet pass starts only: %.0f segments (largest %.2f ms); longest chunk with 2 / 3 / 4 threads %.2f / %.2f / %.2f ms "
+                  "(x%.2f / x%.2f / x%.2f)",
+            static_cast<double>(c.qsegs) / n, c.qlargest / n / 1e6, c.qcrit[0] / n / 1e6, c.qcrit[1] / n / 1e6, c.qcrit[2] / n / 1e6,
+            c.qcrit[0] ? c.total / c.qcrit[0] : 0.0, c.qcrit[1] ? c.total / c.qcrit[1] : 0.0, c.qcrit[2] ? c.total / c.qcrit[2] : 0.0);
+    c.frames = c.segs = c.qsegs = 0;
+    c.total = c.largest = c.qlargest = 0;
     c.crit[0] = c.crit[1] = c.crit[2] = 0;
+    c.qcrit[0] = c.qcrit[1] = c.qcrit[2] = 0;
 }
 }  // namespace chunkc
 
@@ -1140,6 +1165,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false) {
     (void)last;
     gstamp("pass setup");
     if (chunkc::g_on) chunkc::cut();     // [nvn] chunk_ceiling
+    census_pass_start();                 // [nvn] set_reuse_census: the per-pass cache count
     vkCmdBeginRendering(F->cb, &ri);
     P.open = true;
     if (pass_labels_on()) {
@@ -2652,6 +2678,8 @@ bool storage_probe_skip() {
 namespace setcensus {
 struct St {
     std::unordered_set<uint64_t> cur, prev, ocur, oprev;
+    std::unordered_set<uint64_t> pass;   // the keys of this render pass's sets: a cache kept per pass (one per chunk) would hit these
+    uint64_t pass_hits = 0;
     uint64_t sets = 0, hits = 0, misses = 0, same_frame = 0, prev_frame = 0, ofs_frame = 0, ofs_prev = 0, upload_sets = 0, frames = 0;
     // time in build_set by binding kind (TSC ticks), and the window's TSC and clock at its start (ticks to ns)
     static constexpr int kKinds = 13;
@@ -2710,6 +2738,7 @@ void note(uint64_t key, uint64_t okey, bool uploads, bool hit) {
     struct Self { St& c; uint64_t t; ~Self() { c.self += __rdtsc() - t; } } self{c, t};
     if (!c.tsc0) { c.tsc0 = t; c.t0 = std::chrono::steady_clock::now(); }   // the first window's start
     ++c.sets;
+    if (!c.pass.insert(key).second) ++c.pass_hits;   // seen earlier in this pass
     if (hit) { ++c.hits; return; }
     ++c.misses;
     if (uploads) ++c.upload_sets;
@@ -2751,16 +2780,21 @@ void present() {
             len += std::snprintf(buf + len, sizeof buf - static_cast<size_t>(len), "%s%s %.0f us (%.0f)", len ? ", " : "", kName[i], us, c.nk[i] / n);
             if (len >= static_cast<int>(sizeof buf) - 64) break;
         }
-        NXLOG_I(kTag, "set build time per frame by binding kind (count): %s; total %.0f us", buf, sum);
+        NXLOG_I(kTag, "set cache if kept per render pass instead of per submission (parallel chunks): %.1f hits per frame vs %.1f", c.pass_hits / n, c.hits / n);
+    NXLOG_I(kTag, "set build time per frame by binding kind (count): %s; total %.0f us", buf, sum);
     }
     c.t0 = now;
     c.tsc0 = tsc;
     std::fill(std::begin(c.tk), std::end(c.tk), 0);
     std::fill(std::begin(c.nk), std::end(c.nk), 0);
     c.self = 0;
+    c.pass_hits = 0;
     c.sets = c.hits = c.misses = c.same_frame = c.prev_frame = c.ofs_frame = c.ofs_prev = c.upload_sets = c.frames = 0;
 }
 }  // namespace setcensus
+void census_pass_start() {
+    if (setcensus::g_on) setcensus::st().pass.clear();
+}
 
 // [nvn] tex_set_memo (default off): a set made only of sampled textures (combined image samplers) is kept across submissions and frames
 // keyed by what the game bound (the texture handles, and the integer sampler variant), with the image infos its bindings got. When the
@@ -6153,6 +6187,8 @@ void do_downsample(const P_Downsample& p) {
 // (nothing recorded in between, ranges apart) needs no barrier before it, and the barrier after it waits for the next command that is not
 // an update (wm_close from the interpreter): a run costs two barriers instead of two per update.
 bool g_wm_open = false;                                    // updates recorded without their trailing barrier
+// [nvn] chunk_ceiling: a pass start where a chunk could begin without state an earlier one left open (see chunkc)
+bool chunk_quiet() { return !out_any() && !g_cs_open && !g_wm_open && g_pending.empty(); }
 VkCommandBuffer g_wm_cb = VK_NULL_HANDLE;
 uint64_t g_wm_mark = 0;                                    // memory_barrier_count(g_wm_cb) after the last update
 std::vector<std::pair<uint64_t, uint64_t>> g_wm_ranges;     // the open updates' [addr, end)
