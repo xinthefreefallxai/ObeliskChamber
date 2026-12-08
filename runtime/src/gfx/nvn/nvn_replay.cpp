@@ -965,6 +965,8 @@ struct St {
     uint64_t t0 = 0;
     uint64_t frames = 0, segs = 0, qsegs = 0;
     double total = 0, crit[3] = {}, largest = 0, qcrit[3] = {}, qlargest = 0;
+    bool cur_depth = false;       // the running segment belongs to a pass without colour attachments
+    double depth_ns = 0, depth_n = 0;   // replay time and count of depth-only pass segments
 };
 St& st() {
     static St s;
@@ -973,17 +975,19 @@ St& st() {
 uint64_t now_ns() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
-void begin() { st().t0 = now_ns(); }
-void cut_as(bool quiet) {
+void begin() { st().t0 = now_ns(); st().cur_depth = false; }
+void cut_as(bool quiet, bool next_depth) {
     St& c = st();
     if (!c.t0) return;
     const uint64_t t = now_ns();
     c.seg.push_back(t - c.t0);
     c.quiet.push_back(quiet ? 1 : 0);
+    if (c.cur_depth) { c.depth_ns += static_cast<double>(t - c.t0); c.depth_n += 1; }
+    c.cur_depth = next_depth;
     c.t0 = t;
 }
-void cut() { cut_as(chunk_quiet()); }   // a pass starts
-void end() { cut_as(true); st().t0 = 0; }   // the submission ends: a chunk boundary in any case (its own command buffer)
+void cut(bool depth_only) { cut_as(chunk_quiet(), depth_only); }   // a pass starts (depth_only: it has no colour attachment)
+void end() { cut_as(true, false); st().t0 = 0; }   // the submission ends: a chunk boundary in any case (its own command buffer)
 // The smallest possible longest chunk when `v` is cut into at most k contiguous chunks (binary search on the answer, greedy check).
 uint64_t best_split(const std::vector<uint64_t>& v, int k) {
     uint64_t lo = 0, hi = 0;
@@ -1035,6 +1039,9 @@ void present() {
                   "(x%.2f / x%.2f / x%.2f)",
             static_cast<double>(c.qsegs) / n, c.qlargest / n / 1e6, c.qcrit[0] / n / 1e6, c.qcrit[1] / n / 1e6, c.qcrit[2] / n / 1e6,
             c.qcrit[0] ? c.total / c.qcrit[0] : 0.0, c.qcrit[1] ? c.total / c.qcrit[1] : 0.0, c.qcrit[2] ? c.total / c.qcrit[2] : 0.0);
+    NXLOG_I(kTag, "chunk ceiling: depth-only passes (no colour attachment) take %.2f ms of the replay per frame in %.0f segments (%.0f%%)",
+            c.depth_ns / n / 1e6, c.depth_n / n, c.total > 0 ? 100.0 * c.depth_ns / c.total : 0.0);
+    c.depth_ns = c.depth_n = 0;
     c.frames = c.segs = c.qsegs = 0;
     c.total = c.largest = c.qlargest = 0;
     c.crit[0] = c.crit[1] = c.crit[2] = 0;
@@ -1164,7 +1171,11 @@ bool ensure_pass(bool depth_ro = false, bool writes = false) {
     }
     (void)last;
     gstamp("pass setup");
-    if (chunkc::g_on) chunkc::cut();     // [nvn] chunk_ceiling
+    if (chunkc::g_on) {                  // [nvn] chunk_ceiling
+        bool any_color = false;
+        for (uint32_t i = 0; i < ri.colorAttachmentCount; ++i) any_color |= ri.pColorAttachments[i].imageView != VK_NULL_HANDLE;
+        chunkc::cut(!any_color);
+    }
     census_pass_start();                 // [nvn] set_reuse_census: the per-pass cache count
     vkCmdBeginRendering(F->cb, &ri);
     P.open = true;
