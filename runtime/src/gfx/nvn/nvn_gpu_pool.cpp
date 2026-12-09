@@ -1471,11 +1471,38 @@ bool resolve_read_lean() {
     return on;
 }
 
-BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
+// [nvn] buf_bind_lean (A/B, default off): a draw's storage buffer that resolve_read serves does its storage_probe row in the same
+// pool lookup and mirror lookup (storage_read_probed) instead of two more of each; a bind read from the pool skips the diagnostics of
+// why (the "host binds by why" counts of the pool stats line stay 0); the device/host bind counters (render thread only) take a plain
+// load and store instead of a locked add. Read once.
+bool buf_bind_lean() {
+    static const bool on = [] {
+        const bool v = config_get_bool("nvn", "buf_bind_lean", false);
+        if (v) NXLOG_I(kTag, "buf_bind_lean on: storage buffer binds probed and read in one lookup; host-bind reasons not counted");
+        return v;
+    }();
+    return on;
+}
+
+namespace {
+// resolve_read; probe >= 0 (0 vertex, 1 other graphics stages) also counts the bind's storage_probe row, from the same lookups.
+// storage_probe's row: 0 copy valid, 1 copy not valid, 2 not eligible; worked out where storage_probe would, before mirror_chunk.
+BufRef resolve_read_core(uint64_t gpu_address, uint64_t size, int use, int probe) {
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
     uint64_t poff = 0;
     BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff);
+    const bool lean = buf_bind_lean();
+    // the bind counters have one writer (the render thread): under buf_bind_lean a plain load and store instead of a locked add
+    auto bump = [lean](std::atomic<int64_t>& a) {
+        if (lean) a.store(a.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        else a.fetch_add(1, std::memory_order_relaxed);
+    };
+    int row = 2;
+    struct Probe {
+        int s; int& row; uint64_t size;
+        ~Probe() { if (s >= 0) { g_sto_n[s][row]++; g_sto_bytes[s][row] += size; } }
+    } pr{probe, row, size};
     if (!g_mirror_on) return out;
     if (!out.ok || !pg || !size) { g_use_skip[use]++; g_skip_why[0]++; return out; }
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
@@ -1484,6 +1511,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
     if (!m || last >= m->npages) { g_use_skip[use]++; g_skip_why[2]++; return out; }
     const uint64_t chunk_pages = kChunkBytes / kPageBytes;
     if (first / chunk_pages != last / chunk_pages) { g_use_skip[use]++; g_skip_why[3]++; return out; }
+    if (probe >= 0) row = range_valid(*m, first, last - first + 1) ? 0 : 1;
     const VkBuffer cb = mirror_chunk(*m, first);
     if (!cb) { g_use_skip[use]++; g_skip_why[4]++; return out; }
     if (range_valid(*m, first, last - first + 1) || (out_lazy() && new_servable(*m, first, last))) {
@@ -1501,12 +1529,12 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
                 if (via_tv) ++g_hotcopy_binds;
             }
         }
-        g_st_dev_binds.fetch_add(1, std::memory_order_relaxed);
+        bump(g_st_dev_binds);
         g_use_dev[use]++;
         return out;
     }
     g_use_host[use]++;
-    {   // diagnostics: why this bind was not served by the copy (the first page of the range that is not valid)
+    if (!lean) {   // diagnostics: why this bind was not served by the copy (the first page of the range that is not valid)
         const uint32_t now_d = presents_now();
         uint64_t bp = first;
         for (uint64_t p = first; p <= last; ++p) if (!page_valid(*m, p)) { bp = p; break; }
@@ -1530,9 +1558,14 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
     }
     for (uint64_t p = first; p <= last; ++p) bit_put(m->want, p, true);
     m->any_want = true;
-    g_st_host_binds.fetch_add(1, std::memory_order_relaxed);
+    bump(g_st_host_binds);
     return out;
 }
+}  // namespace
+
+BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) { return resolve_read_core(gpu_address, size, use, -1); }
+// [nvn] buf_bind_lean: storage_probe(gpu_address, size, vertex) and resolve_read(gpu_address, size, kReadStorage) in one
+BufRef storage_read_probed(uint64_t gpu_address, uint64_t size, bool vertex) { return resolve_read_core(gpu_address, size, kReadStorage, vertex ? 0 : 1); }
 
 MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size) {
     MirrorSpan s;
