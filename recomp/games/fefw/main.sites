@@ -253,6 +253,13 @@ entryhook 0x710115d330
 # the instruction after `fdiv s8, 1.0, fps` (s8 = 1 / the skeleton's fps at +0x358, s9 = the frame's time, x19 = the portrait), before the
 # accumulator (+0x35c) is loaded; the hook makes each call a full step of the frame's time
 inline 0x7101947e20
+# camera shake (ObeliskChamber_shake.cpp, [fefw] camera_shake): the script functions QuakeOnce (s0 power), QuakeFade (s1 power) and
+# QuakeLoopStart (s0 power); the entry hooks scale the power and continue
+entryhook 0x7100e2b0b0
+entryhook 0x7100e2b190
+entryhook 0x7100e2b280
+# the cutscene camera's shake step, after `ldr s4, [x19, #0xd0]` (its fade weight, which then multiplies the shake's x and y offsets)
+inline 0x71011eb018
 # Sites EmblemWeave lifts with, kept here so code mods made for it find the same sites (no hook of this port uses them; a site with
 # no hook attached only passes through). EmblemWeave's npc_log: the update's reference position (v2) and the character show / hide call (x0 chara, w1 mode)
 inline 0x7101041d7c
