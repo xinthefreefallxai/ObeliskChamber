@@ -2857,6 +2857,16 @@ void note(std::chrono::steady_clock::duration d) {
     c.ns += ns;
     c.frame_ns += ns;
     if (ns > c.max_ns) c.max_ns = ns;
+    if (ns >= 1e6) {   // a slow call: when it happened (in play or while loading, and how long after pacing came back)
+        static int logged = 0;
+        if (logged++ < 200) {
+            const uint64_t p = counters().presents.load(std::memory_order_relaxed);
+            const uint64_t on_at = g_pacing_on_present.load(std::memory_order_relaxed);
+            NXLOG_I(kTag, "mirror_submit_timing: slow call %.2f ms at present %llu, %s, %lld presents after pacing came back", ns / 1e6,
+                    static_cast<unsigned long long>(p), nxrt::frame_limiter_unpaced() ? "unpaced (loading)" : "paced (play)",
+                    on_at && p >= on_at ? static_cast<long long>(p - on_at) : -1LL);
+        }
+    }
 }
 void present() {
     St& c = st();
