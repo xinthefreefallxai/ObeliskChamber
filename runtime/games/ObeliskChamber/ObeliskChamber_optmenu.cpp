@@ -565,7 +565,7 @@ const Row kRows[] = {
     FN_ROW(kPageAccess, "Filter Strength", "How strongly the Colour Blind Filter shifts colours. Applies at once.", [] { return 4; }, strength_get,
            [](int i) { edit([i](play::Settings& s) { s.extras.picture.colour_blind_strength = kStrengths[i]; }); },
            [](int i, char* o, size_t n) { std::snprintf(o, n, "%s", i >= 0 && i < 4 ? kStrengthNames[i] : "Other"); }),
-    INI_ROW(kPageAccess, "Motion Blur", "The blur on fast camera moves. Reduced halves it; Off can help with motion sickness. Applies on restart.", "fefw",
+    INI_ROW(kPageAccess, "Motion Blur", "Subtle camera blur on fast moves, only in some scenes: Off may look the same. Off can help with motion sickness. Applies on restart.", "fefw",
             "motion_blur", "full", kReflNames, kReflVals, nullptr),
 };
 constexpr int kRowCount = static_cast<int>(std::size(kRows));
