@@ -2750,6 +2750,91 @@ void present() {
 }
 }  // namespace texmemo
 
+// [nvn] ubo_handle_census = 1 (measurement only): of the draws whose only change is uniform buffers (same layout and command buffer as
+// the sets bound, no feedback loop), how many take the uniform-only rebind (ubo_only_rebind), how many miss it only because another set
+// reads a texture handle out of a uniform block and those handle words are the same as when the sets were bound (a rebind that compared
+// them would serve those draws exactly), how many of those have other handle words, and how many miss it for another binding kind.
+// One log line every 600 presents, per frame.
+namespace ubocensus {
+constexpr const char* kTag = "nvn.replay";
+enum Kind { kUboOnly, kHandlesOnly, kOther };
+struct St {
+    std::unordered_map<const ProgLayout*, int> kind;
+    std::vector<uint64_t> saved;      // handle words of the bound sets' HandleInUniform bindings outside set 0
+    const ProgLayout* saved_pl = nullptr;
+    uint64_t draws = 0, ubo_draws = 0, fast = 0, same = 0, differ = 0, other = 0, notsame = 0, frames = 0;
+};
+St& st() {
+    static St s;
+    return s;
+}
+bool on() {
+    static const bool o = [] {
+        const bool v = nxrt::config_get_int("nvn", "ubo_handle_census", 0) > 0;
+        if (v) NXLOG_I(kTag, "ubo_handle_census on: uniform-only draws counted by why they rebuild their sets (a line every 600 presents)");
+        return v;
+    }();
+    return o;
+}
+int kind_of(const ProgLayout& pl) {
+    St& c = st();
+    auto it = c.kind.find(&pl);
+    if (it != c.kind.end()) return it->second;
+    int k = pl.ubo_only ? kUboOnly : kHandlesOnly;
+    if (k != kUboOnly && !pl.push_set0) k = kOther;   // set 0 not pushed: no uniform-only rebind at all
+    else if (k != kUboOnly) {
+        bool handles = false, other = false;
+        for (const BindingDesc& d : pl.bindings) {
+            if (d.set == 0) continue;
+            const NvnSource src = d.shader->refl.bindings[d.index].nvn.source;
+            if (src == NvnSource::HandleInUniform) handles = true;
+            else if (src == NvnSource::UniformBlock || src == NvnSource::UniformAsStorage || src == NvnSource::PushConstants) other = true;
+        }
+        k = (handles && !other) ? kHandlesOnly : kOther;
+    }
+    c.kind.emplace(&pl, k);
+    return k;
+}
+void handles_of(const ProgLayout& pl, std::vector<uint64_t>& out) {
+    out.clear();
+    for (const BindingDesc& d : pl.bindings)
+        if (d.set != 0 && d.shader->refl.bindings[d.index].nvn.source == NvnSource::HandleInUniform) out.push_back(texture_handle_of(d));
+}
+// after a graphics draw bound its sets
+void bound(const ProgLayout& pl) {
+    St& c = st();
+    c.saved_pl = &pl;
+    if (kind_of(pl) == kHandlesOnly) handles_of(pl, c.saved);
+    else c.saved.clear();
+}
+// every graphics draw: uboonly = only uniform buffers changed since the sets were bound; same = same layout and command buffer, no
+// feedback loop; fast = it took the uniform-only rebind
+void draw(const ProgLayout& pl, bool uboonly, bool same, bool fast) {
+    St& c = st();
+    ++c.draws;
+    if (!uboonly) return;
+    ++c.ubo_draws;
+    if (fast) { ++c.fast; return; }
+    if (!same) { ++c.notsame; return; }
+    const int k = kind_of(pl);
+    if (k != kHandlesOnly || c.saved_pl != &pl) { ++c.other; return; }
+    static thread_local std::vector<uint64_t> now;
+    handles_of(pl, now);
+    if (now == c.saved) ++c.same;
+    else ++c.differ;
+}
+void present() {
+    St& c = st();
+    if (++c.frames < 600) return;
+    const double n = static_cast<double>(c.frames);
+    NXLOG_I(kTag, "ubo_handle_census, per frame over %llu presents: %.0f draws, %.0f with only uniform buffers changed: %.0f uniform-only "
+                  "rebinds, %.0f blocked only by texture handles in uniforms with the same handle words, %.0f with other words, %.0f blocked by "
+                  "another binding kind, %.0f another layout or command buffer or a feedback loop",
+            static_cast<unsigned long long>(c.frames), c.draws / n, c.ubo_draws / n, c.fast / n, c.same / n, c.differ / n, c.other / n, c.notsame / n);
+    c.draws = c.ubo_draws = c.fast = c.same = c.differ = c.other = c.notsame = c.frames = 0;
+}
+}  // namespace ubocensus
+
 VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
     if (t_set_scratch.size() <= t_set_depth) t_set_scratch.push_back(std::make_unique<SetScratch>());
     SetScratch& sc = *t_set_scratch[t_set_depth];
@@ -3977,10 +4062,12 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     // and storage buffers they hold are what the draw would resolve again). Anything else since then (a bind, a new pass or command
     // buffer, another program, a feedback loop) takes the full path.
     bool ubo_fast = false;
+    const bool uc_ubo = (g_dirty & kDescUbo) && !(g_dirty & kDesc);   // [nvn] ubo_handle_census
     if (g_dirty & kDescUbo) {
         ubo_fast = !(g_dirty & kDesc) && pl->ubo_only && pl == g_sets_pl && F->cb == g_sets_cb && !g_fb_seen && ubo_only_rebind_on();
         if (!ubo_fast) g_dirty |= kDesc;
     }
+    if (ubocensus::on()) ubocensus::draw(*pl, uc_ubo, pl == g_sets_pl && F->cb == g_sets_cb && !g_fb_seen, ubo_fast);
     if (extras::temporal_wanted()) temporal_gbuffer_note();
     rs_mark(kRsHead);
     if (g_dirty & (kDesc | kPipe)) {
@@ -4206,6 +4293,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         bind_sets(*pl, VK_PIPELINE_BIND_POINT_GRAPHICS);
         g_sets_pl = pl;
         g_sets_cb = F->cb;
+        if (ubocensus::on()) ubocensus::bound(*pl);   // [nvn] ubo_handle_census
     }
     rs_mark(kRsSets);
     if (g_alpha_draw) vkCmdPushConstants(F->cb, pl->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof S.alpha_ref, &S.alpha_ref);
@@ -6989,6 +7077,7 @@ void replay_request_trace() { g_trace_req.store(true); }
 void replay_frame_presented(bool again) {
     if (again) return;   // the same frame shown again: its verdict stands
     if (texmemo::on()) texmemo::present();                          // [nvn] tex_set_memo
+    if (ubocensus::on()) ubocensus::present();                      // [nvn] ubo_handle_census
     // The UI's white is ui_nits when the scene got the gain, or when the frame drew no scene (a 2D screen: all of it is UI) in a game whose
     // tone map was recognised. Otherwise (the scene missed the gain: alpha test, no patch, a copy or compute as the last pass) paper white.
     extras::hdr_set_ui_white_frame(g_ui_split && (g_gain_frame || (g_tonemap_seen && !g_tonemap_frame)));
