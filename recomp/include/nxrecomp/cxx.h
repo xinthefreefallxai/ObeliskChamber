@@ -132,6 +132,7 @@ extern "C" void nx_hle_object_pass_c(Ctx *NX_NOESC c, void (*orig)(Ctx *));
 extern "C" void nx_hle_physx_raycast(Ctx *NX_NOESC c, void (*orig)(Ctx *));         // FEFW_HLE_PHYSX_RAYCAST: 0 lifted, 1 native (default)
 extern "C" void nx_hle_physx_raycast_inflated(Ctx *NX_NOESC c, void (*orig)(Ctx *)); // FEFW_HLE_PHYSX_SWEEP: 0 lifted, 1 native (default)
 extern "C" void nx_hle_g3d_bone_axes(Ctx *NX_NOESC c, void (*orig)(Ctx *));          // FEFW_HLE_G3D_BONES: 0 lifted, 1 native (default)
+extern "C" void nx_hle_gfx_slice(Ctx *NX_NOESC c, void (*orig)(Ctx *));              // FEFW_HLE_GFX_SLICES: 0 lifted (default), 1 native, 2 equal-cost slices
 // nn::mem::StandardAllocator (sdk): requests of 64 bytes or less from native slots (FEFW_HLE_SMALL_ALLOC=0: off), the rest to the original
 extern "C" void nx_hle_sa_allocate_aligned(Ctx *NX_NOESC c, void (*orig)(Ctx *));
 extern "C" void nx_hle_sa_free(Ctx *NX_NOESC c, void (*orig)(Ctx *));

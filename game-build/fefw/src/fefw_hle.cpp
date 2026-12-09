@@ -4,6 +4,7 @@
 // needed. Each one keeps the guest function's results exactly or hands the call back to the lifted original (`orig`).
 #include <math.h>
 #include <stdint.h>
+#include <chrono>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1338,4 +1339,237 @@ extern "C" void nx_hle_sa_get_size_of(Ctx* c, void (*orig)(Ctx*)) {
         return;
     }
     orig(c);
+}
+
+// ---- Graphics workers' per-pass recording slices ----------------------------------------------------------------------------------------
+// The game's render passes that record on its 5 graphics workers start one std::function per worker, then the main thread waits for all
+// five. Each worker's function (lambda 0x7100a88d40) records a contiguous slice of the pass's elements: slice = count / 5, worker i takes
+// [i*slice, (i+1)*slice), worker 4 takes the rest. The lists are submitted in worker order, so the draw order is the slices joined.
+// Equal counts are not equal work: the main thread waits for the slowest slice (laptop slow frames, Dec 8 2026: 29-35% of main's time
+// in that join, against 8% in median frames).
+//
+// FEFW_HLE_GFX_SLICES (off by default): 1 = the same slices, written natively (for the A/B baseline and the statistics); 2 = slices of
+// about equal cost: each worker's time per element in this pass's previous join gives a cost curve, and the five boundaries cut it into
+// equal parts (scaled to this join's element count). The elements, their order and the lists they go into are the same as the
+// original's, only the boundaries between lists move; each list starts from a reset state cache, so what is drawn should not change
+// (to check with screenshots).
+// FEFW_HLE_GFX_STATS (needs GFX_SLICES): every 5 s a line in gfx_slices.log (next to NXRT_LOG's file when set): joins, the slowest
+// slice and the mean slice per join, and the spread of the five workers' start times (wake-up).
+namespace {
+
+int env_mode_g(const char* name, int* cache) {
+    int v = __atomic_load_n(cache, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char* e = getenv(name);
+        v = e && e[0] >= '0' && e[0] <= '9' ? e[0] - '0' : 0;   // off unless set
+        __atomic_store_n(cache, v, __ATOMIC_RELAXED);
+        if (v) fprintf(stderr, "fefw_hle: %s=%d\n", name, v);
+    }
+    return v;
+}
+int gfx_slices_mode() { static int m = -1; return env_mode_g("FEFW_HLE_GFX_SLICES", &m); }
+int gfx_stats_mode() { static int m = -1; return gfx_slices_mode() ? env_mode_g("FEFW_HLE_GFX_STATS", &m) : 0; }
+
+inline uint64_t gfx_now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+constexpr uint64_t kBadFunctionCall = 0x710060a310ull;   // the game's throw of std::bad_function_call (an element without its object)
+constexpr int kGfxWorkers = 5;
+
+// One per pass (keyed by its element container): the previous join's per-worker time and element count, double-buffered by join parity.
+// Only one join runs at a time (the main thread starts the five and waits for them before anything else), and the last worker to finish
+// flips the parity before it returns, so every worker of the next join reads the same finished half.
+struct GfxPass {
+    uint64_t key;                                // container address, 0 = free
+    uint32_t parity;                             // which half the next join reads
+    uint32_t done;                               // workers finished in this join
+    uint64_t ns[2][kGfxWorkers];
+    uint32_t n[2][kGfxWorkers];
+    uint64_t start_ns[kGfxWorkers];              // statistics: this join's start times
+};
+constexpr int kGfxPasses = 64;
+GfxPass g_gfx[kGfxPasses];
+
+GfxPass* gfx_pass(uint64_t key) {
+    uint32_t h = uint32_t((key >> 4) * 0x9E3779B1u) >> 26;   // 64 slots
+    for (int probe = 0; probe < kGfxPasses; ++probe, h = (h + 1) & (kGfxPasses - 1)) {
+        uint64_t k = __atomic_load_n(&g_gfx[h].key, __ATOMIC_ACQUIRE);
+        if (k == key) return &g_gfx[h];
+        if (k == 0) {
+            uint64_t expect = 0;
+            if (__atomic_compare_exchange_n(&g_gfx[h].key, &expect, key, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return &g_gfx[h];
+            if (expect == key) return &g_gfx[h];
+        }
+    }
+    return nullptr;   // table full: the pass keeps the game's equal slices
+}
+
+// Boundaries b[0..5] (b[0] = 0, b[5] = count) of about equal cost from the previous join's slices. The previous join's index space is
+// mapped onto this one's by scaling (counts change a little from frame to frame), each previous slice contributing its time spread evenly
+// over its elements. Every worker of a join computes the same boundaries from the same finished half, so slices never overlap or leave
+// gaps whatever the timing.
+void gfx_cost_bounds(const GfxPass& p, uint32_t half, int32_t count, int32_t b[kGfxWorkers + 1]) {
+    uint64_t total_ns = 0;
+    uint32_t total_n = 0;
+    for (int i = 0; i < kGfxWorkers; ++i) { total_ns += p.ns[half][i]; total_n += p.n[half][i]; }
+    b[0] = 0;
+    b[kGfxWorkers] = count;
+    if (total_n == 0 || total_ns == 0 || count < kGfxWorkers) {   // nothing to go by: the game's equal slices
+        const int32_t slice = count / kGfxWorkers;
+        for (int i = 1; i < kGfxWorkers; ++i) b[i] = slice * i;
+        return;
+    }
+    // Walk the previous slices in order; target cost k/5 of the total for boundary k. Positions are in previous elements, then scaled.
+    double acc = 0.0, pos = 0.0;
+    int seg = 0;
+    for (int k = 1; k < kGfxWorkers; ++k) {
+        const double target = double(total_ns) * k / kGfxWorkers;
+        while (seg < kGfxWorkers) {
+            const uint32_t n = p.n[half][seg];
+            const double t = double(p.ns[half][seg]);
+            if (n == 0) { ++seg; continue; }
+            if (acc + t >= target) {
+                const double frac = t > 0.0 ? (target - acc) / t : 0.0;
+                const double at = pos + frac * n;
+                int32_t v = int32_t(at * double(count) / double(total_n) + 0.5);
+                if (v < b[k - 1]) v = b[k - 1];
+                if (v > count) v = count;
+                b[k] = v;
+                break;
+            }
+            acc += t;
+            pos += n;
+            ++seg;
+        }
+        if (seg >= kGfxWorkers) b[k] = count;
+    }
+}
+
+struct GfxStats {
+    uint64_t joins, max_ns, sum_ns, wake_ns, elems;
+};
+GfxStats g_gs;
+uint64_t g_gs_since = 0;
+
+void gfx_stats_log(uint64_t t) {
+    uint64_t since = __atomic_load_n(&g_gs_since, __ATOMIC_ACQUIRE);
+    if (!since) { __atomic_compare_exchange_n(&g_gs_since, &since, t, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); return; }
+    if (t < since || t - since < 5000000000ull) return;
+    if (!__atomic_compare_exchange_n(&g_gs_since, &since, t, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    GfxStats s;
+    uint64_t* from = reinterpret_cast<uint64_t*>(&g_gs);
+    uint64_t* to = reinterpret_cast<uint64_t*>(&s);
+    for (size_t i = 0; i < sizeof s / 8; ++i) to[i] = __atomic_exchange_n(&from[i], 0, __ATOMIC_RELAXED);
+    static char path[1024];
+    if (!path[0]) {   // next to NXRT_LOG's file when it is set, else the working folder
+        const char* e = getenv("NXRT_LOG");
+        size_t dir = 0;
+        if (e) for (size_t i = 0; e[i]; ++i) if (e[i] == '/' || e[i] == '\\') dir = i + 1;
+        if (dir >= sizeof path - 16) dir = 0;
+        if (dir) memcpy(path, e, dir);
+        memcpy(path + dir, "gfx_slices.log", 15);
+    }
+    FILE* f = fopen(path, "a");
+    if (!f) return;
+    const double secs = double(t - since) / 1e9, ms = 1e-6, j = s.joins ? double(s.joins) : 1.0;
+    fprintf(f, "%.1f s: mode %d; joins %.0f/s, elements %.0f/s; per join: slowest slice %.3f ms, mean slice %.3f ms (slowest/mean %.2f), "
+               "start spread %.3f ms; slowest slices %.2f ms/s\n",
+            secs, gfx_slices_mode(), s.joins / secs, s.elems / secs, s.max_ns * ms / j, s.sum_ns * ms / (j * kGfxWorkers),
+            s.sum_ns ? double(s.max_ns) * kGfxWorkers / double(s.sum_ns) : 0.0, s.wake_ns * ms / j, s.max_ns * ms / secs);
+    fclose(f);
+}
+
+}   // namespace
+
+// The lambda: x0 = the std::function's callable (+8: the worker context, +16: the pass's element container), x1 = &worker index.
+extern "C" void nx_hle_gfx_slice(Ctx* c, void (*orig)(Ctx*)) {
+    const int mode = gfx_slices_mode();
+    if (!mode) {
+        orig(c);
+        return;
+    }
+    const int stats = gfx_stats_mode();
+    const uint64_t wctx = gld<uint64_t>(c->x[0] + 8), list = gld<uint64_t>(c->x[0] + 16);
+    const uint32_t idx = gld<uint32_t>(c->x[1]);
+    const uint64_t builder = wctx + 560;   // passed to each element; *builder is the worker's command list recorder
+    const uint8_t kind = gld<uint8_t>(list + 76);
+    int32_t count;
+    if (kind == 1)
+        count = int32_t(gld<uint32_t>(list + 72) + uint32_t((gld<uint64_t>(list + 32) - gld<uint64_t>(list + 24)) >> 3));
+    else
+        count = int32_t(uint32_t((gld<uint64_t>(list + 56) - gld<uint64_t>(list + 48)) >> 3));
+    // The game's slice (signed divide by 5, as its multiply-high sequence), then its clamp: end = min(begin + slice, count), worker 4 to count.
+    const int32_t slice = count / kGfxWorkers;
+    int32_t begin = int32_t(uint32_t(slice) * idx), end = int32_t(uint32_t(begin) + uint32_t(slice));
+    if (count < end) end = count;
+    if (!(int32_t(idx) < 4)) end = count;
+    GfxPass* p = (mode == 2 || stats) && idx < uint32_t(kGfxWorkers) ? gfx_pass(list) : nullptr;
+    uint32_t half = 0;
+    if (p) {
+        half = __atomic_load_n(&p->parity, __ATOMIC_ACQUIRE);
+        if (mode == 2) {
+            int32_t b[kGfxWorkers + 1];
+            gfx_cost_bounds(*p, half, count, b);
+            begin = b[idx];
+            end = b[idx + 1];
+        }
+    }
+    const uint64_t rec = gld<uint64_t>(builder);
+    vcall0(c, rec, 40);   // begin recording into this worker's list
+    const uint64_t t0 = p ? gfx_now_ns() : 0;
+    if (p && stats) p->start_ns[idx] = t0;
+    // Which storage the elements come from is decided once before the loop, as the original does; the array or page table is re-read
+    // for every element, as it does too.
+    const int src = !(kind & 1) ? 0 : gld<uint32_t>(list + 72) == 0 ? 1 : 2;
+    const uint64_t pages = src == 2 ? gld<uint64_t>(list) : 0;
+    for (int32_t i = begin; i < end; ++i) {   // the original's loop: skipped when begin >= end, else until i == end
+        uint64_t elem;
+        if (src == 0)
+            elem = gld<uint64_t>(gld<uint64_t>(list + 48) + uint64_t(int64_t(i)) * 8);
+        else if (src == 1)
+            elem = gld<uint64_t>(gld<uint64_t>(list + 24) + uint64_t(int64_t(i)) * 8);
+        else
+            elem = gld<uint64_t>(gld<uint64_t>(pages) + uint64_t(int64_t(i) >> 8) * 24) + uint64_t(uint32_t(i) & 0xff) * 80;
+        const uint64_t obj = gld<uint64_t>(elem + 32);
+        if (!obj) {
+            guest_call(c, kBadFunctionCall);   // never returns
+            return;
+        }
+        vcall(c, obj, 48, builder);
+    }
+    if (p) {
+        const uint64_t t1 = gfx_now_ns();
+        const uint32_t next = half ^ 1;
+        p->ns[next][idx] = t1 - t0;
+        p->n[next][idx] = uint32_t(end > begin ? end - begin : 0);
+        if (__atomic_add_fetch(&p->done, 1, __ATOMIC_ACQ_REL) == uint32_t(kGfxWorkers)) {   // the last of the five: close this join
+            if (stats) {
+                uint64_t mx = 0, sum = 0, s0 = ~0ull, s1 = 0;
+                uint32_t el = 0;
+                for (int i = 0; i < kGfxWorkers; ++i) {
+                    const uint64_t d = p->ns[next][i];
+                    if (d > mx) mx = d;
+                    sum += d;
+                    el += p->n[next][i];
+                    if (p->start_ns[i] < s0) s0 = p->start_ns[i];
+                    if (p->start_ns[i] > s1) s1 = p->start_ns[i];
+                }
+                __atomic_fetch_add(&g_gs.joins, 1, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_gs.max_ns, mx, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_gs.sum_ns, sum, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_gs.wake_ns, s1 - s0, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_gs.elems, el, __ATOMIC_RELAXED);
+            }
+            __atomic_store_n(&p->done, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&p->parity, next, __ATOMIC_RELEASE);
+            if (stats) gfx_stats_log(t1);
+        }
+    }
+    // End recording: the original tail-calls the recorder's slot 48 with x1 = that function's address.
+    const uint64_t rec2 = gld<uint64_t>(builder);
+    const uint64_t fn = gld<uint64_t>(gld<uint64_t>(rec2) + 48);
+    c->x[0] = rec2;
+    c->x[1] = fn;
+    guest_call(c, fn);
 }

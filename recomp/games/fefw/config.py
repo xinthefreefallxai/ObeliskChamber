@@ -83,6 +83,9 @@ class Config(GameConfig):
         # nn::g3d linked into main: each bone's axes from two of them (cross product, normalised): native behind FEFW_HLE_G3D_BONES (unset / 1; 0:
         # the lifted original; game-build/fefw/src/fefw_hle.cpp)
         0x71005f4620: ('nx_hle_g3d_bone_axes(c, NX_ORIG);', (0x79401408, 0x34001488, 0xd503237f, 0xd10203ff)),
+        # The graphics workers' per-pass recording lambda (each of 5 workers records a slice of the pass's elements): native behind
+        # FEFW_HLE_GFX_SLICES (1 same slices, 2 slices of equal cost; unset / 0: the lifted original; game-build/fefw/src/fefw_hle.cpp)
+        0x7100a88d40: ('nx_hle_gfx_slice(c, NX_ORIG);', (0xd503237f, 0xa9bc7bfd, 0xa9015ff8, 0xa90257f6)),
         # nnSdk's nn::mem::StandardAllocator: requests of 64 bytes or less from native slots (FEFW_HLE_SMALL_ALLOC=0: off), the rest
         # to the lifted originals (game-build/fefw/src/fefw_hle.cpp). Allocate(size) is two instructions (alignment 16, then a branch to
         # Allocate(size, alignment)), so it needs no entry of its own.

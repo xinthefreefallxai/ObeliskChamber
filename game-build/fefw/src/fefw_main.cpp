@@ -651,7 +651,8 @@ int fefw_run(int argc, char** argv) {
         // shows which were set
         static const char* const kHleSwitches[] = {"FEFW_HLE_CULL", "FEFW_HLE_CULL_SCREEN", "FEFW_HLE_CULL_LOOPS", "FEFW_HLE_OBJECT_PASSES",
                                                    "FEFW_HLE_PHYSX_RAYCAST", "FEFW_HLE_PHYSX_SWEEP", "FEFW_HLE_G3D_BONES", "FEFW_HLE_SMALL_ALLOC",
-                                                   "FEFW_HLE_SMALL_ALLOC_MB", "FEFW_HLE_ZSTD"};
+                                                   "FEFW_HLE_SMALL_ALLOC_MB", "FEFW_HLE_ZSTD", "FEFW_HLE_GFX_SLICES",
+                                                   "FEFW_HLE_GFX_STATS"};
         std::string set;
         for (const char* name : kHleSwitches)
             if (const char* v = std::getenv(name)) set += std::string(set.empty() ? "" : " ") + name + "=" + v;
