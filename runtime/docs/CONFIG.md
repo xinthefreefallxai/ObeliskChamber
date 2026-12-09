@@ -26,7 +26,7 @@ Rules:
 - [Shaders and pipeline builds](#shaders-and-pipeline-builds) (50)
 - [Textures and texture streaming](#textures-and-texture-streaming) (74)
 - [GPU memory pools and video memory](#gpu-memory-pools-and-video-memory) (31)
-- [Render thread and GPU submission](#render-thread-and-gpu-submission) (45)
+- [Render thread and GPU submission](#render-thread-and-gpu-submission) (46)
 - [GPU vendor compatibility](#gpu-vendor-compatibility) (13)
 - [CPU, threads and scheduling](#cpu-threads-and-scheduling) (21)
 - [System memory](#system-memory) (10)
