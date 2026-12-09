@@ -2862,6 +2862,7 @@ void present() {
     St& c = st();
     if (c.frame_ns > c.frame_max_ns) c.frame_max_ns = c.frame_ns;
     c.frame_ns = 0;
+    mirror_split_present(c.frames + 1, c.frames + 1 >= 600);   // = 2: the per-step split, logged with the line below
     if (++c.frames < 600) return;
     const double n = static_cast<double>(c.frames);
     NXLOG_I(kTag, "mirror_submit_timing, over %llu presents: %.2f submissions/frame, %.3f ms/frame (worst frame %.3f ms), %.1f us/call "

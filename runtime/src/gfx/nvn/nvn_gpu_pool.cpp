@@ -1715,7 +1715,48 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
     return stale;
 }
 
+// [nvn] mirror_submit_timing = 2 (measurement only): mirror_begin_submit's time split by step, summed per frame: 0 the start (compute
+// results retired, summary line, eviction tick), 1 CPU writes absorbed, 2 hot-page snapshots, 3 wanted pages armed and copied (the
+// per-mirror loop's remainder), 4 the closing barrier. Clock reads per mirror per submission (about three): for the split only.
+namespace mbs_split {
+constexpr int kN = 5;
+struct St { double ns[kN] = {}, frame[kN] = {}, worst[kN] = {}, worst_total = 0; uint64_t mirrors = 0, calls = 0; };
+St g;
+bool on() {
+    static const bool o = config_get_int("nvn", "mirror_submit_timing", 0) >= 2;
+    return o;
+}
+using Clock = std::chrono::steady_clock;
+inline double since(Clock::time_point& t) {
+    const Clock::time_point n = Clock::now();
+    const double d = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(n - t).count());
+    t = n;
+    return d;
+}
+inline void add(int k, double ns) { g.ns[k] += ns; g.frame[k] += ns; }
+}  // namespace mbs_split
+
+// [nvn] mirror_submit_timing = 2: fold the frame's split (render thread, at each present) and, every `frames` presents, log it
+void mirror_split_present(uint64_t frames, bool log) {
+    if (!mbs_split::on()) return;
+    auto& g = mbs_split::g;
+    double tot = 0;
+    for (double v : g.frame) tot += v;
+    if (tot > g.worst_total) { g.worst_total = tot; for (int k = 0; k < mbs_split::kN; ++k) g.worst[k] = g.frame[k]; }
+    for (double& v : g.frame) v = 0;
+    if (!log || !frames) return;
+    const double n = static_cast<double>(frames);
+    NXLOG_I(kTag, "mirror_submit_timing split, ms/frame: start %.3f, absorb writes %.3f, hot snapshots %.3f, wanted copies %.3f, barrier %.3f; "
+                  "worst frame (%.3f ms): %.3f / %.3f / %.3f / %.3f / %.3f; %.1f mirrors per submission",
+            g.ns[0] / n / 1e6, g.ns[1] / n / 1e6, g.ns[2] / n / 1e6, g.ns[3] / n / 1e6, g.ns[4] / n / 1e6, g.worst_total / 1e6, g.worst[0] / 1e6,
+            g.worst[1] / 1e6, g.worst[2] / 1e6, g.worst[3] / 1e6, g.worst[4] / 1e6, g.calls ? static_cast<double>(g.mirrors) / g.calls : 0.0);
+    g = mbs_split::St();
+}
+
 void mirror_begin_submit(Frame& f, bool on) {
+    const bool sp = mbs_split::on();
+    mbs_split::Clock::time_point st;
+    if (sp) { st = mbs_split::Clock::now(); ++mbs_split::g.calls; }
     g_mirror_on = on && mirror_mode() != MirrorMode::Off;
     out_retire();
     out_log();
@@ -1736,6 +1777,7 @@ void mirror_begin_submit(Frame& f, bool on) {
             mp0->tv_list.clear();
         }
     uint64_t budget = kCopyBudget;
+    if (sp) mbs_split::add(0, mbs_split::since(st));
     bool barrier_done = false;
     g_arm_spent_ns = 0;          // the arming budget is per submission (mirror_fill and mirror_span_written during recording count too)
     for (Mirror* mp : g_mirrors) {
@@ -1744,7 +1786,9 @@ void mirror_begin_submit(Frame& f, bool on) {
             for (uint32_t p : m.tv_list) bit_put(m.tv, p, false);
             m.tv_list.clear();
         }
+        if (sp) { mbs_split::add(3, mbs_split::since(st)); ++mbs_split::g.mirrors; }   // the previous mirror's remainder
         absorb_writes(m, now);
+        if (sp) mbs_split::add(1, mbs_split::since(st));
         if (hot_copy_on() && !m.sig_pages.empty()) {
             // hot pages that earlier submissions at this position of the frame read from host memory: a snapshot copy for this submission
             const uint8_t sb = static_cast<uint8_t>(1u << std::min<uint32_t>(g_sub_idx, 7));
@@ -1799,6 +1843,7 @@ void mirror_begin_submit(Frame& f, bool on) {
                 }
             }
         }
+        if (sp) mbs_split::add(2, mbs_split::since(st));
         if (!m.any_want) continue;
         if (!arm_in_budget()) continue;   // the wanted pages wait (any_want stays set)
         m.any_want = false;
@@ -1855,6 +1900,7 @@ void mirror_begin_submit(Frame& f, bool on) {
             i = j;
         }
     }
+    if (sp) mbs_split::add(3, mbs_split::since(st));
     if (barrier_done) {
         VkMemoryBarrier2 b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         b.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
@@ -1867,6 +1913,7 @@ void mirror_begin_submit(Frame& f, bool on) {
         vkCmdPipelineBarrier2(f.cb, &di);
         if (gpass_on()) gpass_stamp(f, "mirror", 0);      // GPU pass profiler: the copies of this submission
     }
+    if (sp) mbs_split::add(4, mbs_split::since(st));
 }
 
 void mirror_destroy(PoolGpu* p) {
