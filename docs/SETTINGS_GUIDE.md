@@ -118,7 +118,7 @@ Texture filtering (anisotropic filtering) is `[display] anisotropy` in `controls
 | `[fefw] portrait_smooth` | `0` | Talk portraits move every frame at 60 and 120 fps instead of in 30 Hz steps (head and body; blinks and mouth shapes are image swaps and look the same). Needs Set up after updating; read at start | You play at 60 or 120 and want smoother talk portraits |
 | `[fefw] cursor_real_time` | `1` | The map cursor keeps its speed when the game runs below its target | Leave it |
 | `[fefw] real_step` | `move` | Units walking, the map camera and other map movement keep their speed when the game runs below its target (e.g. 80 fps with `fps120`), instead of slowing down. `ui` (fades, timers) and `demo` (cutscenes, combat effects) can be added as a comma list, or `all`. Needs Set up after updating | `off` only to compare; add `ui,demo` to try those too |
-| `[nvn] dynres`, `dynres_target`, `dynres_min` | `false`, `0`, `0.7` | Dynamic resolution: lowers the render size in 10 % steps when the frame rate drops below the target. Needs an output size other than Console. F1 > Display | Slower GPUs that hold the target most of the time but dip in busy areas |
+| `[nvn] dynres`, `dynres_target`, `dynres_min` | `false`, `0`, `0.7` | Dynamic resolution: lowers the render size in 10 % steps when the frame rate drops below the target. Each change is a short hitch, so it raises the size again only slowly (`[nvn] dynres_hold`, 3; 1 = faster, more hitches). Needs an output size other than Console. F1 > Display | Slower GPUs that hold the target most of the time but dip in busy areas |
 | `[latency] mode` (`controls.ini`) | `off` | NVIDIA Reflex or AMD Anti-Lag 2 | You want lower input delay. Needs a restart |
 
 ## Upscaling and HDR (`controls.ini` unless noted)

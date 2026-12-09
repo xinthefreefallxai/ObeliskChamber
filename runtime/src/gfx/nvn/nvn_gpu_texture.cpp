@@ -1094,11 +1094,15 @@ float floor_scale() {
     const double f = v >= 0 ? v / 100.0 : ini;
     return static_cast<float>(std::clamp(f, 0.5, 1.0));
 }
-// [nvn] dynres_hold: how long the controller waits between size changes, as a multiple of the old waits (1: 5 s between steps, a step up
-// after 10 s at the target doubling to 160 s, a check of the lower size every 45 s). Every step is a rebuild hitch, and at a frame cap the
-// target always looks held, so with 1 it stepped up every 10 s and often back down. Default 3 (15 s, 30 s to 480 s, 135 s). Read once.
+// [nvn] dynres_hold: the waits before a size goes back UP, and before a step down that gained too little is tried again, as a multiple of
+// the old ones (1: a step up after 10 s at the target, doubling to 160 s; a check of the lower size every 45 s; an undone step blocked 60 s
+// doubling to 480 s). Every step is a rebuild hitch, and at a frame cap the target always looks held, so with 1 it stepped up every 10 s
+// and often straight back down. Steps down keep their 5 s, so a heavy scene is still met quickly. Default 3. Read once.
 double hold() {
-    static const double h = std::clamp(nxrt::config_get_double("nvn", "dynres_hold", 3.0), 1.0, 10.0);
+    static const double h = [] {
+        const double v = nxrt::config_get_double("nvn", "dynres_hold", 3.0);
+        return std::isfinite(v) ? std::clamp(v, 1.0, 10.0) : 3.0;
+    }();
     return h;
 }
 double min_gain() {
@@ -1163,9 +1167,9 @@ void window(double fps, bool noisy) {
         c.state = Ctl::Steady;
         if (gain_min > 0.0 && gain < gain_min && avg < tgt * 0.99) {   // a least gain of 0 keeps every step
             NXLOG_I(kTag, "[dynres] %.2f gained %+.1f%% (%.1f -> %.1f fps), under %.1f%%: undone, not tried again for %.0f s", static_cast<double>(g_cur), gain,
-                    c.before, avg, gain_min, c.block_s);
+                    c.before, avg, gain_min, c.block_s * hold());
             c.block_scale = g_cur;
-            c.block_until = now + secs(c.block_s);
+            c.block_until = now + secs(c.block_s * hold());   // [nvn] dynres_hold
             c.block_s = std::min(c.block_s * 2.0, 480.0);
             set_scale(g_cur + kStep, "too little gain", avg, tgt);
         } else {
@@ -1201,7 +1205,7 @@ void window(double fps, bool noisy) {
     const float fl = floor_scale();
     if (g_cur < fl - 0.001f) { set_scale(fl, "lowest scale raised", avg, tgt); return; }
     c.low_windows = avg < tgt * 0.97 ? c.low_windows + 1 : 0;
-    if (since < 5.0 * hold()) return;        // a rebuild every few seconds at most ([nvn] dynres_hold)
+    if (since < 5.0) return;                 // a rebuild every few seconds at most
     if (avg < tgt * 0.97) {
         const float next = g_cur - kStep;
         const bool blocked = c.block_scale > 0.0f && next <= c.block_scale + 0.001f && now < c.block_until;
@@ -1950,8 +1954,8 @@ float render_scale() { return render_scale_now(); }
 
 void dynres_enable(void (*apply)(float scale)) {
     if (!apply || dynres::g_apply.exchange(apply)) return;
-    NXLOG_I(kTag, "[dynres] on: target %.0f fps, lowest scale %.2f, least gain per step %.1f%%, steps of %.0f%%", dynres::target(),
-            static_cast<double>(dynres::floor_scale()), dynres::min_gain(), static_cast<double>(dynres::kStep) * 100.0);
+    NXLOG_I(kTag, "[dynres] on: target %.0f fps, lowest scale %.2f, least gain per step %.1f%%, steps of %.0f%%, hold x%.1f", dynres::target(),
+            static_cast<double>(dynres::floor_scale()), dynres::min_gain(), static_cast<double>(dynres::kStep) * 100.0, dynres::hold());
 }
 void dynres_on(bool on) {
     if (dynres::g_on.exchange(on) != on) NXLOG_I(kTag, "[dynres] %s (the menu)", on ? "on" : "off");
