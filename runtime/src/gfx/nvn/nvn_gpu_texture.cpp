@@ -1094,6 +1094,13 @@ float floor_scale() {
     const double f = v >= 0 ? v / 100.0 : ini;
     return static_cast<float>(std::clamp(f, 0.5, 1.0));
 }
+// [nvn] dynres_hold: how long the controller waits between size changes, as a multiple of the old waits (1: 5 s between steps, a step up
+// after 10 s at the target doubling to 160 s, a check of the lower size every 45 s). Every step is a rebuild hitch, and at a frame cap the
+// target always looks held, so with 1 it stepped up every 10 s and often back down. Default 3 (15 s, 30 s to 480 s, 135 s). Read once.
+double hold() {
+    static const double h = std::clamp(nxrt::config_get_double("nvn", "dynres_hold", 3.0), 1.0, 10.0);
+    return h;
+}
 double min_gain() {
     static const double ini = nxrt::config_get_double("nvn", "dynres_gain", 3.0);
     const int v = g_gain_x10.load(std::memory_order_relaxed);
@@ -1113,7 +1120,7 @@ struct Ctl {
     int settle = 0;            // windows left: above 3 they are skipped (the rebuild), the last 3 are measured
     double before = 0.0;       // the frame rate before the step being judged
     float block_scale = 0.0f;  // a step down to this scale (or lower) gained too little: not tried again before block_until
-    double block_s = 60.0, up_hold_s = 10.0;
+    double block_s = 60.0, up_hold_s = 10.0;   // up_hold_s: in [nvn] dynres_hold = 1 seconds (times hold() when used)
 };
 Ctl g_ctl;
 
@@ -1194,7 +1201,7 @@ void window(double fps, bool noisy) {
     const float fl = floor_scale();
     if (g_cur < fl - 0.001f) { set_scale(fl, "lowest scale raised", avg, tgt); return; }
     c.low_windows = avg < tgt * 0.97 ? c.low_windows + 1 : 0;
-    if (since < 5.0) return;                 // a rebuild every few seconds at most
+    if (since < 5.0 * hold()) return;        // a rebuild every few seconds at most ([nvn] dynres_hold)
     if (avg < tgt * 0.97) {
         const float next = g_cur - kStep;
         const bool blocked = c.block_scale > 0.0f && next <= c.block_scale + 0.001f && now < c.block_until;
@@ -1203,13 +1210,13 @@ void window(double fps, bool noisy) {
             set_scale(next, "under the target", avg, tgt);
             c.state = Ctl::Down;
             c.settle = 5;
-        } else if (g_cur < 1.0f && since > std::max(c.up_hold_s, 45.0)) {      // is the reduced size still buying anything?
+        } else if (g_cur < 1.0f && since > std::max(c.up_hold_s, 45.0) * hold()) {      // is the reduced size still buying anything?
             c.before = avg;
             set_scale(g_cur + kStep, "checking what the lower scale gains", avg, tgt);
             c.state = Ctl::Up;
             c.settle = 5;
         }
-    } else if (avg >= tgt * 0.99 && g_cur < 1.0f && since > c.up_hold_s) {
+    } else if (avg >= tgt * 0.99 && g_cur < 1.0f && since > c.up_hold_s * hold()) {
         c.before = avg;
         set_scale(g_cur + kStep, "target held", avg, tgt);
         c.state = Ctl::Up;
