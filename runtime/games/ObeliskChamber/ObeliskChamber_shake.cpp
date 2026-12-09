@@ -12,7 +12,8 @@
 // s0 seconds, s1 power, s2 noise speed; QuakeLoopStart: s0 power, s1 noise). Entry hooks (recomp/games/fefw/main.sites) scale the power
 // and let the function run. Cutscene shake: the cutscene camera's shake step loads its fade weight (s4, [x19 + 0xd0]) and multiplies the
 // shake's x and y offsets by it; an inline hook right after that load scales s4. Each site's code word is checked first; on another
-// build of the game nothing is hooked and a warning is logged. These two parts read the factor each call, so a menu change applies at
+// build of the game nothing is hooked and a warning is logged. The sites come from a Set up with this version: on a game build from an
+// older Set up the hooks are attached but never called (only battle shake changes); the first call of each kind is logged. These two parts read the factor each call, so a menu change applies at
 // once. Not covered: a shake the game starts by other means (none found in the battle, script or cutscene code read for this).
 #include "ObeliskChamber_game.h"
 
@@ -45,7 +46,7 @@ uint32_t fnv1(const char* s) {
 
 double g_scale = 1.0;              // at start: the battle edit's factor
 std::atomic<float> g_live{1.0f};   // script and cutscene hooks: read each call
-int g_battle_edits = 0;            // values scaled (0 or 1)
+std::atomic<bool> g_seen_script{false}, g_seen_demo{false};   // first call of each kind logged
 
 // Hook sites (offsets from the main module) and the code word each holds in the supported game build.
 constexpr uint64_t kQuakeOnce = 0xe2b0b0, kQuakeFade = 0xe2b190, kQuakeLoop = 0xe2b280;   // script functions: `pacibsp`
@@ -60,17 +61,23 @@ constexpr Word kWords[] = {{kQuakeOnce, 0xd503237fu},     {kQuakeOnce + 4, 0x6db
 uint32_t g_ids[4] = {};
 
 float live() { return g_live.load(std::memory_order_relaxed); }
+void first_call(std::atomic<bool>& seen, const char* what) {
+    if (!seen.exchange(true, std::memory_order_relaxed)) NXLOG_I(kTag, "camera shake: first %s shake, scaled by %.2f", what, static_cast<double>(live()));
+}
 int scale_s0(::Ctx* c, uint64_t, void*) {
+    first_call(g_seen_script, "script");
     const float k = live();
     if (k != 1.0f) c->v[0].f[0] *= k;
     return 0;   // the game's function goes on with the scaled power
 }
 int scale_s1(::Ctx* c, uint64_t, void*) {
+    first_call(g_seen_script, "script");
     const float k = live();
     if (k != 1.0f) c->v[1].f[0] *= k;
     return 0;
 }
 void scale_s4(::Ctx* c, uint64_t, void*) {
+    first_call(g_seen_demo, "cutscene");
     const float k = live();
     if (k != 1.0f) c->v[4].f[0] *= k;
 }
@@ -125,14 +132,11 @@ void edit_combat(const NxModFile* file, void*) {
     std::memcpy(&f, b.data() + at, 4);
     const float scaled = static_cast<float>(f * g_scale);
     std::memcpy(b.data() + at, &scaled, 4);
-    g_battle_edits = 1;
     NXLOG_I(kTag, "camera shake: battle shake magnitude %.3g -> %.3g", static_cast<double>(f), static_cast<double>(scaled));
     file->replace(file, b.data(), b.size());
 }
 
 }  // namespace
-
-double shake_scale() { return g_scale; }
 
 void shake_install() {
     g_scale = clamp_scale(config_get_double("fefw", "camera_shake", 1.0));

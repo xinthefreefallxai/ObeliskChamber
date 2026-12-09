@@ -308,8 +308,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `lowlat.cpp` (465) Low-latency modes (include/nxrt/lowlat.h): NVIDIA Reflex (VK_NV_low_latency2) and AMD Anti-Lag 2 (VK_AMD_anti_lag).
 - `nis_spatial.cpp` (196) NVIDIA Image Scaling spatial upscaler (nis_spatial.h).
 - `nis_spatial.h` (48) NVIDIA Image Scaling (NIS v1.0.3, MIT) spatial upscaler: one compute pass (scale + sharpen) into a float16 image the size of the output.
-- `output_pass.cpp` (469) Output pass (output_pass.h).
-- `output_pass.h` (107) Output pass (S14): draws the game's final picture into the swapchain (or the headless frame image) like the present pass of the NVN back end, but able to encode it for HDR and t...
+- `output_pass.cpp` (485) Output pass (output_pass.h).
+- `output_pass.h` (109) Output pass (S14): draws the game's final picture into the swapchain (or the headless frame image) like the present pass of the NVN back end, but able to encode it for HDR and t...
 - `overlay_composite.cpp` (285) HDR overlay composite (overlay_composite.h).
 - `overlay_composite.h` (60) HDR overlay composite (overlay.cpp draws ImGui here when the swapchain is HDR).
 - `spatial_upscaler.h` (24) The common face of the spatial upscalers (AMD FSR 1 in fsr1_spatial.h, NVIDIA Image Scaling in nis_spatial.h), so the output pass and the scene upscaler can run either one.
@@ -380,7 +380,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_pipeline.h` (324) Pipeline layouts and pipelines of the NVN back end (render thread only).
 - `nvn_pipeline_stats.cpp` (154) [nvn] pipeline_stats: the driver's statistics of chosen pipelines next to the console's register counts (nvn_pipeline_stats.h).
 - `nvn_pipeline_stats.h` (34) [nvn] pipeline_stats (measurement, default empty): what the driver's compiler made of chosen shaders.
-- `nvn_present.cpp` (257) nvnQueuePresentTexture: the window texture is drawn into the Renderer's frame (swapchain or headless image) and presented.
+- `nvn_present.cpp` (260) nvnQueuePresentTexture: the window texture is drawn into the Renderer's frame (swapchain or headless image) and presented.
 - `nvn_present_pass.cpp` (251) Present pass (declarations in nvn_present_pass.h): one graphics pipeline with dynamic rendering, a linear and a nearest sampler, and a ring of descriptor sets.
 - `nvn_present_pass.h` (56) Present pass of the NVN-on-Vulkan back end: draws a game's window texture (a VkImageView in SHADER_READ_ONLY_OPTIMAL) onto a destination image (the swapchain image or the headle...
 - `nvn_prewarm.cpp` (1280) Pipeline prewarm (S10). A graphics pipeline is created the first time a draw needs its combination of shaders and baked state, and on the real GPU that costs from a few to a few...

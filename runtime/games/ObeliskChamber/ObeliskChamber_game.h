@@ -74,7 +74,6 @@ const char* frame_group_name(int g);
 void detail_install();
 std::string detail_summary();      // "" when nothing is changed
 void shake_install();               // [fefw] camera_shake (ObeliskChamber_shake.cpp): before the file system is set up, like detail_install
-double shake_scale();               // the camera_shake factor read by shake_install (1 = the game's own)
 void shake_hooks(uint64_t base);    // script and cutscene shake hooks (live factor)
 void shake_live();                  // re-read [fefw] camera_shake for the script and cutscene hooks (Recomp Options)
 void shake_remove();

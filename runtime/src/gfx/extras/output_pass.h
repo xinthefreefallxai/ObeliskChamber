@@ -46,6 +46,7 @@ struct OutputParams {
     int colour_blind = 0;                    // PictureSettings::colour_blind (0 off), applied with the picture controls
     float colour_blind_strength = 1;
     int flash_reduce = 0;                    // PictureSettings::flash_reduce: 0 off, 1 on (repeated flashes), 2 strong (every large jump)
+    bool flash_update = true;                // false: a second picture of the same present (frame generation's HUD-less colour) reuses its state
 };
 
 class OutputPass {
@@ -76,7 +77,7 @@ private:
                 int colour_blind, bool colour_blind_pq, float colour_blind_strength, bool flash);
     // The bright-flash limiter's compute pass for this frame (before the encode). False: not run, the encode leaves the light alone.
     bool flash_limit(VkCommandBuffer cb, VkImageView src, VkExtent2D src_extent, const int32_t crop[4], VkImageLayout src_layout, int mode, bool pq,
-                     float paper, int level);
+                     float paper, int level, bool update);
 
     gfx::Device* dev_ = nullptr;
     VkSampler linear_ = VK_NULL_HANDLE, nearest_ = VK_NULL_HANDLE;
@@ -101,6 +102,7 @@ private:
     uint64_t flash_last_ns_ = 0;        // the last update (0: never)
     VkExtent2D flash_extent_ = {};      // the source and mode it ran on (a change restarts the state)
     int flash_mode_ = -1;
+    bool flash_pq_ = false;
     uint32_t flash_frames_ = 0;
 };
 
