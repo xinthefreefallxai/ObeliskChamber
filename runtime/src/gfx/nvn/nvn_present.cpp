@@ -232,6 +232,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
             prm.pic[3] = pic.gamma;
             prm.colour_blind = pic.colour_blind;
             prm.colour_blind_strength = pic.colour_blind_strength;
+            prm.flash_reduce = pic.flash_reduce;
             op->record(fi.cmd, to, rend->format(), fi.extent, prm);
         } else {
             pp->record(fi.cmd, to, fi.extent, from, from_extent, from_crop, keep_aspect());

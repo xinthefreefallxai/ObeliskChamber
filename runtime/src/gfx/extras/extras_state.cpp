@@ -48,6 +48,7 @@ std::atomic<float> g_pic_contrast{1.0f}, g_pic_saturation{1.0f}, g_pic_black{0.0
 std::atomic<bool> g_pic_active{false};
 std::atomic<int> g_pic_cb{0};
 std::atomic<float> g_pic_cb_strength{1.0f};
+std::atomic<int> g_pic_flash{0};
 
 // The state is a handful of floats read by the render thread, the guest threads (hooks) and the UI. A seqlock keeps readers lock-free
 // and consistent without a mutex on the hot path.
@@ -115,6 +116,7 @@ Settings settings_from_config() {
     pic.gamma = config_get_double("picture", "gamma", pic.gamma);
     pic.colour_blind = std::max(0, colour_blind_index(lower(config_get_str("picture", "colour_blind", "off"))));
     pic.colour_blind_strength = config_get_double("picture", "colour_blind_strength", pic.colour_blind_strength);
+    pic.flash_reduce = std::max(0, flash_reduce_index(lower(config_get_str("picture", "flash_reduce", "off"))));
     s.picture = picture_clamped(pic);
     return s;
 }
@@ -153,6 +155,7 @@ PictureSettings picture_clamped(PictureSettings p) {
     p.gamma = std::clamp(p.gamma, 0.5, 2.0);
     p.colour_blind = std::clamp(p.colour_blind, 0, 3);
     p.colour_blind_strength = std::clamp(p.colour_blind_strength, 0.0, 1.0);
+    p.flash_reduce = std::clamp(p.flash_reduce, 0, 2);
     return p;
 }
 
@@ -164,6 +167,7 @@ void set_picture_live(const PictureSettings& in) {
     g_pic_gamma.store(static_cast<float>(p.gamma), std::memory_order_relaxed);
     g_pic_cb.store(p.colour_blind, std::memory_order_relaxed);
     g_pic_cb_strength.store(static_cast<float>(p.colour_blind_strength), std::memory_order_relaxed);
+    g_pic_flash.store(p.flash_reduce, std::memory_order_relaxed);
     g_pic_active.store(!p.neutral(), std::memory_order_release);
 }
 
@@ -178,6 +182,7 @@ PictureLive picture_live() {
     l.gamma = g_pic_gamma.load(std::memory_order_relaxed);
     l.colour_blind = g_pic_cb.load(std::memory_order_relaxed);
     l.colour_blind_strength = g_pic_cb_strength.load(std::memory_order_relaxed);
+    l.flash_reduce = g_pic_flash.load(std::memory_order_relaxed);
     return l;
 }
 

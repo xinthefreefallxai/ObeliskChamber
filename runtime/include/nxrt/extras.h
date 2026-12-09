@@ -79,22 +79,25 @@ struct PictureSettings {
     // colour differences the player cannot see are moved into ones they can (Fidaner, Lin and Ozguven, "Analysis of Color Blindness", 2005).
     int colour_blind = 0;
     double colour_blind_strength = 1.0;   // 0 .. 1 ([picture] colour_blind_strength)
+    // Bright-flash limiter ([picture] flash_reduce, accessibility): 0 off, 1 on (dims the picture while large flashes repeat), 2 strong
+    // (every large sudden brightening is slowed). Our own design on the WCAG 2.3.1 flash definition (output_pass.h, kFlashLimitComp).
+    int flash_reduce = 0;
     bool controls_neutral() const { return contrast == 1.0 && saturation == 1.0 && black == 0.0 && gamma == 1.0; }   // the four colour controls
-    bool neutral() const { return controls_neutral() && colour_blind == 0; }                                        // nothing to apply
+    bool neutral() const { return controls_neutral() && colour_blind == 0 && flash_reduce == 0; }                  // nothing to apply
 };
 // The named presets ([picture] preset): "neutral" and "vivid". False for any other name (*out unchanged).
 inline bool picture_preset(const std::string& name, PictureSettings* out) {   // inline: the launcher's settings code uses it without nxrt_gfx
-    // A preset sets the four colour controls only: the colour-blind filter (accessibility) is kept.
-    const int cb = out->colour_blind;
+    // A preset sets the four colour controls only: the colour-blind filter and the flash limiter (accessibility) are kept.
+    const int cb = out->colour_blind, fr = out->flash_reduce;
     const double cbs = out->colour_blind_strength;
     if (name == "neutral" || name == "off" || name.empty()) {
         *out = PictureSettings{};
-        out->colour_blind = cb, out->colour_blind_strength = cbs;
+        out->colour_blind = cb, out->colour_blind_strength = cbs, out->flash_reduce = fr;
         return true;
     }
     if (name == "vivid") {   // a modest push against the game's hazy look
         *out = PictureSettings{};
-        out->colour_blind = cb, out->colour_blind_strength = cbs;
+        out->colour_blind = cb, out->colour_blind_strength = cbs, out->flash_reduce = fr;
         out->contrast = 1.10;
         out->saturation = 1.15;
         out->black = -0.03;
@@ -114,6 +117,17 @@ inline int colour_blind_index(const std::string& w) {
 inline const char* colour_blind_word(int i) {
     static const char* const k[] = {"off", "protanopia", "deuteranopia", "tritanopia"};
     return i >= 0 && i < 4 ? k[i] : "off";
+}
+// [picture] flash_reduce words: off, on, strong (index = PictureSettings::flash_reduce). -1 for another word.
+inline int flash_reduce_index(const std::string& w) {
+    if (w == "off" || w == "0" || w == "false" || w.empty()) return 0;
+    if (w == "on" || w == "1" || w == "true") return 1;
+    if (w == "strong" || w == "2") return 2;
+    return -1;
+}
+inline const char* flash_reduce_word(int i) {
+    static const char* const k[] = {"off", "on", "strong"};
+    return i >= 0 && i < 3 ? k[i] : "off";
 }
 
 struct Settings {
@@ -166,6 +180,7 @@ struct PictureLive {
     float contrast = 1, saturation = 1, black = 0, gamma = 1;
     int colour_blind = 0;            // PictureSettings::colour_blind
     float colour_blind_strength = 1;
+    int flash_reduce = 0;            // PictureSettings::flash_reduce
     bool active = false;             // false: all neutral, the present step skips the adjustment
 };
 PictureLive picture_live();

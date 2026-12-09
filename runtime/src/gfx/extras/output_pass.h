@@ -6,6 +6,8 @@
 //            3 scene-linear to scRGB. "Scene-linear" is the HDR scene pipeline's window texture: float16, 1.0 = paper white, values above 1 are highlights.
 //   picture  optional colour controls (black level, contrast, saturation, gamma) on the display-encoded signal before the encode; for the
 //            scene-linear modes the signal is rgb^(1/2.2) and goes back with ^2.2. Off: the encode is exactly the plain one.
+//   flashes  optional bright-flash limiter ([picture] flash_reduce): a small compute pass measures the source on a 16 x 9 grid
+//            before the encode and keeps a state buffer; when flashes repeat, the encode scales the frame's light down (kFlashLimitComp).
 //   upscale  AMD FSR 1: EASU into a float16 image the size of the picture, then RCAS (sharpen), then the encode above reads that image. Used when the
 //            picture on screen is larger than the source crop. In HDR scene mode both run on c = x / (1 + x), so highlights above 1 survive the filters.
 //            Or NVIDIA Image Scaling (one pass, same compression) for scales up to 2x per side; FSR 1 beyond that.
@@ -43,6 +45,7 @@ struct OutputParams {
     float pic[4] = {1, 1, 0, 1};             // contrast, saturation, black, gamma
     int colour_blind = 0;                    // PictureSettings::colour_blind (0 off), applied with the picture controls
     float colour_blind_strength = 1;
+    int flash_reduce = 0;                    // PictureSettings::flash_reduce: 0 off, 1 on (repeated flashes), 2 strong (every large jump)
 };
 
 class OutputPass {
@@ -62,6 +65,7 @@ public:
     // Counters for the log and the tests.
     uint32_t fsr_frames() const { return fsr_.frames(); }
     uint32_t nis_frames() const { return nis_.frames(); }
+    uint32_t flash_frames() const { return flash_frames_; }
 
     static constexpr uint32_t kSetRing = 16;
 
@@ -69,7 +73,10 @@ private:
     VkPipeline encode_pipeline(VkFormat fmt);
     void encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_format, VkExtent2D dst_extent, VkImageView src, VkExtent2D src_extent, const int32_t crop[4],
                 bool keep_aspect, bool flip_y, int mode, float paper, float peak, VkImageLayout src_layout, const float* pic, float sdr_gamma, float gain,
-                int colour_blind, bool colour_blind_pq, float colour_blind_strength);
+                int colour_blind, bool colour_blind_pq, float colour_blind_strength, bool flash);
+    // The bright-flash limiter's compute pass for this frame (before the encode). False: not run, the encode leaves the light alone.
+    bool flash_limit(VkCommandBuffer cb, VkImageView src, VkExtent2D src_extent, const int32_t crop[4], VkImageLayout src_layout, int mode, bool pq,
+                     float paper, int level);
 
     gfx::Device* dev_ = nullptr;
     VkSampler linear_ = VK_NULL_HANDLE, nearest_ = VK_NULL_HANDLE;
@@ -84,6 +91,17 @@ private:
     Fsr1Spatial fsr_;
     NisSpatial nis_;
     bool nis_tried_ = false;   // NIS starts on first use (most players never pick it)
+    // bright-flash limiter (compute): state buffer (also bound to the encode sets, binding 1), pipeline, sets
+    gfx::Buffer flash_buf_;
+    VkDescriptorSetLayout flash_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout flash_layout_ = VK_NULL_HANDLE;
+    VkPipeline flash_pipe_ = VK_NULL_HANDLE;
+    VkDescriptorSet flash_sets_[kSetRing] = {};
+    uint32_t next_flash_ = 0;
+    uint64_t flash_last_ns_ = 0;        // the last update (0: never)
+    VkExtent2D flash_extent_ = {};      // the source and mode it ran on (a change restarts the state)
+    int flash_mode_ = -1;
+    uint32_t flash_frames_ = 0;
 };
 
 }  // namespace nxrt::extras

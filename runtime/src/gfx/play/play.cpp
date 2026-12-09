@@ -1323,13 +1323,14 @@ extras::Settings merge_env(const extras::Settings& from_file) {
     // [picture]: a preset or any of the four keys in mpr.ini / the environment replaces the file's picture controls as a whole
     if (config_has("picture", "preset") || config_has("picture", "contrast") || config_has("picture", "saturation") || config_has("picture", "black") ||
         config_has("picture", "gamma")) {
-        const int cb = r.picture.colour_blind;   // the colour-blind filter is its own choice, kept unless its own keys are set
-        const double cbs = r.picture.colour_blind_strength;
+        const int cb = r.picture.colour_blind, fr = r.picture.flash_reduce;   // the accessibility filters are their own choice, kept
+        const double cbs = r.picture.colour_blind_strength;                    // unless their own keys are set
         r.picture = env.picture;
-        r.picture.colour_blind = cb, r.picture.colour_blind_strength = cbs;
+        r.picture.colour_blind = cb, r.picture.colour_blind_strength = cbs, r.picture.flash_reduce = fr;
     }
     if (config_has("picture", "colour_blind")) r.picture.colour_blind = env.picture.colour_blind;
     if (config_has("picture", "colour_blind_strength")) r.picture.colour_blind_strength = env.picture.colour_blind_strength;
+    if (config_has("picture", "flash_reduce")) r.picture.flash_reduce = env.picture.flash_reduce;
     return r;
 }
 
