@@ -77,14 +77,19 @@ void drain_waits() {
     g_wait_dropped = 0;
     ReleaseSRWLockExclusive(&detail::g_k);
     static const char* const kKind[3] = {"address", "mutex", "cv"};
+    // at_s: when main blocked, in the log's clock (seconds since log start, as frames.csv's t_s), to line the waits up with frames.
+    LARGE_INTEGER nowc;
+    QueryPerformanceCounter(&nowc);
+    const double now_up = log_uptime();
     for (const WaitRec& r : recs) {
-        char b[256];
-        const double wait_us = (r.wake - r.t0) / g_qpc_per_us;
+        char b[320];
+        const double wait_us = (r.wake - r.t0) / g_qpc_per_us, at_s = now_up - (nowc.QuadPart - r.t0) / g_qpc_per_us * 1e-6;
         if (r.unblock)
-            std::snprintf(b, sizeof b, "\"kind\":\"%s\",\"wait_us\":%.1f,\"waker_started_us\":%.1f,\"waker_ran_us\":%.1f,\"waker\":", kKind[r.kind],
-                          wait_us, (r.unblock - r.t0) / g_qpc_per_us, (r.wake - r.unblock) / g_qpc_per_us);
+            std::snprintf(b, sizeof b, "\"kind\":\"%s\",\"at_s\":%.4f,\"wait_us\":%.1f,\"waker_started_us\":%.1f,\"waker_ran_us\":%.1f,\"waker\":",
+                          kKind[r.kind], at_s, wait_us, (r.unblock - r.t0) / g_qpc_per_us, (r.wake - r.unblock) / g_qpc_per_us);
         else
-            std::snprintf(b, sizeof b, "\"kind\":\"%s\",\"wait_us\":%.1f,\"waker_busy_before\":true,\"waker\":", kKind[r.kind], wait_us);
+            std::snprintf(b, sizeof b, "\"kind\":\"%s\",\"at_s\":%.4f,\"wait_us\":%.1f,\"waker_busy_before\":true,\"waker\":", kKind[r.kind], at_s,
+                          wait_us);
         runlog_event("wait", b + runlog_str(r.waker));
     }
     if (dropped) runlog_event("wait_dropped", "\"n\":" + std::to_string(dropped));
