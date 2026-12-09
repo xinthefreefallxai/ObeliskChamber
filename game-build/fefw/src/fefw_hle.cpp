@@ -1383,7 +1383,8 @@ constexpr int kGfxWorkers = 5;
 struct GfxPass {
     uint64_t key;                                // container address, 0 = free
     uint32_t parity;                             // which half the next join reads
-    uint32_t done;                               // workers finished in this join
+    uint32_t arrived;                            // bit per worker index finished in this join
+    uint32_t broken;                             // a join that wasn't exactly workers 0..4 once: equal slices from then on
     uint64_t ns[2][kGfxWorkers];
     uint32_t n[2][kGfxWorkers];
     uint64_t start_ns[kGfxWorkers];              // statistics: this join's start times
@@ -1402,6 +1403,9 @@ GfxPass* gfx_pass(uint64_t key) {
             if (expect == key) return &g_gfx[h];
         }
     }
+    static int warned = 0;
+    if (!__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "fefw_hle: gfx slices: pass table full (%d); further passes keep the game's slices and get no statistics\n", kGfxPasses);
     return nullptr;   // table full: the pass keeps the game's equal slices
 }
 
@@ -1412,7 +1416,7 @@ GfxPass* gfx_pass(uint64_t key) {
 void gfx_cost_bounds(const GfxPass& p, uint32_t half, int32_t count, int32_t b[kGfxWorkers + 1]) {
     uint64_t total_ns = 0;
     uint32_t total_n = 0;
-    for (int i = 0; i < kGfxWorkers; ++i) { total_ns += p.ns[half][i]; total_n += p.n[half][i]; }
+    for (int i = 0; i < kGfxWorkers; ++i) if (p.n[half][i]) { total_ns += p.ns[half][i]; total_n += p.n[half][i]; }   // an empty slice's time is overhead
     b[0] = 0;
     b[kGfxWorkers] = count;
     if (total_n == 0 || total_ns == 0 || count < kGfxWorkers) {   // nothing to go by: the game's equal slices
@@ -1443,6 +1447,16 @@ void gfx_cost_bounds(const GfxPass& p, uint32_t half, int32_t count, int32_t b[k
             ++seg;
         }
         if (seg >= kGfxWorkers) b[k] = count;
+    }
+    // No slice more than twice the game's (a stalled worker would otherwise hand most of the next join to the others, and the game may
+    // size per-list memory for about count / 5 elements): clamp each boundary into the range that keeps every slice within the cap.
+    const int32_t cap = 2 * ((count + kGfxWorkers - 1) / kGfxWorkers);
+    for (int k = 1; k < kGfxWorkers; ++k) {
+        const int32_t lo = count - (kGfxWorkers - k) * cap, hi = b[k - 1] + cap;
+        if (b[k] > hi) b[k] = hi;
+        if (b[k] < lo) b[k] = lo;
+        if (b[k] < b[k - 1]) b[k] = b[k - 1];
+        if (b[k] > count) b[k] = count;
     }
 }
 
@@ -1508,7 +1522,7 @@ extern "C" void nx_hle_gfx_slice(Ctx* c, void (*orig)(Ctx*)) {
     uint32_t half = 0;
     if (p) {
         half = __atomic_load_n(&p->parity, __ATOMIC_ACQUIRE);
-        if (mode == 2) {
+        if (mode == 2 && !__atomic_load_n(&p->broken, __ATOMIC_RELAXED)) {
             int32_t b[kGfxWorkers + 1];
             gfx_cost_bounds(*p, half, count, b);
             begin = b[idx];
@@ -1521,7 +1535,8 @@ extern "C" void nx_hle_gfx_slice(Ctx* c, void (*orig)(Ctx*)) {
     if (p && stats) p->start_ns[idx] = t0;
     // Which storage the elements come from is decided once before the loop, as the original does; the array or page table is re-read
     // for every element, as it does too.
-    const int src = !(kind & 1) ? 0 : gld<uint32_t>(list + 72) == 0 ? 1 : 2;
+    const uint8_t kind2 = gld<uint8_t>(list + 76);   // re-read after the begin call, as the original
+    const int src = !(kind2 & 1) ? 0 : int32_t(gld<uint32_t>(list + 72)) <= 0 ? 1 : 2;
     const uint64_t pages = src == 2 ? gld<uint64_t>(list) : 0;
     for (int32_t i = begin; i < end; ++i) {   // the original's loop: skipped when begin >= end, else until i == end
         uint64_t elem;
@@ -1530,7 +1545,7 @@ extern "C" void nx_hle_gfx_slice(Ctx* c, void (*orig)(Ctx*)) {
         else if (src == 1)
             elem = gld<uint64_t>(gld<uint64_t>(list + 24) + uint64_t(int64_t(i)) * 8);
         else
-            elem = gld<uint64_t>(gld<uint64_t>(pages) + uint64_t(int64_t(i) >> 8) * 24) + uint64_t(uint32_t(i) & 0xff) * 80;
+            elem = gld<uint64_t>(gld<uint64_t>(pages) + (uint64_t(int64_t(i)) >> 8) * 24) + uint64_t(uint32_t(i) & 0xff) * 80;
         const uint64_t obj = gld<uint64_t>(elem + 32);
         if (!obj) {
             guest_call(c, kBadFunctionCall);   // never returns
@@ -1543,7 +1558,9 @@ extern "C" void nx_hle_gfx_slice(Ctx* c, void (*orig)(Ctx*)) {
         const uint32_t next = half ^ 1;
         p->ns[next][idx] = t1 - t0;
         p->n[next][idx] = uint32_t(end > begin ? end - begin : 0);
-        if (__atomic_add_fetch(&p->done, 1, __ATOMIC_ACQ_REL) == uint32_t(kGfxWorkers)) {   // the last of the five: close this join
+        const uint32_t bit = 1u << idx, before = __atomic_fetch_or(&p->arrived, bit, __ATOMIC_ACQ_REL);
+        if (before & bit) __atomic_store_n(&p->broken, 1, __ATOMIC_RELAXED);   // same index twice in one join: stop moving boundaries
+        if ((before | bit) == (1u << kGfxWorkers) - 1) {   // the last of the five: close this join
             if (stats) {
                 uint64_t mx = 0, sum = 0, s0 = ~0ull, s1 = 0;
                 uint32_t el = 0;
@@ -1561,7 +1578,7 @@ extern "C" void nx_hle_gfx_slice(Ctx* c, void (*orig)(Ctx*)) {
                 __atomic_fetch_add(&g_gs.wake_ns, s1 - s0, __ATOMIC_RELAXED);
                 __atomic_fetch_add(&g_gs.elems, el, __ATOMIC_RELAXED);
             }
-            __atomic_store_n(&p->done, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&p->arrived, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&p->parity, next, __ATOMIC_RELEASE);
             if (stats) gfx_stats_log(t1);
         }
