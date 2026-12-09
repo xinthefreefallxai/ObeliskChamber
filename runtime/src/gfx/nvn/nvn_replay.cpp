@@ -2835,6 +2835,43 @@ void present() {
 }
 }  // namespace ubocensus
 
+// [nvn] mirror_submit_timing = 1 (measurement only): the time mirror_begin_submit (the pool copies' bookkeeping at the start of each
+// submission: write absorption, hot-page snapshots, wanted-page copies, eviction) takes, per call and per frame, and the submissions per
+// frame. One log line every 600 presents. Two clock reads per submission.
+namespace mbs_time {
+constexpr const char* kTag = "nvn.replay";
+struct St { uint64_t calls = 0, frames = 0; double ns = 0, max_ns = 0, frame_ns = 0, frame_max_ns = 0; };
+St& st() { static St s; return s; }
+bool on() {
+    static const bool o = [] {
+        const bool v = nxrt::config_get_int("nvn", "mirror_submit_timing", 0) > 0;
+        if (v) NXLOG_I(kTag, "mirror_submit_timing on: mirror_begin_submit timed per submission (a line every 600 presents)");
+        return v;
+    }();
+    return o;
+}
+void note(std::chrono::steady_clock::duration d) {
+    St& c = st();
+    const double ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+    ++c.calls;
+    c.ns += ns;
+    c.frame_ns += ns;
+    if (ns > c.max_ns) c.max_ns = ns;
+}
+void present() {
+    St& c = st();
+    if (c.frame_ns > c.frame_max_ns) c.frame_max_ns = c.frame_ns;
+    c.frame_ns = 0;
+    if (++c.frames < 600) return;
+    const double n = static_cast<double>(c.frames);
+    NXLOG_I(kTag, "mirror_submit_timing, over %llu presents: %.2f submissions/frame, %.3f ms/frame (worst frame %.3f ms), %.1f us/call "
+                  "(longest %.1f us)",
+            static_cast<unsigned long long>(c.frames), c.calls / n, c.ns / n / 1e6, c.frame_max_ns / 1e6, c.calls ? c.ns / c.calls / 1e3 : 0.0,
+            c.max_ns / 1e3);
+    c = St();
+}
+}  // namespace mbs_time
+
 VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
     if (t_set_scratch.size() <= t_set_depth) t_set_scratch.push_back(std::make_unique<SetScratch>());
     SetScratch& sc = *t_set_scratch[t_set_depth];
@@ -7011,7 +7048,13 @@ void replay_begin_submit(Frame& f) {
         g_cs_open_set.clear();
         g_wm_open = false;
         g_wm_ranges.clear();
-        mirror_begin_submit(f, on);
+        if (mbs_time::on()) {   // [nvn] mirror_submit_timing
+            const auto t0 = std::chrono::steady_clock::now();
+            mirror_begin_submit(f, on);
+            mbs_time::note(std::chrono::steady_clock::now() - t0);
+        } else {
+            mirror_begin_submit(f, on);
+        }
     }
     if (astc_gpu_work()) astc_gpu_pump(f);   // [gfx] astc_gpu: textures queued over an earlier present's budget (once per present; no pass is open yet)
     S.window_origin = window_origin_mode();
@@ -7081,6 +7124,7 @@ void replay_frame_presented(bool again) {
     if (again) return;   // the same frame shown again: its verdict stands
     if (texmemo::on()) texmemo::present();                          // [nvn] tex_set_memo
     if (ubocensus::on()) ubocensus::present();                      // [nvn] ubo_handle_census
+    if (mbs_time::on()) mbs_time::present();                        // [nvn] mirror_submit_timing
     // The UI's white is ui_nits when the scene got the gain, or when the frame drew no scene (a 2D screen: all of it is UI) in a game whose
     // tone map was recognised. Otherwise (the scene missed the gain: alpha test, no patch, a copy or compute as the last pass) paper white.
     extras::hdr_set_ui_white_frame(g_ui_split && (g_gain_frame || (g_tonemap_seen && !g_tonemap_frame)));
