@@ -73,6 +73,10 @@ const char* frame_group_name(int g);
 // files as the RomFS is set up (play mode install, before the game starts; applies at the next start)
 void detail_install();
 std::string detail_summary();      // "" when nothing is changed
+void shake_install();               // [fefw] camera_shake (ObeliskChamber_shake.cpp): before the file system is set up, like detail_install
+void shake_hooks(uint64_t base);    // script and cutscene shake hooks (live factor)
+void shake_live();                  // re-read [fefw] camera_shake for the script and cutscene hooks (Recomp Options)
+void shake_remove();
 
 // ObeliskChamber_menu.cpp: the F1 menu (GamePlay::settings_menu)
 void settings_menu(play::UiHost& host, gfx::Overlay& overlay);

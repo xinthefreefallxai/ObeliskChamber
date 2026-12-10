@@ -3,6 +3,7 @@
 #include "extras/output_pass.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -25,6 +26,12 @@ struct EncodePush {
     float cb[4];      // colour-blind filter: x = type (0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia), y = strength 0..1
 };
 static_assert(sizeof(EncodePush) <= 128, "push constants: 128 bytes is the minimum every Vulkan device offers");
+struct FlashPush {
+    float crop[4];   // source crop in texels: x, y, w, h
+    float src[4];    // whole source size, z = mode, w = 1: PQ source
+    float p[4];      // x = seconds since the last update, y = paper white nits, z = event count that starts limiting, w = 1: reset
+};
+constexpr VkDeviceSize kFlashStateBytes = (4 + 144) * sizeof(float);   // kFlashLimitComp's FlashState
 VkShaderModule make_module(VkDevice d, const uint32_t* code, size_t bytes) {
     VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     mi.codeSize = bytes;
@@ -78,30 +85,84 @@ bool OutputPass::init(gfx::Device& dev) {
         if (ok) vk_gauge_pipeline_layouts().add(1);
         return ok;
     };
-    if (!set_layout({{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}, &enc_set_layout_)) return fail("encode set layout");
+    if (!set_layout({{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                     {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}},
+                    &enc_set_layout_))
+        return fail("encode set layout");
     if (!pipe_layout(enc_set_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(EncodePush), &enc_layout_)) return fail("encode pipeline layout");
+    if (!set_layout({{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                     {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}},
+                    &flash_set_layout_)) {
+        flash_set_layout_ = VK_NULL_HANDLE;
+        NXLOG_W(kTag, "flash limiter set layout failed: [picture] flash_reduce does nothing");
+    } else if (!pipe_layout(flash_set_layout_, VK_SHADER_STAGE_COMPUTE_BIT, sizeof(FlashPush), &flash_layout_)) {
+        flash_layout_ = VK_NULL_HANDLE;
+        NXLOG_W(kTag, "flash limiter pipeline layout failed: [picture] flash_reduce does nothing");
+    }
 
-    const VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSetRing};
+    // the flash limiter's state: written only by kFlashLimitComp (its first run resets it), read by the encode only after that run. The
+    // encode sets bind it too (binding 1), so it is needed for the output pass as a whole (a 592-byte buffer)
+    if (dev.create_buffer(kFlashStateBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, gfx::MemoryUse::GpuOnly, &flash_buf_, "flash limiter state") != VK_SUCCESS)
+        return fail("flash limiter state buffer");
+
+    const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kSetRing}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kSetRing}};
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = kSetRing;
-    dpi.poolSizeCount = 1;
-    dpi.pPoolSizes = &ps;
+    dpi.maxSets = 2 * kSetRing;
+    dpi.poolSizeCount = 2;
+    dpi.pPoolSizes = ps;
     if (vkCreateDescriptorPool(d, &dpi, nullptr, &pool_) != VK_SUCCESS) return fail("descriptor pool");
     vk_gauge_descriptor_pools().add(1);
-    {
+    auto alloc_sets = [&](VkDescriptorSetLayout l, VkDescriptorSet* out) {
         VkDescriptorSetLayout ls[kSetRing];
-        for (auto& x : ls) x = enc_set_layout_;
+        for (auto& x : ls) x = l;
         VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = pool_;
         ai.descriptorSetCount = kSetRing;
         ai.pSetLayouts = ls;
-        if (vkAllocateDescriptorSets(d, &ai, enc_sets_) != VK_SUCCESS) return fail("descriptor sets");
-        vk_gauge_descriptor_sets().add(kSetRing);   // shutdown subtracts them only while enc_sets_[0] is set
+        if (vkAllocateDescriptorSets(d, &ai, out) != VK_SUCCESS) return false;
+        vk_gauge_descriptor_sets().add(kSetRing);   // shutdown subtracts them only while [0] is set
+        // binding 1 is always the state buffer
+        const VkDescriptorBufferInfo bi = {flash_buf_.buffer, 0, kFlashStateBytes};
+        VkWriteDescriptorSet w[kSetRing];
+        for (uint32_t i = 0; i < kSetRing; ++i) {
+            w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w[i].dstSet = out[i];
+            w[i].dstBinding = 1;
+            w[i].descriptorCount = 1;
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w[i].pBufferInfo = &bi;
+        }
+        vkUpdateDescriptorSets(d, kSetRing, w, 0, nullptr);
+        return true;
+    };
+    if (!alloc_sets(enc_set_layout_, enc_sets_)) return fail("descriptor sets");
+    // the flash limiter's own parts below are optional: a failure leaves flash_pipe_ null (flash_limit then does nothing), not the pass
+    if (flash_layout_ && !alloc_sets(flash_set_layout_, flash_sets_)) {
+        std::fill(std::begin(flash_sets_), std::end(flash_sets_), VK_NULL_HANDLE);
+        NXLOG_W(kTag, "flash limiter descriptor sets failed: [picture] flash_reduce does nothing");
     }
 
     vs_ = make_module(d, kOutVert, sizeof kOutVert);
     fs_ = make_module(d, kOutEncodeFrag, sizeof kOutEncodeFrag);
     if (!vs_ || !fs_) return fail("encode shader modules");
+    if (flash_sets_[0]) {
+        VkShaderModule m = make_module(d, kFlashLimitComp, sizeof kFlashLimitComp);
+        if (!m) NXLOG_W(kTag, "flash limiter shader module failed: [picture] flash_reduce does nothing");
+        VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", nullptr};
+        ci.layout = flash_layout_;
+        const VkResult r = m ? vkCreateComputePipelines(d, VK_NULL_HANDLE, 1, &ci, nullptr, &flash_pipe_) : VK_ERROR_INITIALIZATION_FAILED;
+        if (m) {
+            vkDestroyShaderModule(d, m, nullptr);
+            vk_gauge_shader_modules().sub(1);
+        }
+        if (r != VK_SUCCESS) {
+            flash_pipe_ = VK_NULL_HANDLE;
+            if (m) NXLOG_W(kTag, "flash limiter pipeline failed: [picture] flash_reduce does nothing");
+        } else {
+            vk_gauge_pipelines().add(1);
+        }
+    }
 
     if (!fsr_.init(dev)) NXLOG_W(kTag, "FSR 1 is not available (its pipelines failed): the picture is scaled with the plain filter");
     return true;
@@ -117,6 +178,21 @@ void OutputPass::shutdown() {
     for (auto& [f, p] : enc_pipes_)
         if (p) { vkDestroyPipeline(d, p, nullptr); vk_gauge_pipelines().sub(1); }
     enc_pipes_.clear();
+    if (flash_pipe_) { vkDestroyPipeline(d, flash_pipe_, nullptr); vk_gauge_pipelines().sub(1); }
+    if (flash_layout_) { vkDestroyPipelineLayout(d, flash_layout_, nullptr); vk_gauge_pipeline_layouts().sub(1); }
+    if (flash_sets_[0]) vk_gauge_descriptor_sets().sub(kSetRing);
+    if (flash_set_layout_) { vkDestroyDescriptorSetLayout(d, flash_set_layout_, nullptr); vk_gauge_descriptor_set_layouts().sub(1); }
+    if (flash_buf_) dev_->destroy_buffer(flash_buf_);
+    flash_pipe_ = VK_NULL_HANDLE;
+    flash_layout_ = VK_NULL_HANDLE;
+    flash_set_layout_ = VK_NULL_HANDLE;
+    flash_buf_ = gfx::Buffer();
+    std::fill(std::begin(flash_sets_), std::end(flash_sets_), VK_NULL_HANDLE);
+    next_flash_ = 0;
+    flash_last_ns_ = 0;
+    flash_extent_ = {};
+    flash_mode_ = -1;
+    flash_pq_ = false;
     if (enc_layout_) { vkDestroyPipelineLayout(d, enc_layout_, nullptr); vk_gauge_pipeline_layouts().sub(1); }
     if (pool_) { vkDestroyDescriptorPool(d, pool_, nullptr); vk_gauge_descriptor_pools().sub(1); }
     if (enc_sets_[0]) vk_gauge_descriptor_sets().sub(kSetRing);
@@ -192,7 +268,7 @@ VkPipeline OutputPass::encode_pipeline(VkFormat fmt) {
 
 void OutputPass::encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_format, VkExtent2D dst_extent, VkImageView src, VkExtent2D src_extent, const int32_t crop_in[4],
                         bool keep_aspect, bool flip_y, int mode, float paper, float peak, VkImageLayout src_layout, const float* pic, float sdr_gamma, float gain,
-                        int colour_blind, bool colour_blind_pq, float colour_blind_strength) {
+                        int colour_blind, bool colour_blind_pq, float colour_blind_strength, bool flash) {
     VkPipeline pipe = encode_pipeline(dst_format);
     if (!pipe) return;
     const int32_t sw = static_cast<int32_t>(src_extent.width), sh = static_cast<int32_t>(src_extent.height);
@@ -245,6 +321,7 @@ void OutputPass::encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_f
     pc.cb[0] = static_cast<float>(colour_blind);   // 0 unless the run asked for it (the picture is active)
     pc.cb[1] = colour_blind_strength;
     pc.cb[2] = colour_blind_pq ? 1.0f : 0.0f;
+    pc.cb[3] = flash ? 1.0f : 0.0f;
 
     VkDescriptorSet set = enc_sets_[next_enc_];
     next_enc_ = (next_enc_ + 1) % kSetRing;
@@ -279,6 +356,79 @@ void OutputPass::encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_f
     vkCmdEndRendering(cb);
 }
 
+bool OutputPass::flash_limit(VkCommandBuffer cb, VkImageView src, VkExtent2D src_extent, const int32_t crop_in[4], VkImageLayout src_layout, int mode,
+                             bool pq, float paper, int level, bool update) {
+    if (!flash_pipe_ || !src) return false;
+    // a second encode in the same present (frame generation's HUD-less colour, update false) reuses this frame's state: no second update
+    if (!update) return flash_last_ns_ != 0;
+    const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    const bool first = !flash_last_ns_;
+    const bool reset = first || now - flash_last_ns_ > 500000000ull || src_extent.width != flash_extent_.width ||
+                       src_extent.height != flash_extent_.height || mode != flash_mode_ || pq != flash_pq_;
+    const double dt = flash_last_ns_ ? static_cast<double>(now - flash_last_ns_) * 1e-9 : 0.0;
+    flash_last_ns_ = now;
+    flash_extent_ = src_extent;
+    flash_mode_ = mode;
+    flash_pq_ = pq;
+
+    const int32_t sw = static_cast<int32_t>(src_extent.width), sh = static_cast<int32_t>(src_extent.height);
+    FlashPush pc = {};
+    pc.crop[0] = 0, pc.crop[1] = 0, pc.crop[2] = static_cast<float>(sw), pc.crop[3] = static_cast<float>(sh);
+    if (crop_in && crop_in[2] > 0 && crop_in[3] > 0) {
+        const int32_t x0 = std::clamp(crop_in[0], 0, sw - 1), y0 = std::clamp(crop_in[1], 0, sh - 1);
+        pc.crop[0] = static_cast<float>(x0);
+        pc.crop[1] = static_cast<float>(y0);
+        pc.crop[2] = static_cast<float>(std::clamp(crop_in[0] + crop_in[2], x0 + 1, sw) - x0);
+        pc.crop[3] = static_cast<float>(std::clamp(crop_in[1] + crop_in[3], y0 + 1, sh) - y0);
+    }
+    pc.src[0] = static_cast<float>(sw);
+    pc.src[1] = static_cast<float>(sh);
+    pc.src[2] = static_cast<float>(mode);
+    pc.src[3] = pq ? 1.0f : 0.0f;
+    pc.p[0] = static_cast<float>(dt);
+    pc.p[1] = paper > 0 ? paper : 203.0f;
+    pc.p[2] = level >= 2 ? 0.0f : 1.5f;   // strong: always limit; on: from a second flash within about 0.7 s (the count decays by e each second)
+    pc.p[3] = first ? 2.0f : reset ? 1.0f : 0.0f;   // a restart keeps a dimmed gain (it comes back slowly, no sudden brightening)
+
+    VkDescriptorSet set = flash_sets_[next_flash_];
+    next_flash_ = (next_flash_ + 1) % kSetRing;
+    VkDescriptorImageInfo dii = {linear_, src, src_layout};
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = set;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &dii;
+    vkUpdateDescriptorSets(dev_->device(), 1, &w, 0, nullptr);
+
+    // the last frame's encode (and update) read or wrote the state before this update writes it; then this update before this frame's encode
+    auto barrier = [&](VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
+        VkBufferMemoryBarrier2 b = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+        b.srcStageMask = src_stage;
+        b.srcAccessMask = src_access;
+        b.dstStageMask = dst_stage;
+        b.dstAccessMask = dst_access;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.buffer = flash_buf_.buffer;
+        b.offset = 0;
+        b.size = VK_WHOLE_SIZE;
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.bufferMemoryBarrierCount = 1;
+        di.pBufferMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cb, &di);
+    };
+    barrier(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, flash_pipe_);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, flash_layout_, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(cb, flash_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cb, 1, 1, 1);
+    barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    if (reset) NXLOG_I(kTag, "flash limiter (%s): started on a %dx%d source, mode %d%s", level >= 2 ? "strong" : "on", sw, sh, mode, pq ? " (PQ)" : "");
+    ++flash_frames_;
+    return true;
+}
+
 int OutputPass::record(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_format, VkExtent2D dst_extent, const OutputParams& p) {
     if (!dev_ || !dst_extent.width || !dst_extent.height || !p.src_extent.width || !p.src_extent.height) return -1;
     int mode = 0;
@@ -293,6 +443,9 @@ int OutputPass::record(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_fo
     const float* pic = p.picture && !pq_copy ? p.pic : nullptr;
     // the colour-blind filter works on light, so it also runs on the game's own PQ picture (decoded in the shader, cb.z)
     const int colour_blind = p.picture ? p.colour_blind : 0;
+    const bool flash = p.picture && p.flash_reduce > 0 &&
+                       flash_limit(cb, p.src, p.src_extent, p.crop, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, mode, pq_copy, p.paper_white_nits, p.flash_reduce,
+                                   p.flash_update);
 
     // FSR 1: only when the picture on screen is larger than the source crop and the crop starts at the origin
     const int32_t sw = static_cast<int32_t>(p.src_extent.width), sh = static_cast<int32_t>(p.src_extent.height);
@@ -320,12 +473,12 @@ int OutputPass::record(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_fo
         if (VkImageView up = su ? su->upscale(cb, p.src, in_view, p.src_extent, out, p.src_linear, 1.0f, p.sharpness) : VK_NULL_HANDLE) {
             const int32_t whole[4] = {0, 0, 0, 0};
             encode(cb, dst_view, dst_format, dst_extent, up, VkExtent2D{upw, uph}, whole, p.keep_aspect, p.flip_y, mode, p.paper_white_nits, p.peak_nits, VK_IMAGE_LAYOUT_GENERAL, pic, p.sdr_gamma, p.scene_gain, colour_blind, pq_copy,
-                   p.colour_blind_strength);
+                   p.colour_blind_strength, flash);
             return mode;
         }
     }
     encode(cb, dst_view, dst_format, dst_extent, p.src, p.src_extent, p.crop, p.keep_aspect, p.flip_y, mode, p.paper_white_nits, p.peak_nits, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, pic, p.sdr_gamma, p.scene_gain, colour_blind, pq_copy,
-                   p.colour_blind_strength);
+                   p.colour_blind_strength, flash);
     return mode;
 }
 

@@ -29,6 +29,7 @@ OUT_ENCODE_FRAG = r"""#version 450
 layout(location = 0) in vec2 v_dst;
 layout(location = 0) out vec4 o_color;
 layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, std430) readonly buffer FlashState { float flash_gain; } u_flash;   // kFlashLimitComp's output (cb.w)
 layout(push_constant) uniform PushConstants {
     vec4 pic;    // the picture rectangle in destination UV: origin xy, size zw (0,0,1,1 when the picture fills the target)
     vec4 crop;   // the source crop in texels: origin xy, size zw
@@ -40,7 +41,8 @@ layout(push_constant) uniform PushConstants {
                  // frame (paper white / output white, 1 without [hdr] ui_nits), z: gamut expansion 0..1 ([hdr] gamut_expand; 0 = off),
                  // w: dither step = one code value of the target (1/1023 for 10-bit, 1/255 for 8-bit; 0 = no dither)
     vec4 cb;     // colour-blind filter ([picture] colour_blind): x type (0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia), y strength 0..1,
-                 // z: 1 = the source is the game's own PQ picture (BT.2020, [hdr] mode = native), filtered on its decoded light
+                 // z: 1 = the source is the game's own PQ picture (BT.2020, [hdr] mode = native), filtered on its decoded light,
+                 // w: 1 = scale the light by u_flash.flash_gain ([picture] flash_reduce, kFlashLimitComp ran this frame)
 } pc;
 
 // Colour-blind filter on linear BT.709 RGB: daltonization (Fidaner, Lin and Ozguven, "Analysis of Color Blindness", 2005; technique only).
@@ -186,6 +188,14 @@ void main() {
     if (mode >= 2) rgb = display_gamma(rgb);
     if (pc.cb.x > 0.5 && pc.cb.z > 0.5) rgb = colour_assist_pq(rgb);   // the game's own PQ picture, copied (mode 0)
     else if (adjust && pc.cb.x > 0.5) rgb = mode == 0 ? srgb_oetf(colour_assist(srgb_eotf_cb(rgb))) : colour_assist(rgb);   // mode 0: sRGB bytes
+    if (pc.cb.w > 0.5) {   // bright-flash limiter: the frame's light scaled down while flashes repeat (kFlashLimitComp)
+        float fg = clamp(u_flash.flash_gain, 0.0, 1.0);
+        if (fg < 0.9999) {
+            if (mode == 0 && pc.cb.z > 0.5) rgb = pq_encode(pq_decode(rgb) * fg);
+            else if (mode == 0) rgb = srgb_oetf(srgb_eotf_cb(rgb) * fg);
+            else rgb *= fg;
+        }
+    }
     if (adjust && mode >= 2) rgb = pow(picture(pow(max(rgb, vec3(0.0)), vec3(1.0 / 2.2))), vec3(2.2));   // HDR: on a 2.2 power curve
     vec3 outc;
     if (mode == 1) {
@@ -392,12 +402,116 @@ void main() {
 """
 
 # (C name, source file name, GLSL text, stage note for the header comment)
+# Bright-flash limiter ([picture] flash_reduce): one workgroup of 16 x 9 invocations, one per screen tile. Each averages the light of
+# 8 x 8 points of its tile of the source crop; invocation 0 then updates the state and writes the gain the encode pass applies.
+# Our own design, following the flash definition of WCAG 2.3.1 and Xbox Accessibility Guideline 118: a flash is an opposing pair of
+# changes of 10% or more of full-white luminance (darker side below 0.8) over at least about 20% of the screen; more than three a
+# second fails. Per tile the state keeps m, the recent minimum of its light (it falls at once and rises at 1.0 a second). A frame
+# where 20% of the tiles sit 0.1 or more above their m starts a flash event (counted once, on the way up); the count decays with a
+# 1 s time constant. Once the count reaches the limit (push p.z: 1.5 for "on", so a second event within about a second; 0 for
+# "strong", which always limits), the gain is chosen so that no more than 20% of the tiles show more than m + 0.08 (under the 0.1
+# of a flash). The gain falls at once and recovers at 0.5 a second, so the recovery is never a flash of its own.
+FLASH_LIMIT_COMP = r"""#version 450
+layout(local_size_x = 16, local_size_y = 9) in;
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, std430) buffer FlashState {
+    float gain;      // what the encode pass applies (1 = unchanged)
+    float count;     // flash events, decaying with a 1 s time constant
+    float above;     // 1 while the last frame was over the area limit (events count on the way up)
+    float pad;
+    float m[144];    // per tile: recent minimum of the light (relative: 1.0 = full SDR white / paper white)
+} st;
+layout(push_constant) uniform PushConstants {
+    vec4 crop;   // the source crop in texels: origin xy, size zw
+    vec4 src;    // xy: the whole source size in texels, z: mode as in kOutEncodeFrag, w: 1 = PQ source
+    vec4 p;      // x: seconds since the last update, y: paper white nits (PQ source), z: event count that starts limiting, w: 1 = restart (keep the gain), 2 = first
+} pc;
+shared float s_l[144];
+
+vec3 eotf_srgb(vec3 x) {
+    x = clamp(x, 0.0, 1.0);
+    vec3 lo = x / 12.92;
+    vec3 hi = pow((x + 0.055) / 1.055, vec3(2.4));
+    return vec3(x.r <= 0.04045 ? lo.r : hi.r, x.g <= 0.04045 ? lo.g : hi.g, x.b <= 0.04045 ? lo.b : hi.b);
+}
+vec3 eotf_pq(vec3 e) {
+    const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
+    const float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
+    vec3 q = pow(clamp(e, 0.0, 1.0), vec3(1.0 / m2));
+    return 10000.0 * pow(max(q - vec3(c1), vec3(0.0)) / (vec3(c2) - c3 * q), vec3(1.0 / m1));
+}
+
+void main() {
+    uint i = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    int mode = int(pc.src.z + 0.5);
+    bool pq = mode == 0 && pc.src.w > 0.5;
+    vec2 tile = pc.crop.zw / vec2(16.0, 9.0);
+    vec2 o = pc.crop.xy + vec2(gl_LocalInvocationID.xy) * tile;
+    vec3 w = pq ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);   // luminance weights: BT.2020 for PQ, else BT.709
+    float sum = 0.0;
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            vec2 t = o + (vec2(x, y) + 0.5) * tile / 8.0;
+            vec3 c = textureLod(u_src, t / pc.src.xy, 0.0).rgb;
+            vec3 l;
+            if (pq) l = eotf_pq(c) / max(pc.p.y, 1.0);    // light, 1.0 = paper white
+            else if (mode == 0) l = eotf_srgb(c);        // sRGB-encoded bytes
+            else l = max(c, vec3(0.0));                  // scene-linear, 1.0 = paper white
+            float y = dot(l, w);
+            if (isnan(y) || isinf(y) || y < 0.0) y = isinf(y) && y > 0.0 ? 4.0 : 0.0;   // a NaN or inf in a float source: no NaN in the state
+            sum += min(y, 4.0);
+        }
+    }
+    s_l[i] = sum / 64.0;
+    barrier();
+    if (i != 0u) return;
+
+    float dt = clamp(pc.p.x, 0.0, 0.25);
+    bool fresh = pc.p.w > 1.5 || !(st.gain >= 0.0 && st.gain <= 1.0);   // first frame (the buffer holds nothing yet)
+    if (fresh || pc.p.w > 0.5) {   // also a new source or a pause: measure from this frame; a dimmed picture keeps its gain and comes back slowly
+        for (int k = 0; k < 144; ++k) st.m[k] = s_l[k];
+        st.gain = fresh ? 1.0 : min(1.0, st.gain + 0.5 * dt);
+        st.count = 0.0;
+        st.above = 0.0;
+        return;
+    }
+    // a flash event: 20% of the tiles (29 of 144) 0.1 or more above their recent minimum, the darker side below 0.8
+    int risen = 0;
+    for (int k = 0; k < 144; ++k)
+        if (s_l[k] - st.m[k] >= 0.1 && st.m[k] < 0.8) ++risen;
+    bool over = risen >= 29;
+    float count = st.count * exp(-dt);
+    if (over && st.above < 0.5) count += 1.0;
+    st.above = over ? 1.0 : 0.0;
+    st.count = count;
+    // limiting: the gain that keeps all but 20% of the tiles at or under m + 0.08, i.e. the 29th smallest per-tile gain
+    float target = 1.0;
+    if (count >= pc.p.z) {
+        float g[144];
+        for (int k = 0; k < 144; ++k) {
+            float allowed = st.m[k] + 0.08;
+            g[k] = (st.m[k] >= 0.8 || s_l[k] <= allowed) ? 1.0 : allowed / s_l[k];
+        }
+        for (int a = 1; a < 144; ++a) {   // insertion sort of 144 values, once a frame
+            float v = g[a];
+            int b = a - 1;
+            while (b >= 0 && g[b] > v) { g[b + 1] = g[b]; --b; }
+            g[b + 1] = v;
+        }
+        target = clamp(g[28], 0.05, 1.0);
+    }
+    st.gain = min(target, st.gain + 0.5 * dt);   // down at once, up at 0.5 a second
+    for (int k = 0; k < 144; ++k) st.m[k] = min(s_l[k], st.m[k] + dt);   // recent minimum: falls at once, rises at 1.0 a second
+}
+"""
+
 SHADERS = [
     ("kOutVert", "out_encode.vert", OUT_VERT),
     ("kOutEncodeFrag", "out_encode.frag", OUT_ENCODE_FRAG),
     ("kOverlayCompositeFrag", "overlay_composite.frag", OVERLAY_COMPOSITE_FRAG),
     ("kFsrEasuComp", "fsr_easu.comp", FSR_EASU_COMP),
     ("kFsrRcasComp", "fsr_rcas.comp", FSR_RCAS_COMP),
+    ("kFlashLimitComp", "flash_limit.comp", FLASH_LIMIT_COMP),
 ]
 
 HEADER = """// GENERATED by scripts/gen_extras_shaders.py: do not edit
@@ -410,6 +524,8 @@ HEADER = """// GENERATED by scripts/gen_extras_shaders.py: do not edit
 //   kOverlayCompositeFrag.
 //
 // kOutEncodeFrag: fragment shader for a graphics pipeline that writes the swapchain (or the frame image).
+//   Descriptors: set 0, binding 1, STORAGE_BUFFER (float flash_gain, read only), fragment stage: kFlashLimitComp's state,
+//   read only when cb.w = 1.
 //   Descriptors: set 0, binding 0, COMBINED_IMAGE_SAMPLER (sampler2D u_src), fragment stage. The source is a linear-filtered
 //     game picture; the same sampler setup as the present pass.
 //   Push constants: 112 bytes, VK_SHADER_STAGE_FRAGMENT_BIT.
@@ -434,7 +550,8 @@ HEADER = """// GENERATED by scripts/gen_extras_shaders.py: do not edit
 //                             re-decoded with this power instead of the sRGB curve (0 = unchanged); y: scene gain (1);
 //                             z: gamut expansion (0 = the exact BT.709 to BT.2020 conversion); w: dither step (0 = off).
 //                             By moistman7 in fefw-recomp (27d07ad, GPL-3.0); this runtime sets only x.
-//     offset 96  vec4 cb    colour-blind filter: x type (0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia), y strength, z PQ source
+//     offset 96  vec4 cb    colour-blind filter: x type (0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia), y strength, z PQ source,
+//                           w: 1 = apply the flash limiter's gain (binding 1)
 //                           0..1; on linear RGB (mode 0: sRGB-decoded first, encoded again after), before the picture controls:
 //                           daltonization (Fidaner, Lin and Ozguven 2005) with the Machado et al. 2009 simulation matrices,
 //                           rgb += strength * shift(rgb - simulated(rgb)).
@@ -477,6 +594,17 @@ HEADER = """// GENERATED by scripts/gen_extras_shaders.py: do not edit
 //     offset 0   uvec4 con  the four words of fsr1_rcas_consts() (src/gfx/extras/fsr1_consts.h)
 //     offset 16  vec4 opt   x: perceptual flag, same meaning as EASU's (1 = scene-linear: compress before RCAS, expand after);
 //                           y: output width; z: output height; w: pre-scale k (0 = 1).
+//
+// kFlashLimitComp: compute shader, the bright-flash limiter ([picture] flash_reduce). Local size 16 x 9 x 1, dispatch 1 x 1 x 1
+//   (one invocation per screen tile). Reads the same source as kOutEncodeFrag and updates the state buffer kOutEncodeFrag reads;
+//   record it before that frame's encode, with a compute-write to fragment-read barrier on the buffer.
+//   Descriptors: set 0, binding 0, COMBINED_IMAGE_SAMPLER (sampler2D u_src), compute stage. Clamp-to-edge.
+//   set 0, binding 1, STORAGE_BUFFER (4 + 144 floats: gain, count, above, pad, per-tile minimum), compute stage.
+//   Push constants: 48 bytes, VK_SHADER_STAGE_COMPUTE_BIT.
+//     offset 0   vec4 crop  the source crop in texels: origin xy, size zw
+//     offset 16  vec4 src   xy: the whole source size, z: mode as in kOutEncodeFrag, w: 1 = PQ source
+//     offset 32  vec4 p     x: seconds since the last update, y: paper white nits (PQ source), z: event count that starts limiting,
+//                           w: 1 = restart the state from this frame (the gain kept), 2 = first frame
 """
 
 

@@ -205,6 +205,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     const extras::HdrState hs = extras::hdr_state();
     const extras::PictureLive pic = extras::picture_live();
     extras::OutputPass* op = output_pass();
+    bool flash_updated = false;   // the bright-flash limiter measures the first picture of a present only (not the HUD-less one)
     auto draw_picture = [&](VkImageView from, VkExtent2D from_extent, const int32_t* from_crop, VkImageView to) {   // also frame generation's HUD-less colour (nvn_framegen.h)
         if (op && (hs.scene_hdr || hs.output != extras::OutputKind::Sdr8 || extras::upscale_mode() == extras::UpscaleMode::Fsr1 ||
                    extras::upscale_mode() == extras::UpscaleMode::Nis || pic.active)) {
@@ -232,6 +233,9 @@ void present_on_render_thread(Window* w, int index, bool again) {
             prm.pic[3] = pic.gamma;
             prm.colour_blind = pic.colour_blind;
             prm.colour_blind_strength = pic.colour_blind_strength;
+            prm.flash_reduce = pic.flash_reduce;
+            prm.flash_update = !flash_updated;
+            flash_updated = true;
             op->record(fi.cmd, to, rend->format(), fi.extent, prm);
         } else {
             pp->record(fi.cmd, to, fi.extent, from, from_extent, from_crop, keep_aspect());

@@ -266,13 +266,15 @@ Both keys are off by default, listed in the Experimental tab, and meant for test
 
 ## Accessibility
 
-**Recomp Options > Accessibility** (and Mono Audio under **Audio**). The colour filter and mono apply at once; motion blur at the next start.
+**Recomp Options > Accessibility** (and Mono Audio under **Audio**). The colour filter, flash limiter and mono apply at once; motion blur and battle camera shake at the next start (cutscene and event shake at once).
 
 | Key | Default | What it does | Change it if... |
 |---|---|---|---|
 | `[picture] colour_blind` | `off` | Moves the colour differences your type of colour blindness hides into ones you can see (`protanopia`, `deuteranopia`, `tritanopia`). Greys stay grey; the UI is filtered too | You are colour blind and find colours hard to tell apart |
 | `[picture] colour_blind_strength` | `1` | How much of that shift is applied (0 to 1) | The colours look too strong: try `0.5` |
 | `[fefw] motion_blur` | `full` | The camera motion blur: `full`, `reduced` (half) or `off` | Motion sickness, or you just prefer a sharper picture in motion |
+| `[fefw] camera_shake` | `1` | How much the camera shakes in battles, cutscenes and events (0 to 1; `0` = none) | Motion sickness, or shakes bother you |
+| `[picture] flash_reduce` | `off` | `on` dims the picture while large bright flashes repeat; `strong` also softens every single big flash | You are sensitive to flashing light |
 | `[audio] mono` (`controls.ini`) | `0` | The same sound on every speaker | You hear on one side only, or use one earbud |
 | `[fefw] options_accessibility_tab` | `true` | Recomp Options has the Accessibility tab (five narrower tabs) | `false` puts these rows at the end of Graphics, four tabs as before |
 
