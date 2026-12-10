@@ -5,7 +5,7 @@ play. The second build uses those counts to lay out and inline the code for the 
 CPU-heavy part: the game's main thread and job workers); the runtime is compiled as usual.
 
 This needs the **developer build** (docs/BUILDING.md). The release package builds `ObeliskChamber.exe` with the bundled Zig, which has no profile runtime and
-no `llvm-profdata`, so Set up cannot do it.
+no `llvm-profdata`, so Set up cannot do it (`fefw_build.py --pgo-gen` / `--pgo-use` can, by hand: see the last section).
 
 ## What you need
 
@@ -181,12 +181,16 @@ It's off by default and only for tests; release builds and Set up keep Zig.
 tools\python\python.exe tools\build\fefw_build.py --exefs <exefs folder> --game <game folder> --toolchain C:\llvm-mingw
 ```
 
-- `--lto` adds ThinLTO for the lifted code (the bundled Zig 0.17 can't: zig#31958). Its cache is in `build\obj\lto-cache`.
+- `--lto` adds ThinLTO for the lifted code (the bundled Zig 0.17 can't: zig#31958). Its cache is `build\lto-cache`, kept between
+  builds. The link's parallel jobs are capped by free memory, as the compiles are (`build_options.json` `job_gib`).
 - `--pgo-use <.profdata>` works as with Zig, but the profile must be readable by the toolchain's own `llvm-profdata` (merge it with
   `C:\llvm-mingw\bin\llvm-profdata.exe`). A profile recorded from the developer build only partly fits: its lifted code and file
-  paths differ. For a fair test, record one from this build: `--pgo-gen C:\llvm-mingw\<the x86_64 lib\clang\<version>\lib\windows
-  folder>\libclang_rt.profile-x86_64.a`, play, merge, then `--pgo-use`.
+  paths differ. For a fair test, record one from this build: `--pgo-gen
+  C:\llvm-mingw\lib\clang\<version>\lib\windows\libclang_rt.profile-x86_64.a`, play, merge, then `--pgo-use`.
 - What changes besides the compiler: `-O1` is built as `-O2`, as Zig does, so the plain comparison is like for like (a
-  `build_options.json` `"opt": "O3"` is a real `-O3` here but `-O2` under Zig). The C++ runtime is linked into the exe (`-static`),
+  `build_options.json` `"opt": "O3"` is a real `-O3` here, also at the ThinLTO link, but `-O2` under Zig). The C++ runtime is linked into the exe (`-static`),
   as Zig does. Zig still names the processor for `"cpu": "native"`.
-- For an A/B, build both sides from the same package and dump and record the toolchain's `clang --version` with the results.
+- Use the UCRT build of llvm-mingw: the msvcrt one would give the exe a different C runtime from `fefw_rt.dll`.
+- For an A/B, build both sides from the same package and dump and record the toolchain's `clang --version` with the results. The
+  two compilers' defaults can differ beyond these flags (tuning, stack protector): compare `zig c++ -###` with
+  `x86_64-w64-mingw32-clang++ -###` on one unit before reading a timing difference as the toolchain's.

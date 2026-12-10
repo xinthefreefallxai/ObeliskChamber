@@ -197,9 +197,9 @@ PGO = {'gen': None, 'use': None, 'mcpu': None}
 TC = {'dir': None, 'lto': False}
 
 
-def tc_bin(name):
-    """A program of the --toolchain folder's bin (name.exe on Windows)."""
-    for n in (name + '.exe', name):
+def tc_bin(name, *alts):
+    """A program of the --toolchain folder's bin (name.exe on Windows), else the first of alts that is there."""
+    for n in [x + e for x in (name,) + alts for e in ('.exe', '')]:
         p = os.path.join(TC['dir'], 'bin', n)
         if os.path.isfile(p):
             return p
@@ -208,9 +208,13 @@ def tc_bin(name):
 
 def march_args(spec):
     """Zig's -mcpu value (a processor name, then +feature ...) as clang's -march and -m<feature> flags."""
-    parts = spec.split('+')
+    parts = re.split(r'([+-])', spec)     # zig: cpu then +feature / -feature
     feats = {'sse4_1': 'sse4.1', 'sse4_2': 'sse4.2'}
-    return ['-march=' + parts[0].replace('_', '-')] + ['-m' + feats.get(f, f.replace('_', '-')) for f in parts[1:] if f]
+    out = ['-march=' + parts[0].replace('_', '-')]
+    for sign, f in zip(parts[1::2], parts[2::2]):
+        if f:
+            out.append(('-m' if sign == '+' else '-mno-') + feats.get(f, f.replace('_', '-')))
+    return out
 
 
 def tool(cmd):
@@ -223,7 +227,8 @@ def tool(cmd):
         return [tc_bin('clang'), '--version']
     if sub == 'ar':
         return [tc_bin('llvm-ar')] + rest
-    out, i = [tc_bin('clang++' if sub == 'c++' else 'clang')], 0
+    # the target wrappers (x86_64-w64-mingw32-clang++) apply llvm-mingw's defaults (libc++, lld, compiler-rt) in every release
+    out, i = [tc_bin('x86_64-w64-mingw32-clang++', 'clang++') if sub == 'c++' else tc_bin('x86_64-w64-mingw32-clang', 'clang')], 0
     while i < len(rest):
         x = rest[i]
         if x == '-target':
@@ -1596,10 +1601,16 @@ def link(runner, objects, obj, game, env, variant):
             raise Fail('Compiling fefw.rc failed (exit %d):\n%s' % (rc, tail))
         rc_file = res
     if TC['lto']:
-        # the lifted code's -mllvm options act where code is generated, which is the link under ThinLTO
-        lto = ['-Wl,--thinlto-cache-dir=' + os.path.join(obj, 'lto-cache'), '-Wl,-mllvm,-capture-tracking-max-uses-to-explore=100000']
-        if PGO['use']:
-            lto += ['-Wl,-mllvm,-enable-ext-tsp-block-placement']
+        # the lifted code's -mllvm options act where code is generated, which is the link under ThinLTO; -Xlinker, not -Wl, so a
+        # comma in the game folder's path is not a separator. Back-end jobs capped by free memory like the compiles (lld's default is
+        # one per core, too many for a 16 GB PC); the cache is in build/lto-cache, kept from one build to the next like the objects.
+        free = free_memory()
+        jobs = max(1, min(os.cpu_count() or 1, int(free // int(TUNE['job_gib'] * (1 << 30))) if free else 4))
+        opt = {'O3': '3'}.get(TUNE['opt'], '2')
+        lto = []
+        for x in ('--thinlto-cache-dir=' + os.path.join(os.path.dirname(obj), 'lto-cache'), '--thinlto-jobs=%d' % jobs, '--lto-O' + opt,
+                  '-mllvm', '-capture-tracking-max-uses-to-explore=100000') + (('-mllvm', '-enable-ext-tsp-block-placement') if PGO['use'] else ()):
+            lto += ['-Xlinker', x]
     # FEFW_CPU_NEEDS: what fefw_rt.dll checks the processor for before the game starts (fefw_rt_api.h)
     cmd = ([ZIG, 'c++', '-target', 'x86_64-windows-gnu', '-mcpu=x86_64+cx16', '-O1', '-fno-exceptions', '-fno-rtti', '-I', SDK,
             '-DFEFW_CPU_NEEDS=' + CPU_VARIANTS[variant]['needs']] + (['-DFEFW_PGO_GEN'] if PGO['gen'] else []) +
@@ -1699,7 +1710,7 @@ def main():
         # another dump or another release (or no readable state): start over. Removing lift/ drops the modules' .lifted
         # markers too, so a changed lifter or main.sites lifts everything again, not only recompiles
         if read_json(state_p) != stamp:
-            for d in ('lift', 'obj'):
+            for d in ('lift', 'obj', 'lto-cache'):
                 shutil.rmtree(os.path.join(build, d), ignore_errors=True)
             write_json(state_p, stamp)
         times['verify'] = round(time.time() - t0, 1)
