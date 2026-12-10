@@ -188,6 +188,59 @@ def tune_stamp():
 # Not used for release builds (a profile fits one build of the lifted code and the PC it was recorded on).
 PGO = {'gen': None, 'use': None, 'mcpu': None}
 
+# Another toolchain (developer option, codegen tests; off by default): --toolchain <folder> compiles and links with an llvm-mingw
+# toolchain (https://github.com/mstorsjo/llvm-mingw by Martin Storsjo; clang, lld and the mingw-w64 libraries in one folder, like the
+# bundled Zig) in place of Zig, to compare the two on the same lifted code. Zig is still used to name this processor (native_cpu,
+# host_features). --lto (only with --toolchain) also compiles the lifted code as ThinLTO bitcode and optimises it across units at the
+# link; the bundled Zig 0.17 cannot (zig#31958: mingw LTO links fail with undefined symbols). The build files then go to build/obj, not
+# the kept object cache, as for a profile-guided build. Not used for release builds.
+TC = {'dir': None, 'lto': False}
+
+
+def tc_bin(name):
+    """A program of the --toolchain folder's bin (name.exe on Windows)."""
+    for n in (name + '.exe', name):
+        p = os.path.join(TC['dir'], 'bin', n)
+        if os.path.isfile(p):
+            return p
+    raise Fail('--toolchain: %s not found in %s' % (name, os.path.join(TC['dir'], 'bin')))
+
+
+def march_args(spec):
+    """Zig's -mcpu value (a processor name, then +feature ...) as clang's -march and -m<feature> flags."""
+    parts = spec.split('+')
+    feats = {'sse4_1': 'sse4.1', 'sse4_2': 'sse4.2'}
+    return ['-march=' + parts[0].replace('_', '-')] + ['-m' + feats.get(f, f.replace('_', '-')) for f in parts[1:] if f]
+
+
+def tool(cmd):
+    """A [ZIG, 'c++' | 'cc' | 'ar' | 'version', ...] command as it runs: unchanged with the bundled Zig, else the same step for
+    --toolchain's clang (zig's -target and -mcpu spelled for clang, -O1 as -O2 as zig c++ builds it, the C++ runtime linked in)."""
+    if not TC['dir'] or cmd[0] != ZIG:
+        return cmd
+    sub, rest = cmd[1], cmd[2:]
+    if sub == 'version':
+        return [tc_bin('clang'), '--version']
+    if sub == 'ar':
+        return [tc_bin('llvm-ar')] + rest
+    out, i = [tc_bin('clang++' if sub == 'c++' else 'clang')], 0
+    while i < len(rest):
+        x = rest[i]
+        if x == '-target':
+            out.append('--target=x86_64-w64-windows-gnu')
+            i += 1
+        elif x.startswith('-mcpu='):
+            out += march_args(x[len('-mcpu='):])
+        elif x == '-O1':
+            out.append('-O2')    # zig c++ turns -O1 into clang -O2 (CXXFLAGS_COMMON): the same here, so the test compares like with like
+        else:
+            out.append(x)
+        i += 1
+    if '-c' not in rest:
+        # llvm-mingw links libc++, libunwind and winpthreads as DLLs unless -static; the Zig build has them inside the exe
+        out.append('-static')
+    return out
+
 
 def mcpu(variant):
     """-mcpu of the lifted code: --mcpu (developer), else build_options.json's processor (with cx16 and popcnt), else the variant's."""
@@ -207,6 +260,8 @@ def cxxflags(variant):
     extra = []
     if PGO['gen']:
         extra += ['-fprofile-generate', '-mllvm', '-enable-name-compression=false']   # (the LLVM 22 llvm-profdata release has no zlib)
+    if TC['lto']:
+        extra += ['-flto=thin']
     if PGO['use']:
         extra += ['-fprofile-use=' + PGO['use'], '-Wno-profile-instr-out-of-date', '-Wno-profile-instr-unprofiled',
                   '-mllvm', '-enable-ext-tsp-block-placement']   # profile-driven block order (ext-TSP) for the instruction cache
@@ -283,6 +338,8 @@ def tool_stamp(variant, patch_stamp=None, sites_stamp=None):
         stamp['mod_sites'] = sites_stamp
     if tune_stamp():
         stamp['tune'] = tune_stamp()
+    if TC['dir']:
+        stamp['toolchain'] = {'dir': TC['dir'], 'lto': TC['lto']}
     return stamp
 
 
@@ -1313,7 +1370,7 @@ def pgo_gen_skip(src):
 # <unit>.<object_key>.<hash of the object>.o: most releases that make Set up build again change few of the generated files, or none.
 def compile_inputs(runner, env, variant):
     """What every object depends on besides its module's generated files: Zig, the flags and the shared headers."""
-    rc, version = runner.run([ZIG, 'version'], env=env)
+    rc, version = runner.run(tool([ZIG, 'version']), env=env)
     if rc != 0:
         raise Fail('The bundled compiler does not run (exit %d):\n%s' % (rc, version))
     return [version, cxxflags(variant), tree_hash(RECOMP, ['include'])]
@@ -1398,7 +1455,7 @@ def compile_all(runner, gen, cache, jobs, env, variant):
         cmd = [ZIG, 'c++'] + cxxflags(variant) + ['-I', os.path.join(RECOMP, 'include'), '-I', os.path.dirname(src), '-c', src, '-o', tmp]
         if PGO['gen'] and pgo_gen_skip(src):     # see pgo_gen_skip
             cmd = [x for x in cmd if x not in ('-fprofile-generate',)]
-        rc, tail = runner.run(cmd, env=env)
+        rc, tail = runner.run(tool(cmd), env=env)
         if rc != 0:
             return 'Compiling %s/%s failed (exit %d):\n%s' % (name, os.path.basename(src), rc, tail)
         try:
@@ -1500,7 +1557,7 @@ def link(runner, objects, obj, game, env, variant):
         # characters (an accented user name) failed the archive step.
         with open(rsp, 'w', encoding='utf-8') as f:
             f.write('\n'.join('"%s"' % p.replace('\\', '/') for p in objs))
-        rc, tail = runner.run([ZIG, 'ar', 'rcs', a, '@' + rsp], env=env)
+        rc, tail = runner.run(tool([ZIG, 'ar', 'rcs', a, '@' + rsp]), env=env)
         if rc != 0:
             raise Fail('Archiving %s failed (exit %d):\n%s' % (name, rc, tail))
         libs.append(a)
@@ -1518,24 +1575,37 @@ def link(runner, objects, obj, game, env, variant):
             cmd += ['-std=c++20', '-fno-exceptions', '-fno-rtti']
             if variant == 'compat' and TUNE['fast_fma'] and not TUNE['cpu']:
                 cmd += ['-DNX_FAST_FMA']   # fefw_hle.cpp's culling tests: fused multiply-adds as the lifted code of this build does them
-        rc, tail = runner.run(cmd + ['-c', src, '-o', o], env=env)
+        rc, tail = runner.run(tool(cmd + ['-c', src, '-o', o]), env=env)
         if rc != 0:
             raise Fail('Compiling %s failed (exit %d):\n%s' % (os.path.basename(src), rc, tail))
         extra.append(o)
     for src in CPU_VARIANTS[variant]['link']:
         o = os.path.join(obj, os.path.splitext(src)[0] + '.o')
-        rc, tail = runner.run([ZIG, 'cc', '-target', 'x86_64-windows-gnu', '-mcpu=' + mcpu(variant), '-O1', '-ffp-contract=off',
-                               '-fno-math-errno', '-c', os.path.join(SDK, src), '-o', o], env=env)
+        rc, tail = runner.run(tool([ZIG, 'cc', '-target', 'x86_64-windows-gnu', '-mcpu=' + mcpu(variant), '-O1', '-ffp-contract=off',
+                                    '-fno-math-errno', '-c', os.path.join(SDK, src), '-o', o]), env=env)
         if rc != 0:
             raise Fail('Compiling %s failed (exit %d):\n%s' % (src, rc, tail))
         extra.append(o)
     tmp = os.path.join(obj, 'ObeliskChamber.exe')
+    rc_file, lto = os.path.join(SDK, 'fefw.rc'), []
+    if TC['dir']:
+        # zig compiles fefw.rc itself; clang does not, so llvm-mingw's windres makes it an object first
+        res = os.path.join(obj, 'fefw_rc.o')
+        rc, tail = runner.run([tc_bin('x86_64-w64-mingw32-windres'), '-I', SDK, '-O', 'coff', '-i', rc_file, '-o', res], env=env, cwd=SDK)
+        if rc != 0:
+            raise Fail('Compiling fefw.rc failed (exit %d):\n%s' % (rc, tail))
+        rc_file = res
+    if TC['lto']:
+        # the lifted code's -mllvm options act where code is generated, which is the link under ThinLTO
+        lto = ['-Wl,--thinlto-cache-dir=' + os.path.join(obj, 'lto-cache'), '-Wl,-mllvm,-capture-tracking-max-uses-to-explore=100000']
+        if PGO['use']:
+            lto += ['-Wl,-mllvm,-enable-ext-tsp-block-placement']
     # FEFW_CPU_NEEDS: what fefw_rt.dll checks the processor for before the game starts (fefw_rt_api.h)
     cmd = ([ZIG, 'c++', '-target', 'x86_64-windows-gnu', '-mcpu=x86_64+cx16', '-O1', '-fno-exceptions', '-fno-rtti', '-I', SDK,
             '-DFEFW_CPU_NEEDS=' + CPU_VARIANTS[variant]['needs']] + (['-DFEFW_PGO_GEN'] if PGO['gen'] else []) +
-           [os.path.join(SDK, 'fefw_stub.cpp'), os.path.join(SDK, 'fefw.rc')] + extra + libs + ([PGO['gen']] if PGO['gen'] else []) +
-           [os.path.join(SDK, 'fefw_rt.lib'), '-o', tmp, '-Wl,--stack,134217728', '-Wl,--subsystem,windows'])
-    rc, tail = runner.run(cmd, env=env, cwd=SDK)
+           [os.path.join(SDK, 'fefw_stub.cpp'), rc_file] + extra + libs + ([PGO['gen']] if PGO['gen'] else []) +
+           [os.path.join(SDK, 'fefw_rt.lib'), '-o', tmp, '-Wl,--stack,134217728', '-Wl,--subsystem,windows'] + lto)
+    rc, tail = runner.run(tool(cmd), env=env, cwd=SDK)
     if rc != 0:
         raise Fail('Linking ObeliskChamber.exe failed (exit %d):\n%s' % (rc, tail))
     clear_high_entropy_va(tmp)
@@ -1556,11 +1626,17 @@ def main():
     ap.add_argument('--pgo-gen', help='developer: build instrumented for a profile, linking this profile runtime library (.a)')
     ap.add_argument('--pgo-use', help='developer: build with this profile (.profdata)')
     ap.add_argument('--mcpu', help='developer: -mcpu for the lifted code instead of the variant one (e.g. znver2: this PC only)')
+    ap.add_argument('--toolchain', help='developer: compile and link with this llvm-mingw folder instead of the bundled Zig')
+    ap.add_argument('--lto', action='store_true', help='developer, with --toolchain: ThinLTO for the lifted code')
     ap.add_argument('--lift-one', help=argparse.SUPPRESS)
     a = ap.parse_args()
     PGO['gen'] = os.path.abspath(a.pgo_gen) if a.pgo_gen else None
     PGO['use'] = os.path.abspath(a.pgo_use) if a.pgo_use else None
     PGO['mcpu'] = a.mcpu
+    TC['dir'] = os.path.abspath(a.toolchain) if a.toolchain else None
+    TC['lto'] = a.lto
+    if a.lto and not a.toolchain:
+        ap.error('--lto needs --toolchain: the bundled Zig cannot link with LTO (zig#31958)')
     if a.lift_one:                       # child process: one lifter run (keeps the lifter's own pool out of this process)
         sys.path.insert(0, RECOMP)
         from nxrecomp.__main__ import main as nx_main
@@ -1636,8 +1712,9 @@ def main():
         lift(runner, plain, gen, a.jobs, sites, plain_ranges)
         times['lift'] = round(time.time() - t, 1)
         t = time.time()
-        # a profile-guided build's objects are not kept: the key does not cover the profile's contents
-        cache = os.path.join(obj if PGO['gen'] or PGO['use'] else build, 'objcache')
+        # a profile-guided build's objects are not kept: the key does not cover the profile's contents (nor, with --toolchain,
+        # mixed with the kept Zig objects, which prune_objects would remove)
+        cache = os.path.join(obj if PGO['gen'] or PGO['use'] or TC['dir'] else build, 'objcache')
         objects = compile_all(runner, gen, cache, a.jobs, env, variant)
         times['compile'] = round(time.time() - t, 1)
         t = time.time()

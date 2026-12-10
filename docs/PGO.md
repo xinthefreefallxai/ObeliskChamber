@@ -163,3 +163,30 @@ lifted game code on the players' side is unchanged (Set up compiles it with the 
 - A new profile written over the old file recompiles the whole runtime: the configure hashes the file (`fefw: runtime profile ... (id ...)`).
   Before that, only changed sources were rebuilt, and ThinLTO stopped at the link with `linking module flags 'ProfileSummary': IDs have
   conflicting values`. A build folder from before this change needs one clean rebuild (delete `build\rtdll`).
+
+## Set up's build with llvm-mingw instead of Zig (developer test)
+
+`fefw_build.py` (Set up's build of the lifted game code) can compile and link with an
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) toolchain in place of the bundled Zig, to compare the two on the same lifted code.
+It's off by default and only for tests; release builds and Set up keep Zig.
+
+- Download an llvm-mingw release zip for Windows on x86_64 with UCRT (`llvm-mingw-<version>-ucrt-x86_64.zip`) and extract it to a
+  folder without spaces, e.g. `C:\llvm-mingw`.
+- Work in a **copy** of a release game folder, not the one you play: a build with another toolchain has another build stamp, so
+  the launcher's check sees it as out of date, and Set up from the launcher would build it again with Zig. Changing the toolchain
+  (or going back) also lifts everything again, as a new profile does.
+- From that copy's folder, with the same `--exefs` and `--game` paths Set up uses:
+
+```
+tools\python\python.exe tools\build\fefw_build.py --exefs <exefs folder> --game <game folder> --toolchain C:\llvm-mingw
+```
+
+- `--lto` adds ThinLTO for the lifted code (the bundled Zig 0.17 can't: zig#31958). Its cache is in `build\obj\lto-cache`.
+- `--pgo-use <.profdata>` works as with Zig, but the profile must be readable by the toolchain's own `llvm-profdata` (merge it with
+  `C:\llvm-mingw\bin\llvm-profdata.exe`). A profile recorded from the developer build only partly fits: its lifted code and file
+  paths differ. For a fair test, record one from this build: `--pgo-gen C:\llvm-mingw\<the x86_64 lib\clang\<version>\lib\windows
+  folder>\libclang_rt.profile-x86_64.a`, play, merge, then `--pgo-use`.
+- What changes besides the compiler: `-O1` is built as `-O2`, as Zig does, so the plain comparison is like for like (a
+  `build_options.json` `"opt": "O3"` is a real `-O3` here but `-O2` under Zig). The C++ runtime is linked into the exe (`-static`),
+  as Zig does. Zig still names the processor for `"cpu": "native"`.
+- For an A/B, build both sides from the same package and dump and record the toolchain's `clang --version` with the results.
