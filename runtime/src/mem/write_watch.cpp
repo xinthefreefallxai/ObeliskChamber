@@ -287,9 +287,17 @@ bool release_page(Region* r, uint64_t page) {
     // for a long time on a busy machine, and giving up early would pass a fault on that is ours (seen as an unhandled access violation).
     for (int i = 0;; ++i) {
         const uint16_t busy = rel.load(std::memory_order_seq_cst);
+#ifdef _WIN32
+        // as upstream: the protection without its modifier bits, so a read-only page with PAGE_GUARD still counts as read-only
+        MEMORY_BASIC_INFORMATION mbi{};
+        const DWORD pr = VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT ? mbi.Protect & 0xff : 0;
+        if (pr == PAGE_READWRITE || pr == PAGE_EXECUTE_READWRITE) return true;
+        if (pr != PAGE_READONLY || busy == 0) return false;
+#else
         const os::Prot pr = page_prot(addr);
         if (writable(pr)) return true;
         if (pr != os::Prot::R || busy == 0) return false;
+#endif
         g_waits.fetch_add(1, std::memory_order_relaxed);
         backoff(i, 50);
     }
