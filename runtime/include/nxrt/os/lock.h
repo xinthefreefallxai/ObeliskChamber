@@ -7,14 +7,14 @@
 // files that used SRWLOCK directly include it.
 #pragma once
 #include <cstdint>
+#include <mutex>          // std::lock_guard / std::unique_lock: users take these types with them
+#include <shared_mutex>   // std::shared_lock (SharedMutex)
 
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <chrono>
 #include <condition_variable>
-#include <mutex>
-#include <shared_mutex>
 #endif
 
 namespace nxrt::os {
