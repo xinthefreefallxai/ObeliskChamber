@@ -138,7 +138,7 @@ shader translator:
 ```
 game-build/scripts/build_fefw_rt.sh --build-dir work/rt --sdk work/sdk            # libfefw_rt.a + sdk/
 game-build/scripts/build_harness_linux.sh work/harness-linux                       # shader translator (tools/shaders)
-game-build/scripts/stage_release_linux.sh work/sdk work/stage work/harness-linux   # tools/build, tools/shaders, tools/spirv_harness, fonts, locales
+game-build/scripts/stage_release_linux.sh work/sdk work/stage work/harness-linux   # tools/build, tools/shaders, tools/spirv_harness, fonts, locales, licences
 tools/.venv/bin/python -I work/stage/tools/build/setup.py --game <.nup | dump> --install <folder> [--cpu auto|fma|compat|znver2|znver3|znver4|znver5]
 ```
 

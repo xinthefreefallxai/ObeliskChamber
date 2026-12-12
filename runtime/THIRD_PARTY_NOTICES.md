@@ -153,7 +153,9 @@ Copyright 2015-2026 The Khronos Group Inc. Files fall under Apache-2.0 or MIT (S
 
 ### Tools linked at build time
 
-`nxrt_gfx` links `tools/textures` (astc2bc7, GPL-3.0-or-later; it bundles ARM astcenc 5.7.1, Apache-2.0, loaded as decoder DLLs next to the executable, and bc7e from bc7enc_rdo, Apache-2.0) and `tools/tiling` (GPL-3.0-or-later). Their notices are in those folders.
+`nxrt_gfx` links `tools/textures` (astc2bc7, GPL-3.0-or-later; it bundles ARM astcenc 5.7.1, Apache-2.0, loaded as decoder DLLs next to the executable, and bc7e from bc7enc_rdo, Apache-2.0) and `tools/tiling` (GPL-3.0-or-later). Their notices are in those folders. Linux: astcenc and bc7e (its C++ port) are built from source and
+compiled statically into the runtime (`libfefw_rt.a`) instead of being loaded as DLLs; the Linux package carries their licence texts in
+`licenses/`.
 
 ### Compact ASTC storage: alpha scan and BC1 encoder (MIT)
 

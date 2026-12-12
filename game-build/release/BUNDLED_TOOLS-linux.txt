@@ -1,0 +1,11 @@
+Tools bundled for the native Linux build. None of them contains game code or data.
+- nxrecomp lifter (tools/build/recomp): GPL-3.0-or-later (tools/build/recomp/LICENSE).
+- The runtime (tools/build/sdk/libfefw_rt.a): GPL-3.0-or-later (LICENSE.txt), with the third-party code compiled into it listed in
+  THIRD_PARTY_NOTICES.md; the licence texts are the LICENSE.*.txt and PATENTS.*.txt files in this folder (SDL3, volk,
+  VulkanMemoryAllocator, Dear ImGui, Vulkan-Headers, Zstandard, libvpx, dav1d, FidelityFX FSR 1, NVIDIA Image Scaling, astc-encoder,
+  bc7enc_rdo). tools/build/sdk/zstd is Zstandard's source (BSD-3-Clause, its LICENSE file).
+- spirv_harness (tools/spirv_harness): built on Ryujinx's shader translator (MIT, LICENSE.Ryujinx.MIT.txt) and the .NET runtime (MIT).
+- DejaVu Sans (fonts/): Bitstream Vera / DejaVu licence (LICENSE.DejaVu.txt).
+Zig and Python are not bundled: setup.py uses the system's (FEFW_ZIG or zig on PATH; Python with the lifter's packages). Zig links its
+LLVM libc++, libc++abi and libunwind into the game (Apache-2.0 WITH LLVM-exception) on the player's PC.
+No NVIDIA or AMD binaries are included.

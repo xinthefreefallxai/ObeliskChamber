@@ -6,7 +6,9 @@
 # Environment: FEFW_ZIG (the zig executable; default zig from PATH. The release pins 0.17.0, 0.15.2 works for development),
 #              NX_JOBS (default 10), NX_RT_FLAGS (extra compiler flags: a profile and LTO are fine, an instruction set is not).
 # Output: <sdk>/libfefw_rt.a, libfefw_rt.syslibs (the system libraries the final link adds: libc/libm/libdl/libpthread of the 2.31 floor),
-#         fefw_rt_api.h, fefw_stub.cpp, fefw_hle.cpp, fefw_fma.c, zstd/  (what the Windows package has under tools/build/sdk).
+#         fefw_rt_api.h, fefw_stub.cpp, fefw_hle.cpp, fefw_fma.c, zstd/  (what the Windows package has under tools/build/sdk),
+#         licenses/ (the licence texts of the third-party code compiled into libfefw_rt.a; stage_release_linux.sh moves them to the
+#         package's licenses/ folder).
 # SDL3 loads X11, Wayland, PipeWire, Pulse, ALSA, D-Bus and udev with dlopen at run time; only their headers are needed here, taken from the
 # system through a folder of symlinks (game-build/cmake/zig/sys-headers.sh) so that Zig keeps using its own glibc headers.
 set -euo pipefail
@@ -46,4 +48,28 @@ mkdir -p "$SDK"
 cp "$BD/libfefw_rt.a" "$BD/libfefw_rt.syslibs" "$SDK/"
 for f in fefw_rt_api.h fefw_stub.cpp fefw_fma.c fefw_hle.cpp; do cp "$GB/fefw/src/$f" "$SDK/$f"; done
 cp -r "$GB/fefw/third_party/zstd" "$SDK/zstd"
+# Licence texts of the third-party code in libfefw_rt.a. The FetchContent sources are under the build's FETCHCONTENT_BASE_DIR, libvpx, dav1d
+# and the FSR 1 / NIS shader headers under runtime/third_party, astcenc and bc7enc_rdo (the ASTC transcoder, built from source on Linux)
+# under tools/textures/third_party. A missing one stops the build: a package must not go out without it.
+DEPS=$(sed -n 's/^FETCHCONTENT_BASE_DIR:PATH=//p' "$BD/CMakeCache.txt")
+RTP=$ROOT/runtime/third_party TXP=$ROOT/tools/textures/third_party
+mkdir -p "$SDK/licenses"
+lic() {
+    [ -f "$1" ] || { echo "licence file missing: $1" >&2; exit 1; }
+    cp "$1" "$SDK/licenses/$2"
+}
+lic "$DEPS/sdl3-src/LICENSE.txt" LICENSE.SDL3.zlib.txt
+lic "$DEPS/volk-src/LICENSE.md" LICENSE.volk.MIT.txt
+lic "$DEPS/vma-src/LICENSE.txt" LICENSE.VulkanMemoryAllocator.MIT.txt
+lic "$DEPS/imgui-src/LICENSE.txt" LICENSE.DearImGui.MIT.txt
+lic "$DEPS/vulkan_headers-src/LICENSES/MIT.txt" LICENSE.Vulkan-Headers.MIT.txt
+lic "$DEPS/zstd-src/LICENSE" LICENSE.zstd.BSD-3-Clause.txt
+lic "$RTP/libvpx/LICENSE" LICENSE.libvpx.BSD-3-Clause.txt
+lic "$RTP/libvpx/PATENTS" PATENTS.libvpx.txt
+lic "$RTP/libvpx/third_party/x86inc/LICENSE" LICENSE.libvpx-x86inc.ISC.txt
+lic "$RTP/dav1d/COPYING" LICENSE.dav1d.BSD-2-Clause.txt
+lic "$RTP/ffx_fsr1/LICENSE.txt" LICENSE.FidelityFX-FSR1.MIT.txt
+lic "$RTP/nvidia_nis/LICENSE.txt" LICENSE.NVIDIA-NIS.MIT.txt
+lic "$TXP/astc-encoder/LICENSE.txt" LICENSE.astc-encoder.Apache-2.0.txt
+lic "$TXP/bc7enc_rdo/LICENSE" LICENSE.bc7enc_rdo.txt
 echo "sdk: $SDK"; ls -la "$SDK"
