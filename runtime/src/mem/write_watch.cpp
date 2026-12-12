@@ -344,13 +344,16 @@ void release_ahead(Region* r, uint64_t page, uint64_t want) {
 }
 
 // [diag] ww_stats (env NXRT_DIAG_WW_STATS=1): faults per region and per 64 KiB block, the 10 busiest blocks logged every 10 s.
+// The key is read when the fault handler is installed (install_handler_locked), not in it: on Linux the handler runs in a signal handler.
+// The counting and logging below still take a lock and allocate in the handler, as before: on Linux that is not signal-safe, so the switch
+// is for diagnosis only there.
+std::atomic<bool> g_ww_stats{false};
 std::mutex g_fs_lock;
 std::map<std::pair<uint64_t, uint64_t>, uint64_t> g_fs_blocks;   // (region base, 64 KiB block address) -> faults
 std::unordered_map<uint64_t, uint64_t> g_fs_regions;     // region base -> faults
 uint64_t g_fs_since = 0;   // ms
 void fault_stat(const Region* r, uint64_t addr) {
-    static const bool on = config_get_bool("diag", "ww_stats", false);
-    if (!on) return;
+    if (!g_ww_stats.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lk(g_fs_lock);
     g_fs_blocks[{r->base, addr & ~0xffffull}]++;
     g_fs_regions[r->base]++;
@@ -573,6 +576,14 @@ struct Gauges {
 };
 Gauges g_gauges;
 
+// Installs the fault handler once (g_mu held); false when it could not be. Reads the handler's settings first, outside it.
+bool install_handler_locked() {
+    if (g_veh) return true;
+    g_ww_stats.store(config_get_bool("diag", "ww_stats", false), std::memory_order_relaxed);
+    g_veh = os::fault_add_handler(20, on_fault);
+    return g_veh != nullptr;
+}
+
 }  // namespace
 
 Region* region_create(uint64_t addr, uint64_t size, const char* owner) {
@@ -593,8 +604,7 @@ Region* region_create(uint64_t addr, uint64_t size, const char* owner) {
     for (uint64_t i = 0; i < r->npages; ++i) r->releasing[i].store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (!g_veh) g_veh = os::fault_add_handler(20, on_fault);
-        if (!g_veh) {
+        if (!install_handler_locked()) {
             NXLOG_W(kTag, "no fault handler could be installed: no write tracking");
             return nullptr;
         }
@@ -887,8 +897,7 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
     if (lo < kHeapBase || hi > kHeapBase + heap_reserved()) return;      // only the heap's primary view (the import goes through another)
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (!g_veh) g_veh = os::fault_add_handler(20, on_fault);
-        if (!g_veh) return;
+        if (!install_handler_locked()) return;
     }
     for (int i = 0; slot_ < 0; ++i) {   // after the file reads in progress there; then no new one starts until the end
         {
