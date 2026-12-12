@@ -1,29 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# The shader translator (tools/shaders/harness, Ryujinx's translator, MIT) as a self-contained linux-x64 program: no .NET install is needed
-# to run it. The Ryujinx sources are the pinned revision (the same as launcher/src-tauri/src/setup.rs and make-release-linux.sh): cloned into
-# work/refs/ryubing on first use (or RYUBING_DIR), the three projects staged into tools/shaders/third_party/ryubing (what
-# tools/shaders/scripts/setup_ryujinx.ps1 does), then `dotnet publish`.
+# The shader translator (tools/shaders/harness over tools/shaders/translate, our own translator; see tools/shaders/README.md) as a
+# self-contained linux-x64 program: no .NET install is needed to run it. The same `dotnet publish` as make-release-linux.sh, into a folder
+# of its own, started empty (no stale libraries of an older translator).
 #   game-build/scripts/build_harness_linux.sh <out folder>        (stage_release_linux.sh puts it at tools/spirv_harness)
-# Needs: git (first use), the .NET 10 SDK. Output: <out>/spirv_harness and its libraries.
+# Needs: the .NET 10 SDK. Output: <out>/spirv_harness and its libraries.
 set -euo pipefail
 [ $# -eq 1 ] || { echo "usage: $0 <out folder>" >&2; exit 2; }
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 OUT=$(realpath -m "$1")
-RYUBING_GIT=https://git.ryujinx.app/ryubing/ryujinx.git
-RYUBING_COMMIT=a82350bb774f70fcbd41c9987bf67a3775409963
 
-RYU=${RYUBING_DIR:-$ROOT/work/refs/ryubing}
-if [ ! -d "$RYU/src" ]; then
-    mkdir -p "$(dirname "$RYU")"
-    git clone -q --filter=blob:none --no-checkout "$RYUBING_GIT" "$RYU"
-    git -C "$RYU" checkout -q "$RYUBING_COMMIT"
-fi
-[ "$(git -C "$RYU" rev-parse HEAD 2>/dev/null || echo ?)" = "$RYUBING_COMMIT" ] || echo "note: $RYU is not at the tested revision $RYUBING_COMMIT" >&2
-dst=$ROOT/tools/shaders/third_party/ryubing
-mkdir -p "$dst/src"
-for p in Ryujinx.Common Spv.Generator Ryujinx.Graphics.Shader; do rsync -a --delete --exclude obj --exclude bin "$RYU/src/$p/" "$dst/src/$p/"; done
-for f in Directory.Build.props Directory.Packages.props global.json nuget.config LICENSE.txt; do cp "$RYU/$f" "$dst/$f"; done
 # MSBuild reads environment variables as properties: a VERSION variable from the calling shell becomes the projects' $(Version)
 unset VERSION VersionPrefix VersionSuffix PackageVersion
 rm -rf "$OUT"

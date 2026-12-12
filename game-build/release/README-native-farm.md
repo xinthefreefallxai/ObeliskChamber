@@ -5,7 +5,7 @@ variant; clients copy that folder and only run the game. Nothing here is a launc
 
 ```
 game-build/scripts/build_fefw_rt.sh --build-dir work/rt --sdk work/sdk            # libfefw_rt.a + sdk/ (FEFW_ZIG picks the zig)
-game-build/scripts/build_harness_linux.sh work/harness-linux                       # shader translator (pinned Ryujinx sources)
+game-build/scripts/build_harness_linux.sh work/harness-linux                       # shader translator (tools/shaders, .NET 10 SDK)
 game-build/scripts/stage_release_linux.sh work/sdk work/stage work/harness-linux   # tools/build, tools/shaders, tools/spirv_harness, fonts, locales
 tools/.venv/bin/python -I work/stage/tools/build/setup.py --game <.nup | dump> --install <folder> [--cpu znver2|znver3|znver5|fma|compat]
 ```
