@@ -422,7 +422,7 @@ struct UnmappedProbe {
     uint64_t got_high = 1, got_after_write = 1, got_noncanonical = 1;
     int done = 0;
 };
-__declspec(noinline) void fn_unmapped_reads(::Ctx* c) {
+NXTEST_NOINLINE void fn_unmapped_reads(::Ctx* c) {
     UnmappedProbe* p = reinterpret_cast<UnmappedProbe*>(c->x[0]);
     p->got_high = *reinterpret_cast<volatile uint8_t*>(p->high);
     *reinterpret_cast<volatile uint64_t*>(p->high & ~uint64_t(7)) = 0x1234;
@@ -432,6 +432,7 @@ __declspec(noinline) void fn_unmapped_reads(::Ctx* c) {
 }
 
 NXTEST(unmapped_eden_reads_zero_at_any_height) {
+    NXTEST_WINDOWS_ONLY("[memory] unmapped_eden answers faults with the Windows handler's one-instruction redirect (src/mem/unmapped.cpp)");
     begin();
     nxrt::config_set("memory", "unmapped_access", "zero");
     mem::unmapped_install();   // once per process: installs the handler (and its log thread)
@@ -444,7 +445,7 @@ NXTEST(unmapped_eden_reads_zero_at_any_height) {
     REQUIRE(h);
     // the handler's list of lifted functions is rebuilt every 100 ms once registrations settle: wait for it (a miss would crash)
     bool known = false;
-    for (int n = 0; n < 200 && !(known = mem::unmapped_knows_lifted_for_test(reinterpret_cast<uint64_t>(&fn_unmapped_reads))); ++n) Sleep(50);
+    for (int n = 0; n < 200 && !(known = mem::unmapped_knows_lifted_for_test(reinterpret_cast<uint64_t>(&fn_unmapped_reads))); ++n) nxtest::sleep_ms(50);
     if (!known) mem::unmapped_set_eden_for_test(false);
     REQUIRE(known);
     CHECK_EQ(k::thread_start(h), k::kOk);
