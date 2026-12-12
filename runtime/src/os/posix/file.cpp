@@ -43,6 +43,17 @@ size_t file_read_at(File* f, uint64_t off, void* buf, size_t size) {
     }
     return done;
 }
+bool file_try_read_at(File* f, uint64_t off, void* buf, size_t size, size_t* got) {
+    *got = 0;
+    while (*got < size) {
+        ssize_t n = pread(f->fd, static_cast<char*>(buf) + *got, size - *got, static_cast<off_t>(off + *got));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return false;
+        if (n == 0) break;   // end of the file
+        *got += static_cast<size_t>(n);
+    }
+    return true;
+}
 size_t file_write_at(File* f, uint64_t off, const void* buf, size_t size) {
     size_t done = 0;
     while (done < size) {

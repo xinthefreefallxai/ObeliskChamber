@@ -56,8 +56,10 @@ public:
         if (!(mode_ & kModeRead)) return rc::kReadNotPermitted;
         mem::heap_touch(reinterpret_cast<uint64_t>(dst), size);   // [memory] heap_lazy_commit: the read fails on uncommitted pages
         const mem::ww::OsWriteScope ws(static_cast<uint8_t*>(dst), size);   // the read fails on a page the write tracker made read-only
-        *got = os::file_read_at(f_, static_cast<uint64_t>(offset), dst, size);   // short at the end of the file
-        return 0;
+        size_t n = 0;
+        const bool ok = os::file_try_read_at(f_, static_cast<uint64_t>(offset), dst, size, &n);   // short at the end of the file
+        *got = n;
+        return ok ? 0 : rc::kGenericFailure;
     }
     uint32_t write(int64_t offset, const void* src, uint64_t size) override {
         if (offset < 0) return rc::kOutOfRange;

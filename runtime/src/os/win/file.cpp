@@ -50,6 +50,28 @@ size_t file_read_at(File* f, uint64_t off, void* buf, size_t size) {
     }
     return done;
 }
+bool file_try_read_at(File* f, uint64_t off, void* buf, size_t size, size_t* got) {
+    *got = 0;
+    uint8_t* d = static_cast<uint8_t*>(buf);
+    while (size) {
+        const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(size, 0x40000000));
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFu);
+        ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+        DWORD n = 0;
+        if (!ReadFile(f->h, d, chunk, &n, &ov)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) break;
+            return false;
+        }
+        if (n == 0) break;
+        *got += n;
+        d += n;
+        off += n;
+        size -= n;
+        if (n < chunk) break;
+    }
+    return true;
+}
 size_t file_write_at(File* f, uint64_t off, const void* buf, size_t size) {
     size_t done = 0;
     while (done < size) {

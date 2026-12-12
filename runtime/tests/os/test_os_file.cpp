@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// nxrt::os files: create, positional write and read, size, resize, reopen read-only, missing file.
+// nxrt::os files: create, positional write and read, size, resize, reopen read-only, missing file, a read error told from the end of the file.
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -126,4 +126,34 @@ NXTEST(create_truncates_and_syncs) {
     CHECK_EQ(sz, uint64_t(6));
     file_close(r);
     std::filesystem::remove(path);
+}
+
+// file_try_read_at: the end of the file is a short success, an I/O error is false (fs_volume returns kGenericFailure for it). The error:
+// reading a directory (EISDIR on Linux; Windows does not open a directory as a file, so that half is skipped there).
+NXTEST(try_read_tells_error_from_eof) {
+    std::string path = utf8_of(std::filesystem::temp_directory_path() / ("nxrt_os_file_try_" + std::to_string(process_id()) + ".bin"));
+    std::filesystem::remove(path);
+    File* f = file_open_rw_create(path);
+    REQUIRE(f != nullptr);
+    CHECK_EQ(file_write_at(f, 0, "hello", 5), size_t(5));
+    char buf[8] = {};
+    size_t got = 99;
+    CHECK(file_try_read_at(f, 0, buf, 5, &got));
+    CHECK_EQ(got, size_t(5));
+    CHECK(file_try_read_at(f, 3, buf, 8, &got));   // short at the end of the file
+    CHECK_EQ(got, size_t(2));
+    CHECK(file_try_read_at(f, 500, buf, 8, &got));
+    CHECK_EQ(got, size_t(0));
+    file_close(f);
+    std::filesystem::remove(path);
+
+    File* d = file_open_read(utf8_of(std::filesystem::temp_directory_path()));
+    if (!d) {
+        nxtest::skip("a directory does not open as a file here");
+        return;
+    }
+    got = 99;
+    CHECK(!file_try_read_at(d, 0, buf, 8, &got));
+    CHECK_EQ(got, size_t(0));
+    file_close(d);
 }

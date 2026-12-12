@@ -14,6 +14,9 @@ File* file_open_rw_create(const std::string& utf8_path); // read/write, created 
 void file_close(File*);
 size_t file_read_at(File*, uint64_t offset, void* buf, size_t size);
 size_t file_write_at(File*, uint64_t offset, const void* buf, size_t size);
+// Like file_read_at, but tells an I/O error from the end of the file: false on an error (*got: the bytes read before it), true otherwise
+// (*got short at the end of the file). Windows: ReadFile per 1 GiB chunk, stopping at ERROR_HANDLE_EOF, a zero-byte or a short read.
+bool file_try_read_at(File*, uint64_t offset, void* buf, size_t size, size_t* got);
 bool file_size(File*, uint64_t* out);
 bool file_resize(File*, uint64_t size);
 // Added for the shader pack writer. file_create: read/write, created or truncated, not shared for writing (Windows: CREATE_ALWAYS, no
