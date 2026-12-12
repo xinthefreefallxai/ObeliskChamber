@@ -15,6 +15,7 @@ struct FaultInfo {
     bool is_write;      // the access was a write
     uintptr_t pc;       // instruction pointer of the faulting instruction
     void* context;      // opaque platform context (Windows EXCEPTION_POINTERS*, POSIX ucontext_t*), for the crash report
+    bool is_exec = false;   // an instruction fetch (Windows: access kind 8, a DEP fault; Linux x86-64: bit 4 of the page-fault error code)
 };
 enum class FaultAction { Continue, Retry };
 using FaultHandler = FaultAction (*)(const FaultInfo&, void* user);

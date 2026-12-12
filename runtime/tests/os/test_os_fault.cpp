@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// nxrt::os fault dispatch: lazy commit of a reserved page on first touch (read and write), handler priority order and chaining.
+// nxrt::os fault dispatch: lazy commit of a reserved page on first touch (read and write), handler priority order and chaining, the
+// access kind (an instruction fetch is reported as such, not as a read).
 #include <atomic>
 
 #include "nxrt/os/fault.h"
@@ -143,4 +144,54 @@ NXTEST(guarded_call_survives_an_unhandled_fault) {
     CHECK_EQ(lz.faults.load(), 1);
     fault_remove_handler(tok);
     vm_release(reinterpret_cast<void*>(base), 2 * page_size());
+}
+
+namespace {
+struct ExecProbe {
+    uintptr_t code, data;   // a read-only page holding a ret, and a reserved page
+    std::atomic<int> exec_faults{0}, read_faults{0}, other{0};
+};
+FaultAction exec_probe(const FaultInfo& fi, void* user) {
+    auto* e = static_cast<ExecProbe*>(user);
+    const uintptr_t page = fi.address & ~uintptr_t(page_size() - 1);
+    if (page == e->code) {
+        if (fi.is_exec && !fi.is_write) e->exec_faults++;
+        else e->other++;
+        return vm_protect(reinterpret_cast<void*>(page), page_size(), Prot::RX) ? FaultAction::Retry : FaultAction::Continue;
+    }
+    if (page == e->data) {
+        if (!fi.is_exec && !fi.is_write) e->read_faults++;
+        else e->other++;
+        return vm_commit(reinterpret_cast<void*>(page), page_size(), Prot::RW) ? FaultAction::Retry : FaultAction::Continue;
+    }
+    return FaultAction::Continue;
+}
+}  // namespace
+
+// Running code on a read-only page faults as an instruction fetch (Windows: a DEP fault, kind 8): handlers that retry plain reads on a
+// readable page (lazy commit, write tracking) must not take it, or it would run again forever. A read of a reserved page is not one.
+NXTEST(exec_fault_is_not_a_read) {
+    fault_thread_init();
+    const size_t ps = page_size();
+    const uintptr_t base = 0x60'5000'0000ull;
+    REQUIRE(vm_reserve(base, 2 * ps) != nullptr);
+    REQUIRE(vm_commit(reinterpret_cast<void*>(base), ps, Prot::RW));
+    *reinterpret_cast<volatile unsigned char*>(base) = 0xC3;   // ret
+    REQUIRE(vm_protect(reinterpret_cast<void*>(base), ps, Prot::R));
+    ExecProbe e;
+    e.code = base;
+    e.data = base + ps;
+    void* tok = fault_add_handler(10, exec_probe, &e);
+    REQUIRE(tok != nullptr);
+
+    auto fn = reinterpret_cast<void (*)()>(base);
+    fn();                                                   // execute fault, then the ret runs on the RX page
+    CHECK_EQ(e.exec_faults.load(), 1);
+    char v = reinterpret_cast<volatile char*>(base + ps)[3];   // read fault on the reserved page
+    CHECK_EQ(v, char(0));
+    CHECK_EQ(e.read_faults.load(), 1);
+    CHECK_EQ(e.other.load(), 0);
+
+    fault_remove_handler(tok);
+    vm_release(reinterpret_cast<void*>(base), 2 * ps);
 }

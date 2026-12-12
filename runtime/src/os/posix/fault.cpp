@@ -81,8 +81,9 @@ void on_signal(int sig, siginfo_t* si, void* uc) {
     }
     const int saved_errno = errno;
     auto* ctx = static_cast<ucontext_t*>(uc);
+    // page-fault error code: bit 1 a write, bit 4 an instruction fetch
     FaultInfo fi{reinterpret_cast<uintptr_t>(si->si_addr), (ctx->uc_mcontext.gregs[REG_ERR] & 2) != 0,
-                 static_cast<uintptr_t>(ctx->uc_mcontext.gregs[REG_RIP]), uc};
+                 static_cast<uintptr_t>(ctx->uc_mcontext.gregs[REG_RIP]), uc, (ctx->uc_mcontext.gregs[REG_ERR] & 0x10) != 0};
     t_depth++;
     for (Node* n = g_head.load(std::memory_order_acquire); n; n = n->next.load(std::memory_order_acquire)) {
         if (n->dead.load(std::memory_order_relaxed)) continue;

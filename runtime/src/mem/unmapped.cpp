@@ -769,7 +769,7 @@ void* g_handler = nullptr;
 os::FaultAction on_fault(const os::FaultInfo& fi, void*) {
     if (!g_on.load(std::memory_order_relaxed)) return os::FaultAction::Continue;
     const uint64_t addr = fi.address;
-    if (addr < kLow || addr >= kHigh || fi.pc == addr || !kernel::current_ctx()) return os::FaultAction::Continue;   // not a read or write
+    if (addr < kLow || addr >= kHigh || fi.is_exec || !kernel::current_ctx()) return os::FaultAction::Continue;   // not a read or write
     const uint64_t granule = addr & ~(kGranule - 1);
     if (vm_query(granule).state != kMemFree) return os::FaultAction::Continue;   // not free for the guest
     if (g_used.load(std::memory_order_relaxed) >= kMaxGranules) return os::FaultAction::Continue;

@@ -240,8 +240,8 @@ os::FaultAction lazy_fault(const os::FaultInfo& fi, void*) {
     if (!g_lazy || nxrt::stack_walk_faulting()) return os::FaultAction::Continue;   // the guarded stack walk's own fault
     const uint64_t a = fi.address;
     if (lazy_try(a)) return os::FaultAction::Retry;
-    // an instruction fetch (pc == address; Windows' execute fault) is not a heap access
-    if (fi.pc == a || a < kHeapBase || a - kHeapBase >= kHeapMax) return os::FaultAction::Continue;
+    // an instruction fetch is not a heap access: it goes on to the crash report (a plain read alone may retry on a read-only page)
+    if (fi.is_exec || a < kHeapBase || a - kHeapBase >= kHeapMax) return os::FaultAction::Continue;
     {
         std::lock_guard lk(g_heap_mu);
         const uint64_t p = (a - kHeapBase) / kPage;

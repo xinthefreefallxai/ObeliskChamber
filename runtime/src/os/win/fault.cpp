@@ -28,7 +28,7 @@ LONG dispatch(int cls, EXCEPTION_POINTERS* ep) {
     const EXCEPTION_RECORD* er = ep->ExceptionRecord;
     if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
     FaultInfo fi{static_cast<uintptr_t>(er->ExceptionInformation[1]), er->ExceptionInformation[0] == 1,
-                 static_cast<uintptr_t>(ep->ContextRecord->Rip), ep};
+                 static_cast<uintptr_t>(ep->ContextRecord->Rip), ep, er->ExceptionInformation[0] == 8};   // kind: 0 read, 1 write, 8 execute
     for (Node* n = g_head[cls].load(std::memory_order_acquire); n; n = n->next.load(std::memory_order_acquire)) {
         if (n->dead.load(std::memory_order_relaxed)) continue;
         if (n->fn(fi, n->user) == FaultAction::Retry) return EXCEPTION_CONTINUE_EXECUTION;

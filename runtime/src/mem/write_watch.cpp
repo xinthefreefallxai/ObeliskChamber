@@ -427,7 +427,7 @@ os::FaultAction on_fault(const os::FaultInfo& fi, void*) {
     if (nxrt::stack_walk_faulting()) return FaultAction::Continue;   // the guarded stack walk's own fault
     const bool is_write = fi.is_write;
     const uint64_t addr = static_cast<uint64_t>(fi.address);
-    if (!is_write && fi.pc == fi.address) return FaultAction::Continue;     // an instruction fetch: not ours
+    if (fi.is_exec) return FaultAction::Continue;     // an instruction fetch: not ours (below, !is_write is a plain read)
     if (heap_lazy_fault(addr)) return FaultAction::Retry;   // [memory] heap_lazy_commit: the first use of a heap page
     // A write into a range an import has frozen (ImportFreeze): wait for the import, then let the write run again (the page is
     // read-write again, or armed and handled below on the next fault).
