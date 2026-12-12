@@ -108,13 +108,13 @@ bool vm_query(const void* addr, VmInfo* out) {
         const uintptr_t hole_hi = have_run && a < run_lo ? run_lo : kUserEnd;
         out->base = reinterpret_cast<void*>(hole_lo);
         out->size = hole_hi > hole_lo ? hole_hi - hole_lo : page_size();
-        out->reserved = out->committed = false;
+        out->reserved = out->committed = out->state_committed = false;
         out->prot = Prot::None;
         return true;
     }
     out->base = reinterpret_cast<void*>(run_lo);
     out->size = run_hi - run_lo;
-    out->reserved = true;
+    out->reserved = out->state_committed = true;
     out->prot = prot_of(run_perm[0] == 'r', run_perm[1] == 'w', run_perm[2] == 'x');
     out->committed = out->prot != Prot::None;
     return true;

@@ -148,6 +148,26 @@ NXTEST(commit_prot_none_read_faults) {
     mem::shutdown();
 }
 
+// A committed page made no-access is still committed: protect checks the commit state, not the protection (svcMapMemory makes the source
+// of a module's .data/.bss no-access, and svcUnmapMemory then protects it back).
+NXTEST(protect_accepts_committed_no_access_pages) {
+    mem::shutdown();
+    CHECK(mem::init());
+    const uint64_t a = mem::kMainBase;
+    CHECK(mem::reserve_fixed(a, 0x10000, "test"));
+    CHECK(mem::commit(a, 2 * kPg, mem::Prot::RW));
+    CHECK(touch(a + kPg, true));
+    CHECK(mem::protect(a, 2 * kPg, mem::Prot::None));
+    CHECK(!touch(a, false));
+    CHECK(mem::protect(a, 2 * kPg, mem::Prot::RW));   // both pages no-access, still committed
+    CHECK(touch(a + kPg, false));
+    CHECK(mem::protect(a + kPg, kPg, mem::Prot::None));
+    CHECK(mem::protect(a, 2 * kPg, mem::Prot::R));    // one no-access page and one read-write page
+    CHECK(touch(a + kPg, false));
+    CHECK(mem::release_fixed(a));
+    mem::shutdown();
+}
+
 NXTEST(protect_refuses_uncommitted_range) {
 #ifndef _WIN32
     // Linux has no mapping-table difference between a committed page and a reserved one outside the heap (memory.cpp, file comment), so

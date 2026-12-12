@@ -36,6 +36,9 @@ struct VmInfo {
     bool reserved;     // address space is taken (reserved, committed or a section view)
     bool committed;    // pages are accessible (see the POSIX note above)
     Prot prot;         // meaningful when committed
+    // The commit state, whatever the protection: Windows MEM_COMMIT (no-access and guard pages included); POSIX the same as reserved (a
+    // page there has no commit state of its own: it is backed when touched).
+    bool state_committed = false;
 };
 bool vm_query(const void* addr, VmInfo* out);
 

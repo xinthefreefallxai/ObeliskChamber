@@ -47,6 +47,11 @@ NXTEST(reserve_commit_protect_query_release) {
     CHECK(vi.prot == Prot::R);
     CHECK_EQ(vi.size, ps);
     CHECK_EQ(static_cast<unsigned char>(p[2 * ps]), 0xABu);
+    // no access: not "committed" (accessible), but its commit state is
+    REQUIRE(vm_protect(p + 3 * ps, ps, Prot::None));
+    REQUIRE(vm_query(p + 3 * ps, &vi));
+    CHECK(!vi.committed);
+    CHECK(vi.state_committed);
 
     REQUIRE(vm_decommit(p + 2 * ps, 2 * ps));
     REQUIRE(vm_query(p + 2 * ps, &vi));

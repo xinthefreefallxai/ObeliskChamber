@@ -45,6 +45,7 @@ bool vm_query(const void* addr, VmInfo* out) {
     out->base = mbi.BaseAddress;
     out->size = mbi.RegionSize;
     out->reserved = mbi.State != MEM_FREE;
+    out->state_committed = mbi.State == MEM_COMMIT;
     out->committed = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
     out->prot = out->committed ? win::prot_of(mbi.Protect) : Prot::None;
     return true;

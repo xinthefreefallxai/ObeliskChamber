@@ -487,7 +487,8 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
             }
         }
     }
-    // Pass 1: every page must be committed (Linux: reserved, see the file comment), so a failure never leaves the range half changed.
+    // Pass 1: every page must be committed (its commit state, not its protection: a no-access page is committed; Linux: reserved, see the
+    // file comment), so a failure never leaves the range half changed.
     for (uint64_t cur = start; cur < end;) {
         os::VmInfo vi{};
         if (!os::vm_query(reinterpret_cast<void*>(cur), &vi) || vi.size == 0) {
@@ -495,7 +496,7 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
                     static_cast<unsigned long>(os::vm_last_error()));
             return false;
         }
-        if (os::host_kind() == os::Host::Linux ? !vi.reserved : !vi.committed) {
+        if (!vi.state_committed) {
             NXLOG_E(kTag, "protect %llx: page is not committed", static_cast<unsigned long long>(cur));
             return false;
         }
