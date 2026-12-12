@@ -18,6 +18,10 @@
 #include "nxrt/diag.h"
 #include "nxrt/write_watch.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -218,9 +222,6 @@ bool handler_may_log() {
     static const bool v = os::host_kind() != os::Host::Linux;
     return v;
 }
-// Windows: VirtualProtect hands back the old protection, which release_page checks was ours. Linux: reading it costs a read of the whole
-// mapping table, so the check is left out there.
-bool old_protection_known() { return handler_may_log(); }
 
 // A fault can be delivered after its last owner has gone out of the table.
 // Retain only a bit per retired heap page (384 KiB for the maximum heap), never
@@ -261,13 +262,19 @@ bool release_page(Region* r, uint64_t page) {
     const uint64_t addr = r->base + page * kPage;
     if (old & b) {
         bool ok = true;
-        os::Prot was = os::Prot::None;
-        if (!os::vm_protect(reinterpret_cast<void*>(addr), kPage, os::Prot::RW, old_protection_known() ? &was : nullptr)) {
+#ifdef _WIN32
+        DWORD was = 0;
+        if (!VirtualProtect(reinterpret_cast<void*>(addr), kPage, PAGE_READWRITE, &was)) {
             ok = false;
-        } else if (old_protection_known() && was != os::Prot::R) {    // somebody else set this protection: give it back and let the fault through
-            os::vm_protect(reinterpret_cast<void*>(addr), kPage, was);
+        } else if ((was & 0xff) != PAGE_READONLY) {    // somebody else set this protection: give it back (whole, PAGE_GUARD too) and let the fault through
+            DWORD tmp = 0;
+            VirtualProtect(reinterpret_cast<void*>(addr), kPage, was, &tmp);
             ok = false;
         }
+#else
+        // Linux: reading the old protection costs a read of the whole mapping table, so the check is left out
+        if (!os::vm_protect(reinterpret_cast<void*>(addr), kPage, os::Prot::RW)) ok = false;
+#endif
         rel.fetch_sub(1, std::memory_order_seq_cst);
         return ok;
     }
