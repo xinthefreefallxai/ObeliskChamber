@@ -1117,6 +1117,7 @@ void keyboard_service() {
     // thread: exclusive fullscreen, alt-tab) are handled here while the window's thread is blocked; otherwise that sender waits until this
     // thread's next update_hook, and if this thread waits on it in turn, both wait for good (a suspected cause of freezes with the render
     // thread inside the NVIDIA driver). PM_QS_SENDMESSAGE: only sent messages; posted input stays queued for update_hook.
+#ifdef _WIN32   // Windows only: a Linux window has no messages sent across threads
     static const bool pump_sent = config_get_bool("play", "blocked_pump_sent", false);
     if (pump_sent && st.window && (HIWORD(GetQueueStatus(QS_SENDMESSAGE)) & QS_SENDMESSAGE)) {
         MSG m;
@@ -1127,6 +1128,7 @@ void keyboard_service() {
             NXLOG_W(kTag, "a message sent to the window was handled while its thread was blocked (%llu so far; [play] blocked_pump_sent)",
                     static_cast<unsigned long long>(n));
     }
+#endif
     if (!st.started || !st.overlay || !st.overlay->keyboard_open()) return;
     const uint64_t now = now_ns();
     platform::pump_events();          // also headless (scripted runs): SDL's virtual pads update here

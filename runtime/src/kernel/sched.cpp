@@ -67,22 +67,12 @@ uint64_t cpu0_core_mask() {
 // The processors of `proc` (group 0) that belong to the physical cores of the highest EfficiencyClass among them: the performance cores of a
 // hybrid CPU (Intel 12th gen and later). Every processor of `proc` on a CPU whose cores all share one class; `proc` when the call fails.
 uint64_t fastest_class_mask(uint64_t proc) {
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (!len) return proc;
-    std::vector<uint8_t> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) return proc;
     int best = -1;
     uint64_t mask = 0;
-    for (DWORD off = 0; off < len;) {
-        auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-        if (e->Size == 0) break;
-        if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount >= 1 && e->Processor.GroupMask[0].Group == 0) {
-            const uint64_t m = static_cast<uint64_t>(e->Processor.GroupMask[0].Mask) & proc;
-            if (m && e->Processor.EfficiencyClass > best) best = e->Processor.EfficiencyClass, mask = m;
-            else if (m && e->Processor.EfficiencyClass == best) mask |= m;
-        }
-        off += e->Size;
+    for (const os::CpuCore& core : os::cpu_cores()) {
+        const uint64_t m = core.mask & proc;
+        if (m && core.efficiency > best) best = core.efficiency, mask = m;
+        else if (m && core.efficiency == best) mask |= m;
     }
     return mask ? mask : proc;
 }

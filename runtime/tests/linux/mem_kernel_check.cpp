@@ -406,7 +406,7 @@ void kernel_waits() {
     std::thread st([&] {
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
         ev->state->signaled = true;
-        kernel::notify_waitable_changed(ev->wait_key());
+        kernel::notify_waitable_changed();
     });
     CHECK(kernel::wait_synchronization(&h, 1, -1, &idx) == kernel::kOk && idx == 0);
     st.join();

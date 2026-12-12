@@ -535,19 +535,19 @@ NXTEST(config_log_unread_known_and_wrong_section) {
 NXTEST(config_profile_defaults_under_env_and_ini) {
     clear_env();
     config_clear();
-    _putenv_s("NXRT_DEV_PROFILE", "test");
-    _putenv_s("NXRT_DIAG_TELEMETRY_S", "");
+    nxtest::set_env("NXRT_DEV_PROFILE", "test");
+    nxtest::set_env("NXRT_DIAG_TELEMETRY_S", "");
     config_load_string("[diag]\nevent_ring = 64\n");
     CHECK(config_profile() == "test");
     CHECK_EQ(config_get_int("diag", "event_ring", 0), (int64_t)64);        // the ini wins
     CHECK(std::string(config_source("diag", "event_ring")) == "ini");
     CHECK_EQ(config_get_int("diag", "hitch_stacks_ms", 0), (int64_t)150);  // the profile's
     CHECK(std::string(config_source("diag", "hitch_stacks_ms")) == "profile");
-    _putenv_s("NXRT_DIAG_TELEMETRY_S", "5");
+    nxtest::set_env("NXRT_DIAG_TELEMETRY_S", "5");
     CHECK_EQ(config_get_double("diag", "telemetry_s", 0.0), 5.0);          // the environment wins
     CHECK_EQ(config_get_int("diag", "no_such_key", 7), (int64_t)7);
-    _putenv_s("NXRT_DEV_PROFILE", "");
-    _putenv_s("NXRT_DIAG_TELEMETRY_S", "");
+    nxtest::set_env("NXRT_DEV_PROFILE", "");
+    nxtest::set_env("NXRT_DIAG_TELEMETRY_S", "");
     CHECK_EQ(config_get_int("diag", "hitch_stacks_ms", 0), (int64_t)0);    // no profile: the default
     config_clear();
 }

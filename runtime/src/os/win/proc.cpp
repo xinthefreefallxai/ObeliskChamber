@@ -66,6 +66,14 @@ bool setenv_utf8(const char* name, const char* value) {
     return _wputenv_s(wn.c_str(), wv.c_str()) == 0;
 }
 bool unsetenv_utf8(const char* name) { return _wputenv_s(win::widen(name).c_str(), L"") == 0; }   // an empty value removes it
+std::vector<std::string> environment() {
+    std::vector<std::string> out;
+    if (LPWCH env = GetEnvironmentStringsW()) {
+        for (const wchar_t* p = env; *p; p += wcslen(p) + 1) out.push_back(win::narrow(p, wcslen(p)));
+        FreeEnvironmentStringsW(env);
+    }
+    return out;
+}
 std::string temp_dir() {
     std::wstring w(MAX_PATH + 1, L'\0');
     DWORD n = GetTempPathW(static_cast<DWORD>(w.size()), w.data());

@@ -4,8 +4,14 @@
 // `[dev] profile = test`) turns it on.
 #include "nxrt/runlog.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#else
+#include <sys/resource.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +21,8 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -26,6 +34,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/os/os.h"
 #include "nxrt/runtime.h"
 
 namespace nxrt {
@@ -62,8 +71,7 @@ struct Watch {
 std::vector<std::unique_ptr<Watch>> g_watches;   // fixed after runlog_start
 
 bool read_bytes(uint64_t a, void* out, size_t n) {
-    SIZE_T got = 0;
-    return a && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(a), out, n, &got) && got == n;
+    return a && os::vm_read_guarded(reinterpret_cast<const void*>(a), out, n);
 }
 
 bool read_watch(const Watch& w, double* v) {
@@ -149,13 +157,11 @@ void check_watches() {
 // ---- log lines by tag ([diag] log_events) ------------------------------------------------------------------------------------
 std::vector<std::string> g_log_tags;   // fixed after runlog_start
 
-LARGE_INTEGER g_qpf{}, g_qpc0{};
+uint64_t g_qpf = 0, g_qpc0 = 0;   // os::time_frequency / os::time_ticks at runlog_start (QPC on Windows, CLOCK_MONOTONIC on Linux)
 
 double now_s() {
     if (const double u = log_uptime(); u > 0) return u;
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return g_qpf.QuadPart ? static_cast<double>(c.QuadPart - g_qpc0.QuadPart) / static_cast<double>(g_qpf.QuadPart) : 0.0;
+    return g_qpf ? static_cast<double>(os::time_ticks() - g_qpc0) / static_cast<double>(g_qpf) : 0.0;
 }
 
 void appendf(std::string& out, const char* fmt, ...)
@@ -215,21 +221,31 @@ void file_put(const std::string& line, bool try_only, bool last = false) {
 std::string iso_time(bool utc) {
     const std::time_t t = std::time(nullptr);
     std::tm tm{};
+#ifdef _WIN32
     if (utc) gmtime_s(&tm, &t);
     else localtime_s(&tm, &t);
+#else
+    if (utc) gmtime_r(&t, &tm);
+    else localtime_r(&t, &tm);
+#endif
     char b[64];
     std::strftime(b, sizeof b, utc ? "%Y-%m-%dT%H:%M:%SZ" : "%Y-%m-%dT%H:%M:%S", &tm);
     std::string s = b;
     if (!utc) {   // the offset from UTC, so a report can show the local time of the PC (Eastern on both test PCs)
+#ifdef _WIN32
         TIME_ZONE_INFORMATION tz{};
         const DWORD r = GetTimeZoneInformation(&tz);
         long bias = tz.Bias + (r == TIME_ZONE_ID_DAYLIGHT ? tz.DaylightBias : r == TIME_ZONE_ID_STANDARD ? tz.StandardBias : 0);
         const long off = -bias;
+#else
+        const long off = tm.tm_gmtoff / 60;
+#endif
         appendf(s, "%c%02ld:%02ld", off < 0 ? '-' : '+', std::labs(off) / 60, std::labs(off) % 60);
     }
     return s;
 }
 
+#ifdef _WIN32
 std::string windows_version() {
     using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
     OSVERSIONINFOW v{};
@@ -240,17 +256,40 @@ std::string windows_version() {
     std::snprintf(b, sizeof b, "%lu.%lu.%lu", v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber);
     return b;
 }
-
-std::string exe_path() {
-    char b[4096];
-    const DWORD n = GetModuleFileNameA(nullptr, b, sizeof b);
-    return std::string(b, n);
+#else
+std::string linux_version() {   // the kernel's release, as uname -r
+    utsname u{};
+    return uname(&u) == 0 ? std::string(u.release) : std::string();
 }
+#endif
 
 std::string cwd() {
-    char b[4096];
-    const DWORD n = GetCurrentDirectoryA(sizeof b, b);
-    return n && n < sizeof b ? std::string(b, n) : std::string();
+    std::error_code ec;
+    const std::u8string u = std::filesystem::current_path(ec).u8string();
+    return ec ? std::string() : std::string(u.begin(), u.end());
+}
+
+std::string command_line() {
+#ifdef _WIN32
+    return GetCommandLineA();
+#else
+    std::ifstream in("/proc/self/cmdline", std::ios::binary);   // the arguments, each ended by a NUL
+    std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    while (!s.empty() && s.back() == '\0') s.pop_back();
+    std::replace(s.begin(), s.end(), '\0', ' ');
+    return s;
+#endif
+}
+
+unsigned logical_cpus() {
+#ifdef _WIN32
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors;
+#else
+    const long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? static_cast<unsigned>(n) : 1u;
+#endif
 }
 
 std::string manifest_fields() {
@@ -258,21 +297,21 @@ std::string manifest_fields() {
     f += "\"schema\":1";
     f += ",\"build\":" + runlog_str(app_build());
     f += ",\"abi\":" + runlog_str(abi_source());
-    f += ",\"exe\":" + runlog_str(exe_path());
+    f += ",\"exe\":" + runlog_str(os::exe_path());
     f += ",\"cwd\":" + runlog_str(cwd());
-    f += ",\"cmdline\":" + runlog_str(GetCommandLineA());
-    f += ",\"pid\":" + std::to_string(GetCurrentProcessId());
+    f += ",\"cmdline\":" + runlog_str(command_line());
+    f += ",\"pid\":" + std::to_string(os::process_id());
     f += ",\"time_local\":" + runlog_str(iso_time(false));
     f += ",\"time_utc\":" + runlog_str(iso_time(true));
+#ifdef _WIN32
     f += ",\"windows\":" + runlog_str(windows_version());
+#else
+    f += ",\"linux\":" + runlog_str(linux_version());
+#endif
     f += ",\"cpu\":" + runlog_str(cpu::summary_line());
     f += ",\"power\":" + runlog_str(cpu::power_line());
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof ms;
-    if (GlobalMemoryStatusEx(&ms)) appendf(f, ",\"ram_mb\":%llu", static_cast<unsigned long long>(ms.ullTotalPhys >> 20));
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    appendf(f, ",\"logical_cpus\":%lu", si.dwNumberOfProcessors);
+    if (const uint64_t ram = os::physical_memory_bytes()) appendf(f, ",\"ram_mb\":%llu", static_cast<unsigned long long>(ram >> 20));
+    appendf(f, ",\"logical_cpus\":%u", logical_cpus());
     f += ",\"ini\":" + runlog_str(config_file_path());
     f += ",\"log\":" + runlog_str(log_path());
     f += ",\"profile\":" + runlog_str(config_profile());
@@ -295,7 +334,7 @@ struct Nvml {
     using Dev = void*;
     struct Util { unsigned gpu, memory; };
     struct Mem { unsigned long long total, free, used; };
-    HMODULE dll = nullptr;
+    void* dll = nullptr;   // HMODULE on Windows, os::DynLib* on Linux
     int (*init)() = nullptr;
     int (*count)(unsigned*) = nullptr;
     int (*handle)(unsigned, Dev*) = nullptr;
@@ -312,12 +351,20 @@ struct Nvml {
     std::string driver_version;
 
     template <class F> bool get(F& fn, const char* sym) {
-        fn = reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(dll, sym)));
+#ifdef _WIN32
+        fn = reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(dll), sym)));
+#else
+        fn = reinterpret_cast<F>(os::dynlib_symbol(static_cast<os::DynLib*>(dll), sym));
+#endif
         return fn != nullptr;
     }
     // gpu_name: the Vulkan device's name, to pick the same GPU on a PC with two NVIDIA cards ("" = the first)
     bool open(const std::string& gpu_name) {
+#ifdef _WIN32
         dll = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+#else
+        dll = os::dynlib_open("libnvidia-ml.so.1");
+#endif
         if (!dll) return false;
         if (!get(init, "nvmlInit_v2") || !get(count, "nvmlDeviceGetCount_v2") || !get(handle, "nvmlDeviceGetHandleByIndex_v2") ||
             !get(clock, "nvmlDeviceGetClockInfo") || !get(temp, "nvmlDeviceGetTemperature") || !get(power, "nvmlDeviceGetPowerUsage") ||
@@ -367,24 +414,84 @@ bool wait_stop(double s) {
 std::mutex g_gpu_mu;
 std::string g_gpu_name;   // the Vulkan device's name, once known
 
+// CPU time since boot, in one unit per platform (100 ns on Windows, clock ticks of /proc/stat on Linux): the whole machine's (idle
+// included) and its idle part, and this process's (kernel + user). Only ratios of differences are used.
+struct CpuTimes {
+    uint64_t sys_total = 0, sys_idle = 0, proc = 0;
+};
+#ifdef _WIN32
 uint64_t ft(const FILETIME& f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; }
+CpuTimes cpu_times() {
+    CpuTimes t;
+    FILETIME si{}, sk{}, su{}, pc{}, pe{}, pk{}, pu{};
+    GetSystemTimes(&si, &sk, &su);
+    GetProcessTimes(GetCurrentProcess(), &pc, &pe, &pk, &pu);
+    t.sys_total = ft(sk) + ft(su);   // kernel includes idle
+    t.sys_idle = ft(si);
+    t.proc = ft(pk) + ft(pu);
+    return t;
+}
+#else
+CpuTimes cpu_times() {
+    CpuTimes t;
+    std::ifstream in("/proc/stat");
+    std::string cpu;
+    uint64_t v[8] = {};   // user nice system idle iowait irq softirq steal
+    if (in >> cpu && cpu == "cpu") {
+        for (uint64_t& x : v) in >> x;
+        for (uint64_t x : v) t.sys_total += x;
+        t.sys_idle = v[3] + v[4];
+    }
+    rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {   // microseconds, to clock ticks
+        static const double hz = static_cast<double>(sysconf(_SC_CLK_TCK) > 0 ? sysconf(_SC_CLK_TCK) : 100);
+        const double us = static_cast<double>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1e6 + static_cast<double>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
+        t.proc = static_cast<uint64_t>(us * hz / 1e6);
+    }
+    return t;
+}
+// The cores' current and highest clocks from cpufreq (kHz in sysfs): false without cpufreq (a VM, some containers).
+bool cpu_mhz(unsigned n, unsigned long* mx, unsigned long* mean, unsigned long* lim) {
+    unsigned long sum = 0, got = 0;
+    *mx = *lim = 0;
+    for (unsigned i = 0; i < n; i++) {
+        const std::string d = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/";
+        unsigned long cur = 0, max = 0;
+        std::ifstream c(d + "scaling_cur_freq"), m(d + "scaling_max_freq");
+        if (!(c >> cur)) continue;
+        if (m >> max) *lim = std::max(*lim, max / 1000);
+        *mx = std::max(*mx, cur / 1000);
+        sum += cur / 1000;
+        got++;
+    }
+    *mean = got ? sum / got : 0;
+    return got != 0;
+}
+#endif
+// The highest private commit seen (os::private_bytes): Linux keeps no peak of its own (Windows: PeakPagefileUsage), so the
+// telemetry samples and the end of the run update it.
+std::atomic<uint64_t> g_private_peak{0};
+uint64_t private_now() {
+    const uint64_t b = os::private_bytes();
+    uint64_t p = g_private_peak.load(std::memory_order_relaxed);
+    while (b > p && !g_private_peak.compare_exchange_weak(p, b, std::memory_order_relaxed)) {}
+    return b;
+}
 
 void telemetry_loop(double period_s) {
     log_set_thread_name("telemetry");
     Nvml nv;
     bool nv_tried = false, nv_ok = false;
-    FILETIME si0{}, sk0{}, su0{}, pc{}, pe{}, pk0{}, pu0{};
-    GetSystemTimes(&si0, &sk0, &su0);
-    GetProcessTimes(GetCurrentProcess(), &pc, &pe, &pk0, &pu0);
-    SYSTEM_INFO sysi{};
-    GetSystemInfo(&sysi);
-    const double ncpu = sysi.dwNumberOfProcessors ? sysi.dwNumberOfProcessors : 1;
+    CpuTimes t0 = cpu_times();
+    const double ncpu = logical_cpus() ? logical_cpus() : 1;
+#ifdef _WIN32
     // CPU clock: CallNtPowerInformation(ProcessorInformation) from powrprof.dll, loaded here (as cpu_info.cpp does)
     struct PPI { ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState; };
     using CNPI = LONG(WINAPI*)(int, void*, ULONG, void*, ULONG);
     HMODULE pp = LoadLibraryExW(L"powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     CNPI cnpi = pp ? reinterpret_cast<CNPI>(reinterpret_cast<void*>(GetProcAddress(pp, "CallNtPowerInformation"))) : nullptr;
     std::vector<PPI> ppi(static_cast<size_t>(ncpu));
+#endif
     while (!wait_stop(period_s)) {
         // the GPU's name is known only after the device is made: try NVML once it is (or after 30 s without one)
         if (!nv_tried) {
@@ -401,12 +508,10 @@ void telemetry_loop(double period_s) {
             }
         }
         std::string f;
-        FILETIME si{}, sk{}, su{}, pk{}, pu{};
-        GetSystemTimes(&si, &sk, &su);
-        GetProcessTimes(GetCurrentProcess(), &pc, &pe, &pk, &pu);
-        const double sys_total = static_cast<double>((ft(sk) - ft(sk0)) + (ft(su) - ft(su0)));   // kernel includes idle
-        const double sys_idle = static_cast<double>(ft(si) - ft(si0));
-        const double proc = static_cast<double>((ft(pk) - ft(pk0)) + (ft(pu) - ft(pu0)));
+        const CpuTimes t1 = cpu_times();
+        const double sys_total = static_cast<double>(t1.sys_total - t0.sys_total);
+        const double sys_idle = static_cast<double>(t1.sys_idle - t0.sys_idle);
+        const double proc = static_cast<double>(t1.proc - t0.proc);
         if (sys_total > 0) {
             const double busy = (sys_total - sys_idle) / sys_total * 100.0;
             const double ours = proc / sys_total * 100.0;
@@ -414,19 +519,21 @@ void telemetry_loop(double period_s) {
             appendf(f, "\"cpu_sys\":%.1f,\"cpu_proc\":%.1f,\"cpu_other\":%.1f,\"cpu_other_cpus\":%.2f", busy, ours, std::max(0.0, busy - ours),
                     std::max(0.0, busy - ours) / 100.0 * ncpu);
         }
-        si0 = si, sk0 = sk, su0 = su, pk0 = pk, pu0 = pu;
+        t0 = t1;
+#ifdef _WIN32
         if (cnpi && cnpi(11 /* ProcessorInformation */, nullptr, 0, ppi.data(), static_cast<ULONG>(ppi.size() * sizeof(PPI))) == 0) {
             ULONG mx = 0, sum = 0, lim = 0;
             for (const PPI& p : ppi) mx = std::max(mx, p.CurrentMhz), sum += p.CurrentMhz, lim = std::max(lim, p.MhzLimit);
             appendf(f, ",\"cpu_mhz_max\":%lu,\"cpu_mhz_mean\":%lu,\"cpu_mhz_limit\":%lu", mx, ppi.empty() ? 0 : sum / static_cast<ULONG>(ppi.size()), lim);
         }
-        MEMORYSTATUSEX ms{};
-        ms.dwLength = sizeof ms;
-        if (GlobalMemoryStatusEx(&ms)) appendf(f, ",\"ram_free_mb\":%llu", static_cast<unsigned long long>(ms.ullAvailPhys >> 20));
-        PROCESS_MEMORY_COUNTERS_EX pmc{};
-        if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc))
-            appendf(f, ",\"ws_mb\":%llu,\"private_mb\":%llu", static_cast<unsigned long long>(pmc.WorkingSetSize >> 20),
-                    static_cast<unsigned long long>(pmc.PrivateUsage >> 20));
+#else
+        if (unsigned long mx = 0, mean = 0, lim = 0; cpu_mhz(static_cast<unsigned>(ncpu), &mx, &mean, &lim))
+            appendf(f, ",\"cpu_mhz_max\":%lu,\"cpu_mhz_mean\":%lu,\"cpu_mhz_limit\":%lu", mx, mean, lim);
+#endif
+        if (os::SystemMem sm{}; os::system_memory(&sm)) appendf(f, ",\"ram_free_mb\":%llu", static_cast<unsigned long long>(sm.ram_avail >> 20));
+        if (os::MemUse mu{}; os::mem_use(&mu))
+            appendf(f, ",\"ws_mb\":%llu,\"private_mb\":%llu", static_cast<unsigned long long>(mu.resident >> 20),
+                    static_cast<unsigned long long>(private_now() >> 20));
         if (nv_ok) {
             unsigned gclk = 0, mclk = 0, t = 0, mw = 0;
             Nvml::Util u{};
@@ -607,8 +714,8 @@ void runlog_gpu(const std::string& name, uint32_t vendor_id, uint32_t device_id,
 
 void runlog_start() {
     if (g_started.exchange(true)) return;
-    QueryPerformanceFrequency(&g_qpf);
-    QueryPerformanceCounter(&g_qpc0);
+    g_qpf = os::time_frequency();
+    g_qpc0 = os::time_ticks();
     const std::string path = config_get_str("diag", "run_events", "");
     const int64_t ring = std::clamp<int64_t>(config_get_int("diag", "event_ring", 0), 0, static_cast<int64_t>(kMaxRing));
     const double tel_s = config_get_double("diag", "telemetry_s", 0.0);
@@ -680,13 +787,11 @@ void runlog_note_frame() {
     if (!g_watches.empty() && !g_ended.load(std::memory_order_relaxed)) check_watches();   // presenting thread
     if (!g_csv) return;
     if (g_csv_busy.test_and_set(std::memory_order_acquire)) return;   // another thread is writing a frame (never expected)
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    const uint64_t now = static_cast<uint64_t>(c.QuadPart);
+    const uint64_t now = os::time_ticks();
     const double cur[5] = {hitch_phase_total_ms(kHpRenderReplay), hitch_phase_total_ms(kHpRenderIdle), hitch_phase_total_ms(kHpRenderPresent),
                            hitch_phase_total_ms(kHpRenderLimiter), hitch_phase_total_ms(kHpGameSyncWait)};
     if (g_csv_prev_qpc) {
-        const double fms = static_cast<double>(now - g_csv_prev_qpc) * 1000.0 / static_cast<double>(g_qpf.QuadPart ? g_qpf.QuadPart : 1);
+        const double fms = static_cast<double>(now - g_csv_prev_qpc) * 1000.0 / static_cast<double>(g_qpf ? g_qpf : 1);
         std::fprintf(g_csv, "%llu,%.4f,%.3f,%u,%.3f,%.3f,%.3f,%.3f,%.3f\n", static_cast<unsigned long long>(g_csv_n), now_s(), fms, load_info().last_draws,
                      cur[0] - g_csv_prev[0], cur[1] - g_csv_prev[1], cur[2] - g_csv_prev[2], cur[3] - g_csv_prev[3], cur[4] - g_csv_prev[4]);
         if (g_csv_n % 60 == 0) std::fflush(g_csv);   // about once a second: a crash (no flush at the end) loses at most that much
@@ -709,10 +814,18 @@ void runlog_end(const char* reason, int exit_code, bool safe, const std::string&
     appendf(f, ",\"log_errors\":%llu,\"log_warnings\":%llu,\"watchdog_fires\":%u,\"crash_reports\":%u",
             static_cast<unsigned long long>(log_count(LogLevel::Error)), static_cast<unsigned long long>(log_count(LogLevel::Warn)), watchdog_fire_count(),
             crash_exceptions_reported());
+#ifdef _WIN32
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc))
         appendf(f, ",\"peak_ws_mb\":%llu,\"peak_commit_mb\":%llu,\"ws_mb\":%llu,\"page_faults\":%lu", static_cast<unsigned long long>(pmc.PeakWorkingSetSize >> 20),
                 static_cast<unsigned long long>(pmc.PeakPagefileUsage >> 20), static_cast<unsigned long long>(pmc.WorkingSetSize >> 20), pmc.PageFaultCount);
+#else
+    private_now();   // peak commit: the highest os::private_bytes of the telemetry samples and now (VmHWM is the peak resident set)
+    if (os::MemUse mu{}; os::mem_use(&mu))
+        appendf(f, ",\"peak_ws_mb\":%llu,\"peak_commit_mb\":%llu,\"ws_mb\":%llu,\"page_faults\":%llu", static_cast<unsigned long long>(mu.peak_resident >> 20),
+                static_cast<unsigned long long>(g_private_peak.load() >> 20), static_cast<unsigned long long>(mu.resident >> 20),
+                static_cast<unsigned long long>(mu.page_faults));
+#endif
     if (safe) {
         f += ",\"session\":" + runlog_str(session_summary());
         f += ",\"gauges\":{";

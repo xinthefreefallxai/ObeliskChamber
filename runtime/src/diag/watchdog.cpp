@@ -35,6 +35,7 @@
 #include "nxrt/runlog.h"
 #include "nxrt/os/proc.h"
 #include "nxrt/os/thread.h"
+#include "nxrt/os/time.h"
 #include "nxrt/symbols.h"
 #include "stackwalk.h"
 
@@ -469,13 +470,13 @@ void diag_frame_tick_nolisten() { g_frames.fetch_add(1, std::memory_order_relaxe
 static void test_freeze_check() {
     static const double after = config_get_double("test", "freeze_after_s", 0.0);
     if (after <= 0) return;
-    static const ULONGLONG t0 = GetTickCount64();
-    if (static_cast<double>(GetTickCount64() - t0) < after * 1000.0) return;
+    static const auto t0 = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() < after * 1000.0) return;
     static std::atomic<bool> once{false};
     if (once.exchange(true)) return;
     NXLOG_W("watchdog", "[test] freeze_after_s = %.0f: this thread stops now", after);
     log_flush();
-    for (;;) Sleep(60000);
+    for (;;) os::sleep_for_ms(60000);
 }
 
 void diag_frame_tick() {

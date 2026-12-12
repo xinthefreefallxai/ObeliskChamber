@@ -35,6 +35,7 @@ bool getenv_utf8(const char* name, std::string* out);   // false when unset
 bool setenv_utf8(const char* name, const char* value);  // overwrites (replaces _putenv_s)
 
 bool unsetenv_utf8(const char* name);                   // true also when it was not set
+std::vector<std::string> environment();                 // every variable of the process as "NAME=value" (UTF-8)
 std::string temp_dir();                                 // the temporary directory with a trailing separator (GetTempPath / $TMPDIR or /tmp)
 void random_bytes(void* out, size_t n); // host entropy (RtlGenRandom / getrandom)
 

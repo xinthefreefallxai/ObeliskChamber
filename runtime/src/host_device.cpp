@@ -75,10 +75,7 @@ bool host_board_is_handheld(const char* product_in, const char* family_in) {
 }
 
 bool host_is_wine() {
-    static const bool wine = [] {
-        const HMODULE nt = GetModuleHandleA("ntdll.dll");
-        return nt && GetProcAddress(nt, "wine_get_version") != nullptr;
-    }();
+    static const bool wine = os::host_kind() == os::Host::Wine;
     return wine;
 }
 

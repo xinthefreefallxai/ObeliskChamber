@@ -49,6 +49,7 @@
 #endif
 
 #include "nxrt/os/dynlib.h"
+#include "nxrt/os/file.h"
 #include "nxrt/os/proc.h"
 
 namespace nxrt::services::modapi {

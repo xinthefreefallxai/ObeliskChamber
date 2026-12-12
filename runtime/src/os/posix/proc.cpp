@@ -20,6 +20,8 @@
 
 #include "nxrt/os/proc.h"
 
+extern char** environ;
+
 namespace nxrt::os {
 
 uintptr_t exe_image_base() {
@@ -116,6 +118,11 @@ bool getenv_utf8(const char* name, std::string* out) {
 bool setenv_utf8(const char* name, const char* value) { return setenv(name, value, 1) == 0; }
 
 bool unsetenv_utf8(const char* name) { return ::unsetenv(name) == 0; }
+std::vector<std::string> environment() {
+    std::vector<std::string> out;
+    for (char** e = environ; e && *e; ++e) out.emplace_back(*e);
+    return out;
+}
 std::string temp_dir() {
     const char* d = std::getenv("TMPDIR");
     std::string r = d && *d ? d : "/tmp";

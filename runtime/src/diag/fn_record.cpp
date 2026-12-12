@@ -23,8 +23,6 @@
 // when the build has an entry hook site on it (`entryhook <addr>`, from main.sites or a mod's exefs/*.sites).
 // [diag] fn_record_dir = where the files go (default fncheck_record, next to the working directory).
 // Recorded memory is game data: the files stay on the PC that made them.
-#include <windows.h>
-
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -48,6 +46,7 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
+#include "nxrt/os/os.h"
 
 namespace nxrt {
 namespace {
@@ -77,22 +76,18 @@ Recorder* g_rec = nullptr;
 
 // Copies one page if this process can read it (a guard page, a reserved or unmapped one: false).
 bool read_page(uint64_t addr, uint8_t* out) {
-    SIZE_T n = 0;
-    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr), out, kPage, &n) && n == kPage;
+    return os::vm_read_guarded(reinterpret_cast<const void*>(addr), out, kPage);
 }
 
-// One VirtualQuery: false when the page is not committed and readable (reserved, free, PAGE_NOACCESS, a guard page);
+// One os::vm_query: false when the page is not committed and readable (reserved, free, no access, a guard page);
 // otherwise true with its fncase flags.
 bool page_info(uint64_t addr, uint32_t* flags) {
-    MEMORY_BASIC_INFORMATION mbi{};
+    os::VmInfo vi{};
     *flags = 0;
-    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
-        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
-        return false;
-    const DWORD p = mbi.Protect & 0xff;
+    if (!os::vm_query(reinterpret_cast<const void*>(addr), &vi) || !vi.committed || vi.prot == os::Prot::None) return false;
     uint32_t& f = *flags;
-    if (p == PAGE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY) f |= kW;
-    if (p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE || p == PAGE_EXECUTE_WRITECOPY) f |= kX;
+    if (vi.prot == os::Prot::RW || vi.prot == os::Prot::RWX) f |= kW;
+    if (vi.prot == os::Prot::RX || vi.prot == os::Prot::RWX) f |= kX;
     return true;
 }
 
@@ -230,8 +225,7 @@ int record(::Ctx* c, uint64_t addr, void* user) {
     if (auto it = r.seeds.find(addr); it != r.seeds.end())
         for (uint64_t slot : it->second) {
             uint64_t v = 0;
-            SIZE_T got = 0;
-            if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(slot), &v, 8, &got) && got == 8)
+            if (os::vm_read_guarded(reinterpret_cast<const void*>(slot), &v, 8))
                 seed(v, 1, kSeedReach);           // the object the slot points to, as far as fncheck.py seeds looked
         }
     while (!todo.empty()) {
@@ -257,7 +251,7 @@ int record(::Ctx* c, uint64_t addr, void* user) {
     }
     h << "],\"nzcv\":" << ((c->N << 3) | (c->Z << 2) | (c->C << 1) | c->V) << ",\"fpcr\":" << c->fpcr << ",\"fpsr\":" << c->fpsr
       << ",\"tpidr\":" << c->tpidr << ",\"tpidrro\":" << c->tpidrro << "},\"note\":\"call " << (k + 1) << ", thread "
-      << GetCurrentThreadId() << ", " << p.m.size() << " pages, "
+      << os::thread_current_id() << ", " << p.m.size() << " pages, "
       << (out_of_time ? "pointer search stopped by fn_record_ms" : chased >= r.max_pages ? "pointer search capped" : "pointer search complete")
       << ", " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() << " ms"
       << "\"";
@@ -320,7 +314,7 @@ void fn_record_install() {
     std::error_code ec;
     std::filesystem::create_directories(r->dir, ec);
     if (ec) NXLOG_W("fncheck", "fn_record: cannot create %s: %s", r->dir.c_str(), ec.message().c_str());
-    r->rec = (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^ GetTickCount64();
+    r->rec = (static_cast<uint64_t>(os::process_id()) << 32) ^ static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     const std::vector<uint64_t> fns = parse_list(list);
     for (uint64_t a : fns) r->seen.emplace(a, new std::atomic<int64_t>(0));
     g_rec = r;
