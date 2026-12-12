@@ -990,14 +990,16 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     if (!add_ext(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, &acsd)) add_ext(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, &acsd);
     // FSR 4 (the same DLL, on RDNA 4) builds FP8 cooperative-matrix compute shaders (SPV_KHR_cooperative_matrix, SPV_EXT_float8) without
     // checking that the device enabled them: VUID-VkShaderModuleCreateInfo-pCode-08740 / 08742 on RADV otherwise, i.e. shaders using
-    // features the device was created without. Enabled wherever offered, like the derivatives above.
+    // features the device was created without. AMD only: fsr_version = auto picks FSR 4 on RDNA 4 alone (temporal_ffx.cpp), so NVIDIA
+    // and Intel devices are made as before.
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR acmx = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDeviceShaderFloat8FeaturesEXT af8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
     // its shaders also declare SPV_NV_cooperative_matrix2 (CooperativeMatrixConversionsNV), which RADV offers on RDNA 4
     VkPhysicalDeviceCooperativeMatrix2FeaturesNV acmx2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
-    if (add_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, &acmx)) {
-        add_ext(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, &af8);
-        add_ext(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME, &acmx2);   // requires VK_KHR_cooperative_matrix
+    bool x_cmx = false, x_f8 = false, x_cmx2 = false;
+    if (props_.vendorID == 0x1002 && (x_cmx = add_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, &acmx))) {
+        x_f8 = add_ext(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, &af8);
+        x_cmx2 = add_ext(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME, &acmx2);   // requires VK_KHR_cooperative_matrix
     }
     // FSR 3's DLLs take the last device-local type an image allows that the CPU cannot map. Mesa 26.3.1's RADV lists the device coherent
     // types for an image only on a device with this feature, which left a protected type last on a Ryzen Z1 Extreme: the upscaled scene
@@ -1031,6 +1033,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     a13.dynamicRendering = VK_TRUE;
     a13.synchronization2 = VK_TRUE;
     a13.robustImageAccess = VK_FALSE;
+    acmx.cooperativeMatrixRobustBufferAccess = VK_FALSE;
     afault.deviceFaultVendorBinary = VK_FALSE;   // only the fault descriptions, no vendor crash dump
     avail.features.robustBufferAccess = VK_FALSE;
     VkPhysicalDeviceFeatures2& en = avail;
@@ -1113,6 +1116,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.ubo_robustness = (x_prb && aprb.pipelineRobustness) ? (rba2 ? 2 : 1) : 0;   // robustBufferAccess itself is a required feature
     if (x_acm && acm.deviceCoherentMemory)
         NXLOG_I(kTag, "device coherent memory enabled, so FSR 3 does not allocate in protected memory ([gfx] amd_coherent_memory)");
+    if (props_.vendorID == 0x1002)
+        NXLOG_I(kTag, "FSR 4 shader features: cooperative matrix %s, float8 cooperative matrix %s, cooperative matrix 2 conversions %s",
+                x_cmx && acmx.cooperativeMatrix ? "on" : "off", x_f8 && af8.shaderFloat8CooperativeMatrix ? "on" : "off",
+                x_cmx2 && acmx2.cooperativeMatrixConversions ? "on" : "off");
     NXLOG_I(kTag, "texture compression on this GPU: BC %s, ASTC-LDR %s, ETC2 %s", features_.bc ? "yes" : "no",
             features_.astc_ldr ? "yes" : "no", features_.etc2 ? "yes" : "no");
     NXLOG_I(kTag, "features: geometry %d float64 %d int64 %d dualSrc %d logicOp %d multiViewport %d drawParams %d descIndexing %d interlock %d depthClipControl %d customBorder %d hostMemImport %d pushDesc %d uboRobustness %d deviceFault %d gpuCheckpoints %d amdMarkers %d",
