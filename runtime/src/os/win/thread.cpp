@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nxrt::os threads on Windows: CreateThread with a stack *reservation* (STACK_SIZE_PARAM_IS_A_RESERVATION, as kernel/thread.cpp does),
-// SetThreadPriority with the THREAD_PRIORITY_* levels, SetThreadDescription for names, SuspendThread/GetThreadContext for samplers.
+// SetThreadPriority with the THREAD_PRIORITY_* levels, SetThreadDescription for names (looked up at run time: it is Windows 10 1607 and
+// later, so a static import would raise the minimum Windows version), SuspendThread/GetThreadContext for samplers.
 #include <windows.h>
 
 #include <atomic>
@@ -23,6 +24,21 @@ static void release(Thread* t) {
 }
 
 namespace {
+// SetThreadDescription from kernel32, looked up once; null where Windows lacks it (threads then stay unnamed).
+using SetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+SetThreadDescriptionFn set_thread_description() {
+    static const SetThreadDescriptionFn fn = [] {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return k32 ? reinterpret_cast<SetThreadDescriptionFn>(reinterpret_cast<void*>(GetProcAddress(k32, "SetThreadDescription"))) : nullptr;
+    }();
+    return fn;
+}
+void describe(HANDLE h, const char* name) {
+    if (SetThreadDescriptionFn fn = set_thread_description()) {
+        std::wstring w = win::widen(name);
+        fn(h, w.c_str());
+    }
+}
 int win_priority(Priority p) {
     switch (p) {
         case Priority::Idle: return THREAD_PRIORITY_IDLE;
@@ -56,10 +72,7 @@ Thread* thread_create(const ThreadDesc& desc, ThreadFn fn, void* arg) {
         delete t;
         return nullptr;
     }
-    if (desc.name) {
-        std::wstring w = win::widen(desc.name);
-        SetThreadDescription(t->h, w.c_str());
-    }
+    if (desc.name) describe(t->h, desc.name);
     if (desc.priority != Priority::Normal) SetThreadPriority(t->h, win_priority(desc.priority));
     if (!desc.suspended) ResumeThread(t->h);
     return t;
@@ -78,10 +91,7 @@ void thread_detach(Thread* t) {
 }
 uint64_t thread_id(const Thread* t) { return t->tid; }
 uint64_t thread_current_id() { return GetCurrentThreadId(); }
-void thread_set_name(const char* name) {
-    std::wstring w = win::widen(name);
-    SetThreadDescription(GetCurrentThread(), w.c_str());
-}
+void thread_set_name(const char* name) { describe(GetCurrentThread(), name); }
 bool thread_set_priority(Priority p) { return SetThreadPriority(GetCurrentThread(), win_priority(p)) != 0; }
 bool thread_set_priority(Thread* t, Priority p) { return SetThreadPriority(t->h, win_priority(p)) != 0; }
 bool thread_set_affinity(uint64_t mask) { return SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(mask)) != 0; }
