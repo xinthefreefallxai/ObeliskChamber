@@ -910,7 +910,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     // after a device loss, what the driver knows about the fault (faulting address, the vendor's fault code) for the report (#121).
     // [gfx] device_fault = false: not enabled.
     const bool x_fault = config_get_bool("gfx", "device_fault", true) && add_ext(VK_EXT_DEVICE_FAULT_EXTENSION_NAME, &afault);
-    // [prof] submit_timeline (measurement only): GPU timestamps related to QueryPerformanceCounter (submit_timeline.h). Not asked for otherwise.
+    // [prof] submit_timeline (measurement only): GPU timestamps related to the host clock (QPC / CLOCK_MONOTONIC, submit_timeline.h). Not asked for otherwise.
     bool x_cal = false;
     if (timeline::wanted() && has_dext(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) && vkGetPhysicalDeviceCalibrateableTimeDomainsEXT) {
         uint32_t nd = 0;
@@ -920,7 +920,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         bool has_dev = false, has_qpc = false;
         for (uint32_t i = 0; i < nd; i++) {
             has_dev = has_dev || doms[i] == VK_TIME_DOMAIN_DEVICE_EXT;
-            has_qpc = has_qpc || doms[i] == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT;
+            has_qpc = has_qpc || doms[i] == static_cast<VkTimeDomainEXT>(timeline::kHostTimeDomain);
         }
         if (has_dev && has_qpc) {
             dev_exts.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
@@ -1012,6 +1012,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         if (rba2) dev_exts.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     }
     extras::xess_device_setup(instance_, physical_, dexts, dev_exts, &chain);   // XeSS's extensions and mutable descriptor types, when chosen
+    extras::ffx_device_setup(dexts, dev_exts, &chain);   // Linux: the fsr4-vk library's descriptor buffers (and FP8 matrices), when FSR is chosen
     // availability query: one chain holding all the structs
     a11.pNext = &a12; a12.pNext = &a13; a13.pNext = chain;
     VkPhysicalDeviceFeatures2 avail = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &a11};

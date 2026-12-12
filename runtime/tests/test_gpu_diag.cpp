@@ -5,7 +5,7 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +13,10 @@
 #include <string>
 
 NXTEST_GROUP(gpu_diag)
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 
 namespace {
 
@@ -79,7 +83,7 @@ NXTEST(first_failure_and_device_lost_not_masked_by_oom) {
 
 NXTEST(dispatch_ring_wraparound_and_formatting) {
     nxrt::diag_gpu_reset_for_test();
-    _putenv_s("NXRT_DIAG_DISPATCH_RING", "");
+    nxtest::set_env("NXRT_DIAG_DISPATCH_RING", "");
 
     // Missing compute shader entry.
     {
@@ -107,21 +111,22 @@ NXTEST(dispatch_ring_wraparound_and_formatting) {
               "newest indirect dispatch formatting wrong");
 
     // Depth clamp via config env.
-    _putenv_s("NXRT_DIAG_DISPATCH_RING", "4");
+    nxtest::set_env("NXRT_DIAG_DISPATCH_RING", "4");
     const std::string small = nxrt::diag_dispatch_text();
     CHECK_MSG(has(small, "recent dispatches (last 4 of 70"), "depth override ignored");
     CHECK_MSG(!has(small, "  #66  "), "entry older than depth=4 included");
     CHECK_MSG(has(small, "  #67  "), "entry #67 missing at depth=4");
 
-    _putenv_s("NXRT_DIAG_DISPATCH_RING", "0");
+    nxtest::set_env("NXRT_DIAG_DISPATCH_RING", "0");
     CHECK_EQ(nxrt::diag_dispatch_text(), std::string(""));
-    _putenv_s("NXRT_DIAG_DISPATCH_RING", "");
+    nxtest::set_env("NXRT_DIAG_DISPATCH_RING", "");
 }
 
+#ifdef _WIN32
 namespace {
 std::string g_crash_report;
-__declspec(noinline) void capture_crash(EXCEPTION_POINTERS* ep) { g_crash_report = nxrt::crash_build_report(ep); }
-__declspec(noinline) void raise_for_gpu_diag() {
+NXTEST_NOINLINE void capture_crash(EXCEPTION_POINTERS* ep) { g_crash_report = nxrt::crash_build_report(ep); }
+NXTEST_NOINLINE void raise_for_gpu_diag() {
     __try {
         RaiseException(0xE0000042u, 0, 0, nullptr);
     } __except (capture_crash(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
@@ -142,3 +147,11 @@ NXTEST(crash_report_has_the_gpu_failure_only_when_there_was_one) {
               "crash report missing GPU failure");
     nxrt::diag_gpu_reset_for_test();
 }
+
+#else
+
+NXTEST(crash_report_has_the_gpu_failure_only_when_there_was_one) {
+    nxtest::skip("Windows only: the case raises a structured exception under __try to build the crash report");
+}
+
+#endif  // _WIN32

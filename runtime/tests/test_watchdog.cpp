@@ -9,8 +9,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/symbols.h"
 
-#include <windows.h>
-#include <intrin.h>
+#include "test_platform.h"
 
 #include <atomic>
 #include <chrono>
@@ -18,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -27,24 +27,20 @@ NXTEST_GROUP(watchdog)
 using namespace std::chrono;
 
 // A busy host function the dump must name (symbolised through the linker map).
-extern "C" __declspec(noinline) void watchdog_test_spin(volatile bool* stop) {
-    while (!*stop) _mm_pause();
+extern "C" NXTEST_NOINLINE void watchdog_test_spin(volatile bool* stop) {
+    while (!*stop) nxtest::cpu_relax();
 }
 
 namespace {
 
 std::string exe_dir() {
-    char b[4096];
-    DWORD n = GetModuleFileNameA(nullptr, b, sizeof b);
-    std::string p(b, n);
+    const std::string p = nxrt::os::exe_path();
     size_t s = p.find_last_of("\\/");
     return s == std::string::npos ? std::string(".") : p.substr(0, s);
 }
 
 std::string temp_file(const char* tag) {
-    char dir[MAX_PATH];
-    DWORD n = GetTempPathA(MAX_PATH, dir);
-    return std::string(dir, n) + "nxrt_wd_" + tag + ".txt";
+    return nxtest::temp_dir() + "nxrt_wd_" + tag + ".txt";
 }
 
 std::string read_file(const std::string& path) {
@@ -58,7 +54,7 @@ std::string read_file(const std::string& path) {
     return out;
 }
 
-bool file_exists(const std::string& p) { return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+bool file_exists(const std::string& p) { std::error_code ec; return std::filesystem::exists(std::filesystem::path(p), ec); }
 
 bool has(const std::string& s, const char* sub) { return s.find(sub) != std::string::npos; }
 
@@ -114,7 +110,7 @@ struct Worker {
         } else {
             while (!stop) {
                 counter++;
-                Sleep(1);
+                nxtest::sleep_ms(1);
             }
         }
         nxrt::diag_unregister_thread();
@@ -331,7 +327,7 @@ NXTEST(dump_names_symbolised_host_function) {
 }
 
 NXTEST(dump_request_file_writes_dump) {
-    const std::string req = exe_dir() + "\\dump_threads";
+    const std::string req = exe_dir() + "/dump_threads";
     const std::string rep = temp_file("request");
     std::remove(rep.c_str());
     FILE* f = std::fopen(req.c_str(), "wb");

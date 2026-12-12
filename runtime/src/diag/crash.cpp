@@ -3,6 +3,8 @@
 // vectored handler that catches stack overflow on a fresh helper thread. Guest traps (0xE0000001 / 0xE0000002) arrive at
 // the unhandled filter like any other exception. The layout of the report follows crash_build_report() in diag.h.
 // Idea from smo-recomp runtime/core/hostrt.c crash_filter; written here from scratch.
+// Windows only: the Linux handler (signals, same report layout) is crash_posix.cpp.
+#ifdef _WIN32
 #include "nxrt/diag.h"
 #include "nxrt/experimental.h"
 #include "nxrt/runtime.h"
@@ -585,4 +587,11 @@ void crash_set_memory_hint(const char* text) {
 
 uint32_t crash_exceptions_reported() { return g_reports.load(std::memory_order_relaxed); }
 
+void crash_raise_guest(uint32_t code, uint32_t fallback_exit_code) {
+    RaiseException(code, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+    TerminateProcess(GetCurrentProcess(), fallback_exit_code);
+    for (;;) {}
+}
+
 }  // namespace nxrt
+#endif  // _WIN32

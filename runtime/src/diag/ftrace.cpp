@@ -4,9 +4,14 @@
 //   # zone <id> <name>        # thread <index> <os tid> <name>        <t_ns> <dur_ns> <thread index> <zone id> <arg>
 #include "nxrt/ftrace.h"
 
+#ifdef _WIN32
 #include <windows.h>
 
 #include <intrin.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -19,6 +24,9 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
+#include "nxrt/os/thread.h"
+#include "nxrt/os/time.h"
+#include "nxrt/os/vm.h"
 
 namespace nxrt::ft {
 
@@ -55,7 +63,7 @@ bool g_started = false;
 thread_local int t_index = -1;
 
 uint64_t qpc_freq() {
-    static const uint64_t f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return static_cast<uint64_t>(x.QuadPart); }();
+    static const uint64_t f = os::time_frequency();
     return f;
 }
 
@@ -63,7 +71,7 @@ int thread_index() {
     if (t_index >= 0) return t_index;
     const uint16_t i = g_next_thread.fetch_add(1);
     if (i >= kMaxThreads) { t_index = static_cast<int>(kMaxThreads - 1); return t_index; }
-    g_thread_tids[i] = GetCurrentThreadId();
+    g_thread_tids[i] = static_cast<uint32_t>(os::thread_current_id());
     t_index = i;
     return t_index;
 }
@@ -128,7 +136,7 @@ void writer_main() {
     // [prof] trace_flush_locked = true: the old flush under the names lock (to compare)
     static const bool locked = config_get_bool("prof", "trace_flush_locked", false);
     while (!g_stop.load()) {
-        for (int i = 0; i < 10 && !g_stop.load(); ++i) Sleep(100);
+        for (int i = 0; i < 10 && !g_stop.load(); ++i) os::sleep_for_ms(100);
         if (locked) {
             std::lock_guard<std::mutex> lk(g_mu);
             flush_locked();
@@ -141,9 +149,7 @@ void writer_main() {
 }  // namespace
 
 uint64_t now_ns() {
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    const uint64_t q = static_cast<uint64_t>(c.QuadPart), f = qpc_freq();
+    const uint64_t q = os::time_ticks(), f = qpc_freq();
     return (q / f) * 1000000000ull + ((q % f) * 1000000000ull) / f;
 }
 
@@ -187,13 +193,32 @@ struct CpuSnap {
     std::vector<uint64_t> cyc;
 };
 
+#ifndef _WIN32
+// Nanoseconds the thread has run on a CPU: the first field of /proc/self/task/<tid>/schedstat (0 when the kernel has no schedstat).
+uint64_t thread_cpu_ns(uint32_t tid) {
+    char path[64], buf[64];
+    std::snprintf(path, sizeof path, "/proc/self/task/%u/schedstat", tid);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    const ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    return std::strtoull(buf, nullptr, 10);
+}
+#endif
+
 CpuSnap take_snap() {
     CpuSnap s;
     std::vector<ThreadRecord> recs = diag_threads_dup();   // private handles: an unregistering thread cannot close ours mid-query
     for (const ThreadRecord& r : recs) {
+#ifdef _WIN32
         ULONG64 c = 0;
         if (r.host_handle) QueryThreadCycleTime(static_cast<HANDLE>(r.host_handle), &c);
         s.cyc.push_back(c);
+#else
+        s.cyc.push_back(thread_cpu_ns(r.host_tid));   // "cycles" are nanoseconds of CPU time here: tsc_per_ns() is 1
+#endif
     }
     s.th = recs;
     for (ThreadRecord& r : s.th) r.host_handle = nullptr;   // the snapshot keeps tid/name only
@@ -202,14 +227,18 @@ CpuSnap take_snap() {
 }
 
 double tsc_per_ns() {
+#ifdef _WIN32
     LARGE_INTEGER a, b;
     QueryPerformanceCounter(&a);
     const unsigned long long c0 = __rdtsc();
-    Sleep(60);
+    os::sleep_for_ms(60);
     QueryPerformanceCounter(&b);
     const unsigned long long c1 = __rdtsc();
     const double ns = static_cast<double>(b.QuadPart - a.QuadPart) * 1e9 / static_cast<double>(qpc_freq());
     return ns > 0 ? static_cast<double>(c1 - c0) / ns : 3.0;
+#else
+    return 1.0;   // thread_cpu_ns is already in nanoseconds
+#endif
 }
 
 void sampler_main(std::string path) {
@@ -220,7 +249,7 @@ void sampler_main(std::string path) {
     int dumps = 0;
     CpuSnap snap = take_snap();               // taken just after a frame was seen
     while (!g_stop.load()) {
-        Sleep(3);
+        os::sleep_for_ms(3);
         const uint64_t last = g_last_frame.load();
         if (!last) continue;
         if (last != handled_frame) {
@@ -272,10 +301,12 @@ void start_from_config() {
     const std::string path = config_get_str("prof", "trace", "");
     if (path.empty()) return;
     g_cap = static_cast<size_t>(config_get_int("prof", "trace_events", 6000000));
-    g_ev = static_cast<Ev*>(VirtualAlloc(nullptr, g_cap * sizeof(Ev), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    const size_t ev_bytes = g_cap * sizeof(Ev);
+    g_ev = static_cast<Ev*>(os::vm_reserve(0, ev_bytes));   // reserve + commit: zeroed pages claimed with one atomic add, never reallocated
+    if (g_ev && !os::vm_commit(g_ev, ev_bytes, os::Prot::RW)) { os::vm_release(g_ev, ev_bytes); g_ev = nullptr; }
     if (!g_ev) return;
     g_file = std::fopen(path.c_str(), "wb");
-    if (!g_file) { VirtualFree(g_ev, 0, MEM_RELEASE); g_ev = nullptr; return; }
+    if (!g_file) { os::vm_release(g_ev, ev_bytes); g_ev = nullptr; return; }
     g_started = true;
     g_on.store(true);
     g_writer = std::thread(writer_main);

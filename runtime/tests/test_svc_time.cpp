@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "test_platform.h"
 #include "../src/services/services_internal.h"
 #include "../src/services/timezone.h"
 #include "nxrt/abi.h"

@@ -2,6 +2,7 @@
 // vi:u display services, the layer's binder driver, and nvdrv (S3c). Request bytes and expected replies are written out
 // here from Switchbrew (NV_services, Display_services: command ids, the Parcel header, the nvmap structs and their ioctl words)
 // and from Ryujinx (NvError numbers, the GM20B characteristics words). Nothing is read back from the service's own code.
+#include "test_platform.h"
 #include "svc_test_util.h"
 
 #include <cstring>

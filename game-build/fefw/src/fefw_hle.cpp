@@ -1507,14 +1507,23 @@ thread_local SaCache t_sa;                            // zero-initialised, no co
 // The central lock gives the processor away while it waits, as the runtime's nn::os::LockBusyMutex does (kernel/busy_mutex.cpp): under the
 // console core model several guest threads share pinned host processors at mapped priorities, so a pure spin that outranks the holder on
 // the same processor starves it (desktop, Dec 3 2026: the main thread stalled 170-410 ms about once a second with a spin here).
+#ifdef _WIN32
 extern "C" __declspec(dllimport) int __stdcall SwitchToThread(void);
 extern "C" __declspec(dllimport) void __stdcall Sleep(unsigned long ms);
+inline void sa_yield() { SwitchToThread(); }
+inline void sa_sleep_1ms() { Sleep(1); }
+#else
+extern "C" int sched_yield(void);
+extern "C" int usleep(unsigned int us);
+inline void sa_yield() { sched_yield(); }
+inline void sa_sleep_1ms() { usleep(1000); }
+#endif
 void sa_lock() {
     for (uint32_t spins = 0;; spins++) {
         if (!__atomic_load_n(&g_sa.lock, __ATOMIC_RELAXED) && !__atomic_exchange_n(&g_sa.lock, 1, __ATOMIC_ACQUIRE)) return;
         if (spins < 64) _mm_pause();
-        else if (spins < 20000) SwitchToThread();
-        else Sleep(1);
+        else if (spins < 20000) sa_yield();
+        else sa_sleep_1ms();
     }
 }
 void sa_unlock() { __atomic_store_n(&g_sa.lock, 0, __ATOMIC_RELEASE); }

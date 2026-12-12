@@ -6,7 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <vector>
-#include <windows.h>
+#include "test_platform.h"
 
 #include "svc_test_util.h"
 
@@ -126,7 +126,7 @@ NXTEST(misc_aoc_lists_supplied_dlc) {
     config_clear();
     services::profile_reload();
     const uint64_t base = services::profile().program_id + 0x1000ull;
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("nxrt_aoc_" + std::to_string(GetCurrentProcessId()));
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("nxrt_aoc_" + std::to_string(nxtest::process_id()));
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     char name[17];
@@ -184,9 +184,7 @@ NXTEST(misc_caps_album_is_empty) {
 
 NXTEST(misc_caps_su_saves_png) {
     nxsvc::Env env;
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    const std::filesystem::path dir = std::filesystem::path(tmp) / "nxrt_album_test";
+    const std::filesystem::path dir = std::filesystem::path(nxtest::temp_dir()) / "nxrt_album_test";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     config_set("album", "dir", dir.string().c_str());

@@ -3,6 +3,8 @@
 //   Address         Publics by Value              Rva+Base               Lib:Object
 //   0001:00000010       ?name@@YAXXZ              0000000140001010 f   file.obj
 // Used by the crash handler and the watchdog to name host frames without a PDB.
+// Linux: no map file; symbols_load_map() with no argument reads the function symbols of the running exe's ELF .symtab/.dynsym (the exe must not
+// be stripped), other modules are named through dladdr. `offset` is then the link-time address (what addr2line takes) for the main exe.
 #pragma once
 #include <cstdint>
 #include <string>

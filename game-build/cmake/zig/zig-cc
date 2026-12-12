@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# zig cc for the Linux release target (glibc floor 2.31). ZIG overrides the zig executable; FEFW_ZIG_TARGET the target.
+exec "${ZIG:-zig}" cc -target "${FEFW_ZIG_TARGET:-x86_64-linux-gnu.2.31}" "$@"

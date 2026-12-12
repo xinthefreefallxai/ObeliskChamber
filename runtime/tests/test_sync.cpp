@@ -5,7 +5,7 @@
 
 #include "nxrt/sync.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <atomic>
 #include <chrono>
@@ -26,7 +26,7 @@ using Threads = std::vector<std::thread>;
 using Clock = std::chrono::steady_clock;
 
 constexpr int64_t kMs = 1000000;
-constexpr DWORD kWatchdogMs = 20000;
+constexpr uint32_t kWatchdogMs = 20000;
 
 // Guest addresses are never dereferenced; each test takes its own slots.
 uint64_t A(uint64_t slot) { return 0x71000000A0ull + slot * 0x100; }
@@ -37,19 +37,8 @@ double ms_since(Clock::time_point t0) {
 
 void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
-// Joins every thread, but no longer than 20 s overall. On timeout the whole test process is ended with exit code 3, so a
-// deadlock fails the run instead of hanging CTest.
-void join_watched(const char* test, Threads& ts) {
-    std::vector<HANDLE> handles;
-    for (auto& t : ts) handles.push_back(static_cast<HANDLE>(t.native_handle()));
-    if (!handles.empty() &&
-        WaitForMultipleObjects(static_cast<DWORD>(handles.size()), handles.data(), TRUE, kWatchdogMs) == WAIT_TIMEOUT) {
-        std::printf("    WATCHDOG: %s did not finish within 20 s; aborting the test run\n", test);
-        std::fflush(stdout);
-        std::_Exit(3);
-    }
-    for (auto& t : ts) t.join();
-}
+// Joins every thread, but no longer than 20 s overall (nxtest::join_watched: the test process ends with exit code 3 on a deadlock).
+void join_watched(const char* test, Threads& ts) { nxtest::join_watched(test, ts, kWatchdogMs); }
 
 // Waits (on the test thread, bounded to 5 s) until pred() holds. Returns the final pred() value.
 template <class F>

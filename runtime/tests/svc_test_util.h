@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "nxrt/hipc.h"
+#include "test_platform.h"
 #include "nxrt/ipc.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
@@ -27,6 +28,7 @@
 #include "nxrt/services.h"
 #include "nxrt/svc.h"
 #include "test_framework.h"
+#include "test_platform.h"
 
 namespace nxsvc {
 
@@ -92,8 +94,8 @@ struct Reply {
 // A 16-byte aligned 0x1000-byte message buffer, like the TLS region.
 struct MsgBuf {
     uint32_t* p;
-    MsgBuf() : p(static_cast<uint32_t*>(_aligned_malloc(0x1000, 16))) { std::memset(p, 0, 0x1000); }
-    ~MsgBuf() { _aligned_free(p); }
+    MsgBuf() : p(static_cast<uint32_t*>(nxtest::aligned_alloc16(0x1000))) { std::memset(p, 0, 0x1000); }
+    ~MsgBuf() { nxtest::aligned_free16(p); }
     MsgBuf(const MsgBuf&) = delete;
     MsgBuf& operator=(const MsgBuf&) = delete;
 };

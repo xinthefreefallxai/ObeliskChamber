@@ -1,5 +1,5 @@
 /*
- * dav1d 1.5.1 configuration for nxrt: Windows x64, clang-cl, 8-bit only. With NXRT_DAV1D_ASM=1 (CMake option NXRT_DAV1D_ASM, needs NASM)
+ * dav1d 1.5.1 configuration for nxrt: Windows x64 (clang-cl) and Linux x86_64 (clang, ELF), 8-bit only. With NXRT_DAV1D_ASM=1 (CMake option NXRT_DAV1D_ASM, needs NASM)
  * the x86-64 assembly is built, as meson does by default; otherwise it is dav1d's generic C build (`-Denable_asm=false`).
  */
 
@@ -51,25 +51,49 @@
 
 #define HAVE_C11_GENERIC 1
 
+#if defined(_WIN32)
 #define HAVE_CLOCK_GETTIME 0
+#else
+#define HAVE_CLOCK_GETTIME 1
+#endif
 
 #define HAVE_DLSYM 0
 
 #define HAVE_ELF_AUX_INFO 0
 
+#if defined(_WIN32)
 #define HAVE_GETAUXVAL 0
+#else
+#define HAVE_GETAUXVAL 1
+#endif
 
+#if defined(_WIN32)
 #define HAVE_IO_H 1
+#else
+#define HAVE_IO_H 0
+#endif
 
 #define HAVE_MEMALIGN 0
 
+#if defined(_WIN32)
 #define HAVE_POSIX_MEMALIGN 0
+#else
+#define HAVE_POSIX_MEMALIGN 1
+#endif
 
+#if defined(_WIN32)
 #define HAVE_PTHREAD_GETAFFINITY_NP 0
+#else
+#define HAVE_PTHREAD_GETAFFINITY_NP 1
+#endif
 
 #define HAVE_PTHREAD_NP_H 0
 
+#if defined(_WIN32)
 #define HAVE_PTHREAD_SETAFFINITY_NP 0
+#else
+#define HAVE_PTHREAD_SETAFFINITY_NP 1
+#endif
 
 #define HAVE_PTHREAD_SETNAME_NP 0
 
@@ -77,7 +101,11 @@
 
 #define HAVE_SYS_TYPES_H 1
 
+#if defined(_WIN32)
 #define HAVE_UNISTD_H 0
+#else
+#define HAVE_UNISTD_H 1
+#endif
 
 #define PIC 3
 

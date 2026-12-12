@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The FidelityFX DLL search (ffx_files.h).
+// The FidelityFX DLL search (ffx_files.h). Windows: the DLLs of AMD's SDK; Linux: the fsr4-vk library (second half of the file).
 #include "extras/ffx_files.h"
 
+#ifdef _WIN32
 #include <windows.h>
 
 #include <vector>
@@ -170,3 +171,102 @@ FfxFind ffx_find_framegen() {
 }
 
 }  // namespace nxrt::extras
+
+#else   // ---- Linux: the fsr4-vk library --------------------------------------------------------------------------------------------------
+
+#include <filesystem>
+#include <vector>
+
+#include "nxrt/config.h"
+#include "nxrt/extras.h"
+#include "nxrt/log.h"
+#include "nxrt/os/dynlib.h"
+#include "nxrt/os/proc.h"
+
+namespace nxrt::extras {
+namespace {
+
+namespace fs = std::filesystem;
+constexpr const char* kUpscaler = "amd_fidelityfx_upscaler_vk.so";
+
+bool exists(const std::string& p) {
+    std::error_code ec;
+    return fs::is_regular_file(fs::path(p), ec);
+}
+std::string slash(std::string d) {
+    if (!d.empty() && d.back() != '/') d += '/';
+    return d;
+}
+
+// A setting names a folder, or a file in it (the library itself, as players often paste): the folder.
+std::string setting_dir(const std::string& v) {
+    if (v.empty()) return {};
+    std::error_code ec;
+    if (fs::is_directory(fs::path(v), ec)) return slash(v);
+    const size_t s = v.find_last_of('/');
+    return s == std::string::npos ? std::string() : v.substr(0, s + 1);
+}
+
+std::vector<std::string> default_dirs() {
+    std::string exe = os::exe_path();
+    exe = exe.substr(0, exe.find_last_of('/') + 1);
+    std::error_code ec;
+    const std::string run = slash(fs::current_path(ec).string());
+    std::string launcher;
+    if (os::getenv_utf8("NXRT_LAUNCHER_DIR", &launcher)) launcher = slash(launcher);
+    std::vector<std::string> v;
+    auto add = [&v](const std::string& d) {
+        for (const std::string& o : v)
+            if (o == d) return;
+        v.push_back(d);
+    };
+    add(exe + "upscalers/fsr/");
+    if (!launcher.empty()) add(launcher + "upscalers/fsr/");
+    add(run + "upscalers/fsr/");
+    add(exe + "upscalers/fsr3/");
+    add(exe);
+    return v;
+}
+
+std::string list(const std::vector<std::string>& dirs) {
+    std::string s;
+    for (const std::string& d : dirs) s += (s.empty() ? "" : ", ") + d;
+    return s;
+}
+
+}  // namespace
+
+std::string ffx_narrow(const FfxPath& w) { return w; }
+
+FfxFind ffx_find_upscaler() {
+    static const FfxFind v = [] {
+        const std::string set = setting_dir(settings().upscale.fsr_dll);
+        std::vector<std::string> dirs;
+        if (!set.empty()) dirs.push_back(set);
+        for (const std::string& d : default_dirs())
+            if (d != set) dirs.push_back(d);
+        for (const std::string& d : dirs) {
+            if (!exists(d + kUpscaler)) continue;
+            FfxFind f;
+            f.dll = d + kUpscaler;
+            f.version = "fsr4-vk";
+            if (!set.empty() && d != set)
+                NXLOG_W("fsr3", "[upscale] fsr_dll names %s, which has no %s: %s is used", set.c_str(), kUpscaler, f.dll.c_str());
+            return f;
+        }
+        FfxFind f;
+        f.missing = std::string(kUpscaler) + " (the fsr4-vk library, FSR 4 on Vulkan) is in none of " + list(dirs);
+        return f;
+    }();
+    return v;
+}
+
+FfxFind ffx_find_framegen() {   // FSR 3 frame generation is not part of the Linux build
+    FfxFind f;
+    f.missing = "FSR 3 frame generation is not available on Linux";
+    return f;
+}
+
+}  // namespace nxrt::extras
+
+#endif

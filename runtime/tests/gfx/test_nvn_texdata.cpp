@@ -7,6 +7,7 @@
 // valid blocks of every footprint, with a known colour. The BC7 output is checked for format, sizes, layout and cache, and
 // the RGBA8 decode is checked against the library's own decode. No BC7 pixel decoder is available here, so the BC7 pixels
 // themselves are not compared (the tools/textures oracle does that).
+#include "nxrt/os/os.h"
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -50,12 +51,8 @@ void fill_random(std::vector<uint8_t>& v, uint32_t seed) {
 
 // Sets an environment variable; an empty value removes it (both on Windows and POSIX).
 void set_env(const char* name, const char* value) {
-#ifdef _WIN32
-    _putenv_s(name, value);
-#else
-    if (*value) setenv(name, value, 1);
-    else unsetenv(name);
-#endif
+    if (*value) nxrt::os::setenv_utf8(name, value);
+    else nxrt::os::unsetenv_utf8(name);
 }
 
 // The disk cache off for a test: no file may be written into the tree. A developer's environment setting is removed too.

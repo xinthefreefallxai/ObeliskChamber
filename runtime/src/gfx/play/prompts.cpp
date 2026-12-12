@@ -7,6 +7,8 @@
 #include <windows.h>
 #endif
 
+#include "nxrt/os/proc.h"
+
 #include "prompts.h"
 
 #include <algorithm>
@@ -36,7 +38,8 @@ std::filesystem::path exe_dir() {
     if (n == 0 || n >= MAX_PATH) return {};
     return std::filesystem::path(buf).parent_path();
 #else
-    return {};
+    const std::string exe = os::exe_path();
+    return exe.empty() ? std::filesystem::path() : std::filesystem::path(exe).parent_path();
 #endif
 }
 

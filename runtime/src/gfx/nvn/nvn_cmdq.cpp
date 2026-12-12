@@ -1,11 +1,11 @@
 // Deferred Vulkan command recording on a worker thread: [nvn] replay_threads (nvn_cmdq.h).
 #include "nvn_cmdq.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+#if defined(_WIN32)
 #include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
 
 #include <volk.h>
 
@@ -24,8 +24,7 @@
 #include "nxrt/cpu_limit.h"
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
-
-#pragma comment(lib, "synchronization.lib")   // WaitOnAddress / WakeByAddressSingle
+#include "nxrt/os/os.h"
 
 namespace nxrt::nvn::be::cmdq {
 namespace {
@@ -70,8 +69,11 @@ thread_local bool t_q = false;               // this thread's calls are queued (
 
 inline size_t align16(size_t n) { return (n + 15) & ~size_t{15}; }
 
+// The worker sleeps on the low 32 bits of `pub` (os::futex is a 32-bit wait: WaitOnAddress / futex). The bytes counter only grows, so a
+// publish that leaves the low half unchanged needs 4 GiB of records between the worker's check and its wait, which the 5 ms timeout covers.
+inline const std::atomic<uint32_t>* pub_word(const Queue& q) { return reinterpret_cast<const std::atomic<uint32_t>*>(&q.pub); }
 void wake_worker() {
-    if (g_q->sleeping.load(std::memory_order_seq_cst)) WakeByAddressSingle(&g_q->pub);
+    if (g_q->sleeping.load(std::memory_order_seq_cst)) os::futex_wake_one(pub_word(*g_q));
 }
 
 // Room for a record of `payload` bytes; returns where the payload goes. q_commit() publishes it.
@@ -89,7 +91,7 @@ uint8_t* q_begin(Exec exec, size_t payload) {
             q.unpublished = 0;
             q.pub.store(q.head, std::memory_order_seq_cst);
             wake_worker();
-            while (q.head + pad + total - (q.tail_seen = q.tail.load(std::memory_order_acquire)) > kRingBytes) { _mm_pause(); SwitchToThread(); }
+            while (q.head + pad + total - (q.tail_seen = q.tail.load(std::memory_order_acquire)) > kRingBytes) { _mm_pause(); os::thread_yield(); }
         }
     }
     if (pad) {
@@ -127,11 +129,11 @@ void worker_main() {
     {   // the same priority as the render thread ([sched] render_priority): the render thread waits for it at the end of each submission
         std::string v = config_get_str("sched", "render_priority", "normal");
         for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        int p = THREAD_PRIORITY_NORMAL;
-        if (v == "above" || v == "above_normal") p = THREAD_PRIORITY_ABOVE_NORMAL;
-        else if (v == "highest") p = THREAD_PRIORITY_HIGHEST;
-        else if (v == "time_critical") p = THREAD_PRIORITY_TIME_CRITICAL;
-        if (p != THREAD_PRIORITY_NORMAL) SetThreadPriority(GetCurrentThread(), p);
+        os::Priority p = os::Priority::Normal;
+        if (v == "above" || v == "above_normal") p = os::Priority::AboveNormal;
+        else if (v == "highest") p = os::Priority::Highest;
+        else if (v == "time_critical") p = os::Priority::TimeCritical;
+        if (p != os::Priority::Normal) os::thread_set_priority(p);
     }
     Queue& q = *g_q;
     uint64_t t = 0;
@@ -145,7 +147,7 @@ void worker_main() {
             while ((p = q.pub.load(std::memory_order_acquire)) == t && __rdtsc() - t0 < spin) _mm_pause();
             if (p == t) {
                 q.sleeping.store(1, std::memory_order_seq_cst);
-                if (q.pub.load(std::memory_order_seq_cst) == t && !q.stop.load()) WaitOnAddress(&q.pub, &t, sizeof t, 5);
+                if (q.pub.load(std::memory_order_seq_cst) == t && !q.stop.load()) os::futex_wait(pub_word(q), static_cast<uint32_t>(t), 5);
                 q.sleeping.store(0, std::memory_order_relaxed);
                 continue;
             }
@@ -173,7 +175,7 @@ void do_sync() {
         if (i < 4000) _mm_pause();
         else {
             wake_worker();
-            SwitchToThread();
+            os::thread_yield();
         }
     }
     ++q.syncs;
@@ -710,7 +712,11 @@ void install() {
     }
     if (!g_q) {
         Queue* q = new Queue();
-        q->mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, kRingBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        q->mem = static_cast<uint8_t*>(os::vm_reserve(0, kRingBytes));
+        if (q->mem && !os::vm_commit(q->mem, kRingBytes, os::Prot::RW)) {
+            os::vm_release(q->mem, kRingBytes);
+            q->mem = nullptr;
+        }
         if (!q->mem) {
             delete q;
             NXLOG_W(kTag, "[nvn] replay_threads = 2: no memory for the command queue; recording stays on the render thread");
@@ -747,7 +753,7 @@ void shutdown() {
     if (!g_q || !g_running) return;
     Queue& q = *g_q;
     q.stop.store(true);
-    WakeByAddressSingle(&q.pub);
+    os::futex_wake_one(pub_word(q));
     if (q.th.joinable()) q.th.join();
     g_running = false;
     // the wrappers stay: with no Scope open every call passes through
@@ -758,7 +764,7 @@ Scope::Scope() {
     on_ = true;
     t_q = true;
     g_q->active.store(1, std::memory_order_relaxed);
-    if (g_q->sleeping.load(std::memory_order_seq_cst)) WakeByAddressSingle(&g_q->pub);
+    wake_worker();
 }
 
 Scope::~Scope() {

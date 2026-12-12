@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Haptic feedback (declarations in include/nxrt/haptic.h). The haptic engines themselves come from renhdrum.dll
 // (MIT OR Apache-2.0, https://github.com/trzz1214/RenHDrum), loaded next to the executable when it is there; the file is
-// optional and everything below falls back to the standard SDL two-motor rumble without it.
+// optional and everything below falls back to the standard SDL two-motor rumble without it. On Linux the library is librenhdrum.so, looked
+// for next to the executable by full path (nxrt::os dynlib, dlopen); nothing in the repository builds one, so without it the standard rumble
+// is what plays.
 //
 // What the game sends is the Switch HD Rumble value: amp_low / freq_low / amp_high / freq_high per hand. The runtime has
 // always flattened that to one pair of motor strengths (play.cpp's map_rumble); this module keeps the four values and turns
@@ -31,7 +33,14 @@
 #include "nxrt/haptic.h"
 
 // Before SDL, the way the rest of the runtime does it: SDL's Windows headers otherwise pull in their own view of the API.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <filesystem>
+
+#include "nxrt/os/dynlib.h"
+#include "nxrt/os/proc.h"
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -86,7 +95,11 @@ struct RenDsDsp;
 struct Api {
     bool tried = false;
     bool ok = false;
+#ifdef _WIN32
     HMODULE dll = nullptr;
+#else
+    os::DynLib* dll = nullptr;
+#endif
     uint32_t (*version)() = nullptr;
     int32_t (*settings_default)(RenSettings*) = nullptr;
     RenEngine* (*engine_create)(bool, bool) = nullptr;
@@ -106,14 +119,23 @@ Api& api() {
     return a;
 }
 
+#ifdef _WIN32
 template <typename T>
 bool bind(HMODULE dll, const char* name, T* out) {
     *out = reinterpret_cast<T>(GetProcAddress(dll, name));
     return *out != nullptr;
 }
+#else
+template <typename T>
+bool bind(os::DynLib* dll, const char* name, T* out) {
+    *out = reinterpret_cast<T>(os::dynlib_symbol(dll, name));
+    return *out != nullptr;
+}
+#endif
 
 // The folder the running executable is in, with a trailing separator. The library is looked for there and nowhere else: a bare
 // name would let the working folder or PATH decide which DLL is loaded.
+#ifdef _WIN32
 std::wstring exe_dir() {
     std::wstring buf(MAX_PATH, L'\0');
     for (;;) {
@@ -139,6 +161,7 @@ std::string narrow(const std::wstring& w) {
     WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
     return s;
 }
+#endif
 
 // Loads the library once, from the exe folder by full path. False when it is not there or does not carry the entry points: the
 // module then stays on the standard rumble, which is not an error (the file is optional).
@@ -150,6 +173,7 @@ bool load_api() {
     Api& a = api();
     if (a.tried) return a.ok;
     a.tried = true;
+#ifdef _WIN32
     const std::wstring dir = exe_dir();
     if (dir.empty()) {
         NXLOG_W(kTag, "the executable's folder cannot be read: standard rumble only");
@@ -165,6 +189,25 @@ bool load_api() {
         NXLOG_W(kTag, "LoadLibraryExW(%s) failed (error %lu): standard rumble only", narrow(path).c_str(), GetLastError());
         return false;
     }
+#else
+    const std::string exe = os::exe_path();
+    const size_t slash = exe.find_last_of('/');
+    if (slash == std::string::npos) {
+        NXLOG_W(kTag, "the executable's folder cannot be read: standard rumble only");
+        return false;
+    }
+    const std::string path = exe.substr(0, slash + 1) + "librenhdrum.so";
+    std::error_code ec;
+    if (!std::filesystem::exists(std::filesystem::path(path), ec)) {
+        NXLOG_I(kTag, "librenhdrum.so not next to the executable (%s): standard rumble only", path.c_str());
+        return false;
+    }
+    a.dll = os::dynlib_open(path);
+    if (!a.dll) {
+        NXLOG_W(kTag, "dlopen(%s) failed (%s): standard rumble only", path.c_str(), os::dynlib_error().c_str());
+        return false;
+    }
+#endif
     bool ok = bind(a.dll, "renhdrum_version", &a.version) &&
               bind(a.dll, "renhdrum_settings_default", &a.settings_default) &&
               bind(a.dll, "renhdrum_engine_create", &a.engine_create) &&
@@ -187,7 +230,11 @@ bool load_api() {
         NXLOG_W(kTag, "renhdrum.dll is missing entry points: standard rumble only");
     }
     if (!ok) {
+#ifdef _WIN32
         FreeLibrary(a.dll);
+#else
+        os::dynlib_close(a.dll);
+#endif
         a.dll = nullptr;
     } else {
         NXLOG_I(kTag, "renhdrum %u.%u.%u loaded", (a.version() >> 16) & 0xFF, (a.version() >> 8) & 0xFF, a.version() & 0xFF);

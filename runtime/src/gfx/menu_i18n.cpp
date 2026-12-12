@@ -7,7 +7,7 @@
 // back to the English string, so a partial or broken table only means some lines stay English.
 #include "nxrt/menu_i18n.h"
 
-#include <windows.h>
+#include "nxrt/os/proc.h"
 
 #include <cstdio>
 #include <cstring>
@@ -29,10 +29,8 @@ std::unordered_map<std::string, std::string>& table() {
 }
 
 std::string exe_dir() {
-    char buf[MAX_PATH];
-    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return {};
-    std::string p(buf);
+    const std::string p = os::exe_path();
+    if (p.empty()) return {};
     const size_t slash = p.find_last_of("\\/");
     return slash == std::string::npos ? std::string() : p.substr(0, slash);
 }
@@ -165,7 +163,7 @@ void menu_i18n_init() {
     if (lang.empty() || lang == "auto" || lang == "en" || lang == "en-US") return;   // English: the source strings
     const std::string dir = exe_dir();
     if (dir.empty()) return;
-    load_file(dir + "\\locales\\" + lang + ".ini");
+    load_file(dir + "/locales/" + lang + ".ini");
 }
 
 const char* tr(const char* s) {

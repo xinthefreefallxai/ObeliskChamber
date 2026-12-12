@@ -32,6 +32,7 @@
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
 #include "nxrt/config.h"
+#include "nxrt/extras.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn_backend.h"
 #include "nxrt/render_status.h"
@@ -61,15 +62,16 @@ std::atomic<int> g_upscaler_live{-1};   // an Upscaler
 // An [dlss] upscaler word; false (and Taau) for an unknown one.
 bool parse_upscaler(std::string u, Upscaler* out) {
     for (char& c : u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    *out = u == "bilinear" || u == "spatial" ? Upscaler::Bilinear : u == "fsr3" || u == "fsr" ? Upscaler::Fsr3 : u == "dlss" ? Upscaler::Dlss
+    *out = u == "bilinear" || u == "spatial" ? Upscaler::Bilinear : u == "fsr3" || u == "fsr" || u == "fsr4" ? Upscaler::Fsr3 : u == "dlss" ? Upscaler::Dlss
          : u == "xess" ? Upscaler::Xess : u == "auto" ? Upscaler::Auto : Upscaler::Taau;
-    return u == "taau" || u == "bilinear" || u == "spatial" || u == "fsr3" || u == "fsr" || u == "dlss" || u == "xess" || u == "auto";
+    return u == "taau" || u == "bilinear" || u == "spatial" || u == "fsr3" || u == "fsr" || u == "fsr4" || u == "dlss" || u == "xess" || u == "auto";
 }
 
 const Settings& settings() {
     static const Settings s = [] {
         Settings r;
-        const std::string u = config_get_str("dlss", "upscaler", "taau");
+        // a build without the vendor upscalers (Linux) runs the built-in TAAU for a vendor word (one log line from upscaler_word_for_build)
+        const std::string u = extras::upscaler_word_for_build(config_get_str("dlss", "upscaler", "taau"));
         if (!parse_upscaler(u, &r.upscaler)) NXLOG_W(kTag, "[dlss] upscaler = %s is not known: taau", u.c_str());
         r.jitter_sign = static_cast<int>(config_get_int("dlss", "jitter_sign", 0));
         r.mv_sign = static_cast<int>(config_get_int("dlss", "mv_sign", 0));
@@ -93,7 +95,7 @@ const char* upscaler_name(Upscaler u) {
     switch (u) {
         case Upscaler::Taau: return "taau (built-in temporal)";
         case Upscaler::Bilinear: return "bilinear";
-        case Upscaler::Fsr3: return "FSR 3";
+        case Upscaler::Fsr3: return extras::vendor_upscalers_built() ? "FSR 3" : "FSR 4 (fsr4-vk)";
         case Upscaler::Dlss: return "DLSS (Streamline)";
         case Upscaler::Xess: return "XeSS";
         default: return "auto";
@@ -846,7 +848,7 @@ bool backend_upscaler_ready(const char* word) {
     switch (u) {
         case be::Upscaler::Dlss: return extras::temporal_dlss_started();
         case be::Upscaler::Xess: return extras::temporal_xess_ready();
-        case be::Upscaler::Fsr3: return extras::temporal_ffx_available();
+        case be::Upscaler::Fsr3: return extras::temporal_ffx_ready();
         default: return true;   // TAAU, bilinear; Auto picks among what is ready
     }
 }

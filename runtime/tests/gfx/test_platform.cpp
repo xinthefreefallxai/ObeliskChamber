@@ -1,4 +1,5 @@
 #include "test_framework.h"
+#include "display_probe.h"
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Platform layer and input queue (src/gfx/platform.cpp, src/gfx/input.cpp). Runs with NXRT_GFX_HIDDEN=1: windows are hidden.
@@ -156,6 +157,7 @@ NXTEST(mouse_delta_take_and_peek) {
 // ---- (3) window and resize ------------------------------------------------------------------------------------------
 
 NXTEST(window_pixel_size_and_resize_event) {
+    REQUIRE_DISPLAY();
     Session s;
     REQUIRE(s.ok);
     REQUIRE(s.window);
@@ -202,6 +204,7 @@ NXTEST(window_pixel_size_and_resize_event) {
 // ---- (4) borderless fullscreen --------------------------------------------------------------------------------------
 
 NXTEST(borderless_fullscreen_toggle) {
+    REQUIRE_DISPLAY();
     Session s;
     REQUIRE(s.ok);
     REQUIRE(s.window);
@@ -216,6 +219,7 @@ NXTEST(borderless_fullscreen_toggle) {
 // ---- (5) relative mouse and synthetic motion ------------------------------------------------------------------------
 
 NXTEST(relative_mouse_round_trip_and_motion) {
+    REQUIRE_DISPLAY();
     Session s;
     REQUIRE(s.ok);
     REQUIRE(s.window);
@@ -266,6 +270,7 @@ NXTEST(relative_mouse_round_trip_and_motion) {
 // ---- (6) gamepad hot-plug with a virtual pad ------------------------------------------------------------------------
 
 NXTEST(gamepad_hotplug_virtual_pad) {
+    REQUIRE_DISPLAY();
     Session s;
     REQUIRE(s.ok);
 
@@ -327,6 +332,7 @@ NXTEST(gamepad_hotplug_virtual_pad) {
 // ---- (7) Vulkan instance extensions ---------------------------------------------------------------------------------
 
 NXTEST(vulkan_instance_extensions_list) {
+    REQUIRE_DISPLAY();
     Session s(false);
     REQUIRE(s.ok);
 
@@ -344,6 +350,7 @@ NXTEST(vulkan_instance_extensions_list) {
 // ---- (8) repeated init / window / shutdown --------------------------------------------------------------------------
 
 NXTEST(repeated_init_window_shutdown) {
+    REQUIRE_DISPLAY();
     for (int i = 0; i < 5; ++i) {
         REQUIRE(platform::init());
         platform::WindowDesc d;
@@ -364,6 +371,7 @@ NXTEST(repeated_init_window_shutdown) {
 // ---- (9) gamepad poll / sensors / rumble on an id that is not open -------------------------------------------------
 
 NXTEST(gamepad_calls_on_unknown_id) {
+    REQUIRE_DISPLAY();
     Session s(false);
     REQUIRE(s.ok);
 

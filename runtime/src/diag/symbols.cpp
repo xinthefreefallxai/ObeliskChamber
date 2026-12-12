@@ -2,10 +2,27 @@
 // Host-code symbolisation from the MSVC-format linker map that lld-link writes next to the exe (/MAP). Reads the
 // "Publics by Value" and "Static symbols" entries, undecorates the MSVC names with dbghelp and resolves a host address
 // to the nearest preceding symbol. Only the main exe has a table; other modules are reported by name and offset.
+//
+// Linux: there is no linker map to read. The table is the ELF symbol table (.symtab, else .dynsym) of /proc/self/exe, read with mmap by
+// symbols_load_map() (the function symbols, sorted by address; Itanium names are demangled when a lookup describes them), so an exe
+// that is not stripped names its host frames without -rdynamic. Other modules (libc, the Vulkan driver, ...) are named by dladdr.
+// symbols_load_map_text still parses MSVC-format map text (the tests feed it fixed text); symbols_load_map(path) with a path reads such a
+// text file on both platforms.
 #include "nxrt/symbols.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
+#else
+#include <cxxabi.h>
+#include <dlfcn.h>
+#include <elf.h>
+#include <fcntl.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -19,7 +36,9 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
 #pragma comment(lib, "dbghelp.lib")
+#endif
 
 namespace nxrt {
 namespace {
@@ -40,8 +59,10 @@ struct Table {
 // Copy-on-write: a load builds a new table and swaps the pointer; readers keep the table they copied.
 std::shared_mutex g_table_mu;
 std::shared_ptr<const Table> g_table = std::make_shared<Table>();
+#ifdef _WIN32
 // dbghelp is not thread safe.
 std::mutex g_dbghelp_mu;
+#endif
 
 std::shared_ptr<const Table> current_table() {
     std::shared_lock lk(g_table_mu);
@@ -106,6 +127,19 @@ bool parse_seg_off(std::string_view s, unsigned& seg) {
     return true;
 }
 
+#ifndef _WIN32
+// Linux: names stay raw in the table (a 100k-function exe would spend seconds demangling at load); a lookup demangles the one it returns.
+std::string undecorate(const std::string& raw) { return raw; }
+std::string demangle(const std::string& raw) {
+    if (raw.size() < 3 || raw[0] != '_' || raw[1] != 'Z') return raw;
+    int status = 0;
+    char* d = abi::__cxa_demangle(raw.c_str(), nullptr, nullptr, &status);
+    if (!d) return raw;
+    std::string out = d;
+    free(d);
+    return out;
+}
+#else
 std::string undecorate(const std::string& raw) {
     if (raw.size() < 2 || raw[0] != '?') return raw;
     constexpr DWORD kFlags = UNDNAME_NO_ACCESS_SPECIFIERS | UNDNAME_NO_MEMBER_TYPE | UNDNAME_NO_ALLOCATION_LANGUAGE;
@@ -116,6 +150,7 @@ std::string undecorate(const std::string& raw) {
     buf[sizeof buf - 1] = '\0';
     return buf;
 }
+#endif
 
 struct RawSymbol {
     unsigned seg;
@@ -198,6 +233,7 @@ std::shared_ptr<Table> build_table(const ParsedMap& pm) {
     return t;
 }
 
+#ifdef _WIN32
 // <exe path with .map instead of the extension>
 std::string default_map_path() {
     char buf[1024];
@@ -209,6 +245,7 @@ std::string default_map_path() {
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) p.erase(dot);
     return p + ".map";
 }
+#endif
 
 std::string hex64(uint64_t v) {
     char b[32];
@@ -230,6 +267,7 @@ bool read_file(const std::string& path, std::string& text) {
     return true;
 }
 
+#ifdef _WIN32
 // The path the linker recorded for the exe's PDB (CodeView record in the debug directory), with .map as the extension: the build
 // folder, where pkp.map sits, when the exe was copied somewhere else (the play folder) without its map. Empty when there is none
 // (the package flavour links with /PDBALTPATH:pkp.pdb: a bare name, which the caller resolves against the exe folder anyway).
@@ -274,13 +312,97 @@ bool map_matches_exe(const std::string& text) {
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
     return digits == 8 && v == nt->FileHeader.TimeDateStamp;
 }
+#endif
+
+#ifndef _WIN32
+// ---- Linux: the ELF symbol table of the running exe ----------------------------------------------------------------------------------
+// The load bias (what a link-time address is shifted by) and the load address of the main program, from the dynamic loader's list.
+struct MainImage {
+    uint64_t bias = 0;
+    uint64_t fbase = 0;    // address of the first byte of the mapped image (dladdr's dli_fbase)
+};
+MainImage main_image() {
+    static const MainImage m = [] {
+        MainImage r;
+        dl_iterate_phdr(
+            [](dl_phdr_info* i, size_t, void* user) {
+                auto* out = static_cast<MainImage*>(user);
+                out->bias = i->dlpi_addr;
+                uint64_t lo = ~0ull;
+                for (int k = 0; k < i->dlpi_phnum; ++k)
+                    if (i->dlpi_phdr[k].p_type == PT_LOAD && i->dlpi_phdr[k].p_vaddr < lo) lo = i->dlpi_phdr[k].p_vaddr;
+                out->fbase = i->dlpi_addr + (lo == ~0ull ? 0 : lo);
+                return 1;   // the first entry is the main program
+            },
+            &r);
+        return r;
+    }();
+    return m;
+}
+
+// Function symbols of an ELF64 image in memory (.symtab, else .dynsym), keyed by their link-time address.
+std::shared_ptr<Table> table_from_elf(const unsigned char* img, size_t size) {
+    auto t = std::make_shared<Table>();
+    if (size < sizeof(Elf64_Ehdr) || std::memcmp(img, ELFMAG, SELFMAG) != 0 || img[EI_CLASS] != ELFCLASS64) return t;
+    const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(img);
+    if (eh->e_shoff == 0 || eh->e_shentsize != sizeof(Elf64_Shdr) || eh->e_shoff + uint64_t(eh->e_shnum) * sizeof(Elf64_Shdr) > size) return t;
+    const auto* sh = reinterpret_cast<const Elf64_Shdr*>(img + eh->e_shoff);
+    const Elf64_Shdr* symtab = nullptr;
+    for (unsigned pass = 0; pass < 2 && !symtab; ++pass)
+        for (unsigned i = 0; i < eh->e_shnum; ++i)
+            if (sh[i].sh_type == (pass == 0 ? SHT_SYMTAB : SHT_DYNSYM)) { symtab = &sh[i]; break; }
+    if (!symtab || symtab->sh_link >= eh->e_shnum || symtab->sh_offset + symtab->sh_size > size) return t;
+    const Elf64_Shdr& strs = sh[symtab->sh_link];
+    if (strs.sh_offset + strs.sh_size > size) return t;
+    const char* str = reinterpret_cast<const char*>(img + strs.sh_offset);
+    const auto* sym = reinterpret_cast<const Elf64_Sym*>(img + symtab->sh_offset);
+    const size_t count = symtab->sh_size / sizeof(Elf64_Sym);
+    t->entries.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const Elf64_Sym& e = sym[i];
+        if (ELF64_ST_TYPE(e.st_info) != STT_FUNC || e.st_shndx == SHN_UNDEF || e.st_value == 0 || e.st_name >= strs.sh_size) continue;
+        t->entries.push_back({e.st_value, std::string(str + e.st_name, strnlen(str + e.st_name, strs.sh_size - e.st_name))});
+    }
+    std::sort(t->entries.begin(), t->entries.end(), [](const Entry& a, const Entry& b) { return a.rva < b.rva; });
+    return t;
+}
+
+std::shared_ptr<Table> table_from_exe() {
+    const int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return std::make_shared<Table>();
+    struct stat st{};
+    std::shared_ptr<Table> t;
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+        void* m = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m != MAP_FAILED) {
+            t = table_from_elf(static_cast<const unsigned char*>(m), static_cast<size_t>(st.st_size));
+            munmap(m, static_cast<size_t>(st.st_size));
+        }
+    }
+    close(fd);
+    return t ? t : std::make_shared<Table>();
+}
+#endif
 
 }  // namespace
 
 size_t symbols_load_map(const char* map_path) {
+#ifndef _WIN32
+    if (!map_path) {   // the running exe's own ELF symbols
+        std::shared_ptr<Table> t = table_from_exe();
+        const size_t n = t->entries.size();
+        install_table(std::move(t));
+        std::lock_guard<std::mutex> lk(g_path_mu);
+        g_loaded_path = n ? "/proc/self/exe" : "";
+        return n;
+    }
+    std::string path = map_path;
+#else
     std::string path = map_path ? std::string(map_path) : default_map_path();
+#endif
     std::string text;
     bool found = read_file(path, text);
+#ifdef _WIN32
     if (!found && !map_path) {
         // not next to the exe: the folder its PDB was written to (the build folder); only a map of this very build is used
         const std::string alt = map_path_from_debug_directory();
@@ -293,6 +415,7 @@ size_t symbols_load_map(const char* map_path) {
             }
         }
     }
+#endif
     if (!found) {
         install_table(std::make_shared<Table>());
         std::lock_guard<std::mutex> lk(g_path_mu);
@@ -320,6 +443,53 @@ size_t symbols_load_map_text(const std::string& text) {
 
 size_t symbols_count() { return current_table()->entries.size(); }
 
+#ifndef _WIN32
+SymbolInfo symbols_lookup(uint64_t host_addr) {
+    SymbolInfo info;
+    Dl_info di{};
+    if (!dladdr(reinterpret_cast<void*>(static_cast<uintptr_t>(host_addr)), &di) || !di.dli_fbase) {
+        info.module = "?";
+        info.offset = host_addr;
+        return info;
+    }
+    std::string full = di.dli_fname ? di.dli_fname : "";
+    size_t slash = full.find_last_of('/');
+    info.module = slash == std::string::npos ? full : full.substr(slash + 1);
+    if (info.module.empty()) info.module = "?";
+    const MainImage mi = main_image();
+    const bool is_main = reinterpret_cast<uint64_t>(di.dli_fbase) == mi.fbase;
+    if (is_main) {
+        std::string exe;
+        char buf[1024];
+        const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+        if (n > 0) {
+            exe.assign(buf, static_cast<size_t>(n));
+            const size_t sl = exe.find_last_of('/');
+            info.module = sl == std::string::npos ? exe : exe.substr(sl + 1);
+        }
+        info.offset = host_addr - mi.bias;   // the link-time address: what nm and addr2line take
+        auto table = current_table();
+        const auto& es = table->entries;
+        auto it = std::upper_bound(es.begin(), es.end(), info.offset, [](uint64_t v, const Entry& e) { return v < e.rva; });
+        if (it != es.begin()) {
+            --it;
+            const uint64_t dist = info.offset - it->rva;
+            if (dist <= kMaxSymbolDistance) {
+                info.symbol = demangle(it->name);
+                info.sym_offset = dist;
+                info.from_map = true;
+            }
+        }
+        return info;
+    }
+    info.offset = host_addr - reinterpret_cast<uint64_t>(di.dli_fbase);   // another module: its dynamic symbols, when dladdr finds one
+    if (di.dli_sname && di.dli_saddr) {
+        info.symbol = demangle(di.dli_sname);
+        info.sym_offset = host_addr - reinterpret_cast<uint64_t>(di.dli_saddr);
+    }
+    return info;
+}
+#else
 SymbolInfo symbols_lookup(uint64_t host_addr) {
     SymbolInfo info;
     HMODULE mod = nullptr;
@@ -355,6 +525,7 @@ SymbolInfo symbols_lookup(uint64_t host_addr) {
     info.from_map = true;
     return info;
 }
+#endif
 
 std::string symbols_describe(uint64_t host_addr) {
     SymbolInfo s = symbols_lookup(host_addr);

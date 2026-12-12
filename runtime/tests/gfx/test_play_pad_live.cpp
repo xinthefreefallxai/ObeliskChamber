@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "test_framework.h"
+#include "display_probe.h"
 
 #include "nxrt/config.h"
 #include "nxrt/game.h"
@@ -167,6 +168,7 @@ bool probe_kind(uint16_t vendor, uint16_t product, nxrt::input::PadKind* out) {
 }  // namespace
 
 NXTEST(virtual_pad_is_seen_and_player_one_is_connected) {
+    REQUIRE_DISPLAY();
     CHECK(setup());
     nxrt::input::GamepadInfo info[4];
     CHECK(nxrt::input::gamepad_list(info, 4) >= 1);
@@ -177,6 +179,7 @@ NXTEST(virtual_pad_is_seen_and_player_one_is_connected) {
 }
 
 NXTEST(face_buttons_follow_the_printed_label_on_an_xbox_layout_pad) {
+    REQUIRE_DISPLAY();
     CHECK(setup());
     release_all();
     set_button(SDL_GAMEPAD_BUTTON_SOUTH, true);          // the bottom button, printed A on an Xbox pad
@@ -190,6 +193,7 @@ NXTEST(face_buttons_follow_the_printed_label_on_an_xbox_layout_pad) {
 }
 
 NXTEST(every_button_reaches_the_switch_pad) {
+    REQUIRE_DISPLAY();
     CHECK(setup());
     struct { SDL_GamepadButton sdl; hid::NpadButtonBit hid; } map[] = {
         {SDL_GAMEPAD_BUTTON_WEST, hid::kBtnX}, {SDL_GAMEPAD_BUTTON_NORTH, hid::kBtnY},
@@ -209,6 +213,7 @@ NXTEST(every_button_reaches_the_switch_pad) {
 }
 
 NXTEST(sticks_and_triggers) {
+    REQUIRE_DISPLAY();
     CHECK(setup());
     release_all();
     set_axis(SDL_GAMEPAD_AXIS_LEFTY, -32768);            // up on the stick is negative in SDL
@@ -230,6 +235,7 @@ NXTEST(sticks_and_triggers) {
 }
 
 NXTEST(gyro_reaches_the_six_axis_sample) {
+    REQUIRE_DISPLAY();
     CHECK(setup());
     release_all();
     const float accel[3] = {0.0f, 0.0f, 9.80665f};               // lying still, face up
@@ -247,6 +253,7 @@ NXTEST(gyro_reaches_the_six_axis_sample) {
 }
 
 NXTEST(game_vibration_reaches_the_pad) {
+    REQUIRE_DISPLAY();
     CHECK(setup());
     release_all();
     g_rumble = Rumble{};
@@ -265,6 +272,7 @@ NXTEST(game_vibration_reaches_the_pad) {
 }
 
 NXTEST(unplugging_the_pad_clears_the_state) {
+    REQUIRE_DISPLAY();
     CHECK(setup());
     release_all();
     set_button(SDL_GAMEPAD_BUTTON_SOUTH, true);
@@ -280,6 +288,7 @@ NXTEST(unplugging_the_pad_clears_the_state) {
 }
 
 NXTEST(a_dualsense_reports_the_playstation_kind) {
+    REQUIRE_DISPLAY();
     CHECK(setup());
     nxrt::input::PadKind kind = nxrt::input::PadKind::Other;
     CHECK(probe_kind(0x054C, 0x0CE6, &kind));                    // Sony DualSense: SDL types it PS5
@@ -287,6 +296,7 @@ NXTEST(a_dualsense_reports_the_playstation_kind) {
 }
 
 NXTEST(an_xbox_one_pad_reports_the_xbox_kind) {
+    REQUIRE_DISPLAY();
     CHECK(setup());
     nxrt::input::PadKind kind = nxrt::input::PadKind::Other;
     CHECK(probe_kind(0x045E, 0x02EA, &kind));                    // Xbox One S pad: SDL types it XBOXONE

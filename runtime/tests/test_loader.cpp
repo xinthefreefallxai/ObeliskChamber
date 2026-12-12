@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Loader tests on the synthetic AArch64 ELF fixture (tests/data/fixture_aarch64.elf, facts in tests/data/fixture_info.txt).
-#include <windows.h>
+#include "test_platform.h"
 
 #include <cstring>
 #include <fstream>
@@ -44,10 +44,10 @@ void reset() {
 }
 
 uint64_t peek64(uint64_t a) { return *reinterpret_cast<uint64_t*>(a); }
-uint32_t page_protect(uint64_t a) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof mbi);
-    return mbi.Protect;
+nxrt::os::Prot page_protect(uint64_t a) {
+    nxrt::os::VmInfo vi{};
+    nxrt::os::vm_query(reinterpret_cast<void*>(a), &vi);
+    return vi.committed ? vi.prot : nxrt::os::Prot::None;
 }
 
 Module* load_linked(const char* path = kFull) {
@@ -220,10 +220,10 @@ NXTEST(segment_protections) {
     Module* m = load_linked();
     REQUIRE(m);
     const uint64_t b = m->base();
-    CHECK_EQ(page_protect(b + 0x0), (uint32_t)PAGE_READONLY);          // headers / rodata
-    CHECK_EQ(page_protect(b + 0x2000), (uint32_t)PAGE_EXECUTE_READ);   // text
-    CHECK_EQ(page_protect(b + 0x4000), (uint32_t)PAGE_READONLY);       // RELRO, read-only once relocated
-    CHECK_EQ(page_protect(b + 0x5000), (uint32_t)PAGE_READWRITE);      // data + bss
+    CHECK(page_protect(b + 0x0) == nxrt::os::Prot::R);          // headers / rodata
+    CHECK(page_protect(b + 0x2000) == nxrt::os::Prot::RX);   // text
+    CHECK(page_protect(b + 0x4000) == nxrt::os::Prot::R);       // RELRO, read-only once relocated
+    CHECK(page_protect(b + 0x5000) == nxrt::os::Prot::RW);      // data + bss
     mem::VmInfo v = mem::vm_query(b + 0x2000);
     CHECK_EQ(v.state, (uint32_t)mem::kMemCode);
     CHECK_EQ(mem::vm_query(b + 0x5000).state, (uint32_t)mem::kMemCodeData);

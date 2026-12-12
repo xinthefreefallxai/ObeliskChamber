@@ -200,12 +200,21 @@ private:
 
 }  // namespace
 
+// Windows: _wfopen on std::filesystem::path(path), as before. Linux: fopen (the path is the bytes the config gave).
+static std::FILE* open_wav_file(const std::string& path) {
+#ifdef _WIN32
+    return _wfopen(std::filesystem::path(path).c_str(), L"wb+");
+#else
+    return std::fopen(path.c_str(), "wb+");
+#endif
+}
+
 WavWriter::~WavWriter() { close(); }
 
 bool WavWriter::open(const std::string& path, uint32_t sample_rate, uint32_t channels) {
     close();
     if (sample_rate == 0 || channels == 0) return false;
-    file_ = _wfopen(std::filesystem::path(path).c_str(), L"wb+");
+    file_ = open_wav_file(path);
     if (!file_) return false;
 
     sample_rate_ = sample_rate;

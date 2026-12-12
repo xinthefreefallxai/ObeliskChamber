@@ -3,8 +3,6 @@
 // @peek and @poke, and the entry points tt_core.cpp calls for the game's own probes, which go to the registered game's tt::GameProbes
 // (nxrt/game.h Info::probes; Metroid Prime Remastered: games/mpr/mpr_tt_probe.cpp). Without a table the frame source "hook" registers nothing,
 // read_state reads nothing and the game's script steps say they are not possible.
-#include <windows.h>
-
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -16,6 +14,7 @@
 
 #include "nxrt/game.h"
 #include "nxrt/log.h"
+#include "nxrt/os/vm.h"
 #include "nxrt/write_watch.h"
 #include "tt_internal.h"
 
@@ -29,20 +28,14 @@ void set_game_base(uint64_t b) { g_base.store(b); }
 
 bool read_mem(uint64_t addr, void* out, size_t n) {
     if (addr < 0x10000) return false;
-    SIZE_T got = 0;
     const nxrt::mem::ww::OsReadScope rs(reinterpret_cast<const void*>(addr), n);   // a guarded page (deferred GPU result) fails the read
-    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr), out, n, &got) && got == n;
+    return nxrt::os::vm_read_guarded(reinterpret_cast<const void*>(addr), out, n);
 }
 bool write_mem(uint64_t addr, const void* in, size_t n) {
     if (addr < 0x10000) return false;
     uint8_t probe[64];
     if (n > sizeof probe || !read_mem(addr, probe, n)) return false;
-    __try {          // a direct store: WriteProcessMemory costs tens of milliseconds for an address in the guest heap (see play_aim.cpp)
-        std::memcpy(reinterpret_cast<void*>(addr), in, n);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return nxrt::os::vm_write_guarded(reinterpret_cast<void*>(addr), in, n);   // a direct store on Windows (see play_aim.cpp)
 }
 }  // namespace detail
 }  // namespace nxrt::tt
@@ -177,7 +170,7 @@ bool peek_memory(const std::string& in_path, const std::string& out_path, std::s
 // ---- @poke: write guest memory (S26, development aid: restoring health after a death while a room is being worked out) ------------------------------
 // in: lines `addr [off ...] : hexbytes`. The pointers are followed like @peek; the bytes are stored with a read-back check of the page first.
 static void guarded_copy(uint64_t dst, const void* src, size_t n) {
-    __try { std::memcpy(reinterpret_cast<void*>(dst), src, n); } __except (EXCEPTION_EXECUTE_HANDLER) { }
+    nxrt::os::vm_write_guarded(reinterpret_cast<void*>(dst), src, n);
 }
 
 bool poke_memory(const std::string& in_path, std::string* err) {

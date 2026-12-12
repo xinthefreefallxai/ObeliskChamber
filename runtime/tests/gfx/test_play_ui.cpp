@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Play mode settings page (src/gfx/play/play_ui.cpp) drawn headless: ImGui without a renderer or platform backend, a few frames
 // at a time, against a fake host. No input is simulated: tabs are opened through ImGui's tab bar (TabBarQueueFocus).
+#include "nxrt/os/os.h"
 #include "test_framework.h"
 
-#include <windows.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -188,12 +188,15 @@ NXTEST_CHILD(play_ui_300_bindings) {
 }
 
 NXTEST(bindings_empty_and_300_each_in_fresh_process) {
-    char exe[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    const std::string exe = nxrt::os::exe_path();
     const char* kids[] = {"play_ui_empty_bindings", "play_ui_300_bindings"};
     for (const char* k : kids) {
+#ifdef _WIN32
         // cmd /c strips the outer pair of quotes, so the whole command is wrapped in one more pair.
         const std::string cmd = std::string("\"\"") + exe + "\" --child " + k + "\"";
+#else
+        const std::string cmd = "\"" + exe + "\" --child " + k;
+#endif
         const int rc = std::system(cmd.c_str());
         CHECK_MSG(rc == 0, std::string("child ") + k + " returned " + std::to_string(rc));
     }

@@ -17,8 +17,8 @@ namespace nxrt {
 // Ctx and the watchdog can dump its stack. The registry is independent of the kernel's thread objects.
 struct ThreadRecord {
     std::string name;
-    uint32_t host_tid = 0;        // GetCurrentThreadId
-    void* host_handle = nullptr;  // a real HANDLE opened with THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION
+    uint32_t host_tid = 0;        // os::thread_current_id (Windows thread id / Linux kernel tid)
+    void* host_handle = nullptr;  // Windows: a real HANDLE opened with THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION; Linux: always null (threads are sampled by host_tid)
     ::Ctx* ctx = nullptr;         // guest registers of the thread (may be null for a host-only thread)
     uint64_t guest_tid = 0;       // kernel thread id (0 = none)
 };
@@ -80,7 +80,8 @@ struct CrashOptions {
     void (*on_report)(const char* text, void* user) = nullptr;
     void* user = nullptr;
 };
-// Installs SetUnhandledExceptionFilter (+ a vectored handler for stack overflow and guest traps 0xE0000001/2). Idempotent.
+// Windows: SetUnhandledExceptionFilter (+ a vectored handler for stack overflow and guest traps 0xE0000001/2). Linux: a lowest-priority
+// os::fault handler (SIGSEGV/SIGBUS) plus SIGILL/SIGFPE/SIGABRT/SIGTRAP handlers and std::set_terminate; text report only, no minidump. Idempotent.
 void crash_install(const CrashOptions& opt = {});
 void crash_uninstall();
 // Builds the report text for an exception without terminating (also used by the self-test).
@@ -95,7 +96,9 @@ void crash_uninstall();
 //   guest call stack (innermost first): f_<hex> ...        (lifted functions found on the host stack)
 //   threads: one line per registered thread (name, guest tid, lr)
 //   last files opened (oldest first): ...
-std::string crash_build_report(void* exception_pointers /* EXCEPTION_POINTERS* */);
+// `exception_pointers`: Windows EXCEPTION_POINTERS*; Linux the ucontext_t* of the interrupted code (os::FaultInfo::context), reported as a
+// memory fault with no access details; null on both gives the "no exception information" line.
+std::string crash_build_report(void* exception_pointers /* EXCEPTION_POINTERS* | ucontext_t* */);
 // The file the crash report goes to: the path given to crash_install, else "<exe name>_crash.txt" next to the exe ("" = no file). The memory guard
 // writes its report there too.
 std::string crash_report_path();
@@ -107,6 +110,10 @@ void crash_set_hint(const char* text);
 void crash_set_memory_hint(const char* text);
 // Number of exceptions the installed handler has turned into reports (tests).
 uint32_t crash_exceptions_reported();
+// A guest failure the crash handler reports: kernel traps 0xE0000001 (guest_trap), 0xE0000002 (untranslated instruction), 0xE0000003
+// (svcBreak). Windows: RaiseException(code, EXCEPTION_NONCONTINUABLE) then TerminateProcess(fallback_exit_code); Linux: SIGTRAP on the calling
+// thread, handled by the crash handler's report, then _exit(fallback_exit_code) when nothing ended the process. Does not return.
+[[noreturn]] void crash_raise_guest(uint32_t code, uint32_t fallback_exit_code);
 
 // ---- sampling profiler (S34) -----------------------------------------------------------------------------------------
 // `[prof] sample_hz` > 0 starts a thread that samples every registered thread's host stack, weighted by the CPU cycles the thread used; the

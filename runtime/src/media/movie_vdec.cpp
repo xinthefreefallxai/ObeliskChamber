@@ -57,7 +57,9 @@
 #define NXRT_MOVIE_SSE2 0
 #endif
 
-#include <windows.h>
+#ifdef _WIN32
+#include <windows.h>   // power throttling (SetThreadInformation) of the decoder threads, Windows only
+#endif
 
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
@@ -68,11 +70,15 @@
 #include "nxrt/log.h"
 #include "nxrt/module.h"
 #include "nxrt/movie_vdec.h"
+#include "nxrt/os/thread.h"
+#include "nxrt/os/time.h"
 #include "nxrt/services.h"
 
 #if NXRT_HAVE_DAV1D
 #include <dav1d/dav1d.h>
-extern "C" void (*dav1d_nxrt_thread_hook)(int begin);   // third_party/dav1d/src/win32/thread.c
+#ifdef _WIN32
+extern "C" void (*dav1d_nxrt_thread_hook)(int begin);   // third_party/dav1d/src/win32/thread.c (Linux: dav1d uses pthreads directly, no hook)
+#endif
 #endif
 
 namespace nxrt::nvn::be::gpu {   // gfx/nvn/nvn_gpu.h (its header needs the NVN include path)
@@ -145,26 +151,31 @@ bool g_log = false;
 int g_threads = 4;
 int g_frame_delay = 0;                      // dav1d max_frame_delay ([media] video_decoder_frame_delay; 0 = ceil(sqrt(threads)))
 size_t g_ahead = 30;                        // decoded pictures held in dav1d's pool while no frame is free ([media] video_decode_ahead)
-int g_priority = THREAD_PRIORITY_ABOVE_NORMAL;   // of the decode worker and dav1d's task threads ([media] video_decoder_priority)
+os::Priority g_priority = os::Priority::AboveNormal;   // of the decode worker and dav1d's task threads ([media] video_decoder_priority)
 bool g_movie_clock = false;                 // [media] movie_clock (off by default: FE:FW paces frames by timestamp)
 bool g_skip = false;                        // [media] movies = skip: each movie ends at its first packet (vd_decode_async)
 std::atomic<int> g_skipped_logged{0};
+#ifdef _WIN32
 std::atomic<int> g_dav1d_threads{0};        // dav1d task threads alive (numbers their names)
+#endif
 
 // The calling thread as a movie decoder thread: its priority, no power throttling (EcoQoS would clock it down on a hybrid or a laptop CPU),
 // and a diag registration, so place_log, the sampling profiler and the freeze watchdog see it.
 void decoder_thread_begin(const char* name) {
     log_set_thread_name(name);
     diag_register_thread(name, nullptr);
-    if (g_priority == THREAD_PRIORITY_NORMAL) return;
-    SetThreadPriority(GetCurrentThread(), g_priority);
+    if (g_priority == os::Priority::Normal) return;
+    os::thread_set_priority(g_priority);
+#ifdef _WIN32
     THREAD_POWER_THROTTLING_STATE st = {};
     st.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
     st.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
     st.StateMask = 0;   // explicitly not throttled
     SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &st, sizeof st);
+#endif
 }
 
+#ifdef _WIN32
 void dav1d_thread_hook(int begin) {
     if (!begin) {
         diag_unregister_thread();
@@ -175,6 +186,7 @@ void dav1d_thread_hook(int begin) {
     snprintf(name, sizeof name, "movie-av1-%d", g_dav1d_threads.fetch_add(1, std::memory_order_relaxed));
     decoder_thread_begin(name);
 }
+#endif
 std::atomic<uint64_t> s_packets{0}, s_pictures{0}, s_acquired{0}, s_released{0}, s_no_frame{0}, s_skipped{0};
 // Decode time of the packets since the last stats line (worker threads): total and the slowest, in microseconds.
 std::atomic<uint64_t> s_dec_us{0}, s_dec_n{0}, s_dec_max_us{0};
@@ -299,7 +311,7 @@ struct Decoder {
 // and cushion/queue depths so a stutter in fefw.log shows immediately whether decoding, GPU copy, or clock skipping caused it.
 void stats_tick(Decoder* d) {
     static std::atomic<int64_t> last_ns{0};
-    const int64_t now = static_cast<int64_t>(GetTickCount64()) * 1000000;
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();   // GetTickCount64 * 1e6 on Windows: a 5 s throttle, the clock does not matter
     int64_t prev = last_ns.load(std::memory_order_relaxed);
     if (prev && now - prev < 5'000'000'000ll) return;
     if (!last_ns.compare_exchange_strong(prev, now)) return;
@@ -577,12 +589,10 @@ void worker_main(Decoder* d) {
             out.emplace_back();
             out.back().eos = true;
         } else if (av1) {
-            LARGE_INTEGER t0, t1, hz;
-            QueryPerformanceCounter(&t0);
+            const uint64_t t0 = os::time_ticks();
             decode_packet(*d, av1, k, out);
-            QueryPerformanceCounter(&t1);
-            QueryPerformanceFrequency(&hz);
-            const uint64_t us = static_cast<uint64_t>((t1.QuadPart - t0.QuadPart) * 1000000 / hz.QuadPart);
+            const uint64_t t1 = os::time_ticks();
+            const uint64_t us = static_cast<uint64_t>((static_cast<int64_t>(t1 - t0)) * 1000000 / static_cast<int64_t>(os::time_frequency()));
             s_dec_us += us;
             s_dec_n++;
             for (uint64_t m = s_dec_max_us.load(); us > m && !s_dec_max_us.compare_exchange_weak(m, us);) {}
@@ -981,14 +991,16 @@ bool install_movie_decoder_hle() {
         {
             std::string p = config_get_str("media", "video_decoder_priority", "above");
             for (char& ch : p) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            if (p == "normal") g_priority = THREAD_PRIORITY_NORMAL;
-            else if (p == "highest") g_priority = THREAD_PRIORITY_HIGHEST;
+            if (p == "normal") g_priority = os::Priority::Normal;
+            else if (p == "highest") g_priority = os::Priority::Highest;
             else {
                 if (p != "above" && p != "above_normal") NXLOG_W(kTag, "[media] video_decoder_priority = %s is not above, highest or normal: above", p.c_str());
-                g_priority = THREAD_PRIORITY_ABOVE_NORMAL;
+                g_priority = os::Priority::AboveNormal;
             }
         }
+#ifdef _WIN32
         dav1d_nxrt_thread_hook = dav1d_thread_hook;
+#endif
         for (const Import& im : kImports) {
             hle_register(im.name, im.fn);
             module_override_symbol(im.name);
@@ -1004,7 +1016,7 @@ bool install_movie_decoder_hle() {
         probe.n_threads = g_threads;
         probe.max_frame_delay = g_frame_delay;
         const int eff_delay = dav1d_get_frame_delay(&probe);
-        const char* prio_name = g_priority == THREAD_PRIORITY_NORMAL ? "normal" : g_priority == THREAD_PRIORITY_HIGHEST ? "highest" : "above normal";
+        const char* prio_name = g_priority == os::Priority::Normal ? "normal" : g_priority == os::Priority::Highest ? "highest" : "above normal";
         NXLOG_I(kTag, "movie::VideoDecoder on the host: AV1 through dav1d %s, %s (%d threads at %s priority, frame delay %d, %zu pictures ahead%s), %zu imports routed",
                 dav1d_version(), kDav1dBuild, g_threads, prio_name, eff_delay, g_ahead, g_movie_clock ? ", movie_clock on" : "", sizeof kImports / sizeof kImports[0]);
 #if !NXRT_DAV1D_ASM_BUILT

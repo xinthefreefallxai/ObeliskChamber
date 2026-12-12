@@ -24,11 +24,18 @@
 # emitted with NX_OPTNONE by the lifter itself (bounded compile time); cmake/nx_cc_launcher.py adds the time-limit fallback.
 
 set(NXRECOMP_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." CACHE PATH "recomp/ folder")
-set(NX_PYTHON "${NXRECOMP_ROOT}/../tools/.venv/Scripts/python.exe" CACHE FILEPATH "Python with the nxrecomp requirements")
+if(WIN32)
+    set(_nx_venv_python "${NXRECOMP_ROOT}/../tools/.venv/Scripts/python.exe")
+else()
+    set(_nx_venv_python "${NXRECOMP_ROOT}/../tools/.venv/bin/python")
+endif()
+set(NX_PYTHON "${_nx_venv_python}" CACHE FILEPATH "Python with the nxrecomp requirements")
 # /O2 by default (risk R17): upstream measured the culler threads at 29-49 % of a core with /O1 and 3-4 % with /O2; the release build
 # (fefw_build.py, zig) already compiles at -O2. An existing build folder keeps its cached value: pass -DNX_OPT=/O2 or delete CMakeCache.txt.
 set(NX_OPT "/O2" CACHE STRING "optimisation flag of the lifted code (clang-cl syntax)")
 set(NX_EXTRA_FLAGS "" CACHE STRING "more compile flags of the lifted code, space-separated (a profile-guided build: -fprofile-instr-generate, then -fprofile-instr-use=<file>)")
+# Non-clang-cl builds (Linux): the same level in GCC syntax. -O1 keeps the lift tests quick; build_game.sh passes -O2 (as /O2 above).
+set(NX_OPT_GNU "-O1" CACHE STRING "optimisation flag of the lifted code outside clang-cl")
 option(NX_USE_LAUNCHER "wrap lifted-code compiles in cmake/nx_cc_launcher.py (time-limit fallback to optnone / -O0)" OFF)
 
 file(GLOB NX_LIFTER_SOURCES CONFIGURE_DEPENDS
@@ -111,10 +118,13 @@ function(nxrecomp_add_module target)
     separate_arguments(extra_flags NATIVE_COMMAND "${NX_EXTRA_FLAGS}")
     target_compile_options(${target} PRIVATE ${extra_flags})
   else()
-    target_compile_options(${target} PRIVATE -O1 -w -fno-exceptions -fno-rtti -fno-strict-aliasing -ffp-contract=off -mcx16)
+    target_compile_options(${target} PRIVATE ${NX_OPT_GNU} -w -fno-exceptions -fno-rtti -fno-strict-aliasing -ffp-contract=off
+                          -fno-math-errno -mcx16)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
       target_compile_options(${target} PRIVATE -DNX_NOESCAPE_CTX "SHELL:-mllvm -capture-tracking-max-uses-to-explore=100000")
     endif()
+    separate_arguments(extra_flags NATIVE_COMMAND "${NX_EXTRA_FLAGS}")
+    target_compile_options(${target} PRIVATE ${extra_flags})
   endif()
   if(NX_USE_LAUNCHER)
     set_target_properties(${target} PROPERTIES CXX_COMPILER_LAUNCHER "${NX_PYTHON};${NXRECOMP_ROOT}/cmake/nx_cc_launcher.py")

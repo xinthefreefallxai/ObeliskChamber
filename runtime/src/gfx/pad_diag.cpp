@@ -3,8 +3,10 @@
 #include "pad_diag.h"
 
 #include <SDL3/SDL.h>
+#ifdef _WIN32
 #include <windows.h>
 #include <xinput.h>
+#endif
 
 #include <cstdio>
 #include <string>
@@ -21,7 +23,7 @@ constexpr size_t kValueShown = 160;   // Steam's ignore list runs to thousands o
 const char* env(const char* name) { return SDL_GetEnvironmentVariable(SDL_GetEnvironment(), name); }
 
 // Whether an SDL VID/PID list variable ("0x054c/0x0ce6,...") names this device.
-bool listed(const char* variable, unsigned vid, unsigned pid) {
+[[maybe_unused]] bool listed(const char* variable, unsigned vid, unsigned pid) {
     const char* v = env(variable);
     if (!v) return false;
     char want[16];
@@ -31,7 +33,7 @@ bool listed(const char* variable, unsigned vid, unsigned pid) {
 
 // The hardware id of a device path ("\\?\HID#VID_054C&PID_0CE6&IG_00#..." -> "VID_054C&PID_0CE6&IG_00"). What follows it can hold
 // the controller's serial number, which does not belong in a log that gets posted.
-std::string hardware_id(const char* path) {
+[[maybe_unused]] std::string hardware_id(const char* path) {
     const std::string s = path ? path : "";
     const size_t a = s.find('#');
     if (a == std::string::npos) return "?";
@@ -54,6 +56,9 @@ void log_sdl_joysticks() {
 
 // HID game controllers (generic desktop joystick or gamepad), and everything of Valve's: a Steam Deck's pad has other usages too.
 void log_hid_devices() {
+#ifndef _WIN32
+    NXLOG_I(kTag, "the system's HID list is read on Windows only (SDL's list above is what the game sees)");
+#else
     UINT n = 0;
     if (GetRawInputDeviceList(nullptr, &n, sizeof(RAWINPUTDEVICELIST)) == static_cast<UINT>(-1)) {
         NXLOG_I(kTag, "the system's HID list is not available (error %lu)", GetLastError());
@@ -85,6 +90,7 @@ void log_hid_devices() {
         ++shown;
     }
     NXLOG_I(kTag, "the system offers %d HID game controller or Valve device(s)", shown);
+#endif
 }
 
 void log_xinput_slots() {
@@ -93,14 +99,17 @@ void log_xinput_slots() {
         NXLOG_I(kTag, "XInput is not available");
         return;
     }
-    char slots[XUSER_MAX_COUNT + 1] = {};
-    for (DWORD i = 0; i < XUSER_MAX_COUNT; ++i) slots[i] = (mask >> i & 1) ? '1' : '0';
+    char slots[4 + 1] = {};   // XUSER_MAX_COUNT
+    for (int i = 0; i < 4; ++i) slots[i] = (mask >> i & 1) ? '1' : '0';
     NXLOG_I(kTag, "XInput slots 0-3 connected: %s", slots);
 }
 
 }  // namespace
 
 int xinput_slots() {
+#ifndef _WIN32
+    return -1;   // XInput is a Windows API
+#else
     // loaded here: nothing else in the runtime links XInput
     static const HMODULE dll = LoadLibraryA("xinput1_4.dll");
     using GetCapabilities = DWORD(WINAPI*)(DWORD, DWORD, XINPUT_CAPABILITIES*);
@@ -112,6 +121,7 @@ int xinput_slots() {
         if (get(i, 0, &caps) == ERROR_SUCCESS) mask |= 1 << i;
     }
     return mask;
+#endif
 }
 
 void log_environment() {

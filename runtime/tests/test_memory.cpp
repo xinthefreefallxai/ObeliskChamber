@@ -4,7 +4,7 @@
 #include "nxrt/config.h"
 #include "nxrt/memory.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -33,46 +33,32 @@ constexpr uint32_t kFree = static_cast<uint32_t>(mem::kMemFree);
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
-// The access itself lives in a non-inlined callee: clang-cl's SEH only models faults at call sites (without
-// -fasync-exceptions), so a plain store inside the __try block would not reliably reach the handler.
-__declspec(noinline) void access_byte(uint64_t addr, bool write) {
-    if (write) {
-        *reinterpret_cast<volatile uint8_t*>(addr) = 0x5A;
-    } else {
-        volatile uint8_t v = *reinterpret_cast<volatile uint8_t*>(addr);
-        (void)v;
-    }
-}
-
 // 1 when one byte at addr can be read (write = false) or written (write = true), 0 when it raises an access violation.
-// Kept free of C++ objects so that the __try block is legal.
-__declspec(noinline) int touch(uint64_t addr, bool write) {
-    int ok = 1;
-    __try {
-        access_byte(addr, write);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        ok = 0;
-    }
-    return ok;
-}
+int touch(uint64_t addr, bool write) { return nxtest::probe_access(addr, write, 0x5A) ? 1 : 0; }
 
 uint32_t* word_at(uint64_t addr) { return reinterpret_cast<uint32_t*>(addr); }
 
-// The host's answer for [addr, addr + size): VirtualQuery over the same page span that mem::is_mapped uses, with no page table.
+// The host's answer for [addr, addr + size): vm_query over the same page span that mem::is_mapped uses, with no page table.
 bool host_mapped(uint64_t addr, uint64_t size) {
     const uint64_t start = addr & ~(kPg - 1);
     const uint64_t end = (addr + size + kPg - 1) & ~(kPg - 1);
     for (uint64_t cur = start; cur < end;) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof mbi) != sizeof mbi || mbi.RegionSize == 0) return false;
-        if (mbi.State != MEM_COMMIT) return false;
-        if ((mbi.Protect & 0xFF) == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) return false;
-        cur = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
+        nxrt::os::VmInfo vi{};
+        if (!nxrt::os::vm_query(reinterpret_cast<void*>(cur), &vi) || vi.size == 0) return false;
+        if (!vi.committed) return false;       // reserved, free, no-access or guard pages
+        cur = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(vi.base) + vi.size);
     }
     return true;
 }
 
 }  // namespace
+
+// Alias views need the heap to be a section. Linux and Wine default to private memory ([memory] heap_section = auto, memory.h), so the
+// alias cases ask for the section the way Windows gets it by default; the setting is back to auto afterwards.
+struct SectionHeap {
+    SectionHeap() { nxrt::config_set("memory", "heap_section", "1"); }
+    ~SectionHeap() { nxrt::config_set("memory", "heap_section", "auto"); }
+};
 
 NXTEST(init_is_idempotent_and_reinitialises) {
     mem::shutdown();
@@ -153,7 +139,7 @@ NXTEST(commit_prot_none_read_faults) {
     const uint64_t a = mem::kMainBase;
     CHECK(mem::reserve_fixed(a, 0x10000, "test"));
     CHECK(mem::commit(a, kPg, mem::Prot::None));
-    CHECK(!touch(a, false));  // committed but PAGE_NOACCESS: read faults
+    CHECK(!touch(a, false));  // committed but no access: read faults
     CHECK(!mem::is_mapped(a, kPg));
     CHECK(mem::protect(a, kPg, mem::Prot::RW));
     CHECK(touch(a, true));
@@ -163,6 +149,12 @@ NXTEST(commit_prot_none_read_faults) {
 }
 
 NXTEST(protect_refuses_uncommitted_range) {
+#ifndef _WIN32
+    // Linux has no mapping-table difference between a committed page and a reserved one outside the heap (memory.cpp, file comment), so
+    // protect cannot refuse a range that merely holds a reserved page there; the heap range is covered by heap_protect_* cases.
+    nxtest::skip("outside the heap Linux cannot tell a reserved page from a committed one (PROT_NONE both)");
+    return;
+#endif
     mem::shutdown();
     CHECK(mem::init());
     const uint64_t a = mem::kMainBase;
@@ -240,7 +232,7 @@ NXTEST(heap_commit_counts_each_page_once) {
 // heap_rw_pages commit what they cover; a decommitted page still faults.
 NXTEST(heap_lazy_commit_on_first_use) {
     mem::shutdown();
-    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");   // the test process turns it off in the environment (test_main.cpp)
+    nxtest::set_env("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");   // the test process turns it off in the environment (test_main.cpp)
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     constexpr uint64_t kGran = 2ull << 20;
@@ -248,7 +240,7 @@ NXTEST(heap_lazy_commit_on_first_use) {
     if (mem::heap_committed() != 0) {   // Wine: lazy commit stays off (no section heap there)
         nxtest::skip("heap_lazy_commit is off on this host");
         mem::shutdown();
-        _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+        nxtest::set_env("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
         return;
     }
     CHECK(mem::is_mapped(mem::kHeapBase, kPg));                  // but answers as mapped
@@ -273,7 +265,7 @@ NXTEST(heap_lazy_commit_on_first_use) {
     CHECK(!touch(mem::kHeapBase + 8 * kGran, false));
     CHECK(!touch(mem::kHeapBase + 16 * kGran, false));            // past what heap_commit asked for
     mem::shutdown();
-    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+    nxtest::set_env("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
 }
 
 // [memory] heap_lazy_commit with several threads touching the same 2 MiB granules at once and no write-tracker handler installed (as at
@@ -281,7 +273,7 @@ NXTEST(heap_lazy_commit_on_first_use) {
 // (a boot crash on the laptop, 2026-11-23). touch() catches what the vectored handlers pass on, so a lost access shows as a failure here.
 NXTEST(heap_lazy_commit_threads_racing_for_a_granule) {
     mem::shutdown();
-    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");
+    nxtest::set_env("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     constexpr uint64_t kGran = 2ull << 20, kGrans = 48;
@@ -289,7 +281,7 @@ NXTEST(heap_lazy_commit_threads_racing_for_a_granule) {
     if (mem::heap_committed() != 0) {   // Wine: lazy commit stays off
         nxtest::skip("heap_lazy_commit is off on this host");
         mem::shutdown();
-        _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+        nxtest::set_env("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
         return;
     }
     constexpr int kThreads = 8;
@@ -306,17 +298,22 @@ NXTEST(heap_lazy_commit_threads_racing_for_a_granule) {
     CHECK_EQ(lost.load(), 0);
     CHECK_EQ(mem::heap_committed(), kGrans * kGran);
     mem::shutdown();
-    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+    nxtest::set_env("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
 }
 
 NXTEST(alias_commit_through_alias_view_is_seen_by_primary) {
+#ifndef _WIN32
+    nxtest::skip("a Windows section commits its pages for every view; on Linux the access of each view is its own mprotect, so a commit through the alias does not open the primary view");
+    return;
+#endif
+    SectionHeap section_heap;
     mem::shutdown();
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     const uint64_t a = mem::heap_alias(0, kGr, 0, mem::Prot::RW);
     CHECK(a != 0);
     // Commit the range through the alias view itself, bypassing heap_commit.
-    CHECK(VirtualAlloc(reinterpret_cast<void*>(a), static_cast<SIZE_T>(kGr), MEM_COMMIT, PAGE_READWRITE) != nullptr);
+    CHECK(nxrt::os::vm_commit(reinterpret_cast<void*>(a), static_cast<size_t>(kGr), nxrt::os::Prot::RW));
     word_at(a)[7] = 0xCAFE0001u;
     CHECK_EQ(word_at(mem::kHeapBase)[7], 0xCAFE0001u);  // visible through the primary view
     CHECK_EQ(mem::heap_committed(), 0ull);              // the module counter only counts heap_commit
@@ -337,6 +334,7 @@ NXTEST(heap_create_rounding_second_call_and_limit) {
 }
 
 NXTEST(alias_sees_primary_writes_and_back) {
+    SectionHeap section_heap;
     mem::shutdown();
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
@@ -365,6 +363,7 @@ NXTEST(alias_sees_primary_writes_and_back) {
 }
 
 NXTEST(alias_of_nonzero_offset_maps_right_pages) {
+    SectionHeap section_heap;
     mem::shutdown();
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
@@ -382,6 +381,7 @@ NXTEST(alias_of_nonzero_offset_maps_right_pages) {
 }
 
 NXTEST(unmapping_one_alias_keeps_the_others) {
+    SectionHeap section_heap;
     mem::shutdown();
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
@@ -402,6 +402,7 @@ NXTEST(unmapping_one_alias_keeps_the_others) {
 }
 
 NXTEST(heap_offset_of_primary_alias_and_unrelated) {
+    SectionHeap section_heap;
     mem::shutdown();
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
@@ -440,7 +441,7 @@ NXTEST(heap_private_memory_without_section) {
     nxrt::config_set("memory", "heap_section", "auto");
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));                         // the region was released: a section fits again
-    CHECK(mem::heap_has_section());
+    CHECK_EQ(mem::heap_has_section(), nxrt::os::host_kind() == nxrt::os::Host::Windows);   // auto: a section on Windows, private memory on Linux and Wine
     mem::shutdown();
 }
 

@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test tooling core (S5): configuration, the frame boundary, virtual clock, seeded RNG, per-frame hash and trace, result file,
 // input recording / replay, crash and freeze plumbing. See include/nxrt/tt.h.
-#include <windows.h>
-#include <psapi.h>
-
 #include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -24,6 +22,7 @@
 #include "nxrt/log.h"
 #include "nxrt/runtime.h"
 #include "nxrt/module.h"
+#include "nxrt/os/os.h"
 #include "nxrt/timestep.h"
 #include "nxrt/tt.h"
 #include "tt_internal.h"
@@ -59,7 +58,7 @@ struct State {
     std::atomic<uint64_t> frames{0};
     bool started = false;
     std::atomic<uint64_t> vticks{0};         // virtual clock (19.2 MHz ticks)
-    std::atomic<DWORD> frame_tid{0};         // the host thread that runs the frame boundary (the one whose sleeps move the clock)
+    std::atomic<uint64_t> frame_tid{0};         // the host thread that runs the frame boundary (the one whose sleeps move the clock)
     std::atomic<uint64_t> rng_ctr{0};
     uint64_t vbase = 19200000ull * 100;      // the virtual clock starts at "100 seconds"
     uint64_t chain = 0xcbf29ce484222325ull;
@@ -91,7 +90,7 @@ struct State {
     MouseSinkFn mouse_sink = nullptr;
     KeySinkFn key_sink = nullptr;
     std::vector<std::string> keys_down;      // names the key steps pressed and not yet released (released when the run ends)
-    LARGE_INTEGER qpf{}, t_last{}, t_start{};
+    uint64_t qpf = 1, t_last = 0, t_start = 0;       // os::time_ticks() units
     double last_ms = 0;
     uint64_t last_mem_frame = 0;
     double mem_mb = 0;
@@ -152,13 +151,8 @@ std::string json_escape(const std::string& s) {
 }
 
 void make_dirs(const std::string& path) {
-    std::string cur;
-    for (size_t i = 0; i < path.size(); i++) {
-        const char ch = path[i];
-        cur += ch;
-        if ((ch == '\\' || ch == '/') && i > 2) CreateDirectoryA(cur.c_str(), nullptr);
-    }
-    CreateDirectoryA(path.c_str(), nullptr);
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path), ec);
 }
 
 std::string parent_dir(const std::string& p) {
@@ -169,7 +163,11 @@ std::string parent_dir(const std::string& p) {
 std::string join(const std::string& a, const std::string& b) {
     if (a.empty()) return b;
     const char l = a.back();
+#ifdef _WIN32
     return (l == '\\' || l == '/') ? a + b : a + "\\" + b;
+#else
+    return l == '/' ? a + b : a + "/" + b;   // Linux: the folder separator is '/' (a '\\' would become part of the file name)
+#endif
 }
 
 
@@ -215,12 +213,11 @@ uint64_t hash_region_memory(State& s, uint64_t h) {
         }
         uint64_t a = lo;
         while (a < hi) {
-            MEMORY_BASIC_INFORMATION mbi;
-            if (!VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof mbi)) break;
-            const uint64_t end = std::min<uint64_t>(hi, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
-            const DWORD p = mbi.Protect & 0xff;
-            const bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD) && p != PAGE_NOACCESS;
-            const bool rw = p == PAGE_READWRITE || p == PAGE_WRITECOPY;
+            os::VmInfo vi;
+            if (!os::vm_query(reinterpret_cast<void*>(a), &vi)) break;
+            const uint64_t end = std::min<uint64_t>(hi, reinterpret_cast<uint64_t>(vi.base) + vi.size);
+            const bool readable = vi.committed && vi.prot != os::Prot::None;      // vm_query: committed excludes guard and no-access pages
+            const bool rw = vi.prot == os::Prot::RW || vi.prot == os::Prot::WriteCopy;
             if (readable && (!rw_only || rw)) spans.emplace_back(a, end - a);
             if (end <= a) break;
             a = end;
@@ -256,9 +253,7 @@ uint64_t hash_state(State& s, uint64_t frame, const GameState& g, bool valid) {
 }
 
 double now_ms(State& s) {
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return static_cast<double>(c.QuadPart - s.t_start.QuadPart) * 1000.0 / static_cast<double>(s.qpf.QuadPart);
+    return static_cast<double>(os::time_ticks() - s.t_start) * 1000.0 / static_cast<double>(s.qpf);
 }
 
 void write_trace_line(State& s, uint64_t k, uint64_t h, const GameState& g, bool valid, double ms, double mem) {
@@ -292,9 +287,7 @@ void write_result(State& s, int code, const char* verdict, const std::string& ms
     const std::string path = join(s.out, "result.json");
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return;
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    const double wall = static_cast<double>(c.QuadPart - s.t_start.QuadPart) / static_cast<double>(s.qpf.QuadPart);
+    const double wall = static_cast<double>(os::time_ticks() - s.t_start) / static_cast<double>(s.qpf);
     std::fprintf(f, "{\n \"schema\":1,\n \"verdict\":\"%s\",\n \"exit_code\":%d,\n \"message\":\"%s\",\n \"script\":\"%s\",\n \"frames\":%llu,\n \"wall_s\":%.3f,\n",
                  verdict, code, json_escape(msg).c_str(), json_escape(s.script).c_str(), static_cast<unsigned long long>(s.frames.load()), wall);
     std::fprintf(f, " \"deterministic\":%s,\n \"seed\":%llu,\n \"final_hash\":\"%016llx\",\n \"steps_total\":%zu,\n \"steps_done\":%zu,\n \"fail_line\":%d,\n",
@@ -322,7 +315,7 @@ void flush_files(State& s) {
 
 void default_exit(int code) {
     log_flush();
-    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+    os::process_terminate(code);
 }
 
 void on_crash_report(const char* text, void*) {
@@ -395,8 +388,8 @@ bool init() {
     else if (src == "manual") s.src = Source::Manual;
     else if (src.rfind("svc:", 0) == 0) { s.src = Source::Svc; s.svc_n = static_cast<uint32_t>(std::strtoul(src.c_str() + 4, nullptr, 0)); if (!s.svc_n) s.svc_n = 1; }
     else s.src = Source::Hook;
-    QueryPerformanceFrequency(&s.qpf);
-    QueryPerformanceCounter(&s.t_start);
+    s.qpf = os::time_frequency();
+    s.t_start = os::time_ticks();
     s.t_last = s.t_start;
     s.vticks = s.vbase;
     s.rng_ctr = 0;
@@ -420,7 +413,8 @@ bool init() {
         std::string rf = config_get_str("test", "regions", "");
         if (rf.empty()) {
             const std::string cand = join(parent_dir(s.script), "regions.tsv");
-            if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) rf = cand;
+            std::error_code ec;
+            if (std::filesystem::exists(std::filesystem::path(cand), ec)) rf = cand;
         }
         if (!rf.empty()) {
             std::string err;
@@ -547,24 +541,21 @@ bool virtual_sleep(int64_t ns) {
     State& s = S();
     if (!s.on || !s.det) return false;
     const uint64_t add = ns > 0 ? static_cast<uint64_t>(ns) * 192 / 10000 : 0;
-    const DWORD ft = s.frame_tid.load(std::memory_order_relaxed);
-    if (add == 0 || ft == 0 || ft == GetCurrentThreadId()) {
+    const uint64_t ft = s.frame_tid.load(std::memory_order_relaxed);
+    if (add == 0 || ft == 0 || ft == os::thread_current_id()) {
         if (add) s.vticks.fetch_add(add, std::memory_order_relaxed);
-        SwitchToThread();
+        os::thread_yield();
         return true;
     }
     const uint64_t target = s.vticks.load(std::memory_order_relaxed) + add;
-    LARGE_INTEGER f, t0, t;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&t0);
+    const uint64_t f = os::time_frequency(), t0 = os::time_ticks();
     const double limit_s = static_cast<double>(ns) * 1e-9;
     for (;;) {
         if (s.vticks.load(std::memory_order_relaxed) >= target || !s.on) return true;
-        QueryPerformanceCounter(&t);
-        const double left = limit_s - static_cast<double>(t.QuadPart - t0.QuadPart) / static_cast<double>(f.QuadPart);
+        const double left = limit_s - static_cast<double>(os::time_ticks() - t0) / static_cast<double>(f);
         if (left <= 0) return true;
-        if (left >= 0.002) Sleep(1);
-        else SwitchToThread();
+        if (left >= 0.002) os::sleep_for_ms(1);
+        else os::thread_yield();
     }
 }
 
@@ -589,19 +580,16 @@ void rng_fill(void* p, size_t n) {
         }
         return;
     }
-    // host entropy: RtlGenRandom
-    using Fn = BOOLEAN(WINAPI*)(PVOID, ULONG);
-    static Fn fn = reinterpret_cast<Fn>(GetProcAddress(LoadLibraryA("advapi32.dll"), "SystemFunction036"));
-    if (fn) fn(p, static_cast<ULONG>(n));
-    else for (size_t i = 0; i < n; i++) b[i] = static_cast<uint8_t>(rand());
+    (void)b;
+    os::random_bytes(p, n);        // host entropy (RtlGenRandom / getrandom)
 }
 
 uint64_t wall_filetime() {
     State& s = S();
     if (s.on && s.det) return 133000000000000000ull + (s.vticks.load() - s.vbase) * 10000ull / 192ull;     // 100 ns units, fixed epoch
-    FILETIME ft;
-    GetSystemTimePreciseAsFileTime(&ft);
-    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    // 100 ns units since 1601 (FILETIME): the C++20 system_clock counts from 1970 on both platforms
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    return static_cast<uint64_t>(ns / 100) + 116444736000000000ull;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -695,7 +683,7 @@ void frame_boundary(::Ctx* c) {
     if (s.finished) return;
     const uint64_t k = s.frames.load();
     s.frames.store(k + 1);
-    s.frame_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    s.frame_tid.store(os::thread_current_id(), std::memory_order_relaxed);
     diag_frame_tick_nolisten();
     // 1. virtual clock
     if (s.det) {
@@ -725,8 +713,7 @@ void frame_boundary(::Ctx* c) {
     s.last_ms = t;
     if (k - s.last_mem_frame >= 30 || k == 0) {
         s.last_mem_frame = k;
-        PROCESS_MEMORY_COUNTERS_EX pmc{};
-        if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc)) s.mem_mb = static_cast<double>(memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage)) / 1048576.0;
+        if (const uint64_t pb = os::private_bytes()) s.mem_mb = static_cast<double>(pb) / 1048576.0;
         write_trace_line(s, k, h, g, valid, ms, s.mem_mb);
     } else {
         write_trace_line(s, k, h, g, valid, ms, 0);

@@ -3,7 +3,14 @@
 # SHA256. The archives are cached in NXRT_DEPS_DIR (shared by checkouts and worktrees, survives a clean build); the
 # extracted sources and the SDL build live in the build directory. Licences and pins are listed in THIRD_PARTY_NOTICES.md and README.md.
 include(FetchContent)
-set(NXRT_DEPS_DIR "$ENV{LOCALAPPDATA}/nxrt/deps" CACHE PATH "Where the pinned third-party sources are downloaded to")
+if(WIN32)
+    set(_nxrt_deps_default "$ENV{LOCALAPPDATA}/nxrt/deps")
+elseif(DEFINED ENV{XDG_CACHE_HOME} AND NOT "$ENV{XDG_CACHE_HOME}" STREQUAL "")
+    set(_nxrt_deps_default "$ENV{XDG_CACHE_HOME}/nxrt/deps")   # Linux: the XDG cache
+else()
+    set(_nxrt_deps_default "$ENV{HOME}/.cache/nxrt/deps")
+endif()
+set(NXRT_DEPS_DIR "${_nxrt_deps_default}" CACHE PATH "Where the pinned third-party sources are downloaded to")
 set(FETCHCONTENT_QUIET OFF)
 set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)   # extracted files take the time of extraction
 
@@ -75,7 +82,13 @@ endif()
 # volk (loader) next to the Vulkan headers; the Vulkan headers come from the pin, not from the installed SDK.
 add_library(nxrt_volk STATIC "${volk_SOURCE_DIR}/volk.c")
 target_include_directories(nxrt_volk SYSTEM PUBLIC "${volk_SOURCE_DIR}" "${vulkan_headers_SOURCE_DIR}/include")
-target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR)
+target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES)
+if(WIN32)
+    target_compile_definitions(nxrt_volk PUBLIC VK_USE_PLATFORM_WIN32_KHR)
+else()
+    # Linux: the surface is made by SDL_Vulkan_CreateSurface, so no platform WSI define is needed; volk opens libvulkan.so.1 itself.
+    target_link_libraries(nxrt_volk PUBLIC ${CMAKE_DL_LIBS})
+endif()
 set_target_properties(nxrt_volk PROPERTIES C_STANDARD 11)
 
 # VMA is header only; one translation unit in src/gfx defines VMA_IMPLEMENTATION.

@@ -9,7 +9,8 @@ NXTEST_GROUP(gfx_present)
 using namespace gfxtest;
 
 NXTEST(present_mode_switching_and_resizing_with_a_window) {
-    DWORD handles_start = handle_count();
+    REQUIRE_DISPLAY();
+    uint32_t handles_start = handle_count();
     SceneRunDesc d = base_desc();
     d.headless = false;
     d.width = 640;
@@ -47,6 +48,7 @@ NXTEST(present_mode_switching_and_resizing_with_a_window) {
 }
 
 NXTEST(no_handle_or_memory_growth_over_hundreds_of_swapchain_recreations) {
+    REQUIRE_DISPLAY();
     // One device, one window, 700 frames with a present-mode change or a resize every 3 frames (about 300 swapchain rebuilds,
     // the overlay on). After a warm-up the process handle count, the private bytes and the allocator's live allocations must not
     // grow. (Creating and destroying whole devices is not what this checks: the NVIDIA driver on this machine keeps 5 handles per
@@ -58,13 +60,8 @@ NXTEST(no_handle_or_memory_growth_over_hundreds_of_swapchain_recreations) {
     d.frames = 700;
     d.overlay = true;
     d.overlay_visible_from_frame = 5;
-    DWORD h_start = 0, h_end = 0;
+    uint32_t h_start = 0, h_end = 0;
     double mb_start = 0, mb_end = 0;
-    auto private_mb = [] {
-        PROCESS_MEMORY_COUNTERS_EX pm = {sizeof pm};
-        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof pm);
-        return static_cast<double>(pm.PrivateUsage) / (1024.0 * 1024.0);
-    };
     d.per_frame = [&](uint64_t frame, Renderer& r) {
         if (frame == 100) { h_start = handle_count(); mb_start = private_mb(); }
         if (frame == 699) { h_end = handle_count(); mb_end = private_mb(); }
@@ -106,6 +103,7 @@ NXTEST(headless_resize_and_present_mode_calls) {
 }
 
 NXTEST(minimise_and_restore) {
+    REQUIRE_DISPLAY();
     SceneRunDesc d = base_desc();
     d.headless = false;
     d.frames = 90;
@@ -132,6 +130,7 @@ NXTEST(minimise_and_restore) {
 }
 
 NXTEST(fullscreen_toggle_recreates_the_swapchain) {
+    REQUIRE_DISPLAY();
     SceneRunDesc d = base_desc();
     d.headless = false;
     d.frames = 120;

@@ -2,7 +2,11 @@
 // Dear ImGui overlay (declarations in include/nxrt/overlay.h). ImGui and its Vulkan backend are pinned in cmake/gfx_deps.cmake.
 #include "nxrt/overlay.h"
 
+#include "nxrt/os/proc.h"
+
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <atomic>
 #include <mutex>
@@ -19,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -612,28 +617,36 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
         std::string chosen;
         if (wants_cjk) {
             const auto exists = [](const std::string& p) {
-                WIN32_FILE_ATTRIBUTE_DATA a;
-                return p.size() < MAX_PATH && GetFileAttributesExA(p.c_str(), GetFileExInfoStandard, &a) &&
-                       !(a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+                std::error_code ec;
+                return !p.empty() && std::filesystem::is_regular_file(std::filesystem::path(p), ec);
             };
             if (!font.empty() && exists(font)) chosen = font;
             if (chosen.empty()) {
-                char buf[MAX_PATH];
-                if (GetModuleFileNameA(nullptr, buf, MAX_PATH) > 0) {
-                    std::string dir(buf);
+                {
+                    std::string dir = os::exe_path();   // empty on failure
                     const size_t slash = dir.find_last_of("\\/");
                     if (slash != std::string::npos) {
                         dir.resize(slash);
-                        static const char* const kLocal[] = {"fonts\\ui.ttf", "fonts\\font.ttf"};
+                        static const char* const kLocal[] = {"fonts/ui.ttf", "fonts/font.ttf"};   // '/' is accepted on Windows too
                         for (const char* c : kLocal)
-                            if (exists(dir + "\\" + c)) { chosen = dir + "\\" + c; break; }
+                            if (exists(dir + "/" + c)) { chosen = dir + "/" + c; break; }
                     }
                 }
             }
             if (chosen.empty()) {
+#ifdef _WIN32
                 static const char* const kSystem[] = {
                     "C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\msyh.ttf", "C:\\Windows\\Fonts\\simhei.ttf", "C:\\Windows\\Fonts\\Deng.ttf",
                 };
+#else
+                // Linux: the CJK families distributions package (Noto Sans CJK, then WenQuanYi), at the paths Fedora, Debian and Arch use
+                static const char* const kSystem[] = {
+                    "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc", "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/OTF/NotoSansCJK-Regular.ttc", "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+                    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+                };
+#endif
                 for (const char* c : kSystem)
                     if (exists(c)) { chosen = c; break; }
             }

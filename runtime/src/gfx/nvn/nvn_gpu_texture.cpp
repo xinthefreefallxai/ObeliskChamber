@@ -46,8 +46,11 @@
 #include "nvn_astc_gpu.h"
 #include "nvn_texdata.h"
 #include "nvn_texprep.h"
+#if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
+#endif
+#include "nxrt/os/os.h"
 #include "nvn_texup.h"
 #include "nvn_texture_layout.h"
 #include "tegra_tiling.h"
@@ -4541,6 +4544,10 @@ void buffer_views_forget(VkBuffer buffer) {
 
 }  // namespace gpu
 
+#if defined(_WIN32)
+// The RAM census of the heap and of the address space is built on QueryWorkingSetEx and VirtualQuery. Linux has no per-page working-set
+// query of that kind that is cheap enough to run during play (/proc/self/pagemap would do, not yet needed): log_ram_census below logs
+// the process totals only.
 // QueryWorkingSetEx in batches. One call over the whole list holds the process' working-set lock for all of it, and every thread of the process
 // that takes a page fault meanwhile waits: a call over a long session's 250,000 addresses stopped the game thread for 200-470 ms at every
 // loading screen and cutscene change (2026-11-22, 2.3 h on the desktop). Batches of 2048 let the faults through between them; `pause`
@@ -4648,9 +4655,22 @@ void log_ram_outside_heap(const char* why, uint64_t hb, uint64_t hs) {
             q.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
+#endif   // _WIN32
+
 // The RAM census. The memory line's footprint is private commit, and the game's heap is a pagefile-backed section, so it is not in it: the
 // heap pages the game has touched are RAM the log never showed (#126: 0.1 GB free of 7.9 GB with a 3.1 GB footprint). One QueryWorkingSetEx
 // over the heap, one address every 64 KiB, says which parts of it are in RAM; the game's pools and the texture storage are counted against it.
+#if !defined(_WIN32)
+void log_ram_census(const char* why) {
+    os::MemUse mu{};
+    os::mem_use(&mu);
+    const double mib = 1048576.0;
+    NXLOG_I("nvn.census", "%s: RAM: process resident %.0f MiB (peak %.0f MiB); game heap %.0f MiB committed; ours: texture preparation %.0f MiB, "
+            "staging ring %.0f MiB, staging past the ring so far %.0f MiB (no per-page census on Linux)",
+            why, mu.resident / mib, mu.peak_resident / mib, mem::heap_committed() / mib, texprep::held_bytes() / mib,
+            gpu::staging_ring_size() / mib, gpu::staging_fallback_bytes() / mib);
+}
+#else
 void log_ram_census(const char* why) {
     const auto t0 = std::chrono::steady_clock::now();
     constexpr uint64_t kStep = 64ull << 10;
@@ -4734,6 +4754,8 @@ void log_ram_census(const char* why) {
     std::string w = why;
     std::thread([w, hb = m.hb, hs = m.hs] { log_ram_outside_heap(w.c_str(), hb, hs); }).detach();
 }
+
+#endif   // _WIN32 (log_ram_census)
 
 bool astc_bc1_active() { return gpu::astc_bc1_active_impl(); }
 }  // namespace nxrt::nvn::be

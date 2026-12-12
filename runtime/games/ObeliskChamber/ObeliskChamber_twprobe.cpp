@@ -3,7 +3,11 @@
 // starts> (0 = off): at that time the guest heap is searched for nn::ui2d::TextBox and ui::control::TextBoxEx objects (by vtable), then
 // their first 0x400 bytes are sampled every 2 ms for [fefw] tw_probe_ms (default 4000). Words that change step by step in one direction
 // while a line types are logged with their object, offset, values and change times.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#endif
 
 #include <chrono>
 #include <cstdint>
@@ -26,6 +30,7 @@
 #include "nxrt/abi.h"
 #include "nxrt/symbols.h"
 #include "nxrt/kernel.h"
+#include "nxrt/os/os.h"
 
 namespace nxrt::nvn {
 void debug_text_draw(uint64_t* textbox, uint64_t* buffer, int* instances);   // gfx/nvn/api_cmd_work.cpp ([nvn] draw_bt)
@@ -38,15 +43,16 @@ namespace {
 constexpr const char* kTag = "fefw.twprobe";
 constexpr size_t kObjBytes = 0x800;
 
-double now_ms() {
-    LARGE_INTEGER q, f;
-    QueryPerformanceCounter(&q);
-    QueryPerformanceFrequency(&f);
-    return static_cast<double>(q.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart);
-}
+double now_ms() { return static_cast<double>(os::time_ticks()) * 1000.0 / static_cast<double>(os::time_frequency()); }
+void sleep_ms(uint32_t ms) { os::sleep_for_ms(ms); }
 
-bool readable(DWORD p) {
-    return (p & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) && !(p & PAGE_GUARD);
+bool protect_page(uint64_t page, os::Prot p) { return os::vm_protect(reinterpret_cast<void*>(page), 0x1000, p); }
+unsigned long last_error() {
+#ifdef _WIN32
+    return last_error();
+#else
+    return static_cast<unsigned long>(errno);
+#endif
 }
 
 struct Obj {
@@ -75,11 +81,23 @@ std::atomic<uint64_t> g_watch_page[kPages], g_watch_at[kPages];
 thread_local uint64_t t_rearm = 0;   // page to make read-only again after the single step of the faulting write
 std::atomic<bool> g_armed{false};
 
+void record_hit(uint64_t rip, uint64_t a, uint64_t at) {
+    if (a >= at && a < at + 2) {
+        const int i = g_nhits.fetch_add(1);
+        if (i < kMaxHits) {
+            ::Ctx* c = kernel::current_ctx();
+            g_hits[i] = {rip, a, c ? c->fn : 0, c ? c->x[30] : 0};
+        }
+    }
+}
+
+#ifdef _WIN32
+// Windows: a first vectored handler (priority 1, as write_watch.cpp and the lazy-commit handler have) that also takes the single-step trap
+// after the faulting store, to make the page read-only again at once.
 LONG CALLBACK watch_veh(EXCEPTION_POINTERS* e) {
     const EXCEPTION_RECORD* r = e->ExceptionRecord;
     if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && t_rearm) {
-        DWORD old;
-        if (g_armed.load()) VirtualProtect(reinterpret_cast<void*>(t_rearm), 0x1000, PAGE_READONLY, &old);
+        if (g_armed.load()) protect_page(t_rearm, os::Prot::R);
         t_rearm = 0;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -88,22 +106,34 @@ LONG CALLBACK watch_veh(EXCEPTION_POINTERS* e) {
     for (int k = 0; k < kPages; ++k) {
         const uint64_t page = g_watch_page[k].load();
         if (!page || (a & ~0xfffull) != page) continue;
-        const uint64_t at = g_watch_at[k].load();
-        if (a >= at && a < at + 2) {
-            const int i = g_nhits.fetch_add(1);
-            if (i < kMaxHits) {
-                ::Ctx* c = kernel::current_ctx();
-                g_hits[i] = {e->ContextRecord->Rip, a, c ? c->fn : 0, c ? c->x[30] : 0};
-            }
-        }
-        DWORD old;
-        VirtualProtect(reinterpret_cast<void*>(page), 0x1000, PAGE_READWRITE, &old);
+        record_hit(e->ContextRecord->Rip, a, g_watch_at[k].load());
+        protect_page(page, os::Prot::RW);
         t_rearm = page;
         e->ContextRecord->EFlags |= 0x100;   // trap after this one instruction, then re-protect
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
+void* add_watch_handler() { return AddVectoredExceptionHandler(1, &watch_veh); }
+void remove_watch_handler(void* h) { remove_watch_handler(h); }
+#else
+// Linux: the same handler through os::fault_add_handler at priority 1 (ahead of the priority 0 crash and unmapped-page handlers, like the
+// first vectored handler on Windows). There is no single-step trap there: the store is retried with the page writable and the wait loops
+// re-arm it (rearm_pages), so a burst of stores to the page inside one re-arm interval is one hit.
+os::FaultAction watch_fault(const os::FaultInfo& f, void*) {
+    if (!f.is_write) return os::FaultAction::Continue;
+    for (int k = 0; k < kPages; ++k) {
+        const uint64_t page = g_watch_page[k].load();
+        if (!page || (f.address & ~0xfffull) != page) continue;
+        record_hit(f.pc, f.address, g_watch_at[k].load());
+        protect_page(page, os::Prot::RW);
+        return os::FaultAction::Retry;
+    }
+    return os::FaultAction::Continue;
+}
+void* add_watch_handler() { return os::fault_add_handler(1, &watch_fault); }
+void remove_watch_handler(void* h) { os::fault_remove_handler(h); }
+#endif
 
 void watch(uint64_t base, const std::vector<uint64_t>& boxes) {
     const uint64_t lo = mem::kHeapBase, hi = mem::kHeapBase + mem::heap_reserved();
@@ -121,7 +151,7 @@ void watch(uint64_t base, const std::vector<uint64_t>& boxes) {
             std::memcpy(&v, reinterpret_cast<const void*>(b + 0x98), 4);
             if (v != last[i]) { changes[i]++; last[i] = v; }
         }
-        Sleep(2);
+        sleep_ms(2);
     }
     size_t best = 0;
     for (size_t i = 0; i < boxes.size(); ++i) if (changes[i] > changes[best]) best = i;
@@ -139,24 +169,22 @@ void watch(uint64_t base, const std::vector<uint64_t>& boxes) {
         NXLOG_I(kTag, "watch: buffer 0x%llx, count at 0x%llx", static_cast<unsigned long long>(b), static_cast<unsigned long long>(b + 0x98));
         ++k;
     }
-    void* h = AddVectoredExceptionHandler(1, &watch_veh);
+    void* h = add_watch_handler();
     const double w0 = now_ms();
     int fails = 0, protects = 0;
     while (now_ms() - w0 < 8000 && g_nhits.load() < kMaxHits) {
         for (int j = 0; j < k; ++j) {
-            DWORD old;
-            if (VirtualProtect(reinterpret_cast<void*>(g_watch_page[j].load()), 0x1000, PAGE_READONLY, &old)) ++protects; else ++fails;
+            if (protect_page(g_watch_page[j].load(), os::Prot::R)) ++protects; else ++fails;
         }
-        Sleep(30);
+        sleep_ms(30);
     }
-    NXLOG_I(kTag, "watch: %d protects, %d failed (error %lu)", protects, fails, GetLastError());
+    NXLOG_I(kTag, "watch: %d protects, %d failed (error %lu)", protects, fails, last_error());
     for (int j = 0; j < k; ++j) {
-        DWORD old;
-        VirtualProtect(reinterpret_cast<void*>(g_watch_page[j].load()), 0x1000, PAGE_READWRITE, &old);
+        protect_page(g_watch_page[j].load(), os::Prot::RW);
         g_watch_page[j] = 0;
     }
-    Sleep(50);
-    RemoveVectoredExceptionHandler(h);
+    sleep_ms(50);
+    remove_watch_handler(h);
     const int n = std::min(g_nhits.load(), kMaxHits);
     for (int i = 0; i < n; ++i)
         NXLOG_I(kTag, "watch hit %d: write 0x%llx by %s, guest fn 0x%llx, x30 0x%llx", i, static_cast<unsigned long long>(g_hits[i].addr),
@@ -168,7 +196,7 @@ void watch(uint64_t base, const std::vector<uint64_t>& boxes) {
 // Watch mode 2 ([fefw] tw_probe_watch = 2, needs [nvn] draw_bt = 1): the TextBox and buffer come from the text draw itself.
 void watch_from_draw(double at_s) {
     const double t0 = now_ms();
-    while (now_ms() - t0 < at_s * 1000.0) Sleep(20);
+    while (now_ms() - t0 < at_s * 1000.0) sleep_ms(20);
     std::set<uint64_t> bufs;
     uint64_t tb = 0;
     int last = -1, changes = 0;
@@ -183,7 +211,7 @@ void watch_from_draw(double at_s) {
             tb = t1;
             if (bufs.size() < 4) bufs.insert(b1);
         }
-        Sleep(1);
+        sleep_ms(1);
     }
     if (bufs.empty()) {
         NXLOG_I(kTag, "watch: no text draw seen");
@@ -199,24 +227,29 @@ void watch_from_draw(double at_s) {
     g_watch_page[k] = (tb + off) & ~0xfffull;
     NXLOG_I(kTag, "watch: TextBox 0x%llx + 0x%llx", static_cast<unsigned long long>(tb), static_cast<unsigned long long>(off));
     ++k;
-    void* h = AddVectoredExceptionHandler(1, &watch_veh);
+    void* h = add_watch_handler();
     const double w0 = now_ms();
     int fails = 0, protects = 0;
     g_armed = true;
     for (int j = 0; j < k; ++j) {
-        DWORD old;
-        if (VirtualProtect(reinterpret_cast<void*>(g_watch_page[j].load()), 0x1000, PAGE_READONLY, &old)) ++protects; else ++fails;
+        if (protect_page(g_watch_page[j].load(), os::Prot::R)) ++protects; else ++fails;
     }
-    while (now_ms() - w0 < 3000 && g_nhits.load() < kMaxHits) Sleep(10);
+    while (now_ms() - w0 < 3000 && g_nhits.load() < kMaxHits) {
+#ifndef _WIN32
+        for (int j = 0; j < k; ++j) protect_page(g_watch_page[j].load(), os::Prot::R);     // no single step: re-arm for the next store
+        sleep_ms(1);
+#else
+        sleep_ms(10);
+#endif
+    }
     g_armed = false;
-    NXLOG_I(kTag, "watch: %d protects, %d failed (error %lu)", protects, fails, GetLastError());
+    NXLOG_I(kTag, "watch: %d protects, %d failed (error %lu)", protects, fails, last_error());
     for (int j = 0; j < k; ++j) {
-        DWORD old;
-        VirtualProtect(reinterpret_cast<void*>(g_watch_page[j].load()), 0x1000, PAGE_READWRITE, &old);
+        protect_page(g_watch_page[j].load(), os::Prot::RW);
         g_watch_page[j] = 0;
     }
-    Sleep(50);
-    RemoveVectoredExceptionHandler(h);
+    sleep_ms(50);
+    remove_watch_handler(h);
     const int n = std::min(g_nhits.load(), kMaxHits);
     for (int i = 0; i < n; ++i)
         NXLOG_I(kTag, "watch hit %d: write 0x%llx by %s, guest fn 0x%llx, x30 0x%llx", i, static_cast<unsigned long long>(g_hits[i].addr),
@@ -226,7 +259,7 @@ void watch_from_draw(double at_s) {
 
 void probe(uint64_t base, double at_s, double dur_ms, std::vector<uint64_t> kVtables) {
     const double t0 = now_ms();
-    while (now_ms() - t0 < at_s * 1000.0) Sleep(20);
+    while (now_ms() - t0 < at_s * 1000.0) sleep_ms(20);
     std::sort(kVtables.begin(), kVtables.end());
     const uint64_t vlo = kVtables.front(), vhi = kVtables.back();
     std::vector<Obj> objs;
@@ -234,18 +267,18 @@ void probe(uint64_t base, double at_s, double dur_ms, std::vector<uint64_t> kVta
     const uint64_t lo = mem::kHeapBase, hi = mem::kHeapBase + mem::heap_reserved();
     uint64_t a = lo, scanned = 0;
     while (a < hi) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof mbi)) break;
-        const uint64_t rb = reinterpret_cast<uint64_t>(mbi.BaseAddress), re = rb + mbi.RegionSize;
-        if (mbi.State == MEM_COMMIT && readable(mbi.Protect)) {
+        os::VmInfo vi{};
+        if (!os::vm_query(reinterpret_cast<void*>(a), &vi)) break;
+        const uint64_t rb = reinterpret_cast<uint64_t>(vi.base), re = rb + vi.size;
+        if (vi.committed && vi.prot != os::Prot::None) {
             const uint64_t* p = reinterpret_cast<const uint64_t*>(rb);
-            const size_t n = mbi.RegionSize / 8;
+            const size_t n = vi.size / 8;
             for (size_t i = 0; i < n; ++i) {
                 const uint64_t v = p[i] - base;
                 if (v < vlo || v > vhi || !std::binary_search(kVtables.begin(), kVtables.end(), v) || rb + i * 8 + kObjBytes > re) continue;
                 objs.push_back({rb + i * 8, v, kObjBytes / 4, ~size_t(0), {}, {}, {}, {}, {}, {}, {}});
             }
-            scanned += mbi.RegionSize;
+            scanned += vi.size;
             regions.push_back({rb, re});
         }
         a = re > a ? re : a + 0x1000;
@@ -293,7 +326,7 @@ void probe(uint64_t base, double at_s, double dur_ms, std::vector<uint64_t> kVta
                 o.last[w] = v;
             }
         }
-        Sleep(2);
+        sleep_ms(2);
     }
     int logged = 0;
     for (const Obj& o : objs) {
@@ -436,7 +469,7 @@ int hook_print_any(::Ctx* c, uint64_t, void*) {
 
 void caller_report() {
     for (int r = 0; r < 120; ++r) {
-        Sleep(1000);
+        sleep_ms(1000);
         std::vector<CallerStat> v;
         {
             std::lock_guard<std::mutex> lk(g_cs_mu);
@@ -454,7 +487,7 @@ void twprobe_start(uint64_t base) {
     if (config_get_int("fefw", "tw_hooks", 0) == 2) {
         hook_add_entry(base + 0x568880, &hook_print_any);
         hook_add_entry(base + 0x566e80, &hook_print_any);
-        std::thread([] { Sleep(55000); caller_report(); }).detach();
+        std::thread([] { sleep_ms(55000); caller_report(); }).detach();
         NXLOG_I(kTag, "print-caller hooks on");
     } else if (config_get_int("fefw", "tw_hooks", 0) == 1) {
         hook_add_entry(base + 0x59c320, &hook_textbox_update);

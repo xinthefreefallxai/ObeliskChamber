@@ -4,6 +4,16 @@
 //  - the heap: one pagefile-backed section (SEC_RESERVE) with a primary view at kHeapBase and alias views of the same
 //    section pages, so one physical page can be seen at two guest addresses;
 //  - a Horizon-style vm map kept beside the real mappings for svcQueryMemory.
+// Everything goes through nxrt::os (vm.h, fault.h). Linux differences:
+//  - [memory] heap_section = auto means private memory on Linux (as under Wine): Linux GPU drivers import only anonymous memory for
+//    VK_EXT_external_memory_host. heap_section = 1 gives a memfd section: the primary view is PROT_NONE until committed (mprotect), alias
+//    and private views are MAP_SHARED views of the same memfd pages. Section pages cost nothing until touched, so the lazy first-use
+//    commit ([memory] heap_lazy_commit) is a Windows feature only: here a commit is one mprotect over the range.
+//  - the fault handlers (lazy commit, write tracker, unmapped zero-fill) are nxrt::os fault handlers (SIGSEGV / SIGBUS on Linux). The
+//    heap's own handler keeps the Windows order: it runs after the write tracker's (priority 10 against the tracker's 20).
+//  - a fixed range the guest made inaccessible reads back as "not committed" from the host's mapping table (POSIX has no such state), so
+//    protect() accepts any reserved range on Linux instead of requiring committed pages; the guest's own memory map (vm_set) is what keeps
+//    svcSetMemoryPermission from touching pages nobody mapped.
 #include "nxrt/game.h"
 #include "nxrt/memory.h"
 
@@ -11,9 +21,8 @@
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/os/os.h"
 #include "nxrt/write_watch.h"
-
-#include <windows.h>
 
 #include <algorithm>
 #include <cctype>
@@ -43,15 +52,15 @@ bool page_span(uint64_t addr, uint64_t size, uint64_t* start, uint64_t* end) {
     return true;
 }
 
-DWORD protect_of(Prot p) {
+os::Prot os_prot(Prot p) {
     switch (p) {
-        case Prot::R: return PAGE_READONLY;
-        case Prot::RW: return PAGE_READWRITE;
-        case Prot::RX: return PAGE_EXECUTE_READ;
-        case Prot::RWX: return PAGE_EXECUTE_READWRITE;
+        case Prot::R: return os::Prot::R;
+        case Prot::RW: return os::Prot::RW;
+        case Prot::RX: return os::Prot::RX;
+        case Prot::RWX: return os::Prot::RWX;
         case Prot::None: break;
     }
-    return PAGE_NOACCESS;
+    return os::Prot::None;
 }
 
 // ---- fixed reservations (guarded by g_fixed_mu) ----
@@ -75,7 +84,7 @@ std::map<uint64_t, VmInfo> g_vm;          // start -> block, guarded by g_vm_mu
 
 // ---- heap (guarded by g_heap_mu) ----
 std::mutex g_heap_mu;
-HANDLE g_section = nullptr;
+os::Section* g_section = nullptr;
 uint64_t g_heap_size = 0;                 // 0 = no heap; otherwise the section size = size of the primary view
 std::vector<uint64_t> g_commit_bits;      // one bit per 4 KiB page of the section, set by heap_commit
 uint64_t g_committed = 0;                 // bytes of pages whose bit is set
@@ -100,6 +109,7 @@ struct Alias {
 std::map<uint64_t, Alias> g_aliases;      // view address -> record
 // Alias region in use: start -> size for every live view and for every candidate address the kernel refused.
 std::map<uint64_t, uint64_t> g_alias_used;
+std::map<void*, uint64_t> g_private_views;   // heap_private_view: view -> size (the unmap needs it)
 
 // ---- gauges (include/nxrt/gauge.h); each callback takes the lock of the state it reads ----
 // Removes its gauge when this file's statics are torn down (declared after them, so it goes first).
@@ -153,11 +163,13 @@ void bit_clear(uint64_t page) { g_commit_bits[page / 64] &= ~(uint64_t{1} << (pa
 constexpr const char* kOutOfMemoryHint =
     "Windows ran out of memory for the game (it could not commit the game's heap). Close other programs and try again; keep the page file "
     "on (system managed).";
+constexpr const char* kOutOfMemoryHintLinux =
+    "The system ran out of memory for the game (it could not commit the game's heap). Close other programs and try again; check swap and "
+    "the vm.overcommit_memory setting.";
 bool g_oom_hinted = false;          // the hint is ours to clear
-bool out_of_commit(DWORD e) { return e == ERROR_COMMITMENT_LIMIT || e == ERROR_NOT_ENOUGH_MEMORY || e == ERROR_COMMITMENT_MINIMUM; }
-void oom_failed_locked(DWORD e) {
-    if (!out_of_commit(e)) return;
-    crash_set_memory_hint(kOutOfMemoryHint);
+void oom_failed_locked(uint32_t e) {
+    if (!os::vm_error_is_out_of_memory(e)) return;
+    crash_set_memory_hint(os::host_kind() == os::Host::Linux ? kOutOfMemoryHintLinux : kOutOfMemoryHint);
     g_oom_hinted = true;
 }
 void oom_ok_locked() {               // a later commit worked: whatever ends the run now has another cause
@@ -174,9 +186,9 @@ bool lazy_commit_locked(uint64_t p0, uint64_t p1) {
         if (g_heap_cls[p] != kLazy) { ++p; continue; }
         uint64_t q = p;
         while (q < p1 && g_heap_cls[q] == kLazy) ++q;
-        if (!VirtualAlloc(reinterpret_cast<void*>(kHeapBase + p * kPage), static_cast<SIZE_T>((q - p) * kPage), MEM_COMMIT, PAGE_READWRITE)) {
-            const DWORD e = GetLastError();
-            NXLOG_E(kTag, "lazy commit [%llx, +%llx): VirtualAlloc failed, error %lu", static_cast<unsigned long long>(p * kPage),
+        if (!os::vm_commit(reinterpret_cast<void*>(kHeapBase + p * kPage), static_cast<size_t>((q - p) * kPage), os::Prot::RW)) {
+            const uint32_t e = os::vm_last_error();
+            NXLOG_E(kTag, "lazy commit [%llx, +%llx): commit failed, error %lu", static_cast<unsigned long long>(p * kPage),
                     static_cast<unsigned long long>((q - p) * kPage), static_cast<unsigned long>(e));
             oom_failed_locked(e);
             return false;
@@ -224,31 +236,28 @@ bool lazy_try(uint64_t a) {
 // page another thread's first touch committed before this thread's quick look found the page no longer lazy, and the fault went on to the
 // crash handler (seen once at boot on the laptop, 2026-11-23: a write by the game's allocator to a page that was read-write and committed
 // in the crash report, no write-tracker owner). So a fault on a committed heap page whose protection now allows the access runs again.
-LONG CALLBACK lazy_fault(EXCEPTION_POINTERS* ep) {
-    if (!g_lazy || nxrt::stack_walk_faulting() || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || ep->ExceptionRecord->NumberParameters < 2)
-        return EXCEPTION_CONTINUE_SEARCH;
-    const ULONG_PTR kind = ep->ExceptionRecord->ExceptionInformation[0];
-    const uint64_t a = ep->ExceptionRecord->ExceptionInformation[1];
-    if (lazy_try(a)) return EXCEPTION_CONTINUE_EXECUTION;
-    if ((kind != 0 && kind != 1) || a < kHeapBase || a - kHeapBase >= kHeapMax) return EXCEPTION_CONTINUE_SEARCH;
+os::FaultAction lazy_fault(const os::FaultInfo& fi, void*) {
+    if (!g_lazy || nxrt::stack_walk_faulting()) return os::FaultAction::Continue;   // the guarded stack walk's own fault
+    const uint64_t a = fi.address;
+    if (lazy_try(a)) return os::FaultAction::Retry;
+    // an instruction fetch is not a heap access: it goes on to the crash report (a plain read alone may retry on a read-only page)
+    if (fi.is_exec || a < kHeapBase || a - kHeapBase >= kHeapMax) return os::FaultAction::Continue;
     {
         std::lock_guard lk(g_heap_mu);
         const uint64_t p = (a - kHeapBase) / kPage;
-        if (a - kHeapBase >= g_heap_size || g_heap_cls[p] != 3 || !bit_test(p)) return EXCEPTION_CONTINUE_SEARCH;
+        if (a - kHeapBase >= g_heap_size || g_heap_cls[p] != 3 || !bit_test(p)) return os::FaultAction::Continue;
     }
     // Bounded per thread and page, as the write tracker's late-write retry: a fault that keeps coming back still reaches the crash handler.
     thread_local uint64_t t_page = 0;
     thread_local int t_count = 0;
     const uint64_t pg = a & ~(kPage - 1);
     if (pg != t_page) t_page = pg, t_count = 0;
-    if (++t_count > 8) return EXCEPTION_CONTINUE_SEARCH;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof mbi) != sizeof mbi || mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD))
-        return EXCEPTION_CONTINUE_SEARCH;
-    const DWORD pr = mbi.Protect & 0xff;
-    const bool ok = pr == PAGE_READWRITE || pr == PAGE_EXECUTE_READWRITE || (kind == 0 && (pr == PAGE_READONLY || pr == PAGE_EXECUTE_READ));
+    if (++t_count > 8) return os::FaultAction::Continue;
+    os::Prot pr = os::Prot::None;
+    if (!os::vm_prot_at(reinterpret_cast<void*>(a), &pr)) return os::FaultAction::Continue;
+    const bool ok = pr == os::Prot::RW || pr == os::Prot::RWX || (!fi.is_write && (pr == os::Prot::R || pr == os::Prot::RX));
     if (ok) g_lazy_raced.fetch_add(1, std::memory_order_relaxed);
-    return ok ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    return ok ? os::FaultAction::Retry : os::FaultAction::Continue;
 }
 
 // First address >= from at which `size` bytes are free in the alias region; 0 when there is none.
@@ -325,24 +334,25 @@ void shutdown() {
     {
         std::lock_guard hl(g_heap_mu);
         for (auto& [view, rec] : g_aliases) {
-            (void)rec;
-            if (!UnmapViewOfFile(reinterpret_cast<void*>(view))) {
-                DWORD e = GetLastError();
-                NXLOG_E(kTag, "shutdown: UnmapViewOfFile(alias %llx) failed, error %lu",
+            if (!os::section_unmap(reinterpret_cast<void*>(view), static_cast<size_t>(rec.size))) {
+                const uint32_t e = os::vm_last_error();
+                NXLOG_E(kTag, "shutdown: unmapping the alias view %llx failed, error %lu",
                         static_cast<unsigned long long>(view), static_cast<unsigned long>(e));
             }
         }
         g_aliases.clear();
         g_alias_used.clear();
+        for (auto& [view, size] : g_private_views) os::section_unmap(view, static_cast<size_t>(size));
+        g_private_views.clear();
         if (g_heap_size && !g_section) {
-            VirtualFree(reinterpret_cast<void*>(kHeapBase), 0, MEM_RELEASE);   // the private heap (heap_create)
+            os::vm_release(reinterpret_cast<void*>(kHeapBase), static_cast<size_t>(g_heap_size));   // the private heap (heap_create)
         } else if (g_heap_size) {
-            if (!UnmapViewOfFile(reinterpret_cast<void*>(kHeapBase))) {
-                DWORD e = GetLastError();
-                NXLOG_E(kTag, "shutdown: UnmapViewOfFile(heap) failed, error %lu", static_cast<unsigned long>(e));
+            if (!os::section_unmap(reinterpret_cast<void*>(kHeapBase), static_cast<size_t>(g_heap_size))) {
+                const uint32_t e = os::vm_last_error();
+                NXLOG_E(kTag, "shutdown: unmapping the heap view failed, error %lu", static_cast<unsigned long>(e));
             }
         }
-        if (g_section) CloseHandle(g_section);
+        if (g_section) os::section_close(g_section);
         g_section = nullptr;
         g_heap_size = 0;
         g_commit_bits.clear();
@@ -353,10 +363,9 @@ void shutdown() {
     {
         std::lock_guard fl(g_fixed_mu);
         for (auto& [addr, f] : g_fixed) {
-            (void)f;
-            if (!VirtualFree(reinterpret_cast<void*>(addr), 0, MEM_RELEASE)) {
-                DWORD e = GetLastError();
-                NXLOG_E(kTag, "shutdown: VirtualFree(%llx) failed, error %lu", static_cast<unsigned long long>(addr),
+            if (!os::vm_release(reinterpret_cast<void*>(addr), static_cast<size_t>(f.size))) {
+                const uint32_t e = os::vm_last_error();
+                NXLOG_E(kTag, "shutdown: releasing %llx failed, error %lu", static_cast<unsigned long long>(addr),
                         static_cast<unsigned long>(e));
             }
         }
@@ -389,16 +398,16 @@ bool reserve_fixed(uint64_t addr, uint64_t size, const char* tag) {
     size = align_up(size, kPage);
     std::lock_guard lk(g_fixed_mu);
     unmapped_release(addr, size);   // zeroed granules mapped for unmapped guest accesses ([memory] unmapped_access)
-    void* p = VirtualAlloc(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(size), MEM_RESERVE, PAGE_NOACCESS);
+    void* p = os::vm_reserve(static_cast<uintptr_t>(addr), static_cast<size_t>(size));
     if (!p) {
-        DWORD e = GetLastError();
-        NXLOG_E(kTag, "reserve %llx (+%llx) %s: VirtualAlloc failed, error %lu",
+        const uint32_t e = os::vm_last_error();
+        NXLOG_E(kTag, "reserve %llx (+%llx) %s: the range could not be reserved, error %lu",
                 static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size), tag ? tag : "",
                 static_cast<unsigned long>(e));
         return false;
     }
     if (reinterpret_cast<uint64_t>(p) != addr) {  // cannot happen with MEM_RESERVE at a fixed address; never accept it
-        VirtualFree(p, 0, MEM_RELEASE);
+        os::vm_release(p, static_cast<size_t>(size));
         NXLOG_E(kTag, "reserve %llx %s: got %p instead", static_cast<unsigned long long>(addr), tag ? tag : "", p);
         return false;
     }
@@ -415,9 +424,9 @@ bool release_fixed(uint64_t addr) {
         NXLOG_W(kTag, "release %llx: no reservation of this module starts there", static_cast<unsigned long long>(addr));
         return false;
     }
-    if (!VirtualFree(reinterpret_cast<void*>(addr), 0, MEM_RELEASE)) {
-        DWORD e = GetLastError();
-        NXLOG_E(kTag, "release %llx: VirtualFree failed, error %lu", static_cast<unsigned long long>(addr),
+    if (!os::vm_release(reinterpret_cast<void*>(addr), static_cast<size_t>(it->second.size))) {
+        const uint32_t e = os::vm_last_error();
+        NXLOG_E(kTag, "release %llx: failed, error %lu", static_cast<unsigned long long>(addr),
                 static_cast<unsigned long>(e));
         return false;
     }
@@ -430,9 +439,9 @@ bool commit(uint64_t addr, uint64_t size, Prot p) {
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);   // the write tracker keeps out of the range while it changes
-    if (!VirtualAlloc(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), MEM_COMMIT, protect_of(p))) {
-        DWORD e = GetLastError();
-        NXLOG_E(kTag, "commit %llx (+%llx): VirtualAlloc failed, error %lu", static_cast<unsigned long long>(start),
+    if (!os::vm_commit(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), os_prot(p))) {
+        const uint32_t e = os::vm_last_error();
+        NXLOG_E(kTag, "commit %llx (+%llx): failed, error %lu", static_cast<unsigned long long>(start),
                 static_cast<unsigned long long>(end - start), static_cast<unsigned long>(e));
         return false;
     }
@@ -444,9 +453,9 @@ bool decommit(uint64_t addr, uint64_t size) {
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);
-    if (!VirtualFree(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), MEM_DECOMMIT)) {
-        DWORD e = GetLastError();
-        NXLOG_E(kTag, "decommit %llx (+%llx): VirtualFree failed, error %lu", static_cast<unsigned long long>(start),
+    if (!os::vm_decommit(reinterpret_cast<void*>(start), static_cast<size_t>(end - start))) {
+        const uint32_t e = os::vm_last_error();
+        NXLOG_E(kTag, "decommit %llx (+%llx): failed, error %lu", static_cast<unsigned long long>(start),
                 static_cast<unsigned long long>(end - start), static_cast<unsigned long>(e));
         return false;
     }
@@ -457,48 +466,50 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
-    const DWORD np = protect_of(p);
+    const os::Prot np = os_prot(p);
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);   // pages the write tracker armed get this protection, not its own
-    {   // heap: the page table says whether every page is committed, so one VirtualProtect does it (no VirtualQuery over the view)
+    {   // heap: the page table says whether every page is committed, so one protect call does it (no query over the view)
         std::lock_guard hk(g_heap_mu);
         if (in_heap_view(start, end)) {
             const uint64_t p0 = (start - kHeapBase) / kPage, p1 = (end - kHeapBase) / kPage;
             bool all = true;
             for (uint64_t q = p0; q < p1 && all; ++q) all = g_heap_cls[q] != 0;
-            if (all) all = lazy_commit_locked(p0, p1);   // VirtualProtect refuses uncommitted pages
-            DWORD old = 0;
-            if (all && VirtualProtect(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), np, &old)) {
+            if (!all && os::host_kind() == os::Host::Linux) {   // the mapping table cannot tell a committed page from a reserved one there
+                NXLOG_E(kTag, "protect %llx: the range holds a page that is not committed", static_cast<unsigned long long>(start));
+                return false;
+            }
+            if (all) all = lazy_commit_locked(p0, p1);   // an uncommitted page cannot be protected
+            if (all && os::vm_protect(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), np)) {
                 std::fill(g_heap_cls.begin() + static_cast<std::ptrdiff_t>(p0), g_heap_cls.begin() + static_cast<std::ptrdiff_t>(p1),
-                          np == PAGE_NOACCESS ? uint8_t{1} : np == PAGE_READWRITE ? uint8_t{3} : uint8_t{2});
+                          np == os::Prot::None ? uint8_t{1} : np == os::Prot::RW ? uint8_t{3} : uint8_t{2});
                 g_heap_epoch.fetch_add(1, std::memory_order_seq_cst);
                 return true;
             }
         }
     }
-    // Pass 1: every page must be committed, so a failure never leaves the range half changed.
+    // Pass 1: every page must be committed (Linux: reserved, see the file comment), so a failure never leaves the range half changed.
     for (uint64_t cur = start; cur < end;) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof mbi) != sizeof mbi || mbi.RegionSize == 0) {
-            NXLOG_E(kTag, "protect %llx: VirtualQuery failed, error %lu", static_cast<unsigned long long>(cur),
-                    static_cast<unsigned long>(GetLastError()));
+        os::VmInfo vi{};
+        if (!os::vm_query(reinterpret_cast<void*>(cur), &vi) || vi.size == 0) {
+            NXLOG_E(kTag, "protect %llx: query failed, error %lu", static_cast<unsigned long long>(cur),
+                    static_cast<unsigned long>(os::vm_last_error()));
             return false;
         }
-        if (mbi.State != MEM_COMMIT) {
+        if (os::host_kind() == os::Host::Linux ? !vi.reserved : !vi.committed) {
             NXLOG_E(kTag, "protect %llx: page is not committed", static_cast<unsigned long long>(cur));
             return false;
         }
-        cur = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
+        cur = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(vi.base) + vi.size);
     }
     // Pass 2: region by region (a range can span several allocations, each has its own region).
     g_heap_epoch.fetch_add(1, std::memory_order_seq_cst);
     for (uint64_t cur = start; cur < end;) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof mbi);
-        const uint64_t chunk_end = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
-        DWORD old = 0;
-        if (!VirtualProtect(reinterpret_cast<void*>(cur), static_cast<SIZE_T>(chunk_end - cur), np, &old)) {
-            NXLOG_E(kTag, "protect %llx (+%llx): VirtualProtect failed, error %lu", static_cast<unsigned long long>(cur),
-                    static_cast<unsigned long long>(chunk_end - cur), static_cast<unsigned long>(GetLastError()));
+        os::VmInfo vi{};
+        os::vm_query(reinterpret_cast<void*>(cur), &vi);
+        const uint64_t chunk_end = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(vi.base) + vi.size);
+        if (!os::vm_protect(reinterpret_cast<void*>(cur), static_cast<size_t>(chunk_end - cur), np)) {
+            NXLOG_E(kTag, "protect %llx (+%llx): failed, error %lu", static_cast<unsigned long long>(cur),
+                    static_cast<unsigned long long>(chunk_end - cur), static_cast<unsigned long>(os::vm_last_error()));
             return false;
         }
         cur = chunk_end;
@@ -572,11 +583,10 @@ bool is_mapped(uint64_t addr, uint64_t size) {
         }
     }
     for (uint64_t cur = start; cur < end;) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof mbi) != sizeof mbi || mbi.RegionSize == 0) return false;
-        if (mbi.State != MEM_COMMIT) return false;
-        if ((mbi.Protect & 0xFF) == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) return false;
-        cur = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
+        os::VmInfo vi{};
+        if (!os::vm_query(reinterpret_cast<void*>(cur), &vi) || vi.size == 0) return false;
+        if (!vi.committed) return false;   // committed and accessible
+        cur = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(vi.base) + vi.size);
     }
     return true;
 }
@@ -600,22 +610,22 @@ bool heap_create(uint64_t reserve_bytes) {
                 static_cast<unsigned long long>(size), static_cast<unsigned long long>(kHeapMax));
         return false;
     }
-    // [memory] heap_section: auto (default) = a section unless running under Wine (memory.h), 1 = always, 0 = never. true / on / yes and
-    // false / off / no work too (#157: "false" was taken as auto, so the test kept the section)
+    // [memory] heap_section: auto (default) = a section on Windows, private memory under Wine and on Linux (memory.h), 1 = always,
+    // 0 = never. true / on / yes and false / off / no work too (#157: "false" was taken as auto, so the test kept the section)
     std::string mode = nxrt::config_get_str("memory", "heap_section", "auto");
     for (char& ch : mode) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (mode == "false" || mode == "off" || mode == "no") mode = "0";
     if (mode == "true" || mode == "on" || mode == "yes") mode = "1";
     if (mode != "0" && mode != "1" && mode != "auto" && !mode.empty())
         NXLOG_W(kTag, "[memory] heap_section = %s is not auto, 0 or 1: auto is used", mode.c_str());
-    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    const bool wine = ntdll && GetProcAddress(ntdll, "wine_get_version");
-    if (mode == "0" || (mode != "1" && wine)) {
-        void* p = VirtualAlloc(reinterpret_cast<void*>(kHeapBase), static_cast<SIZE_T>(size), MEM_RESERVE, PAGE_NOACCESS);
+    const os::Host host = os::host_kind();
+    const bool wine = host == os::Host::Wine;
+    if (mode == "0" || (mode != "1" && host != os::Host::Windows)) {
+        void* p = os::vm_reserve(static_cast<uintptr_t>(kHeapBase), static_cast<size_t>(size));
         if (reinterpret_cast<uint64_t>(p) != kHeapBase) {
-            NXLOG_E(kTag, "heap_create: VirtualAlloc(MEM_RESERVE %llu MiB) at %llx failed, error %lu", static_cast<unsigned long long>(size >> 20),
-                    static_cast<unsigned long long>(kHeapBase), static_cast<unsigned long>(GetLastError()));
-            if (p) VirtualFree(p, 0, MEM_RELEASE);
+            NXLOG_E(kTag, "heap_create: reserving %llu MiB at %llx failed, error %lu", static_cast<unsigned long long>(size >> 20),
+                    static_cast<unsigned long long>(kHeapBase), static_cast<unsigned long>(os::vm_last_error()));
+            if (p) os::vm_release(p, static_cast<size_t>(size));
             return false;
         }
         g_heap_size = size;
@@ -623,42 +633,42 @@ bool heap_create(uint64_t reserve_bytes) {
         g_heap_cls.assign(static_cast<size_t>(size / kPage), 0);
         g_committed = 0;
         NXLOG_I(kTag, "heap: private memory of %llu MiB at %llx, no section (%s): no alias views, pools import at their own address",
-                static_cast<unsigned long long>(size >> 20), static_cast<unsigned long long>(kHeapBase), wine ? "Wine" : "[memory] heap_section = 0");
+                static_cast<unsigned long long>(size >> 20), static_cast<unsigned long long>(kHeapBase),
+                mode == "0" ? "[memory] heap_section = 0" : wine ? "Wine" : "Linux");
         return true;
     }
-    HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
-                                    static_cast<DWORD>(size >> 32), static_cast<DWORD>(size & 0xFFFFFFFFu), nullptr);
+    os::Section* sec = os::section_create(size);
     if (!sec) {
-        DWORD e = GetLastError();
-        NXLOG_E(kTag, "heap_create: CreateFileMapping(%llu MiB) failed, error %lu",
+        const uint32_t e = os::vm_last_error();
+        NXLOG_E(kTag, "heap_create: creating the %llu MiB section failed, error %lu",
                 static_cast<unsigned long long>(size >> 20), static_cast<unsigned long>(e));
         return false;
     }
-    void* v = MapViewOfFileEx(sec, FILE_MAP_ALL_ACCESS, 0, 0, static_cast<SIZE_T>(size),
-                              reinterpret_cast<void*>(kHeapBase));
+    // Prot::None: no access until a page is committed (a SEC_RESERVE section's pages start uncommitted on Windows; here PROT_NONE)
+    void* v = os::section_map(sec, 0, static_cast<size_t>(size), static_cast<uintptr_t>(kHeapBase), os::Prot::None);
     if (!v) {
-        DWORD e = GetLastError();
-        NXLOG_E(kTag, "heap_create: MapViewOfFileEx at %llx failed, error %lu",
+        const uint32_t e = os::vm_last_error();
+        NXLOG_E(kTag, "heap_create: mapping the primary view at %llx failed, error %lu",
                 static_cast<unsigned long long>(kHeapBase), static_cast<unsigned long>(e));
-        CloseHandle(sec);
+        os::section_close(sec);
         return false;
     }
     if (reinterpret_cast<uint64_t>(v) != kHeapBase) {
         NXLOG_E(kTag, "heap_create: primary view landed at %p, not %llx", v, static_cast<unsigned long long>(kHeapBase));
-        UnmapViewOfFile(v);
-        CloseHandle(sec);
+        os::section_unmap(v, static_cast<size_t>(size));
+        os::section_close(sec);
         return false;
     }
     g_section = sec;
     g_heap_size = size;
     // [memory] heap_lazy_commit (default on): SetHeapSize reserves its pages and they are committed at first use. Windows only (Wine's
-    // handling of faults on uncommitted section pages is not tested), with the section.
-    g_lazy = !wine && config_get_bool("memory", "heap_lazy_commit", true);
+    // handling of faults on uncommitted section pages is not tested; on Linux a commit is an mprotect and costs nothing), with the section.
+    g_lazy = host == os::Host::Windows && config_get_bool("memory", "heap_lazy_commit", true);
     if (g_lazy) {
-        static void* veh = AddVectoredExceptionHandler(1, lazy_fault);
-        if (!veh) {
+        static void* handler = os::fault_add_handler(10, lazy_fault);   // behind the write tracker's handler (priority 20)
+        if (!handler) {
             g_lazy = false;
-            NXLOG_W(kTag, "heap_lazy_commit: AddVectoredExceptionHandler failed: the heap is committed whole");
+            NXLOG_W(kTag, "heap_lazy_commit: no fault handler: the heap is committed whole");
         } else {
             NXLOG_I(kTag, "heap: pages are committed at their first use ([memory] heap_lazy_commit)");
         }
@@ -730,23 +740,23 @@ bool heap_commit(uint64_t offset, uint64_t size) {
     // The game sets a heap of about 11 GB at boot and all of it is committed here. When the system's commit charge is near its limit (just after
     // the launcher's setup, or with a small page file) this fails, the game turns the result into nn::os OutOfMemory (0x1003) and calls svcBreak.
     // Windows grows a system-managed page file after such a failure and other processes give memory back, so wait a little and try again.
-    bool ok = VirtualAlloc(reinterpret_cast<void*>(kHeapBase + start), static_cast<SIZE_T>(end - start), MEM_COMMIT, PAGE_READWRITE) != nullptr;
-    DWORD e = ok ? 0 : GetLastError();
+    bool ok = os::vm_commit(reinterpret_cast<void*>(kHeapBase + start), static_cast<size_t>(end - start), os::Prot::RW);
+    uint32_t e = ok ? 0 : os::vm_last_error();
     for (int attempt = 1; !ok && attempt <= 40; ++attempt) {
-        if (e != ERROR_COMMITMENT_LIMIT && e != ERROR_NOT_ENOUGH_MEMORY && e != ERROR_COMMITMENT_MINIMUM) break;
+        if (!os::vm_error_is_out_of_memory(e)) break;
         if (attempt == 1)
             NXLOG_W(kTag, "heap_commit [%llx, +%llx): the system is out of commit (error %lu); waiting up to 10 s for the page file to grow",
                     static_cast<unsigned long long>(start), static_cast<unsigned long long>(end - start), static_cast<unsigned long>(e));
         lk.unlock();
-        Sleep(250);
+        os::sleep_for_ms(250);
         lk.lock();
         if (!g_heap_size || end > g_heap_size) return false;
-        ok = VirtualAlloc(reinterpret_cast<void*>(kHeapBase + start), static_cast<SIZE_T>(end - start), MEM_COMMIT, PAGE_READWRITE) != nullptr;
-        e = ok ? 0 : GetLastError();
+        ok = os::vm_commit(reinterpret_cast<void*>(kHeapBase + start), static_cast<size_t>(end - start), os::Prot::RW);
+        e = ok ? 0 : os::vm_last_error();
         if (ok) NXLOG_I(kTag, "heap_commit: committed after %d retries", attempt);
     }
     if (!ok) {
-        NXLOG_E(kTag, "heap_commit [%llx, +%llx): VirtualAlloc failed, error %lu",
+        NXLOG_E(kTag, "heap_commit [%llx, +%llx): commit failed, error %lu",
                 static_cast<unsigned long long>(start), static_cast<unsigned long long>(end - start),
                 static_cast<unsigned long>(e));
         oom_failed_locked(e);
@@ -779,8 +789,8 @@ bool heap_decommit(uint64_t offset, uint64_t size) {
     const ww::OsWriteScope wws(reinterpret_cast<void*>(kHeapBase + (offset & ~(kPage - 1))), align_up(offset + size, kPage) - (offset & ~(kPage - 1)));
     std::lock_guard lk(g_heap_mu);
     if (!g_heap_size || offset > g_heap_size || size > g_heap_size - offset) return false;   // the heap changed meanwhile
-    // VirtualFree(MEM_DECOMMIT) is refused on pages of a section view (ERROR_INVALID_PARAMETER), so the pages are made
-    // PAGE_NOACCESS through the primary view instead: guest accesses fault, the host pages stay charged to the section
+    // MEM_DECOMMIT is refused on pages of a section view (ERROR_INVALID_PARAMETER), and unmapping the pages would drop the memfd's view
+    // on Linux, so the pages are made inaccessible through the primary view instead: guest accesses fault, the host pages stay charged to the section
     // (as in smo-recomp's SetMemoryHeapSize), and the alias views still show the section's contents.
     const uint64_t start = offset & ~(kPage - 1);
     const uint64_t end = align_up(offset + size, kPage);
@@ -792,11 +802,9 @@ bool heap_decommit(uint64_t offset, uint64_t size) {
         }
         uint64_t run = p;
         while (run < end / kPage && bit_test(run)) run++;
-        DWORD old = 0;
-        if (!VirtualProtect(reinterpret_cast<void*>(kHeapBase + p * kPage), static_cast<SIZE_T>((run - p) * kPage),
-                            PAGE_NOACCESS, &old)) {
-            DWORD e = GetLastError();
-            NXLOG_E(kTag, "heap_decommit [%llx, +%llx): VirtualProtect failed, error %lu",
+        if (!os::vm_protect(reinterpret_cast<void*>(kHeapBase + p * kPage), static_cast<size_t>((run - p) * kPage), os::Prot::None)) {
+            const uint32_t e = os::vm_last_error();
+            NXLOG_E(kTag, "heap_decommit [%llx, +%llx): protect failed, error %lu",
                     static_cast<unsigned long long>(p * kPage), static_cast<unsigned long long>((run - p) * kPage),
                     static_cast<unsigned long>(e));
             return false;
@@ -833,9 +841,7 @@ uint64_t limits_ram_bytes() {
     static const uint64_t r = [] {
         const int64_t test_gb = config_get_int("memory", "test_ram_gb", 0);
         if (test_gb > 0) return static_cast<uint64_t>(test_gb) << 30;
-        MEMORYSTATUSEX ms{};
-        ms.dwLength = sizeof ms;
-        return GlobalMemoryStatusEx(&ms) ? static_cast<uint64_t>(ms.ullTotalPhys) : uint64_t{0};
+        return os::physical_memory_bytes();
     }();
     return r;
 }
@@ -920,22 +926,20 @@ uint64_t heap_alias(uint64_t offset, uint64_t size, uint64_t at, Prot p) {
         return 0;
     }
     if (!lazy_commit_locked(offset / kPage, (offset + size) / kPage)) return 0;   // a view of uncommitted section pages would fault
-    const DWORD access = (p == Prot::R) ? FILE_MAP_READ : FILE_MAP_ALL_ACCESS;
-    const DWORD off_hi = static_cast<DWORD>(offset >> 32);
-    const DWORD off_lo = static_cast<DWORD>(offset & 0xFFFFFFFFu);
+    const os::Prot oprot = p == Prot::R ? os::Prot::R : os::Prot::RW;
 
     ww::ban_section(offset, size);   // before the view exists: writes through it would not fault in the primary view
     if (at != 0) {
-        void* v = MapViewOfFileEx(g_section, access, off_hi, off_lo, static_cast<SIZE_T>(size), reinterpret_cast<void*>(at));
+        void* v = os::section_map(g_section, offset, static_cast<size_t>(size), static_cast<uintptr_t>(at), oprot);
         if (!v) {
-            DWORD e = GetLastError();
-            NXLOG_E(kTag, "heap_alias at %llx (section %llx, +%llx): MapViewOfFileEx failed, error %lu",
+            const uint32_t e = os::vm_last_error();
+            NXLOG_E(kTag, "heap_alias at %llx (section %llx, +%llx): mapping the view failed, error %lu",
                     static_cast<unsigned long long>(at), static_cast<unsigned long long>(offset),
                     static_cast<unsigned long long>(size), static_cast<unsigned long>(e));
             return 0;
         }
         if (reinterpret_cast<uint64_t>(v) != at) {
-            UnmapViewOfFile(v);
+            os::section_unmap(v, static_cast<size_t>(size));
             NXLOG_E(kTag, "heap_alias: view landed at %p, not %llx", v, static_cast<unsigned long long>(at));
             return 0;
         }
@@ -950,7 +954,7 @@ uint64_t heap_alias(uint64_t offset, uint64_t size, uint64_t at, Prot p) {
     for (int tries = 0; tries < kAliasTries; tries++) {
         cand = find_free_alias(cand, size);
         if (!cand) break;
-        void* v = MapViewOfFileEx(g_section, access, off_hi, off_lo, static_cast<SIZE_T>(size), reinterpret_cast<void*>(cand));
+        void* v = os::section_map(g_section, offset, static_cast<size_t>(size), static_cast<uintptr_t>(cand), oprot);
         if (v && reinterpret_cast<uint64_t>(v) == cand) {
             g_aliases.emplace(cand, Alias{size, offset});
             g_alias_used[cand] = size;
@@ -958,9 +962,10 @@ uint64_t heap_alias(uint64_t offset, uint64_t size, uint64_t at, Prot p) {
                     static_cast<unsigned long long>(size), static_cast<unsigned long long>(cand));
             return cand;
         }
-        if (v) UnmapViewOfFile(v);
+        const uint32_t err = os::vm_last_error();
+        if (v) os::section_unmap(v, static_cast<size_t>(size));
         NXLOG_W(kTag, "heap_alias: %llx is taken (error %lu): marking it unusable",
-                static_cast<unsigned long long>(cand), static_cast<unsigned long>(GetLastError()));
+                static_cast<unsigned long long>(cand), static_cast<unsigned long>(err));
         g_alias_used[cand] = size;  // refused by the kernel: never offer it again
     }
     NXLOG_E(kTag, "heap_alias: no free range for %llx bytes in the alias region", static_cast<unsigned long long>(size));
@@ -971,10 +976,20 @@ void* heap_private_view(uint64_t offset, uint64_t size) {
     std::lock_guard lk(g_heap_mu);
     if (!g_section || size == 0 || offset % kAllocGranularity || offset > g_heap_size || size > g_heap_size - offset) return nullptr;
     if (!lazy_commit_locked(offset / kPage, (offset + size) / kPage)) return nullptr;
-    return MapViewOfFile(g_section, FILE_MAP_ALL_ACCESS, static_cast<DWORD>(offset >> 32), static_cast<DWORD>(offset & 0xFFFFFFFFu), static_cast<SIZE_T>(size));
+    void* v = os::section_map(g_section, offset, static_cast<size_t>(size), 0, os::Prot::RW);
+    if (v) g_private_views[v] = size;
+    return v;
 }
 
-bool heap_private_view_unmap(void* view) { return view && UnmapViewOfFile(view) != 0; }
+bool heap_private_view_unmap(void* view) {
+    if (!view) return false;
+    std::lock_guard lk(g_heap_mu);
+    auto it = g_private_views.find(view);
+    if (it == g_private_views.end()) return false;
+    const bool ok = os::section_unmap(view, static_cast<size_t>(it->second));
+    g_private_views.erase(it);
+    return ok;
+}
 
 bool heap_alias_unmap(uint64_t view_addr) {
     std::lock_guard lk(g_heap_mu);
@@ -983,9 +998,9 @@ bool heap_alias_unmap(uint64_t view_addr) {
         NXLOG_W(kTag, "heap_alias_unmap: %llx is not an alias view", static_cast<unsigned long long>(view_addr));
         return false;
     }
-    if (!UnmapViewOfFile(reinterpret_cast<void*>(view_addr))) {
-        NXLOG_E(kTag, "heap_alias_unmap %llx: UnmapViewOfFile failed, error %lu",
-                static_cast<unsigned long long>(view_addr), static_cast<unsigned long>(GetLastError()));
+    if (!os::section_unmap(reinterpret_cast<void*>(view_addr), static_cast<size_t>(it->second.size))) {
+        NXLOG_E(kTag, "heap_alias_unmap %llx: unmapping failed, error %lu",
+                static_cast<unsigned long long>(view_addr), static_cast<unsigned long>(os::vm_last_error()));
         return false;
     }
     g_alias_used.erase(view_addr);

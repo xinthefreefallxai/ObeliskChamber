@@ -3,7 +3,15 @@
 // Freeze watchdog (declared in nxrt/diag.h): a thread that notices when diag_frame_tick() stops advancing and then dumps
 // every registered thread's host stack and guest registers to the log and a report file. It also honours a
 // "dump_threads" request file next to the exe.
+// Linux: no thread is suspended. Each registered thread is sampled with os::thread_sample (a real-time signal whose handler copies RIP, RSP and
+// RBP; the thread keeps running, so the dump's stacks are walked along the frame pointers: nxrt and lifted code need -fno-omit-frame-pointer
+// for complete stacks). A thread that blocks the signal or cannot be reached in 200 ms shows "could not read thread context". CPU times
+// come from /proc/self/task/<tid>/stat. The dump request file is <exe dir>/dump_threads (or dump_threads.<pid>).
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -25,6 +33,9 @@
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/runlog.h"
+#include "nxrt/os/proc.h"
+#include "nxrt/os/thread.h"
+#include "nxrt/os/time.h"
 #include "nxrt/symbols.h"
 #include "stackwalk.h"
 
@@ -72,7 +83,7 @@ void collect_threads(std::vector<ThreadDump>& out) {
         std::vector<ThreadRecord>& v;
         ~Release() { diag_threads_release(v); }   // runs on every path; CloseHandle does not allocate, and all threads are resumed by then
     } release{recs};
-    const DWORD self = GetCurrentThreadId();
+    const uint32_t self = static_cast<uint32_t>(os::thread_current_id());
     out.clear();
     out.reserve(recs.size());
     for (ThreadRecord& r : recs) {
@@ -80,6 +91,41 @@ void collect_threads(std::vector<ThreadDump>& out) {
         out.emplace_back();
         out.back().rec = r;                // copy: recs keeps the handle so the release above closes it
     }
+#ifndef _WIN32
+    for (ThreadDump& d : out) {
+        d.cpu_user_ms = d.cpu_kernel_ms = 0;
+        if (FILE* f = std::fopen(("/proc/self/task/" + std::to_string(d.rec.host_tid) + "/stat").c_str(), "r")) {
+            char line[1024];
+            if (std::fgets(line, sizeof line, f)) {
+                if (const char* rp = std::strrchr(line, ')')) {
+                    unsigned long long ut = 0, st = 0;   // fields 14 and 15, after "state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt"
+                    if (std::sscanf(rp + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) == 2) {
+                        const long hz = sysconf(_SC_CLK_TCK) > 0 ? sysconf(_SC_CLK_TCK) : 100;
+                        d.cpu_user_ms = ut * 1000 / static_cast<uint64_t>(hz);
+                        d.cpu_kernel_ms = st * 1000 / static_cast<uint64_t>(hz);
+                    }
+                }
+            }
+            std::fclose(f);
+        }
+        os::ThreadPos pos;
+        if (!os::thread_sample(d.rec.host_tid, &pos, 200)) {
+            d.status = Status::NoContext;
+            continue;
+        }
+        detail::HostContext hc;
+        hc.Rip = pos.pc, hc.Rsp = pos.sp, hc.Rbp = pos.bp;
+        d.nframes = detail::capture_stack(&hc, d.frames, kMaxFrames);
+        if (d.rec.ctx) {
+            ::Ctx* c = d.rec.ctx;
+            d.guest_lr = lr(c);
+            d.guest_sp = sp(c);
+            d.guest_fp = fp(c);
+            d.have_guest = true;
+        }
+        d.status = Status::Ok;
+    }
+#else
     for (ThreadDump& d : out) {
         HANDLE h = static_cast<HANDLE>(d.rec.host_handle);
         if (h) {
@@ -124,6 +170,7 @@ void collect_threads(std::vector<ThreadDump>& out) {
         d.guest_sp = gsp;
         d.guest_fp = gfp;
     }
+#endif
     for (ThreadDump& d : out) d.rec.host_handle = nullptr;   // the copies are about to dangle; phase two never needs them
 }
 
@@ -243,10 +290,26 @@ std::string emit_dump(const std::string& report_path, const std::string& header)
 }
 
 std::string exe_path() {
+#ifdef _WIN32
     char b[4096];
     const DWORD n = GetModuleFileNameA(nullptr, b, sizeof b);
     return std::string(b, n);
+#else
+    return os::exe_path();
+#endif
 }
+
+#ifdef _WIN32
+constexpr const char* kRequestName = "\\dump_threads";
+bool request_exists(const std::string& p) { return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+void request_remove(const std::string& p) { DeleteFileA(p.c_str()); }
+uint32_t this_pid() { return GetCurrentProcessId(); }
+#else
+constexpr const char* kRequestName = "/dump_threads";
+bool request_exists(const std::string& p) { return access(p.c_str(), F_OK) == 0; }
+void request_remove(const std::string& p) { unlink(p.c_str()); }
+uint32_t this_pid() { return os::process_id(); }
+#endif
 
 std::string exe_dir(const std::string& path) {
     const size_t s = path.find_last_of("\\/");
@@ -305,10 +368,10 @@ void run_loop(Control* c) {
             fired = false;  // a tick (or a progress heartbeat) re-arms the watchdog
         }
         // <exe dir>\dump_threads (whichever process sees it first) or <exe dir>\dump_threads.<pid> (this process only)
-        const std::string own_request = c->request_path + "." + std::to_string(GetCurrentProcessId());
-        const bool own = GetFileAttributesA(own_request.c_str()) != INVALID_FILE_ATTRIBUTES;
-        if (own || GetFileAttributesA(c->request_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            DeleteFileA(own ? own_request.c_str() : c->request_path.c_str());
+        const std::string own_request = c->request_path + "." + std::to_string(this_pid());
+        const bool own = request_exists(own_request);
+        if (own || request_exists(c->request_path)) {
+            request_remove(own ? own_request : c->request_path);
             std::string header;
             appendf(header, "THREAD DUMP REQUESTED (frame count %llu)", static_cast<unsigned long long>(frames));
             emit_dump(c->report_path, header);
@@ -368,7 +431,7 @@ void watchdog_start(const WatchdogOptions& opt) {
     if (!(c.boot_threshold_s > 0)) c.boot_threshold_s = secs;
     c.poll_ms = opt.poll_ms ? opt.poll_ms : 1;
     c.report_path = opt.report_path ? std::string(opt.report_path) : default_report_path(exe);
-    c.request_path = exe_dir(exe) + "\\dump_threads";
+    c.request_path = exe_dir(exe) + kRequestName;
     c.on_fire = opt.on_fire;
     c.user = opt.user;
     {
@@ -407,13 +470,13 @@ void diag_frame_tick_nolisten() { g_frames.fetch_add(1, std::memory_order_relaxe
 static void test_freeze_check() {
     static const double after = config_get_double("test", "freeze_after_s", 0.0);
     if (after <= 0) return;
-    static const ULONGLONG t0 = GetTickCount64();
-    if (static_cast<double>(GetTickCount64() - t0) < after * 1000.0) return;
+    static const auto t0 = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() < after * 1000.0) return;
     static std::atomic<bool> once{false};
     if (once.exchange(true)) return;
     NXLOG_W("watchdog", "[test] freeze_after_s = %.0f: this thread stops now", after);
     log_flush();
-    for (;;) Sleep(60000);
+    for (;;) os::sleep_for_ms(60000);
 }
 
 void diag_frame_tick() {

@@ -14,10 +14,12 @@
 // several symbols that the system fonts carry, so Chinese, Korean and the Nintendo symbols do not render with it.
 //
 // Lookup, per slot: a real dump file in [pl] font_dir (FontStandard.bfttf ... in BFTTF form, decrypted here) replaces its slot; otherwise the
-// first existing DejaVuSans.ttf of: [pl] font_dir, fonts\ next to the exe, assets\fonts\ under the working directory, the exe's folder.
+// first existing DejaVuSans.ttf of: [pl] font_dir, fonts/ next to the exe, assets/fonts/ under the working directory, the exe's folder.
 // When no TTF at all is found every slot still gets its 8-byte header with size 0 and a warning is logged once.
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include "nxrt/os/proc.h"
 #endif
 
 #include <algorithm>
@@ -120,7 +122,9 @@ std::filesystem::path exe_dir() {
     if (n == 0 || n >= MAX_PATH) return {};
     return std::filesystem::path(buf).parent_path();
 #else
-    return {};
+    const std::string exe = os::exe_path();
+    if (exe.empty()) return {};
+    return std::filesystem::path(std::u8string(exe.begin(), exe.end())).parent_path();
 #endif
 }
 

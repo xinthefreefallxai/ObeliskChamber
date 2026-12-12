@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // S34: gauges, the soak sampler, and the per-thread cache of the indirect-call dispatch.
+#ifdef _WIN32
 #include <windows.h>
+#endif
+
+#include "test_platform.h"
 
 #include <atomic>
 #include <chrono>
@@ -30,6 +34,7 @@ int64_t find_gauge(const char* name, bool* found = nullptr) {
     return -1;
 }
 
+#ifdef _WIN32
 // SEH helper (no C++ objects in the frame): the exception code a guest call to `addr` raises, or 0 when it returns.
 DWORD call_and_catch(uint64_t addr) {
     ::Ctx c{};
@@ -40,6 +45,7 @@ DWORD call_and_catch(uint64_t addr) {
     }
     return 0;
 }
+#endif
 
 std::atomic<int> g_a_calls{0}, g_b_calls{0};
 void fn_a(::Ctx*) { g_a_calls++; }
@@ -78,9 +84,7 @@ NXTEST(gauge_register_again_replaces) {
 }
 
 NXTEST(soak_sampler_writes_json_lines) {
-    char tmp[MAX_PATH];
-    GetTempPathA(sizeof tmp, tmp);
-    const std::string path = std::string(tmp) + "nxrt_soak_test_" + std::to_string(GetCurrentProcessId()) + ".jsonl";
+    const std::string path = nxtest::temp_dir() + "nxrt_soak_test_" + std::to_string(nxtest::process_id()) + ".jsonl";
     std::remove(path.c_str());
     nxrt::config_set("diag", "soak_csv", path.c_str());
     nxrt::config_set("diag", "soak_interval_s", "0.5");
@@ -160,9 +164,7 @@ NXTEST(dispatch_cache_colliding_addresses) {
 }
 
 NXTEST(sampling_profiler_writes_folded_stacks) {
-    char tmp[MAX_PATH];
-    GetTempPathA(sizeof tmp, tmp);
-    const std::string path = std::string(tmp) + "nxrt_prof_test_" + std::to_string(GetCurrentProcessId()) + ".folded";
+    const std::string path = nxtest::temp_dir() + "nxrt_prof_test_" + std::to_string(nxtest::process_id()) + ".folded";
     std::remove(path.c_str());
     nxrt::config_set("prof", "sample_hz", "200");
     nxrt::config_set("prof", "sample_out", path.c_str());
@@ -200,8 +202,11 @@ NXTEST(sampling_profiler_writes_folded_stacks) {
 NXTEST(dispatch_guest_call_to_zero_traps) {
     // An empty cache entry is {0, nullptr}: a call to address 0 must not "hit" it (that would jump to host address 0, an access violation)
     // but reach the guest trap (0xE0000001). Twice: the second call runs on a cache the first one has touched.
+    NXTEST_WINDOWS_ONLY("the guest trap is caught as structured exception 0xE0000001");
+#ifdef _WIN32
     CHECK_EQ(call_and_catch(0), 0xE0000001u);
     CHECK_EQ(call_and_catch(0), 0xE0000001u);
+#endif
 }
 
 NXTEST(diag_threads_dup_handles_survive_unregister) {
@@ -221,8 +226,13 @@ NXTEST(diag_threads_dup_handles_survive_unregister) {
     for (auto& r : recs)
         if (r.name == "dup-test") {
             found = true;
+#ifdef _WIN32
             CHECK(r.host_handle != nullptr);
             CHECK_EQ(GetThreadId(static_cast<HANDLE>(r.host_handle)), r.host_tid);   // still a valid handle to that thread
+#else
+            CHECK(r.host_handle == nullptr);                                         // Linux: no thread handles, the record keeps the thread id
+            CHECK(r.host_tid != 0);
+#endif
         }
     CHECK(found);
     nxrt::diag_threads_release(recs);

@@ -5,8 +5,12 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <windows.h>
 #include <winioctl.h>
+#endif
+
+#include "test_platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -87,7 +91,7 @@ struct TempTree {
         std::error_code ec;
         std::wstring base = std::filesystem::temp_directory_path(ec).wstring();
         while (!base.empty() && base.back() == L'\\') base.pop_back();   // the temp path ends with a separator
-        root = std::filesystem::path(L"\\\\?\\" + base + L"\\nxrt_romfs_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+        root = std::filesystem::path(L"\\\\?\\" + base + L"\\nxrt_romfs_" + std::to_wstring(nxtest::process_id()) + L"_" +
                                      std::to_wstring(seq++));
         std::filesystem::create_directories(root, ec);
     }
@@ -612,6 +616,7 @@ NXTEST(romfs_file_over_4gib) {
     TempTree t;
     const uint64_t kBig = 5ull << 30;
     const auto big = t.root / "a_big.bin";
+#ifdef _WIN32
     HANDLE h = CreateFileW(big.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         nxtest::skip("cannot create the 5 GiB test file");
@@ -635,6 +640,23 @@ NXTEST(romfs_file_over_4gib) {
     DWORD wrote = 0;
     bool ok = SetFilePointerEx(h, at, nullptr, FILE_BEGIN) && WriteFile(h, marker.data(), 64, &wrote, nullptr) && wrote == 64;
     CloseHandle(h);
+#else
+    nxrt::os::File* h = nxrt::os::file_open_rw_create(big.string());
+    if (!h) {
+        nxtest::skip("cannot create the 5 GiB test file");
+        return;
+    }
+    // a file made longer by resizing is sparse on Linux file systems that support it (tmpfs, ext4, xfs, btrfs): no disk space is taken
+    if (!nxrt::os::file_resize(h, kBig)) {
+        nxrt::os::file_close(h);
+        nxtest::skip("the volume does not take a sparse 5 GiB file");
+        return;
+    }
+    // markers around the 4 GiB point of the file: image offset 0x100000000 is file offset 0xFFFFFE00
+    const std::vector<uint8_t> marker = pattern(64, 99);
+    const bool ok = nxrt::os::file_write_at(h, 0xFFFFFF00ull, marker.data(), 64) == 64;
+    nxrt::os::file_close(h);
+#endif
     CHECK(ok);
     const std::vector<uint8_t> after = pattern(4100, 5);
     {

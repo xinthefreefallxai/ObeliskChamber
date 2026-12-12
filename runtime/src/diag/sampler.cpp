@@ -15,7 +15,16 @@
 // each slow frame of the log has its own stacks. Nothing is suspended while frames come in time. sample_hz defaults to 500 then, frames of
 // modules without a linker map are written with their exact offset (fefw_rt.dll: resolve against its map) and lifted game code as
 // f_<guest address> of the function. `hitch_report.py`'s companion `prof_hitch.py` (tools/perf) prints the top frames per slow frame.
+// Linux: nothing is suspended. os::thread_sample sends each thread a real-time signal whose handler copies RIP/RSP/RBP out of the interrupted
+// context (the thread keeps running; a few microseconds per sample), the stack is walked along the frame pointers (stackwalk.h: nxrt and the
+// lifted code must keep them), and the symbols come from the exe's ELF symbol table (symbols.h). A thread in a system call is the one whose
+// RIP is at or just after a `syscall` instruction (an interrupted, restarted call has RIP at it). A thread that does not answer in 20 ms
+// (signal blocked) is skipped for that sample.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <strings.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -33,6 +42,8 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/os/proc.h"
+#include "nxrt/os/thread.h"
 #include "nxrt/symbols.h"
 #include "stackwalk.h"
 
@@ -83,9 +94,21 @@ uint32_t name_index(State& s, const std::string& n) {
 // True when the two bytes before `ip` are a `syscall` instruction (0F 05): the thread is inside a system call. No C++ objects here (SEH).
 bool after_syscall(uint64_t ip) {
     uint8_t b[2] = {0, 0};
+#ifdef _WIN32
     SIZE_T got = 0;
     if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(ip - 2), b, 2, &got) || got != 2) return false;   // no fault if the page is not mapped
     return b[0] == 0x0F && b[1] == 0x05;
+#else
+    if (detail::readable_range(ip - 2, 2)) {   // just after a syscall (it returned or is being left)
+        std::memcpy(b, reinterpret_cast<const void*>(ip - 2), 2);
+        if (b[0] == 0x0F && b[1] == 0x05) return true;
+    }
+    if (detail::readable_range(ip, 2)) {       // on it: a blocked call the signal interrupted is restarted from the instruction
+        std::memcpy(b, reinterpret_cast<const void*>(ip), 2);
+        return b[0] == 0x0F && b[1] == 0x05;
+    }
+    return false;
+#endif
 }
 
 void flush_samples(State& s);
@@ -121,6 +144,7 @@ void loop() {
         batch.assign(recs.size(), Sample{});
         std::vector<char> ok(recs.size(), 0);
         for (size_t i = 0; i < recs.size(); i++) {
+#ifdef _WIN32
             HANDLE h = static_cast<HANDLE>(recs[i].host_handle);
             if (!h || recs[i].host_tid == GetCurrentThreadId()) continue;
             if (!s.only.empty() && std::find(s.only.begin(), s.only.end(), recs[i].name) == s.only.end()) continue;
@@ -135,6 +159,17 @@ void loop() {
                 ok[i] = batch[i].n > 0;
             }
             ResumeThread(h);
+#else
+            if (recs[i].host_tid == static_cast<uint32_t>(os::thread_current_id())) continue;
+            if (!s.only.empty() && std::find(s.only.begin(), s.only.end(), recs[i].name) == s.only.end()) continue;
+            os::ThreadPos pos;
+            if (!os::thread_sample(recs[i].host_tid, &pos, 20)) continue;
+            detail::HostContext hc;
+            hc.Rip = pos.pc, hc.Rsp = pos.sp, hc.Rbp = pos.bp;
+            batch[i].n = static_cast<uint8_t>(detail::capture_stack(&hc, batch[i].frames, kDepth));
+            batch[i].waiting = after_syscall(pos.pc) ? 1 : 0;
+            ok[i] = batch[i].n > 0;
+#endif
         }
         const std::vector<std::string> names = [&] {   // the names are copied: the records go away with the handles
             std::vector<std::string> n;
@@ -155,6 +190,20 @@ void loop() {
     }
 }
 
+// The main executable's module name (symbols_lookup names it by file name): on Windows any .exe, on Linux the running exe's own name.
+bool is_exe_module(const std::string& m) {
+#ifdef _WIN32
+    return m.size() > 4 && _stricmp(m.c_str() + m.size() - 4, ".exe") == 0;
+#else
+    static const std::string exe = [] {
+        const std::string p = os::exe_path();
+        const size_t sl = p.find_last_of('/');
+        return sl == std::string::npos ? p : p.substr(sl + 1);
+    }();
+    return !m.empty() && m == exe;
+#endif
+}
+
 std::string frame_name(uint64_t addr, std::unordered_map<uint64_t, std::string>& cache, const std::vector<std::string>& offsets) {
     auto it = cache.find(addr);
     if (it != cache.end()) return it->second;
@@ -171,7 +220,7 @@ std::string frame_name(uint64_t addr, std::unordered_map<uint64_t, std::string>&
             std::snprintf(b, sizeof b, "+0x%llx", static_cast<unsigned long long>(si.sym_offset));
             n += b;
         }
-    } else if (const uint64_t g = si.module.size() > 4 && _stricmp(si.module.c_str() + si.module.size() - 4, ".exe") == 0 ? guest_function_of(addr) : 0) {
+    } else if (const uint64_t g = is_exe_module(si.module) ? guest_function_of(addr) : 0) {
         // lifted game code (an exe without a linker map): the guest function
         char b[32];
         std::snprintf(b, sizeof b, "f_%llx", static_cast<unsigned long long>(g));

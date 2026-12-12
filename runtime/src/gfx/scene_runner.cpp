@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The frame loop of the graphics shell (scene.h: run_scene). The order inside one frame is the low-latency design: wait for the
 // frame's scheduled start (FrameLimiter), THEN pump the platform and read input, then record and present.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 
@@ -9,11 +11,14 @@
 #include "nxrt/frame_limiter.h"
 #include "nxrt/input.h"
 #include "nxrt/log.h"
+#include "nxrt/os/thread.h"
 #include "nxrt/overlay.h"
 #include "nxrt/platform.h"
 #include "nxrt/scene.h"
 
 namespace nxrt::gfx {
+
+void wait_screenshot_writes();   // vk_renderer.cpp: screenshots are encoded on a worker
 
 SceneRunResult run_scene(const SceneRunDesc& desc) {
     // Environment switches for automated runs (also ini keys): [gfx] headless / NXRT_GFX_HEADLESS=1 runs offscreen without a
@@ -91,6 +96,7 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
             overlay->install_on_renderer();
         }
 
+#ifdef _WIN32
         DWORD old_class = 0;
         int old_prio = 0;
         if (d.boost_priority) {
@@ -99,6 +105,10 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
             SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         }
+#else
+        // Linux: best effort, the thread's nice value (a raise needs CAP_SYS_NICE or an rlimit; without it nothing changes). No process class.
+        if (d.boost_priority) os::thread_set_priority(os::Priority::TimeCritical);
+#endif
 
         input::queue_clear();
         dev->validation_reset();
@@ -148,10 +158,14 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
         const uint64_t t1 = FrameLimiter::now_ns();
         rend->wait_idle();
 
+#ifdef _WIN32
         if (d.boost_priority) {
             SetThreadPriority(GetCurrentThread(), old_prio);
             SetPriorityClass(GetCurrentProcess(), old_class);
         }
+#else
+        if (d.boost_priority) os::thread_set_priority(os::Priority::Normal);
+#endif
         res.frames = rendered;
         res.input_to_submit_mean_ms = lat_n ? lat_sum / static_cast<double>(lat_n) : 0;
         res.input_to_submit_max_ms = lat_max;
@@ -169,6 +183,7 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
         platform::destroy_window();
         platform::shutdown();
     }
+    wait_screenshot_writes();   // a caller reads the screenshot file as soon as the run returns
     res.ok = true;
     return res;
 }

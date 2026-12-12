@@ -7,11 +7,32 @@
 #endif
 #include "bc7e_cpp.h"
 
+#if defined(_WIN32)
 #include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
 #include <stdlib.h>
 
 namespace bc7e_cpp {
 namespace {
+
+#if !defined(_WIN32)
+void cpuid_leaf(int r[4], unsigned leaf, unsigned sub) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __cpuid_count(leaf, sub, a, b, c, d);
+    r[0] = static_cast<int>(a); r[1] = static_cast<int>(b); r[2] = static_cast<int>(c); r[3] = static_cast<int>(d);
+}
+#undef __cpuid
+#define __cpuid(r, leaf) cpuid_leaf(r, leaf, 0)
+#define __cpuidex(r, leaf, sub) cpuid_leaf(r, leaf, sub)
+unsigned long long xgetbv0() {
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return (static_cast<unsigned long long>(hi) << 32) | lo;
+}
+#define _xgetbv(x) xgetbv0()
+#endif
 
 bool cpu_has_avx2_fma() {
     int r[4];

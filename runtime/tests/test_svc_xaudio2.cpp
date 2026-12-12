@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The XAudio2 host sink (src/services/audio_xaudio2.cpp). Device-dependent cases skip when open() fails (no audio device).
+// The platform host audio sink: XAudio2 on Windows (src/services/audio_xaudio2.cpp), SDL3 on Linux (src/services/audio_sdl.cpp). The
+// cases and their names are the same on both; device-dependent ones skip when open() fails (no audio device).
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -13,6 +14,14 @@ NXTEST_GROUP(svc_xaudio2)
 using namespace nxrt;
 
 namespace {
+
+#ifdef _WIN32
+std::shared_ptr<audio::AudioSink> make_sink() { return audio::make_xaudio2_sink(); }
+constexpr const char* kSinkName = "xaudio2";
+#else
+std::shared_ptr<audio::AudioSink> make_sink() { return audio::make_sdl_sink(); }
+constexpr const char* kSinkName = "sdl";
+#endif
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr uint32_t kRate = 48000;
@@ -33,13 +42,13 @@ void fill_sine(std::vector<int16_t>& out, uint32_t frames, uint32_t channels, do
 }  // namespace
 
 NXTEST(xaudio2_factory_returns_sink) {
-    std::shared_ptr<audio::AudioSink> s = audio::make_xaudio2_sink();
+    std::shared_ptr<audio::AudioSink> s = make_sink();
     CHECK(s != nullptr);
-    if (s) CHECK_EQ(std::string(s->name()), std::string("xaudio2"));
+    if (s) CHECK_EQ(std::string(s->name()), std::string(kSinkName));
 }
 
 NXTEST(xaudio2_stereo_100ms_queues_and_accepts_all) {
-    auto s = audio::make_xaudio2_sink();
+    auto s = make_sink();
     REQUIRE(s != nullptr);
     if (!s->open(kRate, 2)) {
         nxtest::skip("no audio device");
@@ -61,7 +70,7 @@ NXTEST(xaudio2_stereo_100ms_queues_and_accepts_all) {
 }
 
 NXTEST(xaudio2_overfill_drops_and_does_not_crash) {
-    auto s = audio::make_xaudio2_sink();
+    auto s = make_sink();
     REQUIRE(s != nullptr);
     if (!s->open(kRate, 2)) {
         nxtest::skip("no audio device");
@@ -82,7 +91,7 @@ NXTEST(xaudio2_overfill_drops_and_does_not_crash) {
 }
 
 NXTEST(xaudio2_reopen_six_channels) {
-    auto s = audio::make_xaudio2_sink();
+    auto s = make_sink();
     REQUIRE(s != nullptr);
     if (!s->open(kRate, 2)) {
         nxtest::skip("no audio device");
@@ -102,7 +111,7 @@ NXTEST(xaudio2_reopen_six_channels) {
 }
 
 NXTEST(xaudio2_double_close_is_safe) {
-    auto s = audio::make_xaudio2_sink();
+    auto s = make_sink();
     REQUIRE(s != nullptr);
     s->close();   // never opened
     s->close();
@@ -115,7 +124,7 @@ NXTEST(xaudio2_double_close_is_safe) {
 }
 
 NXTEST(xaudio2_rejects_bad_channel_count) {
-    auto s = audio::make_xaudio2_sink();
+    auto s = make_sink();
     REQUIRE(s != nullptr);
     CHECK(!s->open(kRate, 4));
     CHECK_EQ(s->write(nullptr, 0), 0u);

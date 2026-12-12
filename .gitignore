@@ -49,3 +49,6 @@ fefw.ini
 recomp/tests/guest_fns.inc
 recomp/tests/cull_fns.inc
 recomp/tests/cull_screen_fns.inc
+
+# libvpx sources fetched by runtime/scripts/fetch_libvpx.sh
+runtime/third_party/libvpx/

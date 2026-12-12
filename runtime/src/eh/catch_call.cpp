@@ -20,7 +20,7 @@ extern "C" void nx_catch_call(Ctx* c, void (*body)(Ctx*, uint64_t)) {
     const uint32_t saved_cb_flags = nxrt::host_callback_flags();   // a host bit set inside a guest callback the exception left
     volatile uint64_t pad = 0;
     for (;;) {
-        if (setjmp(rec.jb) == 0) {
+        if (NXRT_SETJMP(rec.jb) == 0) {
             body(c, pad);
             break;
         }

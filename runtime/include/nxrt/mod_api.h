@@ -2,10 +2,11 @@
  * Code mods as DLLs: the interface between the runtime and a mod (services/mods_dll.cpp loads them).
  *
  * A mod is a folder under [fs] mods in the layout emulators use. Its exefs/ (where an emulator mod keeps IPS patches, which are not
- * applied here because the game code is compiled ahead of time) may also hold DLLs: every *.dll there is loaded when play mode starts,
+ * applied here because the game code is compiled ahead of time) may also hold DLLs: every *.dll there (Linux: *.so, shared objects built
+ * with -fPIC; the game executable exports the runtime symbols a mod links against) is loaded when play mode starts,
  * in the order of the mods (sorted by name, as for RomFS), and its export
  *
- *     extern "C" __declspec(dllexport) int nxmod_init(const NxModApi* api, const char* mod_dir);
+ *     extern "C" NXMOD_EXPORT int nxmod_init(const NxModApi* api, const char* mod_dir);   (NXMOD_EXPORT is __declspec(dllexport) on Windows)
  *
  * is called once at the game's first frame boundary, on the main thread, with mod_dir = the mod's folder (UTF-8). By then the game's
  * modules are mapped and relocated, so nxmod_init can check the game's code and data (e.g. a signature check of the build it targets).
@@ -45,7 +46,7 @@
  *     rows to one table no longer overwrite each other. Because the file system is set up before nxmod_init runs, a mod that edits
  *     files also exports
  *
- *         extern "C" __declspec(dllexport) int nxmod_early(const NxModApi* api, const char* mod_dir);
+ *         extern "C" NXMOD_EXPORT int nxmod_early(const NxModApi* api, const char* mod_dir);
  *
  *     which is called as soon as the DLL is loaded. The game is not in memory yet: only log, edit_file and the version 3 helpers
  *     (mod folders, host files, zstd, memory) may be used there. Nonzero = the mod declines, as for nxmod_init.
@@ -87,6 +88,18 @@ extern "C" {
 #endif
 
 #define NXMOD_API_VERSION 6u
+
+/* The export of a mod's entry points: __declspec(dllexport) on Windows (a *.dll in exefs/), default symbol visibility on Linux (a *.so
+ * built with -fvisibility=hidden still exports these two). Put it before the return type: extern "C" NXMOD_EXPORT int nxmod_init(...). */
+#ifndef NXMOD_EXPORT
+#if defined(_WIN32)
+#define NXMOD_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#define NXMOD_EXPORT __attribute__((visibility("default")))
+#else
+#define NXMOD_EXPORT
+#endif
+#endif
 
 typedef void (*NxModInlineFn)(Ctx* c, uint64_t addr, void* user);
 typedef int (*NxModSiteFn)(Ctx* c, uint64_t addr, void* user);   /* midhook / entry hook: nonzero = handled (nxrt/hooks.h) */

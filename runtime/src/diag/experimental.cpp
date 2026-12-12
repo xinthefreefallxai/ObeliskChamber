@@ -4,7 +4,6 @@
 // (the launcher writes the key or removes it; the F1 menu uses config_write / config_remove).
 #include "nxrt/experimental.h"
 
-#include <windows.h>
 
 #include <atomic>
 #include <cctype>
@@ -18,6 +17,7 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
+#include "nxrt/os/proc.h"
 
 namespace nxrt {
 namespace {
@@ -142,12 +142,11 @@ void experimental_gpu(uint32_t pci_vendor, const std::string& name) {
     g_gpu_vendor.store(experimental_vendor_bit(pci_vendor), std::memory_order_relaxed);
     static const bool on = config_get_bool("fs", "gpu_status", true);
     if (!on) return;
-    wchar_t exe[MAX_PATH * 2];
-    const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
-    if (n == 0 || n >= std::size(exe)) return;
-    std::filesystem::path file(exe);
+    const std::string exe = os::exe_path();
+    if (exe.empty()) return;
+    std::filesystem::path file(std::u8string(exe.begin(), exe.end()));
     file.replace_extension();
-    file += L"_gpu.json";
+    file += "_gpu.json";
     const unsigned bit = experimental_vendor_bit(pci_vendor);
     const char* vendor = bit == kExpNvidia ? "nvidia" : bit == kExpAmd ? "amd" : bit == kExpIntel ? "intel" : "other";
     char id[16];
@@ -155,7 +154,7 @@ void experimental_gpu(uint32_t pci_vendor, const std::string& name) {
     const std::string j = std::string("{\n  \"version\": 1,\n  \"vendor\": \"") + vendor + "\",\n  \"vendor_id\": \"" + id +
                           "\",\n  \"name\": " + json_str(name) + "\n}\n";
     std::filesystem::path tmp = file;
-    tmp += L".tmp";
+    tmp += ".tmp";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return;
@@ -168,11 +167,12 @@ void experimental_gpu(uint32_t pci_vendor, const std::string& name) {
             return;
         }
     }
-    if (!MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {   // as mods_dll.cpp writes <exe>_mods.json
-        const DWORD e = GetLastError();
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);   // replaces an existing file (MoveFileExW with REPLACE_EXISTING on Windows, rename(2)), as mods_dll.cpp
+    if (ec) {                                 // writes <exe>_mods.json
         std::error_code rm;
         std::filesystem::remove(tmp, rm);
-        NXLOG_W(kTag, "cannot write the GPU status file (Windows error %lu)", static_cast<unsigned long>(e));
+        NXLOG_W(kTag, "cannot write the GPU status file (%s)", ec.message().c_str());
     }
 }
 

@@ -5,7 +5,7 @@
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -39,10 +39,10 @@ struct SinkGuard {
 
 // Environment variables the module reads. An empty value removes the variable on Windows.
 void clear_env() {
-    _putenv_s("NXRT_LOG", "");
-    _putenv_s("NXRT_LOG_LEVEL", "");
-    _putenv_s("NXRT_LOG_PATH", "");
-    _putenv_s("NXRT_DIAG_WATCHDOG_SECONDS", "");
+    nxtest::set_env("NXRT_LOG", "");
+    nxtest::set_env("NXRT_LOG_LEVEL", "");
+    nxtest::set_env("NXRT_LOG_PATH", "");
+    nxtest::set_env("NXRT_DIAG_WATCHDOG_SECONDS", "");
 }
 
 // Log to nothing but the sink: no file, no stderr, empty config.
@@ -67,12 +67,11 @@ int count_containing(const std::vector<std::string>& lines, const char* needle) 
 }
 
 std::string temp_path(const char* name) {
-    char dir[MAX_PATH];
-    DWORD n = GetTempPathA(MAX_PATH, dir);
-    if (n == 0 || n >= MAX_PATH) return std::string();
-    char buf[MAX_PATH + 128];
-    std::snprintf(buf, sizeof buf, "%snxrt_test_%s_%lu.log", dir, name,
-                  static_cast<unsigned long>(GetCurrentProcessId()));
+    const std::string dir = nxtest::temp_dir();
+    if (dir.empty()) return std::string();
+    char buf[4096];
+    std::snprintf(buf, sizeof buf, "%snxrt_test_%s_%lu.log", dir.c_str(), name,
+                  static_cast<unsigned long>(nxtest::process_id()));
     return buf;
 }
 
@@ -137,7 +136,7 @@ NXTEST(log_line_format_via_sink) {
     CHECK(!line.empty() && line[0] == '[');
     CHECK(contains(line, " I t"));
     char tid[32];
-    std::snprintf(tid, sizeof tid, " t%lu ", static_cast<unsigned long>(GetCurrentThreadId()));
+    std::snprintf(tid, sizeof tid, " t%lu ", static_cast<unsigned long>(nxtest::thread_id()));
     CHECK(contains(line, tid));
     CHECK(contains(line, " main] kernel: hello 5"));
     CHECK(cap.levels[0] == LogLevel::Info);
@@ -266,7 +265,7 @@ NXTEST(log_repeat_limit_per_call_site) {
     remove_log_files(p);
     clear_env();
     config_clear();
-    _putenv_s("NXRT_LOG_REPEAT_LIMIT", "3");
+    nxtest::set_env("NXRT_LOG_REPEAT_LIMIT", "3");
     LogOptions o;
     o.path = p.c_str();
     o.level = LogLevel::Info;
@@ -281,7 +280,7 @@ NXTEST(log_repeat_limit_per_call_site) {
     CHECK(contains(text, "rep: warning 4"));
     CHECK_EQ(log_count(LogLevel::Info), 3u);
     log_shutdown();
-    _putenv_s("NXRT_LOG_REPEAT_LIMIT", "0");   // the test process runs without the limit (test_main.cpp)
+    nxtest::set_env("NXRT_LOG_REPEAT_LIMIT", "0");   // the test process runs without the limit (test_main.cpp)
     remove_log_files(p);
 }
 
@@ -315,17 +314,17 @@ NXTEST(log_prev_rotation_on_second_init) {
 NXTEST(log_env_level_overrides_options) {
     quiet_init(LogLevel::Error);
     CHECK(log_level() == LogLevel::Error);
-    _putenv_s("NXRT_LOG_LEVEL", "debug");
+    nxtest::set_env("NXRT_LOG_LEVEL", "debug");
     LogOptions o;
     o.path = "";
     o.level = LogLevel::Error;
     o.to_stderr = false;
     log_init(o);
     CHECK(log_level() == LogLevel::Debug);
-    _putenv_s("NXRT_LOG_LEVEL", "4");
+    nxtest::set_env("NXRT_LOG_LEVEL", "4");
     log_init(o);
     CHECK(log_level() == LogLevel::Trace);
-    _putenv_s("NXRT_LOG_LEVEL", "bogus");  // invalid: the option level is used
+    nxtest::set_env("NXRT_LOG_LEVEL", "bogus");  // invalid: the option level is used
     log_init(o);
     CHECK(log_level() == LogLevel::Error);
     clear_env();
@@ -337,7 +336,7 @@ NXTEST(log_env_path_overrides_options) {
     remove_log_files(p);
     clear_env();
     config_clear();
-    _putenv_s("NXRT_LOG", p.c_str());
+    nxtest::set_env("NXRT_LOG", p.c_str());
     LogOptions o;
     o.path = "";  // no file by option; the environment must still win
     o.to_stderr = false;
@@ -441,11 +440,11 @@ NXTEST(config_env_beats_ini_beats_default) {
     config_load_string("[diag]\nwatchdog_seconds = 10\n");
     CHECK(config_get_int("diag", "watchdog_seconds", 99) == 10);
     CHECK(std::string(config_source("diag", "watchdog_seconds")) == "ini");
-    _putenv_s("NXRT_DIAG_WATCHDOG_SECONDS", "30");
+    nxtest::set_env("NXRT_DIAG_WATCHDOG_SECONDS", "30");
     CHECK(config_get_int("diag", "watchdog_seconds", 99) == 30);
     CHECK(std::string(config_source("diag", "watchdog_seconds")) == "env");
     CHECK(config_has("diag", "watchdog_seconds"));
-    _putenv_s("NXRT_DIAG_WATCHDOG_SECONDS", "");
+    nxtest::set_env("NXRT_DIAG_WATCHDOG_SECONDS", "");
     CHECK(config_get_int("diag", "watchdog_seconds", 99) == 10);
     CHECK(config_get_int("diag", "missing", 99) == 99);
     CHECK(std::string(config_source("diag", "missing")) == "default");
@@ -536,19 +535,19 @@ NXTEST(config_log_unread_known_and_wrong_section) {
 NXTEST(config_profile_defaults_under_env_and_ini) {
     clear_env();
     config_clear();
-    _putenv_s("NXRT_DEV_PROFILE", "test");
-    _putenv_s("NXRT_DIAG_TELEMETRY_S", "");
+    nxtest::set_env("NXRT_DEV_PROFILE", "test");
+    nxtest::set_env("NXRT_DIAG_TELEMETRY_S", "");
     config_load_string("[diag]\nevent_ring = 64\n");
     CHECK(config_profile() == "test");
     CHECK_EQ(config_get_int("diag", "event_ring", 0), (int64_t)64);        // the ini wins
     CHECK(std::string(config_source("diag", "event_ring")) == "ini");
     CHECK_EQ(config_get_int("diag", "hitch_stacks_ms", 0), (int64_t)150);  // the profile's
     CHECK(std::string(config_source("diag", "hitch_stacks_ms")) == "profile");
-    _putenv_s("NXRT_DIAG_TELEMETRY_S", "5");
+    nxtest::set_env("NXRT_DIAG_TELEMETRY_S", "5");
     CHECK_EQ(config_get_double("diag", "telemetry_s", 0.0), 5.0);          // the environment wins
     CHECK_EQ(config_get_int("diag", "no_such_key", 7), (int64_t)7);
-    _putenv_s("NXRT_DEV_PROFILE", "");
-    _putenv_s("NXRT_DIAG_TELEMETRY_S", "");
+    nxtest::set_env("NXRT_DEV_PROFILE", "");
+    nxtest::set_env("NXRT_DIAG_TELEMETRY_S", "");
     CHECK_EQ(config_get_int("diag", "hitch_stacks_ms", 0), (int64_t)0);    // no profile: the default
     config_clear();
 }

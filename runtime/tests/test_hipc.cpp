@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_framework.h"
 
-#include <windows.h>
+#include "test_platform.h"
 
 #include <cstdint>
 #include <cstring>
@@ -154,21 +154,20 @@ Message random_message(std::mt19937& rng) {
     return m;
 }
 
-// Two committed pages followed by the guard: the second page is PAGE_NOACCESS, so any read or write that runs
+// Two committed pages followed by the guard: the second page has no access, so any read or write that runs
 // past guard() faults the test process.
 class GuardedPages {
 public:
     GuardedPages() {
-        base_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, 2 * kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        base_ = static_cast<uint8_t*>(nxtest::host_alloc(2 * kPage));
         if (!base_) return;
-        DWORD old = 0;
-        if (!VirtualProtect(base_ + kPage, kPage, PAGE_NOACCESS, &old)) {
-            VirtualFree(base_, 0, MEM_RELEASE);
+        if (!nxrt::os::vm_protect(base_ + kPage, kPage, nxrt::os::Prot::None)) {
+            nxtest::host_free(base_, 2 * kPage);
             base_ = nullptr;
         }
     }
     ~GuardedPages() {
-        if (base_) VirtualFree(base_, 0, MEM_RELEASE);
+        if (base_) nxtest::host_free(base_, 2 * kPage);
     }
     GuardedPages(const GuardedPages&) = delete;
     GuardedPages& operator=(const GuardedPages&) = delete;

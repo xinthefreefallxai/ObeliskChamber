@@ -70,7 +70,10 @@ void check_rate(bool windowed, double fps, uint32_t frames) {
 NXTEST(offscreen_loop_holds_60fps) { check_rate(false, 60, 180); }
 NXTEST(offscreen_loop_holds_120fps) { check_rate(false, 120, 360); }
 NXTEST(offscreen_loop_holds_240fps) { check_rate(false, 240, 480); }
-NXTEST(windowed_immediate_loop_holds_120fps) { check_rate(true, 120, 360); }
+NXTEST(windowed_immediate_loop_holds_120fps) {
+    REQUIRE_DISPLAY();
+    check_rate(true, 120, 360);
+}
 
 NXTEST(input_is_sampled_after_the_limiter_wait) {
     // With the wait before input sampling, the time from sampling to the end of the frame is the cost of the frame body, far

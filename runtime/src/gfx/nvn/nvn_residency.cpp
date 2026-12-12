@@ -14,6 +14,7 @@
 #include "nxrt/config.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
+#include "nvn_gpu.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_shaders.h"
 
@@ -86,8 +87,8 @@ bool residency_on() {
         // and the demotion they feed has room there (a 4K DLAA run used 7.7 of 23 GB; long sessions filled 12 and 16 GB cards). Measured on
         // NVIDIA only, so AMD keeps it; integrated GPUs (unified memory: their budget counts system RAM) keep it; so does a run with the
         // [gfx] residency_test_budget_mb test aid (a smaller card's pressure). 0 (no device yet): the budget is not known, it stays on.
-        const VkPhysicalDeviceProperties& pp = device().properties();
-        const bool nv_discrete = pp.vendorID == 0x10de && pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        const VkPhysicalDeviceProperties* pp = active() ? &device().properties() : nullptr;   // no device (a unit test): not NVIDIA, stays on
+        const bool nv_discrete = pp && pp->vendorID == 0x10de && pp->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
         const bool test_budget = config_get_int("gfx", "residency_test_budget_mb", 0) > 0;
         const uint64_t budget = auto_v && nv_discrete && !test_budget ? nxrt::gfx::video_budget_bytes() : 0;
         const bool big = budget >= kResidencyOffBudget;

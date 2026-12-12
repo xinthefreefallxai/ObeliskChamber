@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Profile-guided builds (docs/PGO.md). See nxrt/pgo.h.
+// Linux: the profile runtime symbol is a weak reference (null without -fprofile-instr-generate), the ELF counterpart of the
+// /alternatename stub of the Windows build.
 #include "nxrt/pgo.h"
 
 #include <atomic>
@@ -8,15 +10,24 @@
 
 // The profile runtime's entry point. A build without the profile runtime resolves the name to the stub below (MSVC / lld-link /alternatename),
 // so normal builds need nothing and link as before. (One stub for the whole process: a second /alternatename for the name would conflict.)
+// ELF: a weak declaration, null when the profile runtime is not linked.
+#ifdef _WIN32
 extern "C" int __llvm_profile_write_file(void);
 extern "C" int nxrt_no_profile_write(void) { return -1; }
 #pragma comment(linker, "/alternatename:__llvm_profile_write_file=nxrt_no_profile_write")
+#else
+extern "C" __attribute__((weak)) int __llvm_profile_write_file(void);
+#endif
 
 namespace nxrt {
 
 bool profile_runtime_linked() {
     int (*volatile write_profile)(void) = &__llvm_profile_write_file;   // volatile: the comparison is made at run time, not folded
+#ifdef _WIN32
     return write_profile != &nxrt_no_profile_write;
+#else
+    return write_profile != nullptr;
+#endif
 }
 
 void profile_flush() {

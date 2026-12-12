@@ -4,6 +4,11 @@
 // (buffer, offset) with no copy, and anything the GPU writes (compute, copies, queries, events) is visible to the CPU through
 // the same pages. Measured on the RTX 3080 and the UHD 770 with MapViewOfFile views: imports work with 4096-byte alignment,
 // and GPU writes are visible through every view of the section.
+//
+// Linux: nothing here is Windows-typed; the only Win32 call was VirtualQuery (now os::vm_query). The host-pointer import follows
+// mem::heap_has_section(): where the heap is private anonymous memory (Wine, and native Linux by default: amdgpu's userptr imports
+// anonymous memory only) there are no private views, so pools are imported whole at their own address, are not chunked, and have no pool
+// mirror (the mirror needs the views to arm write faults per page). Where a section exists (Windows) the views and the mirror work as before.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -18,13 +23,13 @@
 #include <new>
 #include <unordered_set>
 #include <unordered_map>
-#include <windows.h>
 
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/log.h"
 #include "nxrt/gauge.h"
 #include "nxrt/memory.h"
+#include "nxrt/os/os.h"
 #include "nxrt/write_watch.h"
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
@@ -163,10 +168,9 @@ bool committed_slab(uint64_t start) {
     if (use_table && mem::heap_rw_pages(start, slab_bytes()) == 1 && !mem::ww::any_guarded(start, start + slab_bytes())) return true;
     const uint64_t end = start + slab_bytes();
     while (start < end) {
-        MEMORY_BASIC_INFORMATION m{};
-        if (!VirtualQuery(reinterpret_cast<void*>(start), &m, sizeof(m)) || m.State != MEM_COMMIT ||
-            (m.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
-        start = reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize;
+        os::VmInfo m{};   // committed = MEM_COMMIT and neither PAGE_NOACCESS nor PAGE_GUARD (Windows); any access (Linux)
+        if (!os::vm_query(reinterpret_cast<void*>(start), &m) || !m.committed) return false;
+        start = reinterpret_cast<uint64_t>(m.base) + m.size;
     }
     return true;
 }

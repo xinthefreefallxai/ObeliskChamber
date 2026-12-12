@@ -3,7 +3,7 @@
 
 #include "nxrt/log.h"
 
-#include <windows.h>
+#include "nxrt/os/proc.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -539,15 +539,11 @@ std::vector<ConfigEntry> config_given() {
         }
     }
     // the environment: every NXRT_ variable, by its name (section and key cannot be told apart from it: both may hold '_')
-    if (LPCH env = GetEnvironmentStringsA()) {
-        for (const char* p = env; *p; p += std::strlen(p) + 1) {
-            const std::string v = p;
-            if (v.compare(0, 5, "NXRT_") != 0) continue;
-            const size_t eq = v.find('=');
-            if (eq == std::string::npos || eq + 1 >= v.size()) continue;   // empty counts as not set
-            out.push_back(ConfigEntry{"env", v.substr(0, eq), v.substr(eq + 1), "env"});
-        }
-        FreeEnvironmentStringsA(env);
+    for (const std::string& v : os::environment()) {
+        if (v.compare(0, 5, "NXRT_") != 0) continue;
+        const size_t eq = v.find('=');
+        if (eq == std::string::npos || eq + 1 >= v.size()) continue;   // empty counts as not set
+        out.push_back(ConfigEntry{"env", v.substr(0, eq), v.substr(eq + 1), "env"});
     }
     const std::string prof = profile_name();
     for (const ProfileValue& p : kProfiles) {

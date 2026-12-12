@@ -2,7 +2,7 @@
 // NVNmemoryPool, NVNbuffer, NVNtexturePool and NVNsamplerPool through the typed thunks (the memory family, api_memory.cpp).
 // Every function is called through abi::proc, the way a game calls it. Pool storage is 4096 aligned host memory; textures are
 // host objects built by hand (no GPU: the unit test links nvn_gpu_stub.cpp).
-#include <malloc.h>
+#include <new>
 
 #include <algorithm>
 #include <cstring>
@@ -32,8 +32,8 @@ void setup() {
 // 4096-aligned host storage for a pool, freed when the test ends.
 struct Region {
     uint8_t* p;
-    explicit Region(size_t n) : p(static_cast<uint8_t*>(_aligned_malloc(n, 4096))) { std::memset(p, 0, n); }
-    ~Region() { _aligned_free(p); }
+    explicit Region(size_t n) : p(static_cast<uint8_t*>(::operator new(n, std::align_val_t(4096)))) { std::memset(p, 0, n); }
+    ~Region() { ::operator delete(p, std::align_val_t(4096)); }
     Region(const Region&) = delete;
     Region& operator=(const Region&) = delete;
 };

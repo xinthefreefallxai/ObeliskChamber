@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Vulkan device layer: GPU choice (default discrete, override honoured), image-format checks before creation, validation as an
 // oracle (it really reports), buffers and one-shot submits, leak-free create/destroy.
+#include "nxrt/os/os.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -36,8 +37,8 @@ bool has_type(const Device& d, int type) {
 
 struct EnvOverride {
     std::string name;
-    EnvOverride(const char* n, const char* v) : name(n) { _putenv_s(n, v); }
-    ~EnvOverride() { _putenv_s(name.c_str(), ""); }
+    EnvOverride(const char* n, const char* v) : name(n) { nxrt::os::setenv_utf8(n, v); }
+    ~EnvOverride() { nxrt::os::unsetenv_utf8(name.c_str()); }
 };
 
 }  // namespace
@@ -225,7 +226,7 @@ NXTEST(validation_layer_really_reports_errors) {
     auto dev = make_device();
     REQUIRE(dev != nullptr);
     if (!dev->validation_enabled()) {
-        CHECK_MSG(false, "the Khronos validation layer is not installed: the validation oracle cannot run (install the Vulkan SDK)");
+        nxtest::skip("the Khronos validation layer is not installed (Vulkan SDK / vulkan-validation-layers): the validation oracle cannot run");
         return;
     }
     dev->validation_reset();

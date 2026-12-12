@@ -2,6 +2,7 @@
 // Tests of the texture pixel edit hook (nxrt/tex_edit.h, src/gfx/nvn/nvn_tex_edit.cpp) through prepare_texture: the host sees the decoded levels,
 // its edit reaches the output (RGBA8 compared texel by texel, BC7 by size and difference), the edited data is kept and reused per generation,
 // it never reaches the BC7 disk cache, and textures the host does not match come out as before.
+#include "nxrt/os/os.h"
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -27,7 +28,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-void set_env(const char* name, const char* value) { _putenv_s(name, value); }
+void set_env(const char* name, const char* value) { nxrt::os::setenv_utf8(name, value); }
 
 struct Built {
     Ref<Texture> tex;

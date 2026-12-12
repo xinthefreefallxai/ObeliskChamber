@@ -4,21 +4,23 @@
 //   valid   armed and not written since (the owner's copy of the page is current)
 //   written the CPU wrote it since the owner last asked (take_written)
 //   ban     never arm (another view of the page exists)
-// The fault handler and before_os_write may run on any thread at any time; they only use atomics, VirtualProtect and the region's
-// slim reader/writer lock: whoever makes pages writable holds it shared, arm() and region_destroy() hold it exclusive, so a page's bit
-// and its protection change together as seen by everybody else (no page ends up read-only without its bit, or armed and writable). Regions are
-// published in stable, dynamically appended slot blocks. Readers count themselves in g_busy while looking at a region;
+// The fault handler and before_os_write may run on any thread at any time; they only use atomics, page protection changes and the
+// region's reader/writer lock (os::SharedMutex: an SRWLOCK on Windows, a std::shared_mutex on Linux): whoever makes pages writable holds
+// it shared, arm() and region_destroy() hold it exclusive, so a page's bit and its protection change together as seen by
+// everybody else (no page ends up read-only without its bit, or armed and writable). Regions are published in stable, dynamically
+// appended slot blocks. Readers count themselves in g_busy while looking at a region;
 // region_destroy takes the region out of the table, then waits for that count to drop.
+// Linux: the fault handler is an nxrt::os fault handler (priority 20: ahead of the heap's lazy-commit handler, as the vectored handler
+// added later ran first) and runs inside a signal handler. Differences from Windows: it asks the mapping table for a page's protection
+// with os::vm_prot_at (raw system calls, no allocation), cannot see the old protection a protect call replaced (Windows checks that a
+// page it releases was ours), and does not log from the handler (the two diagnostic lines of unclaimed and late faults are Windows-only);
+// the crash report's describe_page carries the same state.
 #include "nxrt/diag.h"
 #include "nxrt/write_watch.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -36,6 +38,8 @@
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/os/lock.h"
+#include "nxrt/os/os.h"
 
 namespace nxrt::mem::ww {
 
@@ -47,30 +51,30 @@ struct Region {
     std::unique_ptr<std::atomic<uint64_t>[]> prot, valid, written, ban;
     std::unique_ptr<std::atomic<uint64_t>[]> guard;     // PAGE_NOACCESS because of guard() (a subset of prot)
     std::atomic<Region*>* slot = nullptr;
-    SRWLOCK lock = SRWLOCK_INIT;
-    std::unique_ptr<std::atomic<uint16_t>[]> releasing;   // per page: releasers that saw it armed and have not finished its VirtualProtect (release_page)
+    os::SharedMutex lock;
+    std::unique_ptr<std::atomic<uint16_t>[]> releasing;   // per page: releasers that saw it armed and have not finished their protect call (release_page)
     std::atomic<bool> any_written{false};                 // a written bit was set since take_written_if_any last scanned
 };
 
 // Protection belongs to the physical page, not a Region. Arming must exclude
 // transitions in every overlapping region, including destruction and unguarding.
 // Lock order: this lock, then Region::lock. Guard callbacks run outside both.
-SRWLOCK g_transitions = SRWLOCK_INIT;
+os::SharedMutex g_transitions;
 struct SharedLock {
-    explicit SharedLock(Region* r) : r_(r) { AcquireSRWLockShared(&g_transitions); AcquireSRWLockShared(&r_->lock); }
-    ~SharedLock() { ReleaseSRWLockShared(&r_->lock); ReleaseSRWLockShared(&g_transitions); }
+    explicit SharedLock(Region* r) : r_(r) { g_transitions.lock_shared(); r_->lock.lock_shared(); }
+    ~SharedLock() { r_->lock.unlock_shared(); g_transitions.unlock_shared(); }
     Region* r_;
 };
 struct ExclusiveLock {
     explicit ExclusiveLock(Region* r, bool arming = false) : r_(r), arming_(arming) {
-        if (arming_) AcquireSRWLockExclusive(&g_transitions);
-        else AcquireSRWLockShared(&g_transitions);
-        AcquireSRWLockExclusive(&r_->lock);
+        if (arming_) g_transitions.lock();
+        else g_transitions.lock_shared();
+        r_->lock.lock();
     }
     ~ExclusiveLock() {
-        ReleaseSRWLockExclusive(&r_->lock);
-        if (arming_) ReleaseSRWLockExclusive(&g_transitions);
-        else ReleaseSRWLockShared(&g_transitions);
+        r_->lock.unlock();
+        if (arming_) g_transitions.unlock();
+        else g_transitions.unlock_shared();
     }
     Region* r_;
     bool arming_;
@@ -114,7 +118,7 @@ std::atomic<uint64_t> g_waits{0};      // rounds a fault waited for another rele
 std::atomic<uint64_t> g_guard_faults{0};   // accesses that hit a guarded page
 std::atomic<GuardHandler> g_guard_fn{nullptr};
 std::mutex g_mu;                       // create / destroy
-PVOID g_veh = nullptr;
+void* g_veh = nullptr;   // the os fault handler token
 
 // Operating-system writes in progress (OsWriteScope): arm() leaves these ranges alone, so a page cannot become read-only between the
 // release in before_os_write and the end of the ReadFile that fills it. When every slot is taken, g_os_overflow stops all arming.
@@ -197,11 +201,26 @@ bool any_set(const std::atomic<uint64_t>* bm, uint64_t first, uint64_t count) {
     return false;
 }
 
-DWORD page_protect(uint64_t addr) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof mbi) != sizeof mbi) return 0;
-    if (mbi.State != MEM_COMMIT) return 0;
-    return mbi.Protect;
+// The protection of the page at addr: None for a page that is not accessible or not mapped (Windows: also a guard page).
+// Signal-safe (os::vm_prot_at), and slow on Linux (it reads the mapping table): only on the paths that are not the common case.
+os::Prot page_prot(uint64_t addr) {
+    os::Prot p = os::Prot::None;
+    if (!os::vm_prot_at(reinterpret_cast<void*>(addr), &p)) return os::Prot::None;
+    return p;
+}
+bool writable(os::Prot p) { return p == os::Prot::RW || p == os::Prot::RWX; }
+bool readable(os::Prot p) { return p == os::Prot::R || p == os::Prot::RX || writable(p); }
+
+// Where a wait loop gives the processor away: a pause for a while, then a yield, then a 1 ms sleep.
+void backoff(int i, int spins) {
+    if (i < spins) os::cpu_relax();
+    else if (i < 1000) os::sleep_for_ms(0);
+    else os::sleep_for_ms(1);
+}
+// Windows logs from the fault handler (its vectored handlers may); a Linux signal handler must not (the logger allocates and locks).
+bool handler_may_log() {
+    static const bool v = os::host_kind() != os::Host::Linux;
+    return v;
 }
 
 // A fault can be delivered after its last owner has gone out of the table.
@@ -209,22 +228,20 @@ DWORD page_protect(uint64_t addr) {
 // Region pointers. Retry only if the *current* protection permits the access;
 // foreign read-only/no-access/decommitted pages still pass to the crash handler.
 std::atomic<uint64_t> g_retired[kHeapMax / kPage / 64]{};
-bool retired_retry(uint64_t addr, ULONG_PTR kind) {
+bool retired_retry(uint64_t addr, bool is_write) {
     if (addr < kHeapBase || addr - kHeapBase >= kHeapMax || !test(g_retired, (addr - kHeapBase) / kPage)) return false;
-    const DWORD pr = page_protect(addr);
-    if (pr & PAGE_GUARD) return false;
-    const DWORD p = pr & 0xff;
-    if (p == PAGE_READWRITE || p == PAGE_EXECUTE_READWRITE) return true;
-    return kind == 0 && (p == PAGE_READONLY || p == PAGE_EXECUTE_READ);
+    const os::Prot p = page_prot(addr);
+    if (writable(p)) return true;
+    return !is_write && readable(p);
 }
 
 // A final rejection must not sample a replacement arm halfway through its
 // protection change (its generation is published before releasing this lock).
-int final_retry(uint64_t addr, ULONG_PTR kind, uint64_t generation) {
-    AcquireSRWLockShared(&g_transitions);
-    const bool accessible = retired_retry(addr, kind);
+int final_retry(uint64_t addr, bool is_write, uint64_t generation) {
+    g_transitions.lock_shared();
+    const bool accessible = retired_retry(addr, is_write);
     const bool changed = g_generation.load(std::memory_order_seq_cst) != generation;
-    ReleaseSRWLockShared(&g_transitions);
+    g_transitions.unlock_shared();
     return accessible ? 1 : changed ? -1 : 0;
 }
 
@@ -245,14 +262,19 @@ bool release_page(Region* r, uint64_t page) {
     const uint64_t addr = r->base + page * kPage;
     if (old & b) {
         bool ok = true;
+#ifdef _WIN32
         DWORD was = 0;
         if (!VirtualProtect(reinterpret_cast<void*>(addr), kPage, PAGE_READWRITE, &was)) {
             ok = false;
-        } else if ((was & 0xff) != PAGE_READONLY) {    // somebody else set this protection: give it back and let the fault through
+        } else if ((was & 0xff) != PAGE_READONLY) {    // somebody else set this protection: give it back (whole, PAGE_GUARD too) and let the fault through
             DWORD tmp = 0;
             VirtualProtect(reinterpret_cast<void*>(addr), kPage, was, &tmp);
             ok = false;
         }
+#else
+        // Linux: reading the old protection costs a read of the whole mapping table, so the check is left out
+        if (!os::vm_protect(reinterpret_cast<void*>(addr), kPage, os::Prot::RW)) ok = false;
+#endif
         rel.fetch_sub(1, std::memory_order_seq_cst);
         return ok;
     }
@@ -261,23 +283,29 @@ bool release_page(Region* r, uint64_t page) {
     // such a release is in progress; with none, a read-only page is somebody else's and the fault goes on at once. The count is read before
     // the protection: a releaser that cleared the bit before our fetch_and has counted itself in before that, so a zero count means every
     // such release has finished and its effect is visible in the protection we read next.
-    // The wait has no round limit: a releaser that is counted in will finish (it only has its VirtualProtect left), but it may be descheduled
+    // The wait has no round limit: a releaser that is counted in will finish (it only has its protect call left), but it may be descheduled
     // for a long time on a busy machine, and giving up early would pass a fault on that is ours (seen as an unhandled access violation).
     for (int i = 0;; ++i) {
         const uint16_t busy = rel.load(std::memory_order_seq_cst);
-        const DWORD pr = page_protect(addr) & 0xff;
+#ifdef _WIN32
+        // as upstream: the protection without its modifier bits, so a read-only page with PAGE_GUARD still counts as read-only
+        MEMORY_BASIC_INFORMATION mbi{};
+        const DWORD pr = VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT ? mbi.Protect & 0xff : 0;
         if (pr == PAGE_READWRITE || pr == PAGE_EXECUTE_READWRITE) return true;
         if (pr != PAGE_READONLY || busy == 0) return false;
+#else
+        const os::Prot pr = page_prot(addr);
+        if (writable(pr)) return true;
+        if (pr != os::Prot::R || busy == 0) return false;
+#endif
         g_waits.fetch_add(1, std::memory_order_relaxed);
-        if (i < 50) YieldProcessor();
-        else if (i < 1000) Sleep(0);
-        else Sleep(1);
+        backoff(i, 50);
     }
 }
 
 // [memory] write_watch_coalesce (default on): a thread writing through a region page after page (a copy into a pool, a buffer filled in
 // order) faults once per 4 KiB page. From the third fault in a row on neighbouring pages of one region, the armed pages after the faulting one
-// are released with it, 8 (from the fifth, 16) at a time, in one VirtualProtect. Those pages count as written: their owner copies them again even if the
+// are released with it, 8 (from the fifth, 16) at a time, in one protect call. Those pages count as written: their owner copies them again even if the
 // write stops short, which costs a copy of at most 16 pages per run. A run stops at the first page that is not armed here, is guarded, lies
 // in another region too (its protection is shared) or in an import freeze. fefw-recomp #119 (metrist38): 23 % fewer write faults in Dagsion.
 std::atomic<uint64_t> g_coalesced{0};   // pages released ahead of their write (statistics)
@@ -311,8 +339,7 @@ void release_ahead(Region* r, uint64_t page, uint64_t want) {
         r->written[w].fetch_or(b, std::memory_order_acq_rel);
     }
     if (q == first) return;
-    DWORD was = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(lo), static_cast<SIZE_T>((q - first) * kPage), PAGE_READWRITE, &was)) {
+    if (!os::vm_protect(reinterpret_cast<void*>(lo), static_cast<size_t>((q - first) * kPage), os::Prot::RW)) {
         for (uint64_t k = first; k < q; ++k) {      // still read-only: armed again (their written bits only cost a copy)
             r->prot[k >> 6].fetch_or(bit(k), std::memory_order_acq_rel);
             r->releasing[k].fetch_sub(1, std::memory_order_seq_cst);
@@ -325,17 +352,20 @@ void release_ahead(Region* r, uint64_t page, uint64_t want) {
 }
 
 // [diag] ww_stats (env NXRT_DIAG_WW_STATS=1): faults per region and per 64 KiB block, the 10 busiest blocks logged every 10 s.
+// The key is read when the fault handler is installed (install_handler_locked), not in it: on Linux the handler runs in a signal handler.
+// The counting and logging below still take a lock and allocate in the handler, as before: on Linux that is not signal-safe, so the switch
+// is for diagnosis only there.
+std::atomic<bool> g_ww_stats{false};
 std::mutex g_fs_lock;
 std::map<std::pair<uint64_t, uint64_t>, uint64_t> g_fs_blocks;   // (region base, 64 KiB block address) -> faults
 std::unordered_map<uint64_t, uint64_t> g_fs_regions;     // region base -> faults
-ULONGLONG g_fs_since = 0;
+uint64_t g_fs_since = 0;   // ms
 void fault_stat(const Region* r, uint64_t addr) {
-    static const bool on = config_get_bool("diag", "ww_stats", false);
-    if (!on) return;
+    if (!g_ww_stats.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lk(g_fs_lock);
     g_fs_blocks[{r->base, addr & ~0xffffull}]++;
     g_fs_regions[r->base]++;
-    const ULONGLONG now = GetTickCount64();
+    const uint64_t now = os::time_ticks() / (os::time_frequency() / 1000);
     if (!g_fs_since) g_fs_since = now;
     if (now - g_fs_since < 10000) return;
     const double secs = static_cast<double>(now - g_fs_since) / 1000.0;
@@ -357,8 +387,7 @@ void unguard_locked(Region* r, uint64_t first, uint64_t count) {
         uint64_t q = p;
         while (q < first + count && test(r->guard.get(), q)) ++q;
         // protection first, then the bit: a fault that finds the bit clear must find the page accessible (the read path takes no lock)
-        DWORD was = 0;
-        VirtualProtect(reinterpret_cast<void*>(r->base + p * kPage), static_cast<SIZE_T>((q - p) * kPage), PAGE_READONLY, &was);
+        os::vm_protect(reinterpret_cast<void*>(r->base + p * kPage), static_cast<size_t>((q - p) * kPage), os::Prot::R);
         set_bits(r->guard.get(), p, q - p, false);
         p = q;
     }
@@ -394,32 +423,25 @@ bool heap_write_landed_late(uint64_t addr) {
         t_count = 0;
     }
     if (++t_count > 8) return false;
-    const DWORD pr = page_protect(addr);
-    if (pr & PAGE_GUARD) return false;
-    const DWORD p = pr & 0xff;
-    if (p != PAGE_READWRITE && p != PAGE_EXECUTE_READWRITE) return false;
-    if (g_late_retries.fetch_add(1, std::memory_order_relaxed) == 0)
+    if (!writable(page_prot(addr))) return false;
+    if (g_late_retries.fetch_add(1, std::memory_order_relaxed) == 0 && handler_may_log())
         NXLOG_W(kTag, "write fault at %llx on a page that is read-write again (an import freeze ended meanwhile): the write runs again",
                 static_cast<unsigned long long>(addr));
     return true;
 }
 
-LONG CALLBACK on_fault(EXCEPTION_POINTERS* ep) {
-    if (!ep || !ep->ExceptionRecord || nxrt::stack_walk_faulting()) return EXCEPTION_CONTINUE_SEARCH;   // the walk's own fault
-    const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
-    if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
-    const ULONG_PTR kind = rec->ExceptionInformation[0];     // 0 read, 1 write, 8 execute
-    if (kind != 0 && kind != 1) return EXCEPTION_CONTINUE_SEARCH;
-    const uint64_t addr = static_cast<uint64_t>(rec->ExceptionInformation[1]);
-    if (heap_lazy_fault(addr)) return EXCEPTION_CONTINUE_EXECUTION;   // [memory] heap_lazy_commit: the first use of a heap page
+os::FaultAction on_fault(const os::FaultInfo& fi, void*) {
+    using os::FaultAction;
+    if (nxrt::stack_walk_faulting()) return FaultAction::Continue;   // the guarded stack walk's own fault
+    const bool is_write = fi.is_write;
+    const uint64_t addr = static_cast<uint64_t>(fi.address);
+    if (fi.is_exec) return FaultAction::Continue;     // an instruction fetch: not ours (below, !is_write is a plain read)
+    if (heap_lazy_fault(addr)) return FaultAction::Retry;   // [memory] heap_lazy_commit: the first use of a heap page
     // A write into a range an import has frozen (ImportFreeze): wait for the import, then let the write run again (the page is
     // read-write again, or armed and handled below on the next fault).
-    if (kind == 1 && freeze_overlaps(addr, addr + 1)) {
-        for (int i = 0; freeze_overlaps(addr, addr + 1); ++i) {
-            if (i < 64) YieldProcessor();
-            else Sleep(i < 1000 ? 0 : 1);
-        }
-        return EXCEPTION_CONTINUE_EXECUTION;
+    if (is_write && freeze_overlaps(addr, addr + 1)) {
+        for (int i = 0; freeze_overlaps(addr, addr + 1); ++i) backoff(i, 64);
+        return FaultAction::Retry;
     }
 retry:
     const uint64_t generation = g_generation.load(std::memory_order_seq_cst);
@@ -430,30 +452,30 @@ retry:
         g_guard_faults.fetch_add(1, std::memory_order_relaxed);
         if (GuardHandler fn = g_guard_fn.load(std::memory_order_acquire)) fn(addr & ~(kPage - 1));
         drop_guard(addr & ~(kPage - 1), kPage);   // still guarded (no handler, or it found nothing): read-only again, as it is
-        return EXCEPTION_CONTINUE_EXECUTION;
+        return FaultAction::Retry;
     }
-    if (kind != 1) {
+    if (!is_write) {
         // a guard dropped by another thread since the access: the page is readable again, let the read retry
-        const DWORD pr = page_protect(addr) & 0xff;
-        if (pr == PAGE_READONLY || pr == PAGE_READWRITE || pr == PAGE_EXECUTE_READ || pr == PAGE_EXECUTE_READWRITE) {
+        const os::Prot pr = page_prot(addr);
+        if (readable(pr)) {
             bool in_region = false;
             g_busy.fetch_add(1, std::memory_order_seq_cst);
             for (RegionCursor cursor; Region* r = cursor.next();) {
                 if (addr >= r->base && addr < r->base + r->npages * kPage) { in_region = true; break; }
             }
             g_busy.fetch_sub(1, std::memory_order_seq_cst);
-            if (in_region) return EXCEPTION_CONTINUE_EXECUTION;
+            if (in_region) return FaultAction::Retry;
         }
-        if (pr == PAGE_NOACCESS && guarded_at(addr)) {    // dropped and guarded again since the check above
+        if (pr == os::Prot::None && guarded_at(addr)) {    // dropped and guarded again since the check above
             g_guard_faults.fetch_add(1, std::memory_order_relaxed);
             if (GuardHandler fn = g_guard_fn.load(std::memory_order_acquire)) fn(addr & ~(kPage - 1));
             drop_guard(addr & ~(kPage - 1), kPage);
-            return EXCEPTION_CONTINUE_EXECUTION;
+            return FaultAction::Retry;
         }
-        const int decision = final_retry(addr, kind, generation);
-        if (decision == 1) return EXCEPTION_CONTINUE_EXECUTION;
+        const int decision = final_retry(addr, is_write, generation);
+        if (decision == 1) return FaultAction::Retry;
         if (decision == -1) goto retry;
-        return EXCEPTION_CONTINUE_SEARCH;
+        return FaultAction::Continue;
     }
     bool ours = false, guarded_now = false;
     g_busy.fetch_add(1, std::memory_order_seq_cst);
@@ -493,32 +515,32 @@ retry:
         g_guard_faults.fetch_add(1, std::memory_order_relaxed);
         if (GuardHandler fn = g_guard_fn.load(std::memory_order_acquire)) fn(addr & ~(kPage - 1));
         drop_guard(addr & ~(kPage - 1), kPage);
-        return EXCEPTION_CONTINUE_EXECUTION;
+        return FaultAction::Retry;
     }
     if (!ours) {
-        const int decision = final_retry(addr, kind, generation);
+        const int decision = final_retry(addr, is_write, generation);
         ours = decision == 1;
         if (decision == -1) {
             g_busy.fetch_sub(1, std::memory_order_seq_cst);
             goto retry; // a replacement region may now own the protection
         }
     }
-    if (!ours) {   // a write fault in a tracked region that no region claims: what each one holds for the page (the crash report follows)
-        const DWORD pr = page_protect(addr);
+    if (!ours && handler_may_log()) {   // a write fault in a tracked region that no region claims: what each one holds for the page (the crash report follows)
+        const os::Prot pr = page_prot(addr);
         for (RegionCursor cursor; Region* r = cursor.next();) {
             if (addr < r->base || addr >= r->base + r->npages * kPage) continue;
             const uint64_t pg = (addr - r->base) / kPage;
-            NXLOG_E(kTag, "unclaimed write fault at %llx (protection %lx): region %llx (+%llu pages) prot %d valid %d guard %d ban %d releasing %d",
-                    static_cast<unsigned long long>(addr), static_cast<unsigned long>(pr), static_cast<unsigned long long>(r->base),
+            NXLOG_E(kTag, "unclaimed write fault at %llx (protection %d): region %llx (+%llu pages) prot %d valid %d guard %d ban %d releasing %d",
+                    static_cast<unsigned long long>(addr), static_cast<int>(pr), static_cast<unsigned long long>(r->base),
                     static_cast<unsigned long long>(r->npages), test(r->prot.get(), pg), test(r->valid.get(), pg), test(r->guard.get(), pg),
                     test(r->ban.get(), pg), static_cast<int>(r->releasing[pg].load()));
         }
     }
     g_busy.fetch_sub(1, std::memory_order_seq_cst);
-    if (!ours && heap_write_landed_late(addr)) return EXCEPTION_CONTINUE_EXECUTION;
-    if (!ours) return EXCEPTION_CONTINUE_SEARCH;
+    if (!ours && heap_write_landed_late(addr)) return FaultAction::Retry;
+    if (!ours) return FaultAction::Continue;
     g_faults.fetch_add(1, std::memory_order_relaxed);
-    return EXCEPTION_CONTINUE_EXECUTION;
+    return FaultAction::Retry;
 }
 
 // Calls fn(region, first page, count) for the part of [addr, addr + size) inside every published region.
@@ -562,6 +584,14 @@ struct Gauges {
 };
 Gauges g_gauges;
 
+// Installs the fault handler once (g_mu held); false when it could not be. Reads the handler's settings first, outside it.
+bool install_handler_locked() {
+    if (g_veh) return true;
+    g_ww_stats.store(config_get_bool("diag", "ww_stats", false), std::memory_order_relaxed);
+    g_veh = os::fault_add_handler(20, on_fault);
+    return g_veh != nullptr;
+}
+
 }  // namespace
 
 Region* region_create(uint64_t addr, uint64_t size, const char* owner) {
@@ -582,9 +612,8 @@ Region* region_create(uint64_t addr, uint64_t size, const char* owner) {
     for (uint64_t i = 0; i < r->npages; ++i) r->releasing[i].store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (!g_veh) g_veh = AddVectoredExceptionHandler(1, on_fault);
-        if (!g_veh) {
-            NXLOG_W(kTag, "AddVectoredExceptionHandler failed: no write tracking");
+        if (!install_handler_locked()) {
+            NXLOG_W(kTag, "no fault handler could be installed: no write tracking");
             return nullptr;
         }
         SlotBlock* block = &g_slots;
@@ -633,8 +662,7 @@ void region_destroy(Region* r) {
         set_bits(g_retired, (r->base - kHeapBase) / kPage + p, q - p, true);
         set_bits(r->prot.get(), p, q - p, false);
         set_bits(r->guard.get(), p, q - p, false);
-        DWORD was = 0;
-        VirtualProtect(reinterpret_cast<void*>(r->base + p * kPage), static_cast<SIZE_T>((q - p) * kPage), PAGE_READWRITE, &was);
+        os::vm_protect(reinterpret_cast<void*>(r->base + p * kPage), static_cast<size_t>((q - p) * kPage), os::Prot::RW);
         p = q;
     }
     }
@@ -706,21 +734,19 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
     } else {
         // every page committed read-write (the guest may have changed a protection; a page it made read-only is not ours to take)
         for (uint64_t cur = a; cur < a + n;) {
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof mbi) != sizeof mbi || mbi.State != MEM_COMMIT) return false;
-            const DWORD pr = mbi.Protect & 0xff;
-            const bool already = pr == PAGE_READONLY && all_set(r->prot.get(), (cur - r->base) / kPage,
-                                                                (std::min<uint64_t>(a + n, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize) - cur) / kPage);
-            if ((pr != PAGE_READWRITE && !already) || (mbi.Protect & PAGE_GUARD)) return false;
-            cur = std::min<uint64_t>(a + n, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
+            os::VmInfo vi{};
+            if (!os::vm_query(reinterpret_cast<void*>(cur), &vi) || !vi.committed) return false;
+            const uint64_t run_end = std::min<uint64_t>(a + n, reinterpret_cast<uint64_t>(vi.base) + vi.size);
+            const bool already = vi.prot == os::Prot::R && all_set(r->prot.get(), (cur - r->base) / kPage, (run_end - cur) / kPage);
+            if (vi.prot != os::Prot::RW && !already) return false;
+            cur = run_end;
         }
     }
     // Under the exclusive lock no fault is handled until both bits and protection are in place; a write that faults meanwhile waits and
     // then releases the page. A write that lands before the protection does not fault, and the owner's copy (made later) still sees it.
     set_bits(r->prot.get(), first, count, true);
     set_bits(r->valid.get(), first, count, true);
-    DWORD was = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_READONLY, &was)) {
+    if (!os::vm_protect(reinterpret_cast<void*>(a), static_cast<size_t>(n), os::Prot::R)) {
         set_bits(r->valid.get(), first, count, false);
         set_bits(r->prot.get(), first, count, false);
         return false;
@@ -764,9 +790,8 @@ bool guard(Region* r, uint64_t first, uint64_t count) {
     const uint64_t a = r->base + first * kPage, n = count * kPage;
     if (os_write_overlaps(a, a + n) || freeze_overlaps(a, a + n)) return false;
     set_bits(r->guard.get(), first, count, true);
-    DWORD was = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_NOACCESS, &was)) {
-        VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_READONLY, &was);
+    if (!os::vm_protect(reinterpret_cast<void*>(a), static_cast<size_t>(n), os::Prot::None)) {
+        os::vm_protect(reinterpret_cast<void*>(a), static_cast<size_t>(n), os::Prot::R);
         set_bits(r->guard.get(), first, count, false);
         return false;
     }
@@ -869,7 +894,7 @@ OsWriteScope::OsWriteScope(const void* p, uint64_t n) {
                 break;
             }
         }
-        Sleep(i < 1000 ? 0 : 1);
+        os::sleep_for_ms(i < 1000 ? 0 : 1);
     }
     before_os_write(p, n);
 }
@@ -880,8 +905,7 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
     if (lo < kHeapBase || hi > kHeapBase + heap_reserved()) return;      // only the heap's primary view (the import goes through another)
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (!g_veh) g_veh = AddVectoredExceptionHandler(1, on_fault);
-        if (!g_veh) return;
+        if (!install_handler_locked()) return;
     }
     for (int i = 0; slot_ < 0; ++i) {   // after the file reads in progress there; then no new one starts until the end
         {
@@ -899,7 +923,7 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
                 }
             }
         }
-        if (slot_ < 0) Sleep(i < 1000 ? 0 : 1);
+        if (slot_ < 0) os::sleep_for_ms(i < 1000 ? 0 : 1);
     }
     // [memory] freeze_table (default on): when the heap's page table says every page of the range is committed read-write (the guest's own
     // protection), the read-write runs are the pages no region has armed or guarded (our read-only pages, by their bits), and no VirtualQuery
@@ -911,7 +935,7 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
     const uint64_t epoch = use_table ? heap_epoch() : 0;
     const int table = use_table ? heap_rw_pages(lo, hi - lo) : -1;
     // Exclusive against arm() and region destruction: the read-write runs found here are ours until the destructor gives them back.
-    AcquireSRWLockExclusive(&g_transitions);
+    g_transitions.lock();
     bool done = false;
     if (table == 1 && heap_epoch() == epoch) {
         bool other = false;
@@ -938,9 +962,8 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
                 const uint64_t s = q;
                 while (q < np && !(ours[q >> 6] >> (q & 63) & 1)) ++q;
                 if (q > s) {
-                    DWORD was = 0;
                     const uint64_t a = lo + s * kPage, e = lo + q * kPage;
-                    if (VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(e - a), PAGE_READONLY, &was)) runs_.emplace_back(a, e);
+                    if (os::vm_protect(reinterpret_cast<void*>(a), static_cast<size_t>(e - a), os::Prot::R)) runs_.emplace_back(a, e);
                 }
             }
             done = true;
@@ -948,16 +971,14 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
         }
     }
     for (uint64_t a = lo; !done && a < hi;) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof mbi) != sizeof mbi) break;
-        const uint64_t end = std::min<uint64_t>(hi, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
-        DWORD was = 0;
-        if (mbi.State == MEM_COMMIT && (mbi.Protect & 0xff) == PAGE_READWRITE && !(mbi.Protect & PAGE_GUARD) &&
-            VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(end - a), PAGE_READONLY, &was))
+        os::VmInfo vi{};
+        if (!os::vm_query(reinterpret_cast<void*>(a), &vi)) break;
+        const uint64_t end = std::min<uint64_t>(hi, reinterpret_cast<uint64_t>(vi.base) + vi.size);
+        if (vi.committed && vi.prot == os::Prot::RW && os::vm_protect(reinterpret_cast<void*>(a), static_cast<size_t>(end - a), os::Prot::R))
             runs_.emplace_back(a, end);
         a = end;
     }
-    ReleaseSRWLockExclusive(&g_transitions);
+    g_transitions.unlock();
 }
 
 uint64_t freeze_table_hits() { return g_freeze_table_hits.load(std::memory_order_relaxed); }
@@ -976,12 +997,9 @@ bool any_guarded(uint64_t lo, uint64_t hi) {
 
 ImportFreeze::~ImportFreeze() {
     if (slot_ < 0) return;
-    AcquireSRWLockExclusive(&g_transitions);
-    for (const auto& r : runs_) {
-        DWORD was = 0;
-        VirtualProtect(reinterpret_cast<void*>(r.first), static_cast<SIZE_T>(r.second - r.first), PAGE_READWRITE, &was);
-    }
-    ReleaseSRWLockExclusive(&g_transitions);
+    g_transitions.lock();
+    for (const auto& r : runs_) os::vm_protect(reinterpret_cast<void*>(r.first), static_cast<size_t>(r.second - r.first), os::Prot::RW);
+    g_transitions.unlock();
     g_frz[slot_].hi.store(0, std::memory_order_seq_cst);
     g_frz[slot_].lo.store(0, std::memory_order_seq_cst);
     g_frz_n.fetch_sub(1, std::memory_order_seq_cst);
@@ -1031,8 +1049,7 @@ void forget(uint64_t addr, uint64_t size, bool ban) {
         if (!any_set(r->prot.get(), first, count) && !any_set(r->valid.get(), first, count)) return;
         for (uint64_t q = first; q < first + count; ++q)           // guarded pages: read-only first (the owner's newer copy is dropped)
             if (test(r->guard.get(), q)) {              // protection first, then the bit (see unguard_locked)
-                DWORD was = 0;
-                VirtualProtect(reinterpret_cast<void*>(r->base + q * kPage), kPage, PAGE_READONLY, &was);
+                os::vm_protect(reinterpret_cast<void*>(r->base + q * kPage), kPage, os::Prot::R);
                 r->guard[q >> 6].fetch_and(~bit(q), std::memory_order_acq_rel);
             }
         for (uint64_t q = first; q < first + count; ++q)           // armed pages go back to read-write (the caller may then set its own)

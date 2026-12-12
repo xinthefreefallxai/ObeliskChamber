@@ -2,8 +2,8 @@
 #include "nxrt/log.h"
 
 #include "nxrt/config.h"
-
-#include <windows.h>
+#include "nxrt/os/thread.h"
+#include "nxrt/os/time.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -39,7 +39,7 @@ bool g_stderr_all = false;
 uint64_t g_counts[kLevelCount] = {};
 unsigned g_since_flush = 0;
 long long g_freq = 1;
-long long g_t0 = 0;         // QueryPerformanceCounter at log_init
+long long g_t0 = 0;         // os::time_ticks() at log_init
 
 thread_local char t_name[64] = {};
 
@@ -179,11 +179,9 @@ void apply(const Resolved& r, bool only_if_uninit) {
     std::memset(g_counts, 0, sizeof g_counts);
     g_since_flush = 0;
 
-    LARGE_INTEGER freq{}, now{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&now);
-    g_freq = freq.QuadPart > 0 ? freq.QuadPart : 1;
-    g_t0 = now.QuadPart;
+    const long long freq = static_cast<long long>(os::time_frequency());
+    g_freq = freq > 0 ? freq : 1;
+    g_t0 = static_cast<long long>(os::time_ticks());
 
     if (!r.path.empty()) {
         if (r.keep_previous) rotate_previous(r.path);
@@ -198,9 +196,8 @@ void apply(const Resolved& r, bool only_if_uninit) {
 }
 
 double seconds_since_init_locked() {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    return static_cast<double>(now.QuadPart - g_t0) / static_cast<double>(g_freq);
+    const long long now = static_cast<long long>(os::time_ticks());
+    return static_cast<double>(now - g_t0) / static_cast<double>(g_freq);
 }
 
 }  // namespace
@@ -339,17 +336,16 @@ void log_text(LogLevel l, const char* tag, const char* site, const char* text) {
     std::string note;   // a repeat-limit summary that goes before this line
     // the start-up settings dump ("config" lines, all from one format) is always kept whole
     if (g_repeat_limit > 0 && li > static_cast<int>(LogLevel::Warn) && fmt && !(tag && std::strcmp(tag, "config") == 0)) {
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
+        const long long now = static_cast<long long>(os::time_ticks());
         Site& st = g_sites[fmt];
-        if (!st.lines || now.QuadPart - st.window_start >= 10 * g_freq) {
+        if (!st.lines || now - st.window_start >= 10 * g_freq) {
             if (st.dropped) {
                 char b[200];
                 std::snprintf(b, sizeof b, "log: %u more lines from %s's \"%.60s\" in 10 s were left out ([log] repeat_limit = %d)", st.dropped,
                               st.tag ? st.tag : "?", fmt, g_repeat_limit);
                 note = b;
             }
-            st.window_start = now.QuadPart;
+            st.window_start = now;
             st.lines = 0;
             st.dropped = 0;
             st.tag = tag;
@@ -361,7 +357,7 @@ void log_text(LogLevel l, const char* tag, const char* site, const char* text) {
     }
     char prefix[256];
     std::snprintf(prefix, sizeof prefix, "[%10.6f %c t%lu %s] ", seconds_since_init_locked(), kLevelLetters[li],
-                  static_cast<unsigned long>(GetCurrentThreadId()), t_name[0] ? t_name : "-");
+                  static_cast<unsigned long>(os::thread_current_id()), t_name[0] ? t_name : "-");
     std::string line = prefix;
     if (!note.empty()) {
         std::string nl = line + note;

@@ -2,14 +2,13 @@
 // The scripted-run executor (S5): runs the steps of a parsed script (tt_script.h) one frame boundary at a time.
 // Each call to Runner::frame is one frame; a step that blocks consumes the frame, a step that does not lets the next one run in the
 // same call. Failure and pass call tt::end_run (exit code 1 / 0).
-#include <windows.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <thread>
@@ -21,11 +20,16 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/log.h"
 #include "nxrt/runlog.h"
+#include "nxrt/os/time.h"
 #include "tt_internal.h"
 
 namespace nxrt::tt::detail {
 
 namespace {
+// milliseconds on the monotonic clock (GetTickCount64 on Windows)
+uint64_t tick_ms() { return os::time_ticks() * 1000 / os::time_frequency(); }
+bool file_exists(const std::string& p) { std::error_code ec; return std::filesystem::exists(std::filesystem::path(p), ec); }
+void remove_file(const std::string& p) { std::error_code ec; std::filesystem::remove(std::filesystem::path(p), ec); }
 std::string tt_guid_text_safe(const uint8_t id[16], bool have) { return have ? tt_guid_to_text(id) : std::string(); }
 int16_t to_stick(double v) {
     const double c = v < -1 ? -1 : v > 1 ? 1 : v;
@@ -140,7 +144,9 @@ bool Runner::write_live_status(uint64_t k, const GameState& s, bool valid, const
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         f << b;
     }
-    return MoveFileExA(tmp.c_str(), fin.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;       // fails while a reader has the old file open: the caller retries
+    std::error_code ec;     // replaces an existing file; fails on Windows while a reader has the old one open: the caller retries
+    std::filesystem::rename(std::filesystem::path(tmp), std::filesystem::path(fin), ec);
+    return !ec;
 }
 
 bool Runner::poll_live(uint64_t k, const GameState& s, bool valid) {
@@ -194,8 +200,8 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
     mouse_x_ = mouse_y_ = 0;       // the impulse lasts for the frame of the step that sets it
     if (!live_path_.empty()) {         // express lane of live mode: a file <live>.shot holding a name asks for a screenshot now, whatever step is running
         const std::string abort_req = live_path_ + ".abort";       // drops every step that has not finished (a wait that can never be met), releases the pad
-        if (GetFileAttributesA(abort_req.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            DeleteFileA(abort_req.c_str());
+        if (file_exists(abort_req)) {
+            remove_file(abort_req);
             NXLOG_W("tt", "live: abort requested, dropping %zu pending steps", script_.steps.size() - idx_);
             idx_ = script_.steps.size();
             started_ = false;
@@ -206,16 +212,16 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
             warped_ = false;
         }
         const std::string req = live_path_ + ".shot";
-        if (GetFileAttributesA(req.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (file_exists(req)) {
             std::string name;
             { std::ifstream f(req, std::ios::binary); std::getline(f, name); }
-            DeleteFileA(req.c_str());
+            remove_file(req);
             while (!name.empty() && (name.back() == 13 || name.back() == ' ')) name.pop_back();
             std::string why;
             if (!name.empty() && !take_shot(name, &why)) NXLOG_W("tt", "live shot %s: %s", name.c_str(), why.c_str());
         }
     }
-    if (!run_t0_ms_) run_t0_ms_ = GetTickCount64();
+    if (!run_t0_ms_) run_t0_ms_ = tick_ms();
     for (int guard = 0; guard < 100000; guard++) {
         if (done_) return;
         if (idx_ >= script_.steps.size() && !live_path_.empty()) {
@@ -347,7 +353,7 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
                 break;
             }
             case StepKind::Mash: {
-                const uint64_t now_ms = GetTickCount64();
+                const uint64_t now_ms = tick_ms();
                 if (first) { start_ms_ = now_ms; next_mash_ms_ = now_ms; remaining_ = 0; }
                 const bool met = valid && s.have_world && std::memcmp(st.text == "area" ? s.area : s.world, st.id, 16) == 0;
                 if (met) { pressing_ = 0; advance(); continue; }
@@ -367,7 +373,7 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
                 advance();
                 continue;
             case StepKind::WaitLoaded: {
-                const uint64_t now_ms = GetTickCount64();
+                const uint64_t now_ms = tick_ms();
                 if (first) start_ms_ = now_ms;
                 const nxrt::LoadInfo li = nxrt::load_info();
                 const uint64_t since = start_ms_ > 5000 ? start_ms_ - 5000 : 0;   // the press before this step may have started the load
@@ -393,25 +399,25 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
                 return;
             }
             case StepKind::Origin:
-                run_t0_ms_ = GetTickCount64();
+                run_t0_ms_ = tick_ms();
                 NXLOG_I("script", "line %d: @at times count from here", st.line);
                 advance();
                 continue;
             case StepKind::WaitAt:
-                if (static_cast<double>(GetTickCount64() - run_t0_ms_) >= st.x) { advance(); continue; }
+                if (static_cast<double>(tick_ms() - run_t0_ms_) >= st.x) { advance(); continue; }
                 return;
             case StepKind::WaitMs: {
-                const uint64_t now_ms = GetTickCount64();
+                const uint64_t now_ms = tick_ms();
                 if (first) start_ms_ = now_ms;
                 if (static_cast<double>(now_ms - start_ms_) >= st.x) { advance(); continue; }
                 return;
             }
             case StepKind::Warp: {
-                if (!warped_ && first) { gate_open_ = !warp_wait_loader_; gate_logged_ = false; idle_frames_ = 0; gate_start_ms_ = GetTickCount64(); }
+                if (!warped_ && first) { gate_open_ = !warp_wait_loader_; gate_logged_ = false; idle_frames_ = 0; gate_start_ms_ = tick_ms(); }
                 if (!warped_ && !gate_open_) {
                     uint32_t pending = 0;
                     const detail::LoaderState ls = detail::loader_state(&pending);
-                    const uint64_t waited = GetTickCount64() - gate_start_ms_;
+                    const uint64_t waited = tick_ms() - gate_start_ms_;
                     if (ls == detail::LoaderState::Unknown) {
                         gate_open_ = true;                     // nothing readable to wait for (no game globals yet, or a test rig without them)
                     } else if (ls == detail::LoaderState::Idle) {

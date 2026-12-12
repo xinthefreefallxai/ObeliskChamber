@@ -4,6 +4,7 @@
 // astcenc decoder linked into the program instead of loading the DLLs (cmake/a2b_cpp.cmake sets both).
 #include "astc2bc7.h"
 
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -12,6 +13,14 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
+#else
+// Linux: the decoder is linked in (A2B_ASTC_STATIC, what cmake/a2b_cpp.cmake builds). The per-ISA shared-library path (ISPC build) loads
+// libastcdec-<isa>-shared.so with dlopen from the executable's directory, or dll_dir.
+#include <cpuid.h>
+#include <dlfcn.h>
+#include <limits.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -34,8 +43,14 @@ namespace ispc = bc7e_cpp;
 namespace {
 
 // ---------------------------------------------------------------- astcenc DLL dispatch
+#if defined(_WIN32)
+using LibHandle = HMODULE;
+#else
+using LibHandle = void*;
+#endif
+
 struct AstcApi {
-    HMODULE module = nullptr;
+    LibHandle module = nullptr;
     const char* isa = nullptr;
     decltype(&astcenc_config_init) config_init = nullptr;
     decltype(&astcenc_context_alloc) context_alloc = nullptr;
@@ -65,6 +80,24 @@ a2b_status ensure_astc(const char*) {
     return A2B_OK;
 }
 #else
+#if !defined(_WIN32)
+// the MSVC intrinsics of the code below, on top of <cpuid.h>
+void cpuid_leaf(int r[4], unsigned leaf, unsigned sub) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __cpuid_count(leaf, sub, a, b, c, d);
+    r[0] = static_cast<int>(a); r[1] = static_cast<int>(b); r[2] = static_cast<int>(c); r[3] = static_cast<int>(d);
+}
+#undef __cpuid
+#define __cpuid(r, leaf) cpuid_leaf(r, leaf, 0)
+#define __cpuidex(r, leaf, sub) cpuid_leaf(r, leaf, sub)
+unsigned long long xgetbv0() {
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return (static_cast<unsigned long long>(hi) << 32) | lo;
+}
+#define _xgetbv(x) xgetbv0()
+#endif
+
 bool cpu_has_avx2() {
     int r[4];
     __cpuid(r, 0);
@@ -84,6 +117,39 @@ bool cpu_has_sse41() {
     return ((r[2] >> 19) & 1) && ((r[2] >> 23) & 1);  // SSE4.1 + POPCNT
 }
 
+#if !defined(_WIN32)
+using DirString = std::string;
+DirString exe_dir() {
+    char buf[PATH_MAX];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n <= 0) return ".";
+    std::string s(buf, static_cast<size_t>(n));
+    const size_t p = s.find_last_of('/');
+    return p == std::string::npos ? "." : s.substr(0, p);
+}
+DirString dir_of(const char* s) { return s; }
+
+bool load_isa(const DirString& dir, const char* isa, AstcApi& api) {
+    void* m = dlopen((dir + "/libastcdec-" + isa + "-shared.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!m) return false;
+    api.module = m;
+    api.isa = isa;
+    api.config_init = (decltype(api.config_init))dlsym(m, "astcenc_config_init");
+    api.context_alloc = (decltype(api.context_alloc))dlsym(m, "astcenc_context_alloc");
+    api.decompress = (decltype(api.decompress))dlsym(m, "astcenc_decompress_image");
+    api.context_free = (decltype(api.context_free))dlsym(m, "astcenc_context_free");
+    api.error_string = (decltype(api.error_string))dlsym(m, "astcenc_get_error_string");
+    if (api.config_init && api.context_alloc && api.decompress && api.context_free && api.error_string) return true;
+    dlclose(m);
+    api = AstcApi{};
+    return false;
+}
+#else
+using DirString = std::wstring;
+DirString dir_of(const char* s);
+#endif
+
+#if defined(_WIN32)
 std::wstring exe_dir() {
     wchar_t buf[MAX_PATH * 2];
     DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof buf / sizeof buf[0]));
@@ -98,6 +164,8 @@ std::wstring widen(const char* s) {
     if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
     return w;
 }
+
+std::wstring dir_of(const char* s) { return widen(s); }
 
 bool load_isa(const std::wstring& dir, const char* isa, AstcApi& api) {
     std::wstring path = dir + L"\\astcdec-" + widen(isa) + L"-shared.dll";
@@ -115,11 +183,12 @@ bool load_isa(const std::wstring& dir, const char* isa, AstcApi& api) {
     api = AstcApi{};
     return false;
 }
+#endif
 
 a2b_status ensure_astc(const char* dll_dir) {
     std::lock_guard<std::mutex> lock(g_astc_mutex);
     if (g_astc.module) return A2B_OK;
-    std::wstring dir = dll_dir ? widen(dll_dir) : exe_dir();
+    DirString dir = dll_dir ? dir_of(dll_dir) : exe_dir();
     std::vector<const char*> order;
     if (cpu_has_avx2()) order.push_back("avx2");
     if (cpu_has_sse41()) order.push_back("sse4.1");
@@ -177,7 +246,7 @@ const char* a2b_status_string(a2b_status s) {
         case A2B_ERR_ARGS: return "bad arguments";
         case A2B_ERR_SIZE: return "buffer size does not match dimensions";
         case A2B_ERR_UNSUPPORTED: return "unsupported format";
-        case A2B_ERR_NO_ASTC_LIB: return "astcdec-*-shared.dll not found";
+        case A2B_ERR_NO_ASTC_LIB: return "astcdec-*-shared library (.dll / lib*.so) not found";
         case A2B_ERR_DECODE: return "astcenc decode error";
     }
     return "?";

@@ -24,7 +24,7 @@ def build(src, out, opt='-O2'):
     if r.returncode:
         return False, 'compile/link failed:\n' + r.stdout + r.stderr
     _, expect = build_prog.program_flags(src)
-    dis = subprocess.run([os.path.join(build_prog.LLVM, 'llvm-objdump.exe'), '-d', '--no-show-raw-insn', out], capture_output=True, text=True).stdout
+    dis = subprocess.run([build_prog.llvm_tool('llvm-objdump'), '-d', '--no-show-raw-insn', out], capture_output=True, text=True).stdout
     missing = [e for e in expect if not re.search(e, dis, re.M)]
     if missing:
         return False, 'EXPECT-INSN not found in the disassembly: ' + ', '.join(missing)

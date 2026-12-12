@@ -4,7 +4,9 @@
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -39,6 +41,10 @@ int fg_setting() {
     static const int v = [] {
         std::string m = config_get_str("dlss", "frame_gen", "0");
         for (char& c : m) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (!vendor_upscalers_built()) {   // DLSS-G and FSR 3 frame generation are vendor DLLs: not in this build
+            if (m != "0" && m != "off" && !m.empty()) NXLOG_I(kTag, "[dlss] frame_gen = %s is not in this build (no vendor upscalers, NXRT_VENDOR_UPSCALERS=OFF): off", m.c_str());
+            return 0;
+        }
         if (m == "1" || m == "dlss" || m == "dlssg" || m == "on") return 1;
         if (m == "2") return 2;
         if (m == "3" || m == "fsr3" || m == "fsr") return 3;

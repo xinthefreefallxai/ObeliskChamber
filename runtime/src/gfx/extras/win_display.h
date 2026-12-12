@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Windows display HDR query (win_display.h): whether the monitor under a window has Windows HDR (advanced colour) on, and its
-// luminance numbers. Windows only. The implementation reads the GDI device name and the HMONITOR, the CCD database for the
+// Display HDR query (win_display.h): whether the monitor under a window has HDR (Windows advanced colour) on, and its luminance numbers.
+// Two implementations behind this one header: win_display.cpp on Windows (DXGI + CCD) and win_display_sdl.cpp on Linux (SDL3 display and
+// window properties; no panel luminance, so max_nits is headroom * SDR white and the minimum stays 0). The Windows one reads the GDI device name and the HMONITOR, the CCD database for the
 // advanced-colour state and SDR white level, and a fresh DXGI factory for the luminance values. It never throws.
 #pragma once
 
@@ -17,8 +18,8 @@ struct DisplayHdrInfo {
     char how[96] = {};             // a short note on what the answer was based on / what failed, for the log
 };
 
-// hwnd == nullptr: the primary monitor. Otherwise the monitor with the largest overlap with the window
-// (MonitorFromWindow with MONITOR_DEFAULTTONEAREST). Returns out->valid. out must not be null (returns false if it is).
+// hwnd == nullptr: the primary monitor (Linux: the game's window). Otherwise the monitor with the largest overlap with the window
+// (MonitorFromWindow with MONITOR_DEFAULTTONEAREST; Linux: the SDL_Window* given). Returns out->valid. out must not be null (returns false if it is).
 bool query_display_hdr(void* hwnd, DisplayHdrInfo* out);
 
 }  // namespace nxrt::extras

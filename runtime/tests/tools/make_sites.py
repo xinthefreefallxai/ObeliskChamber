@@ -8,13 +8,13 @@ import os
 import subprocess
 import sys
 
-LLVM = os.environ.get('LLVM_BIN', r'C:\Program Files\LLVM\bin')
+LLVM = os.environ.get('LLVM_BIN', r'C:\Program Files\LLVM\bin' if sys.platform == 'win32' else '')
 STUBS = ('_Unwind_RaiseException', '_Unwind_Resume', 'nx_host_terminate')
 
 
 def main():
     elf, out = sys.argv[1], sys.argv[2]
-    nm = subprocess.run([os.path.join(LLVM, 'llvm-nm.exe'), '--defined-only', elf], capture_output=True, text=True, check=True).stdout
+    nm = subprocess.run([os.path.join(LLVM, 'llvm-nm' + ('.exe' if sys.platform == 'win32' else '')) if LLVM else 'llvm-nm', '--defined-only', elf], capture_output=True, text=True, check=True).stdout
     found = {}
     for line in nm.splitlines():
         parts = line.split()

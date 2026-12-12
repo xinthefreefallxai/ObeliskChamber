@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// FrameLimiter: schedule on QueryPerformanceCounter; coarse wait on a high-resolution waitable timer; spin for the last
+// FrameLimiter: schedule on the monotonic clock of nxrt::os (QueryPerformanceCounter on Windows, CLOCK_MONOTONIC on Linux); coarse wait
+// on a high-resolution waitable timer (Windows: its own per-thread timer, bounded wait; Linux: os::sleep_until, a clock_nanosleep to an
+// absolute deadline, the kernel's hrtimers are the high-resolution timer); spin for the last
 // stretch. The behaviour and the thread rules are the contract in include/nxrt/frame_limiter.h.
 #include "nxrt/frame_limiter.h"
 
 #include "nxrt/log.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <emmintrin.h>  // _mm_pause
+
+#include "nxrt/os/time.h"
 
 #include <algorithm>
 #include <atomic>
@@ -15,7 +21,7 @@
 #include <mutex>
 #include <vector>
 
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#if defined(_WIN32) && !defined(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 
@@ -34,7 +40,11 @@ struct FrameLimiter::Impl {
     std::atomic<double> game_fps{0.0};
     std::atomic<FrameLimiter::PreFrameFn> pre_fn{nullptr};
     std::atomic<void*> pre_user{nullptr};
+#ifdef _WIN32
     HANDLE timer = nullptr;  // high-resolution waitable timer; null means the Sleep(1) coarse wait
+#else
+    bool timer = true;       // Linux: the coarse wait is os::sleep_until; there is no fallback timer to lose
+#endif
 
     // Guards the state below. begin_frame holds it only for bookkeeping, never during the wait.
     std::mutex mu;
@@ -72,6 +82,7 @@ struct FrameLimiter::Impl {
     // The timer is per thread: the main and render threads can both pace on one limiter, and a shared auto-reset timer wakes only one
     // waiter, leaving the other blocked for good (the window-play hang at frame 4). The wait is also bounded so a lost signal can't hang.
     bool coarse_wait_timer(uint64_t coarse_ns) {
+#ifdef _WIN32
         thread_local HANDLE tl_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!tl_timer) return false;
         LARGE_INTEGER due;
@@ -80,6 +91,13 @@ struct FrameLimiter::Impl {
         const uint64_t set_at = FrameLimiter::now_ns();
         if (!SetWaitableTimerEx(tl_timer, &due, 0, nullptr, nullptr, nullptr, 0)) return false;
         WaitForSingleObject(tl_timer, static_cast<DWORD>(coarse_ns / 1000000ull) + 50);
+#else
+        const uint64_t set_at = FrameLimiter::now_ns();
+        const uint64_t freq = os::time_frequency();
+        const uint64_t ticks = os::time_ticks();
+        // the deadline in ticks of the os clock (ns on Linux): coarse_ns converted without overflow
+        if (!os::sleep_until(ticks + (coarse_ns / 1000000000ull) * freq + (coarse_ns % 1000000000ull) * freq / 1000000000ull)) return false;
+#endif
         const uint64_t woke = FrameLimiter::now_ns();
         const uint64_t requested = set_at + coarse_ns;
         const double over = woke > requested ? static_cast<double>(woke - requested) : 0.0;
@@ -98,7 +116,7 @@ struct FrameLimiter::Impl {
                     if (coarse_wait_timer(remaining - margin_ns())) continue;
                     // The timer call failed: spin the rest.
                 } else {
-                    Sleep(1);  // fallback when no high-resolution timer exists; no timeBeginPeriod
+                    os::sleep_for_ms(1);  // fallback when no high-resolution timer exists; no timeBeginPeriod
                     continue;
                 }
             }
@@ -109,11 +127,15 @@ struct FrameLimiter::Impl {
 };
 
 FrameLimiter::FrameLimiter() : impl_(new Impl) {
+#ifdef _WIN32
     impl_->timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
 }
 
 FrameLimiter::~FrameLimiter() {
+#ifdef _WIN32
     if (impl_->timer) CloseHandle(impl_->timer);
+#endif
     delete impl_;
 }
 
@@ -286,14 +308,8 @@ uint64_t FrameLimiter::last_late_ns() const {
 }
 
 uint64_t FrameLimiter::now_ns() {
-    static const uint64_t freq = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return static_cast<uint64_t>(f.QuadPart);
-    }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    const uint64_t q = static_cast<uint64_t>(c.QuadPart);
+    static const uint64_t freq = os::time_frequency();   // QueryPerformanceFrequency on Windows
+    const uint64_t q = os::time_ticks();                  // QueryPerformanceCounter on Windows
     // Split so the multiplication cannot overflow: (q % freq) < freq, so the product stays below 1e9 * freq.
     return (q / freq) * 1000000000ull + ((q % freq) * 1000000000ull) / freq;
 }

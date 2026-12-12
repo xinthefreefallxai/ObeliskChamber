@@ -18,6 +18,7 @@
 #include "nxrt/services.h"
 #include "services_internal.h"
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -25,6 +26,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include "nxrt/os/proc.h"
+#endif
+
 
 namespace nxrt::services {
 
@@ -48,6 +53,29 @@ std::shared_ptr<ipc::Service> make_iface(const char* name, const std::function<v
     auto s = std::make_shared<ipc::Service>(name);
     setup(*s);
     return s;
+}
+
+// dir / name. Linux: when `dir` has no entry of exactly that name, the entry that matches ignoring ASCII case (a mod folder spelled "RomFS"
+// works as it does on Windows). Windows: the plain join.
+std::filesystem::path child_ci(const std::filesystem::path& dir, const char* name) {
+    std::filesystem::path exact = dir / name;
+#ifdef _WIN32
+    return exact;
+#else
+    std::error_code ec;
+    if (std::filesystem::exists(exact, ec)) return exact;
+    auto lower = [](std::string x) {
+        for (char& c : x)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        return x;
+    };
+    const std::string want = lower(name);
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::u8string leaf = it->path().filename().u8string();
+        if (lower(std::string(leaf.begin(), leaf.end())) == want) return it->path();
+    }
+    return exact;
+#endif
 }
 
 void register_all() {
@@ -192,8 +220,10 @@ int parse_region(const std::string& s, int def) {
     return def;
 }
 
+#ifdef _WIN32
+constexpr const char* kHostLanguageSource = "Windows";
 // The Windows display language as the closest Switch language, or false when Windows uses a language the Switch has none for.
-bool windows_language(Language& out) {
+bool host_language(Language& out) {
     const LANGID id = GetUserDefaultUILanguage();
     const WORD sub = SUBLANGID(id);
     switch (PRIMARYLANGID(id)) {
@@ -218,6 +248,38 @@ bool windows_language(Language& out) {
     default: return false;
     }
 }
+#else
+constexpr const char* kHostLanguageSource = "the locale";
+// Linux: the first of LC_ALL, LC_MESSAGES, LANG (or the first entry of LANGUAGE, the GNU list) that names a language: "de_DE.UTF-8",
+// "pt_BR", "zh_TW@euro". "C" and "POSIX" name none. The closest Switch language, or false when there is none.
+bool host_language(Language& out) {
+    std::string v;
+    for (const char* var : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
+        std::string x;
+        if (os::getenv_utf8(var, &x) && !x.empty() && x != "C" && x != "POSIX") {
+            v = x;
+            break;
+        }
+    }
+    if (std::string list; os::getenv_utf8("LANGUAGE", &list) && !list.empty()) v = list.substr(0, list.find(':'));   // overrides when set
+    v = lower(v);
+    v = v.substr(0, v.find_first_of(".@"));   // drop the charset and the modifier
+    const std::string lang = v.substr(0, v.find('_')), territory = v.find('_') == std::string::npos ? "" : v.substr(v.find('_') + 1);
+    if (lang == "ja") out = Language::Japanese;
+    else if (lang == "en") out = (territory.empty() || territory == "us" || territory == "ca") ? Language::AmericanEnglish : Language::BritishEnglish;
+    else if (lang == "fr") out = territory == "ca" ? Language::CanadianFrench : Language::French;
+    else if (lang == "de") out = Language::German;
+    else if (lang == "it") out = Language::Italian;
+    else if (lang == "es") out = (territory.empty() || territory == "es") ? Language::Spanish : Language::LatinAmericanSpanish;
+    else if (lang == "ko") out = Language::Korean;
+    else if (lang == "nl") out = Language::Dutch;
+    else if (lang == "pt") out = territory == "br" ? Language::BrazilianPortuguese : Language::Portuguese;
+    else if (lang == "ru") out = Language::Russian;
+    else if (lang == "zh") out = (territory == "tw" || territory == "hk" || territory == "mo") ? Language::TraditionalChinese : Language::SimplifiedChinese;
+    else return false;
+    return true;
+}
+#endif
 
 // A language the title supports: the wanted one, else its nearest sibling the title has (British for American English and so on), else
 // false.
@@ -248,11 +310,30 @@ bool supported_or_sibling(Language want, uint32_t mask, Language& out) {
 // here with the plain ini reader so the language is known before the play-mode settings are loaded.
 std::string controls_language() {
     const std::string rel = config_get_str("play", "controls", "controls.ini");
+#ifdef _WIN32
     char full[MAX_PATH];
     if (!GetFullPathNameA(rel.c_str(), MAX_PATH, full, nullptr)) return {};
     char buf[64] = {};
     GetPrivateProfileStringA("tweaks", "language", "", buf, sizeof buf, full);
     return trim(buf);
+#else
+    // GetPrivateProfileString's rules for this one key: section and key names ignore case, lines starting with ';' are comments, the
+    // value is what follows '=' without the white space around it.
+    std::ifstream in(std::filesystem::u8path(rel));
+    std::string line;
+    bool in_tweaks = false;
+    while (in && std::getline(in, line)) {
+        const std::string t = trim(line);
+        if (t.empty() || t[0] == ';') continue;
+        if (t[0] == '[') {
+            in_tweaks = lower(trim(t.substr(1, t.find(']') == std::string::npos ? std::string::npos : t.find(']') - 1))) == "tweaks";
+            continue;
+        }
+        const size_t eq = t.find('=');
+        if (in_tweaks && eq != std::string::npos && lower(trim(t.substr(0, eq))) == "language") return trim(t.substr(eq + 1));
+    }
+    return {};
+#endif
 }
 
 uint32_t parse_language_mask(const std::string& s, uint32_t def) {
@@ -310,7 +391,7 @@ TitleProfile load_profile() {
     p.main_thread_core = static_cast<int>(config_get_int("title", "main_thread_core", p.main_thread_core));
     p.system_resource_size = static_cast<uint64_t>(config_get_int("title", "system_resource_size", static_cast<int64_t>(p.system_resource_size)));
 
-    // Language: [system] language of the game ini, else the player's pick in controls.ini, else the Windows display language; "auto" or empty
+    // Language: [system] language of the game ini, else the player's pick in controls.ini, else the host display language (Windows UI language, the Linux locale); "auto" or empty
     // passes to the next. A language the title lacks falls to its nearest sibling, else American English.
     {
         std::string from = "[system] language";
@@ -318,7 +399,7 @@ TitleProfile load_profile() {
         if (want.empty() || lower(want) == "auto") want = controls_language(), from = "controls.ini [tweaks] language";
         Language l = Language::AmericanEnglish, pick;
         bool named = !want.empty() && lower(want) != "auto" && parse_language(want, l);
-        if (!named) from = windows_language(l) ? "Windows" : "default";
+        if (!named) from = host_language(l) ? kHostLanguageSource : "default";
         if (supported_or_sibling(l, p.supported_languages, pick)) p.language = pick;
         else p.language = Language::AmericanEnglish;
         if (!named && !want.empty() && lower(want) != "auto") NXLOG_W("services", "language '%s' is not a language name; using %s", want.c_str(), from.c_str());
@@ -400,7 +481,7 @@ bool is_hex_id(const std::string& s) {
 // no). A missing file or line means on. The game's mod menu writes it (mods_set); tools/build's Set up reads the exefs line too.
 void read_mod_state(const std::filesystem::path& dir, bool* romfs_on, bool* exefs_on) {
     *romfs_on = *exefs_on = true;
-    std::ifstream f(dir / "mod.ini");
+    std::ifstream f(child_ci(dir, "mod.ini"));
     std::string line;
     while (f && std::getline(f, line)) {
         std::string k, v;
@@ -415,21 +496,28 @@ void read_mod_state(const std::filesystem::path& dir, bool* romfs_on, bool* exef
         if (k == "exefs") *exefs_on = !off;
     }
 }
+// ASCII lower case (what _stricmp / _wcsicmp compared by in the C locale), so the order of mod names does not depend on the platform.
+std::string lower_ascii(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+    return s;
+}
 bool exefs_patch_file(const std::filesystem::path& p) {
-    const std::wstring ext = p.extension().wstring();
-    return _wcsicmp(ext.c_str(), L".ips") == 0 || _wcsicmp(ext.c_str(), L".ips32") == 0 || _wcsicmp(ext.c_str(), L".pchtxt") == 0;
+    const std::u8string ext = p.extension().u8string();
+    const std::string e = lower_ascii(std::string(ext.begin(), ext.end()));
+    return e == ".ips" || e == ".ips32" || e == ".pchtxt";
 }
 void find_mods(const std::filesystem::path& dir, const std::string& name, int depth, std::vector<ModInfo>& out) {
     namespace stdfs = std::filesystem;
     std::error_code ec;
-    const bool romfs = stdfs::is_directory(dir / "romfs", ec), exefs = stdfs::is_directory(dir / "exefs", ec);
+    const bool romfs = stdfs::is_directory(child_ci(dir, "romfs"), ec), exefs = stdfs::is_directory(child_ci(dir, "exefs"), ec);
     if (depth > 0 && (romfs || exefs)) {
         ModInfo m;
         m.name = name;
         m.dir = u8str(dir);
         m.has_romfs = romfs;
         m.has_exefs = exefs;
-        if (exefs) m.exefs_patches = exefs_patch_files(u8str(dir / "exefs"));
+        if (exefs) m.exefs_patches = exefs_patch_files(u8str(child_ci(dir, "exefs")));
         read_mod_state(dir, &m.romfs_on, &m.exefs_on);
         out.push_back(std::move(m));
         return;
@@ -475,12 +563,12 @@ std::vector<ModInfo> mods_list() {
     } catch (const std::exception& e) {   // the iterators' increment throws on an I/O error despite ec; boot must not end over the mods folder
         NXLOG_W("mods", "reading %s stopped: %s", mods_dir().c_str(), e.what());
     }
-    std::sort(out.begin(), out.end(), [](const ModInfo& a, const ModInfo& b) { return _stricmp(a.name.c_str(), b.name.c_str()) < 0; });
+    std::sort(out.begin(), out.end(), [](const ModInfo& a, const ModInfo& b) { return lower_ascii(a.name) < lower_ascii(b.name); });
     return out;
 }
 
 bool mods_set(const std::string& dir, bool romfs_on, bool exefs_on, std::string* err) {
-    const std::filesystem::path file = std::filesystem::u8path(dir) / "mod.ini";
+    const std::filesystem::path file = child_ci(std::filesystem::u8path(dir), "mod.ini");
     std::ofstream f(file, std::ios::trunc);
     f << "# Written by the game's mod menu. on = this part of the mod is used, off = it is left out.\n"
       << "romfs = " << (romfs_on ? "on" : "off") << "\n"
@@ -502,7 +590,7 @@ std::vector<RomfsMod> installed_mods() {
         if (m.has_exefs && !m.exefs_on) NXLOG_I("mods", "%s: exefs is off (mod.ini)", m.name.c_str());
         if (!romfs && !exefs) continue;
         const std::filesystem::path dir = std::filesystem::u8path(m.dir);
-        out.push_back({m.name, romfs ? u8str(dir / "romfs") : std::string(), exefs, exefs ? u8str(dir / "exefs") : std::string()});
+        out.push_back({m.name, romfs ? u8str(child_ci(dir, "romfs")) : std::string(), exefs, exefs ? u8str(child_ci(dir, "exefs")) : std::string()});
     }
     return out;
 }
@@ -523,7 +611,7 @@ std::vector<AddOnContent> installed_aoc() {
             if (name.size() != 16 || !std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isxdigit(c) != 0; })) continue;
             const uint64_t id = std::strtoull(name.c_str(), nullptr, 16);
             if ((id & ~0xFFFull) != base || (id & 0xFFFull) == 0) continue;
-            stdfs::path rom = e.path() / "romfs";
+            stdfs::path rom = child_ci(e.path(), "romfs");
             if (!stdfs::is_directory(rom, ec)) {
                 // one level down: "<id>/<n>/romfs", the highest numbered folder that has a romfs/
                 rom.clear();
@@ -532,9 +620,9 @@ std::vector<AddOnContent> installed_aoc() {
                     const std::string sn = u8str(sub.path().filename());
                     if (sn.empty() || !std::all_of(sn.begin(), sn.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) continue;
                     const long n = std::strtol(sn.c_str(), nullptr, 10);
-                    if (n > best && stdfs::is_directory(sub.path() / "romfs", ec)) {
+                    if (n > best && stdfs::is_directory(child_ci(sub.path(), "romfs"), ec)) {
                         best = n;
-                        rom = sub.path() / "romfs";
+                        rom = child_ci(sub.path(), "romfs");
                     }
                 }
                 if (rom.empty()) continue;

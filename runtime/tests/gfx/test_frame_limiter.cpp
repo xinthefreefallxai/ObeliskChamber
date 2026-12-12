@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_framework.h"
 
-#include <windows.h>
 #include <immintrin.h>
 
 #include <algorithm>
@@ -9,10 +8,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <chrono>
 #include <thread>
 #include <vector>
 
 #include "nxrt/frame_limiter.h"
+#include "nxrt/os/os.h"
+#include "process_handles.h"
 
 NXTEST_GROUP(gfx_limiter)
 
@@ -49,18 +51,17 @@ double ns_to_ms(double ns) { return ns / 1e6; }
 
 // The limiter is meant for a game's render thread, which runs at high priority: the timing cases do too, so that other
 // processes on the machine (builds, other programs) do not preempt the measurement for tens of milliseconds.
+// Linux: raising priority needs privilege (RLIMIT_NICE), so the boost is best effort there and the undo only runs where it can.
 struct ScopedBoost {
-    DWORD old_class;
-    int old_prio;
+    nxrt::os::Priority old_prio;
     ScopedBoost() {
-        old_class = GetPriorityClass(GetCurrentProcess());
-        old_prio = GetThreadPriority(GetCurrentThread());
-        SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        old_prio = nxrt::os::thread_priority_by_id(nxrt::os::thread_current_id());
+        nxrt::os::process_set_priority(nxrt::os::ProcessPriority::High);
+        nxrt::os::thread_set_priority(nxrt::os::Priority::TimeCritical);
     }
     ~ScopedBoost() {
-        SetThreadPriority(GetCurrentThread(), old_prio);
-        SetPriorityClass(GetCurrentProcess(), old_class);
+        if (nxrt::os::thread_priority_reversible()) nxrt::os::thread_set_priority(old_prio);
+        nxrt::os::process_set_priority(nxrt::os::ProcessPriority::Normal);
     }
 };
 
@@ -141,7 +142,7 @@ NXTEST(stall_resync_no_burst) {
     FrameLimiter l;
     l.set_target_fps(fps);
     const std::vector<uint64_t> warm = run_frames(l, 30, fps);
-    Sleep(42);  // about 10 periods (41.7 ms) of stall
+    std::this_thread::sleep_for(std::chrono::milliseconds(42));  // about 10 periods (41.7 ms) of stall
     const std::vector<uint64_t> after = run_frames(l, 21, fps);  // 20 intervals after the stall
 
     const double gap_periods = static_cast<double>(after[0] - warm.back()) / period_ns;
@@ -182,14 +183,13 @@ NXTEST(target_change_honoured_within_10_frames) {
 }
 
 NXTEST(no_handle_leak_100_limiters) {
-    DWORD before = 0, after = 0;
-    REQUIRE(GetProcessHandleCount(GetCurrentProcess(), &before));
+    const uint32_t before = gfxtest::handle_count();
     for (int i = 0; i < 100; ++i) {
         FrameLimiter l;
         l.set_target_fps(60.0);
         l.begin_frame();
     }
-    REQUIRE(GetProcessHandleCount(GetCurrentProcess(), &after));
+    const uint32_t after = gfxtest::handle_count();
     std::printf("    process handles: before %lu, after 100 limiters %lu\n", static_cast<unsigned long>(before),
                 static_cast<unsigned long>(after));
     CHECK_EQ(after, before);

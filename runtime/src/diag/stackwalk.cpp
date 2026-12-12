@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Pattern from smo-recomp runtime/core/hostrt.c crash_filter (RtlVirtualUnwind loop).
+// Pattern from smo-recomp runtime/core/hostrt.c crash_filter (RtlVirtualUnwind loop). Linux: a frame-pointer walk and _Unwind_Backtrace.
 #include "stackwalk.h"
 
 #include "nxrt/diag.h"
 
+#ifndef _WIN32
+#include <sys/uio.h>
+#include <unistd.h>
+#include <unwind.h>
+#endif
+
 namespace nxrt::detail {
 
+#ifdef _WIN32
 namespace {
 
 thread_local bool t_guarded_walk = false;   // capture_stack_guarded is walking another thread's stack on this thread
@@ -116,8 +123,81 @@ size_t capture_stack_guarded(HANDLE thread, const CONTEXT* ctx, uint64_t* frames
     return n;
 }
 
+#else
+
+namespace {
+bool read_mem(uint64_t addr, void* out, size_t n) {
+    iovec local{out, n};
+    iovec remote{reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), n};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+}  // namespace
+
+bool readable_range(uint64_t addr, uint64_t n) {
+    if (n == 0) return true;
+    if (addr + n < addr) return false;
+    char buf[256];
+    for (uint64_t p = addr; p < addr + n;) {
+        const uint64_t page_end = (p | 0xfffu) + 1;   // one byte per page is enough to know the page is mapped and readable
+        if (!read_mem(p, buf, 1)) return false;
+        p = page_end;
+    }
+    return read_mem(addr + n - 1, buf, 1);
+}
+
+size_t capture_stack(const HostContext* ctx, uint64_t* frames, size_t max) {
+    size_t n = 0;
+    if (!ctx->Rip || !max) return 0;
+    frames[n++] = ctx->Rip;
+    uint64_t bp = ctx->Rbp;
+    const uint64_t sp = ctx->Rsp;
+    constexpr uint64_t kMaxStack = 256ull << 20;   // a host thread's stack is far smaller; anything beyond is not a frame chain
+    while (n < max) {
+        if (!bp || (bp & 7) || bp < sp || bp - sp > kMaxStack) break;
+        uint64_t rec[2];   // [saved rbp, return address]
+        if (!read_mem(bp, rec, sizeof rec)) break;
+        if (!rec[1]) break;
+        frames[n++] = rec[1];
+        if (rec[0] <= bp) break;   // frames go up the stack; anything else is a broken chain
+        bp = rec[0];
+    }
+    return n;
+}
+
+namespace {
+struct BtState {
+    uint64_t* frames;
+    size_t max;
+    size_t n;
+    uint64_t from_pc;
+    bool started;
+};
+_Unwind_Reason_Code bt_cb(_Unwind_Context* uc, void* p) {
+    auto* s = static_cast<BtState*>(p);
+    const uint64_t ip = _Unwind_GetIP(uc);
+    if (!ip) return _URC_END_OF_STACK;
+    if (!s->started && (!s->from_pc || ip == s->from_pc)) s->started = true;
+    if (s->started) {
+        if (s->n >= s->max) return _URC_END_OF_STACK;
+        s->frames[s->n++] = ip;
+    }
+    return _URC_NO_REASON;
+}
+}  // namespace
+
+size_t capture_stack_here(uint64_t from_pc, uint64_t* frames, size_t max) {
+    BtState s{frames, max, 0, from_pc, false};
+    _Unwind_Backtrace(bt_cb, &s);
+    return s.n;
+}
+#endif
+
 }  // namespace nxrt::detail
 
 namespace nxrt {
+#ifdef _WIN32
 bool stack_walk_faulting() { return detail::t_guarded_walk; }
+#else
+bool stack_walk_faulting() { return false; }   // the Linux walks read through process_vm_readv and never fault
+#endif
 }  // namespace nxrt

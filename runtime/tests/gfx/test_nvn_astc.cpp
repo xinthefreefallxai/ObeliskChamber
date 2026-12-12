@@ -8,6 +8,7 @@
 //     RGBA8 decode hashes to astcenc's, the BC7 transcode is BC7_SRGB / BC7_UNORM as the format, stays close to the decode (PSNR with the
 //     reference BC7 decoder of bc7enc_rdo) and keeps alpha exactly 255 in the 4x4 blocks that are opaque;
 //   * ASTC 8x8 sRGB (the format of nearly all the game's ASTC textures) as a 2D array with a mip chain: every level and layer lands in its place.
+#include "nxrt/os/os.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -140,7 +141,7 @@ bool have_transcoder() {
 }
 
 void no_cache() {
-    _putenv_s("NXRT_NVN_BC7_CACHE", "");
+    nxrt::os::unsetenv_utf8("NXRT_NVN_BC7_CACHE");
     config_set("nvn", "bc7_cache", "");
 }
 

@@ -23,7 +23,11 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(_WIN32)
 #include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
 #include <bit>
 
 #include "nxrt/config.h"

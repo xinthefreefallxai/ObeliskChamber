@@ -2,7 +2,9 @@
 // Background preparation of texture upload data. See nvn_texprep.h for the design and the correctness argument.
 #include "nvn_texprep.h"
 
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +25,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/os/os.h"
 #include "nvn_astc_gpu.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_texup.h"
@@ -122,25 +125,26 @@ std::chrono::steady_clock::duration wait_cap() {
 }
 
 bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out, bool& crashed) {
-    __try {
-        return prepare_texture(t, caps, out);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    struct A { const Texture& t; const TexCaps& caps; PreparedTexture& out; bool ok; } a{t, caps, out, false};
+    if (!os::fault_guarded([](void* p) { auto* x = static_cast<A*>(p); x->ok = prepare_texture(x->t, x->caps, x->out); }, &a)) {
         crashed = true;
         return false;
     }
+    return a.ok;
 }
 
 // Reads the storage under SEH: a page the game unmapped must not take the process down.
 bool hash_guarded(const Texture& t, uint64_t& h) {
-    __try {
-        if (t.mem) {
-            h = hash_bytes(t.mem, static_cast<size_t>(t.storage_size));
-            return true;
+    struct A { const Texture& t; uint64_t& h; bool ok; } a{t, h, false};
+    return os::fault_guarded([](void* p) {
+        auto* x = static_cast<A*>(p);
+        if (x->t.mem) {
+            x->h = hash_bytes(x->t.mem, static_cast<size_t>(x->t.storage_size));
+            x->ok = true;
+        } else {
+            x->ok = texture_hash_virtual(x->t, x->h);       // a sparse texture: the mapped tiles, hashed where they are
         }
-        return texture_hash_virtual(t, h);       // a sparse texture: the mapped tiles, hashed where they are
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    }, &a) && a.ok;
 }
 
 uint64_t now_ns() { return ft::now_ns(); }
@@ -345,8 +349,11 @@ void worker_main() {
                 full.image_format = forced;
                 full.cache_only = false;
                 full.encode_threads = 1;
+                // Windows: below normal for the transcode, restored after. Linux: unchanged (a lowered nice value cannot be raised again)
+#if defined(_WIN32)
                 const int prio = GetThreadPriority(GetCurrentThread());
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
                 // efficiency mode for the transcode (#122: a new area kept every core of a laptop at full clock), and the upgrade pool waits meanwhile
                 texup::set_thread_eco(true);
                 texup::first_pass_begin();
@@ -354,7 +361,9 @@ void worker_main() {
                 ok = prepare_guarded(*t, full, *res, crashed);
                 texup::first_pass_end();
                 texup::set_thread_eco(false);
+#if defined(_WIN32)
                 SetThreadPriority(GetCurrentThread(), prio);
+#endif
                 if (ok) s_transcoded.fetch_add(1, std::memory_order_relaxed);
             }
             ok = ok && hash_guarded(*t, h1) && h0 == h1;     // the storage must not have changed while the job read it

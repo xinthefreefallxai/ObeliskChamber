@@ -372,7 +372,7 @@ private:
     // what the game's own loads (find -> load) cost, by source (preloaded words / the pack / separate .spv files)
     std::atomic<uint64_t> ld_count_{0}, ld_pre_{0}, ld_pack_{0}, ld_pack_mem_{0}, ld_files_{0}, ld_us_{0}, ld_worst_us_{0}, ld_files_us_{0};
     std::atomic<uint64_t> ld_logged_ms_{0}, ld_logged_count_{0};
-    void* pack_file_ = nullptr;                                        // HANDLE of preload.pack; set in open(), then read-only
+    void* pack_file_ = nullptr;                                        // os::File* of preload.pack; set in open(), then read-only
     uint64_t pack_data_end_ = 0;
     std::unordered_map<std::string, PackEntry> pack_;                  // the usable entries; set in open(), then read-only
     std::atomic<bool> pack_stop_{false};

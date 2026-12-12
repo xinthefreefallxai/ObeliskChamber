@@ -6,9 +6,15 @@
 // threads never CHECK. They store results in atomics and the test thread checks them after joining.
 // Timing rule: sleeps and timeouts are only ever asserted as lower bounds (with 1 ms slack for the Windows timer) and upper bounds
 // that are generous enough for a loaded machine.
+#ifdef _WIN32
 #include <windows.h>
+#endif
+
+#include "test_platform.h"
 
 #include <atomic>
+#include <filesystem>
+#include <fstream>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -54,10 +60,7 @@ bool slept_at_least(double ms_elapsed, double want_ms) { return ms_elapsed >= wa
 
 // Joins host threads, but no longer than 20 s overall. A deadlock ends the whole run with exit code 3 instead of hanging CTest.
 void join_host(const char* test, std::vector<std::thread>& ts) {
-    std::vector<HANDLE> hs;
-    for (auto& t : ts) hs.push_back(static_cast<HANDLE>(t.native_handle()));
-    if (!hs.empty() && WaitForMultipleObjects(static_cast<DWORD>(hs.size()), hs.data(), TRUE, 20000) == WAIT_TIMEOUT) watchdog_abort(test);
-    for (auto& t : ts) t.join();
+    nxtest::join_watched(test, ts, 20000);
 }
 
 void join_guest(const char* test, uint32_t handle) {
@@ -178,6 +181,9 @@ uint32_t guest_spawn(int prio, int core, std::function<void()> body) {
 // a quantum of 15 ms or more per hand-over, and 20000 hand-overs outlast the 20 s watchdog (docs/debug/180.md). The tests therefore
 // run in the high priority class: even the lowest of the six guest bands then ranks above normal load. The class is raised in begin()
 // and put back in end(), so it covers exactly the time the kernel is under test.
+// Linux: the priority class has no equivalent that an unprivileged process can set (a nice value below 0 needs CAP_SYS_NICE), so the tests run
+// at the priority the harness gives them and a loaded machine can make the hand-over tests slow.
+#ifdef _WIN32
 DWORD g_saved_class = 0;
 
 void raise_priority() {
@@ -191,6 +197,10 @@ void restore_priority() {
     SetPriorityClass(GetCurrentProcess(), g_saved_class);
     g_saved_class = 0;
 }
+#else
+void raise_priority() {}
+void restore_priority() {}
+#endif
 
 // Every test starts and ends here: no thread, waiter or handle survives from the previous test.
 void begin() {
@@ -680,7 +690,7 @@ NXTEST(wait_for_address_timeout_and_decrement) {
 NXTEST(wait_for_address_blocked_hook_preserves_timeout) {
     begin();
     alignas(4) uint32_t w = 0;
-    ks::set_blocked_hook(GetCurrentThreadId(), +[] {});
+    ks::set_blocked_hook(static_cast<uint32_t>(nxtest::thread_id()), +[] {});
     const auto t0 = Clock::now();
     const uint32_t rc = ks::wait_for_address(addr_of(&w), 2, 0, 100 * kMs);
     const double el = ms_since(t0);
@@ -1049,10 +1059,7 @@ NXTEST(exclusion_twice_after_reset) {
 NXTEST_CHILD(kernel_sync_hog) {
     const double seconds = argc > 1 ? std::atof(argv[1]) : 60.0;
     if (argc > 0) {
-        if (HANDLE ready = OpenSemaphoreA(SEMAPHORE_MODIFY_STATE, FALSE, argv[0])) {
-            ReleaseSemaphore(ready, 1, nullptr);
-            CloseHandle(ready);
-        }
+        std::ofstream ready(argv[0]);        // the parent waits for this file (Hogs::start)
     }
     const auto until = Clock::now() + std::chrono::duration<double>(seconds);
     volatile uint64_t sink = 0;
@@ -1063,64 +1070,59 @@ NXTEST_CHILD(kernel_sync_hog) {
 
 namespace {
 
-// CPU-bound child processes at normal priority, pinned to the console cores' host processors. A job object ends them with the test.
+// CPU-bound child processes at normal priority, pinned to the console cores' host processors. Each child is spawned with kill_with_parent, so
+// the test's end (or a crash of it) ends them.
 class Hogs {
 public:
     ~Hogs() { stop(); }
 
     bool start() {
         const ks::SchedInfo info = ks::sched_info();
-        DWORD_PTR mask = 0;
+        uint64_t mask = 0;
         int count = 0;
         if (info.active) {
-            for (int i = 0; i < 3; i++) mask |= static_cast<DWORD_PTR>(info.host_masks[i]);
+            for (int i = 0; i < 3; i++) mask |= static_cast<uint64_t>(info.host_masks[i]);
             count = 6;
         } else {
-            DWORD_PTR sys = 0;
-            GetProcessAffinityMask(GetCurrentProcess(), &mask, &sys);
-            count = static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+            const uint32_t cpus = nxrt::os::cpu_count();
+            mask = cpus >= 64 ? ~0ull : (1ull << cpus) - 1;
+            count = static_cast<int>(cpus);
         }
-        job_ = CreateJobObjectA(nullptr, nullptr);
-        if (!job_) return false;
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};
-        lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &lim, sizeof lim);
-        const std::string sem_name = "Local\\nxrt_ks_hog_" + std::to_string(GetCurrentProcessId());
-        HANDLE ready = CreateSemaphoreA(nullptr, 0, 1000, sem_name.c_str());
-        if (!ready) return false;
-        char exe[MAX_PATH];
-        GetModuleFileNameA(nullptr, exe, MAX_PATH);
+        // Each hog creates <prefix><n> once it runs (a file: the test processes share no handles on Linux), so the contention is real before the
+        // workload starts.
+        prefix_ = nxtest::temp_dir() + "nxrt_ks_hog_" + std::to_string(nxtest::process_id()) + "_";
         for (int i = 0; i < count; i++) {
-            std::string cmd = std::string("\"") + exe + "\" --child kernel_sync_hog " + sem_name + " 120";
-            STARTUPINFOA su{};
-            su.cb = sizeof su;
-            PROCESS_INFORMATION pi{};
-            if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
-                                nullptr, nullptr, &su, &pi))
-                break;
-            AssignProcessToJobObject(job_, pi.hProcess);
-            SetProcessAffinityMask(pi.hProcess, mask);
-            ResumeThread(pi.hThread);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            started_++;
+            nxrt::os::SpawnDesc d;
+            d.exe = nxrt::os::exe_path();
+            d.args = {"--child", "kernel_sync_hog", prefix_ + std::to_string(i), "120"};
+            d.affinity_mask = mask;
+            d.kill_with_parent = true;
+            nxrt::os::Process* p = nxrt::os::process_spawn(d);
+            if (!p) break;
+            procs_.push_back(p);
         }
-        // Every hog counts itself in once it runs, so the contention is real before the workload starts.
         int up = 0;
-        while (up < started_ && WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0) up++;
-        CloseHandle(ready);
-        return started_ == count && up == count;
+        const auto deadline = Clock::now() + std::chrono::seconds(10);
+        for (int i = 0; i < static_cast<int>(procs_.size()); i++) {
+            std::error_code ec;
+            while (!std::filesystem::exists(prefix_ + std::to_string(i), ec) && Clock::now() < deadline) nxtest::sleep_ms(5);
+            if (std::filesystem::exists(prefix_ + std::to_string(i), ec)) up++;
+        }
+        return static_cast<int>(procs_.size()) == count && up == count;
     }
 
     void stop() {
-        if (job_) CloseHandle(job_);       // KILL_ON_JOB_CLOSE ends every hog
-        job_ = nullptr;
-        started_ = 0;
+        for (nxrt::os::Process* p : procs_) nxrt::os::process_close(p);       // kill_with_parent: ends the hog
+        for (size_t i = 0; i < procs_.size(); i++) {
+            std::error_code ec;
+            std::filesystem::remove(prefix_ + std::to_string(i), ec);
+        }
+        procs_.clear();
     }
 
 private:
-    HANDLE job_ = nullptr;
-    int started_ = 0;
+    std::vector<nxrt::os::Process*> procs_;
+    std::string prefix_;
 };
 
 }  // namespace

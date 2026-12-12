@@ -6,8 +6,6 @@
 // buffers. Scene tests build on it (tests/gfx/test_nvn_scene_*.cpp). Nothing here is game data: shaders and textures of the real
 // game are read at run time from work/ (shader_cache/corpus_code and survey/textures), never committed.
 #pragma once
-#include <windows.h>
-
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +18,7 @@
 #include "nxrt/log.h"
 #include "nxrt/nvn.h"
 #include "nxrt/nvn_backend.h"
+#include "nxrt/os/os.h"
 #include "nvn_abi.h"
 #include "nvn_gpu.h"
 #include "project_root.h"
@@ -66,21 +65,21 @@ inline bool real_data_available() {
     return a.good() && b.good();
 }
 
-// Host memory for pools: a pagefile-backed section viewed twice, like the runtime's heap (the back end imports the second view).
+// Host memory for pools: a shared section viewed twice, like the runtime's heap (the back end imports the second view).
 struct HostMem {
-    HANDLE section = nullptr;
+    nxrt::os::Section* section = nullptr;
     uint8_t* view = nullptr;
     size_t size = 0;
     bool alloc(size_t n) {
         size = (n + 0xfff) & ~size_t(0xfff);
-        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, static_cast<DWORD>(static_cast<uint64_t>(size) >> 32), static_cast<DWORD>(size), nullptr);
+        section = nxrt::os::section_create(size);
         if (!section) return false;
-        view = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size));
+        view = static_cast<uint8_t*>(nxrt::os::section_map(section, 0, size, 0, nxrt::os::Prot::RW));
         return view != nullptr;
     }
     void release() {
-        if (view) UnmapViewOfFile(view);
-        if (section) CloseHandle(section);
+        if (view) nxrt::os::section_unmap(view, size);
+        if (section) nxrt::os::section_close(section);
         view = nullptr;
         section = nullptr;
     }

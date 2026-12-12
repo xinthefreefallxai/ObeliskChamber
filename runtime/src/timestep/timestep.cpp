@@ -6,7 +6,12 @@
 #include "nxrt/kernel.h"
 #include "nxrt/timestep.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#define NXRT_CPU_RELAX() YieldProcessor()
+#else
+#define NXRT_CPU_RELAX() __builtin_ia32_pause()
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -18,6 +23,7 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/os/time.h"
 #include "nxrt/game.h"
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
@@ -120,14 +126,8 @@ namespace {
 constexpr const char* kTag = "timestep";
 
 double qpc_seconds() {
-    static const double inv = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return 1.0 / static_cast<double>(f.QuadPart);
-    }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<double>(t.QuadPart) * inv;
+    static const double inv = 1.0 / static_cast<double>(os::time_frequency());   // QueryPerformanceFrequency on Windows
+    return static_cast<double>(os::time_ticks()) * inv;
 }
 
 struct G {
@@ -188,6 +188,7 @@ double clock_now() {
 
 // Waits until the clock reaches target (seconds): a high-resolution timer for the bulk, a spin for the last part.
 void wait_until(double target) {
+#ifdef _WIN32
     static HANDLE timer = [] {
         HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         return h;
@@ -210,6 +211,21 @@ void wait_until(double target) {
             YieldProcessor();
         }
     }
+#else
+    // Linux: clock_nanosleep to an absolute deadline for the bulk (os::sleep_until), a spin for the last 1.2 ms
+    static const double freq = static_cast<double>(os::time_frequency());
+    for (;;) {
+        const double r = target - clock_now();
+        if (r <= 0) return;
+        if (r > 0.0012) {
+            const double sleep_s = r - 0.0008;
+            if (os::sleep_until(os::time_ticks() + static_cast<uint64_t>(sleep_s * freq))) continue;
+            os::sleep_for_ms(static_cast<uint32_t>(std::max(1.0, sleep_s * 1000.0)));
+        } else {
+            NXRT_CPU_RELAX();
+        }
+    }
+#endif
 }
 
 void publish_dt(float dt) {

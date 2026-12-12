@@ -6,6 +6,10 @@
 // second, so a mutex costs nothing measurable here and keeps the code free of a hand-rolled lock-free protocol.
 #include "nxrt/render_status.h"
 
+#include <string>
+
+#include "nxrt/extras.h"
+
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -25,7 +29,7 @@ const char* backend_name(Backend b) {
     switch (b) {
         case Backend::Taau: return "TAAU";
         case Backend::Bilinear: return "Bilinear";
-        case Backend::Fsr3: return "FSR 3.1";
+        case Backend::Fsr3: return extras::vendor_upscalers_built() ? "FSR 3.1" : "FSR 4";
         case Backend::Dlss: return "DLSS";
         case Backend::Xess: return "XeSS";
         case Backend::Auto: return "Auto";
@@ -35,9 +39,15 @@ const char* backend_name(Backend b) {
 
 Backend backend_from_id(const char* id) {
     if (!id) return Backend::Unknown;
+    // a build without the vendor upscalers runs the built-in TAAU in place of any of them (extras::upscaler_word_for_build)
+    std::string mapped;
+    if (!extras::vendor_upscalers_built()) {
+        mapped = extras::upscaler_word_for_build(id);
+        id = mapped.c_str();
+    }
     if (!std::strcmp(id, "taau") || !std::strcmp(id, "spatial_taau")) return Backend::Taau;
     if (!std::strcmp(id, "bilinear") || !std::strcmp(id, "spatial")) return Backend::Bilinear;
-    if (!std::strcmp(id, "fsr3") || !std::strcmp(id, "fsr")) return Backend::Fsr3;
+    if (!std::strcmp(id, "fsr3") || !std::strcmp(id, "fsr") || !std::strcmp(id, "fsr4")) return Backend::Fsr3;
     if (!std::strcmp(id, "dlss") || !std::strcmp(id, "dlaa")) return Backend::Dlss;
     if (!std::strcmp(id, "xess")) return Backend::Xess;
     if (!std::strcmp(id, "auto")) return Backend::Auto;

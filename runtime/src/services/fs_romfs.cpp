@@ -2,12 +2,22 @@
 // Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later; the table layout, entry sizes, the name hash and the
 // bucket count rule) and ScarletNX src/nx/hle/filesystem/fs.c (GPL-3.0-or-later; the same rules, with unsigned name bytes).
 // The image is laid out in memory: the header, the four tables and a map of segments. File data is read from the host files on demand.
+// Host paths are the native string of std::filesystem (HostStr: UTF-16 on Windows, UTF-8 bytes on Linux); files are read through
+// nxrt::os positional reads. Linux: a folder name that is not valid UTF-8 is refused like a name that cannot be stored (Windows refuses
+// unpaired surrogates); the parallel scan reads folders with readdir/fstatat instead of FindFirstFileExW; there is no \\?\ prefix.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include "fs_romfs.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -31,6 +41,9 @@
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
 #include "nxrt/nup.h"
+#include "nxrt/os/file.h"
+#include "nxrt/os/thread.h"
+#include "nxrt/os/time.h"
 #include "nxrt/memory.h"
 #include "nxrt/write_watch.h"
 
@@ -46,7 +59,7 @@ constexpr uint64_t kFileFixed = 0x20;       // file entry without its name
 constexpr size_t kMaxName = 255;            // bytes of UTF-8 in one name
 constexpr size_t kMaxPath = 0x300;          // SDK FS_MAX_PATH (0x301 with the terminator); the path counts its leading '/'
 constexpr size_t kOpenFiles = 16;           // host files kept open by the cache
-constexpr size_t kLongPath = 240;           // host paths this long or longer get the \\?\ prefix
+[[maybe_unused]] constexpr size_t kLongPath = 240;           // host paths this long or longer get the \\?\ prefix
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 uint64_t pad4(size_t n) { return align_up(n, 4); }
@@ -78,6 +91,10 @@ uint64_t bucket_count(uint64_t n) {
     return c;
 }
 
+// The host's own path string: what std::filesystem::path::native() holds.
+using HostStr = std::filesystem::path::string_type;
+
+#ifdef _WIN32
 bool to_utf8(const std::wstring& w, std::string& out) {
     out.clear();
     if (w.empty()) return true;
@@ -87,7 +104,7 @@ bool to_utf8(const std::wstring& w, std::string& out) {
     return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr) == n;
 }
 
-bool to_wide(const std::string& s, std::wstring& out) {
+bool to_host(const std::string& s, std::wstring& out) {
     out.clear();
     if (s.empty()) return false;
     const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -104,11 +121,55 @@ std::wstring long_path(std::wstring p) {
     return L"\\\\?\\" + p;
 }
 
+bool is_sep(wchar_t c) { return c == L'\\' || c == L'/'; }
+#else
+// Well-formed UTF-8 (no overlong forms, surrogates or values above U+10FFFF).
+bool valid_utf8(const std::string& s) {
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t n;
+        uint32_t cp, min;
+        if (c < 0x80) { i++; continue; }
+        else if ((c >> 5) == 6) { n = 2; cp = c & 0x1F; min = 0x80; }
+        else if ((c >> 4) == 14) { n = 3; cp = c & 0x0F; min = 0x800; }
+        else if ((c >> 3) == 30) { n = 4; cp = c & 0x07; min = 0x10000; }
+        else return false;
+        if (i + n > s.size()) return false;
+        for (size_t k = 1; k < n; k++) {
+            const unsigned char cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        i += n;
+    }
+    return true;
+}
+
+bool to_utf8(const std::string& h, std::string& out) {
+    out.clear();
+    if (!valid_utf8(h)) return false;
+    out = h;
+    return true;
+}
+
+bool to_host(const std::string& s, std::string& out) {
+    out.clear();
+    if (s.empty() || !valid_utf8(s)) return false;
+    out = s;
+    return true;
+}
+
+std::string long_path(std::string p) { return p; }   // no extended-length prefix on Linux
+
+bool is_sep(char c) { return c == '/'; }
+#endif
+
 // One folder or file of the host tree. Layout fields are filled in once the tree is complete.
 struct Node {
     std::string name;            // UTF-8; empty for the root
     std::string path;            // image path: "" for the root, "/a/b" otherwise
-    std::wstring host;           // host path to open
+    HostStr host;                // host path to open
     bool is_dir = false;
     uint64_t size = 0;           // files only
     uint64_t src = 0;            // files: offset of the data in the host file (0, or the extent in a .nup)
@@ -142,7 +203,7 @@ bool scan(Node& dir, std::string& msg) {
         if (it == end) break;
         const std::filesystem::directory_entry& e = *it;
         std::string name;
-        if (!to_utf8(e.path().filename().wstring(), name) || name.empty() || name.size() > kMaxName) {
+        if (!to_utf8(e.path().filename().native(), name) || name.empty() || name.size() > kMaxName) {
             msg = "name cannot be stored in a RomFS (1 to 255 bytes of UTF-8): " + shown(dir) + "/" + name;
             return false;
         }
@@ -153,7 +214,7 @@ bool scan(Node& dir, std::string& msg) {
             msg = "path too long for a RomFS (0x300 bytes): " + k.path;
             return false;
         }
-        k.host = long_path(e.path().wstring());
+        k.host = long_path(e.path().native());
         std::error_code sec;
         const std::filesystem::file_status st = e.symlink_status(sec);
         if (sec) {
@@ -199,6 +260,7 @@ struct FastScan {
     bool failed = false;
 };
 
+#ifdef _WIN32
 // dir.host without a trailing separator (a folder named "game/romfs/" in the ini), so that a child's path has one; a drive root keeps it.
 std::wstring host_base(const std::wstring& h) {
     std::wstring b = h;
@@ -268,6 +330,74 @@ bool scan_one(Node& dir, std::vector<Node*>& subdirs, std::string& msg) {
         if (k.is_dir) subdirs.push_back(&k);
     return true;
 }
+
+#else
+// Linux: the same as the Windows scan_one with readdir (d_type is not trusted: fstatat gives the type and the size in one call, without
+// following links). A symbolic link is refused as on Windows; so is anything that is neither a file nor a folder (socket, device, pipe).
+bool scan_one(Node& dir, std::vector<Node*>& subdirs, std::string& msg) {
+    std::string base = dir.host;
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    DIR* d = opendir(base.c_str());
+    if (!d) {
+        msg = "cannot read folder " + shown(dir);
+        return false;
+    }
+    const int fd = dirfd(d);
+    bool ok = true;
+    errno = 0;
+    while (const dirent* e = readdir(d)) {
+        const char* w = e->d_name;
+        if ((w[0] == '.' && w[1] == 0) || (w[0] == '.' && w[1] == '.' && w[2] == 0)) continue;
+        std::string name;
+        if (!to_utf8(std::string(w), name) || name.empty() || name.size() > kMaxName) {
+            msg = "name cannot be stored in a RomFS (1 to 255 bytes of UTF-8): " + shown(dir) + "/" + w;
+            ok = false;
+            break;
+        }
+        Node k;
+        k.name = name;
+        k.path = dir.path + "/" + name;
+        if (k.path.size() > kMaxPath) {
+            msg = "path too long for a RomFS (0x300 bytes): " + k.path;
+            ok = false;
+            break;
+        }
+        k.host = (base == "/" ? base : base + "/") + name;
+        struct stat st;
+        if (fstatat(fd, w, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            msg = "cannot stat " + k.path;
+            ok = false;
+            break;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            msg = "symbolic link cannot be described: " + k.path;
+            ok = false;
+            break;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            k.is_dir = true;
+        } else if (S_ISREG(st.st_mode)) {
+            k.size = static_cast<uint64_t>(st.st_size);
+        } else {
+            msg = "not a file or folder: " + k.path;
+            ok = false;
+            break;
+        }
+        dir.kids.push_back(std::move(k));
+        errno = 0;
+    }
+    if (ok && errno != 0) {
+        msg = "cannot read folder " + shown(dir);
+        ok = false;
+    }
+    closedir(d);
+    if (!ok) return false;
+    std::sort(dir.kids.begin(), dir.kids.end(), [](const Node& a, const Node& b) { return a.name < b.name; });
+    for (Node& k : dir.kids)       // pointers into kids stay valid: the vector is complete and never grows again
+        if (k.is_dir) subdirs.push_back(&k);
+    return true;
+}
+#endif
 
 bool scan_parallel(Node& root, int threads, std::string& msg) {
     FastScan st;
@@ -355,7 +485,7 @@ struct Prescanned {
 struct PrescanState {
     std::mutex mu;
     std::condition_variable cv;
-    std::map<std::wstring, Prescanned> trees;
+    std::map<HostStr, Prescanned> trees;
     std::atomic<uint32_t> taken{0};
     std::atomic<bool> started{false};
 };
@@ -562,7 +692,7 @@ struct Segment {
 };
 
 struct FileRec {
-    std::wstring host;
+    HostStr host;
     uint64_t size = 0;
     uint64_t image_off = 0;
     uint64_t src = 0;            // offset of the data in the host file
@@ -573,23 +703,13 @@ struct FileRec {
 
 // The whole of a file of the tree (a host file, or its range of a package). False when it cannot be read.
 bool read_whole(const Node& f, std::vector<uint8_t>& out) {
-    HANDLE h = CreateFileW(f.host.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    std::string host;
+    if (!to_utf8(f.host, host)) return false;
+    os::File* h = os::file_open_read(host);
+    if (!h) return false;
     out.resize(static_cast<size_t>(f.size));
-    uint64_t done = 0;
-    bool ok = true;
-    while (ok && done < f.size) {
-        const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(f.size - done, 1ull << 30));
-        const uint64_t ofs = f.src + done;
-        OVERLAPPED ov{};
-        ov.Offset = static_cast<DWORD>(ofs & 0xFFFFFFFFull);
-        ov.OffsetHigh = static_cast<DWORD>(ofs >> 32);
-        DWORD got = 0;
-        ok = ReadFile(h, out.data() + done, chunk, &got, &ov) && got == chunk;
-        done += chunk;
-    }
-    CloseHandle(h);
+    const bool ok = os::file_read_at(h, f.src, out.data(), out.size()) == out.size();
+    os::file_close(h);
     return ok;
 }
 
@@ -610,9 +730,9 @@ struct Layout {
 bool make_layout(const std::string& host_dir, const std::vector<std::string>& overlays, const RomfsEdits* edits, Layout& L,
                  std::string* err) {
     std::string msg;
-    std::wstring wdir;
+    HostStr wdir;
     const bool packaged = nup::is_nup(host_dir);
-    if (!to_wide(host_dir, wdir)) {
+    if (!to_host(host_dir, wdir)) {
         if (err) *err = "host folder name is empty or not valid UTF-8";
         return false;
     }
@@ -624,7 +744,7 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
     }
     Node root;
     root.is_dir = true;
-    root.host = long_path(abs.wstring());
+    root.host = long_path(abs.native());
     if (!(packaged ? scan_nup(host_dir, root, msg) : scan_or_prescanned(root, msg))) {
         drop_unasked_prescans();
         if (err) *err = msg;
@@ -632,18 +752,18 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
     }
     uint32_t taken = 0;
     t_clashes = 0;
-    std::vector<std::wstring> overlay_hosts;   // the applied overlays' folders, parallel to L.overlay_names
+    std::vector<HostStr> overlay_hosts;   // the applied overlays' folders, parallel to L.overlay_names
     for (const std::string& o : overlays) {
-        std::wstring wo;
+        HostStr wo;
         std::error_code oec;
-        const std::filesystem::path oabs = to_wide(o, wo) ? std::filesystem::absolute(std::filesystem::path(wo), oec) : std::filesystem::path();
+        const std::filesystem::path oabs = to_host(o, wo) ? std::filesystem::absolute(std::filesystem::path(wo), oec) : std::filesystem::path();
         if (oabs.empty() || oec || !std::filesystem::is_directory(oabs, oec)) {
             NXLOG_W("fs", "romfs overlay '%s' is not a folder: left out", o.c_str());
             continue;
         }
         Node ov;
         ov.is_dir = true;
-        ov.host = long_path(oabs.wstring());
+        ov.host = long_path(oabs.native());
         std::string omsg;
         if (!scan_or_prescanned(ov, omsg)) {
             NXLOG_W("fs", "romfs overlay '%s' left out: %s", o.c_str(), omsg.c_str());
@@ -663,10 +783,10 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
             std::filesystem::path q = oabs;
             if (!q.has_filename()) q = q.parent_path();
             std::string leaf;
-            const bool is_romfs = to_utf8(q.filename().wstring(), leaf) && same_name_nocase(leaf, "romfs");
+            const bool is_romfs = to_utf8(q.filename().native(), leaf) && same_name_nocase(leaf, "romfs");
             const std::filesystem::path named = is_romfs && q.has_parent_path() ? q.parent_path().filename() : q.filename();
             std::string name;
-            if (!to_utf8(named.wstring(), name) || name.empty()) name = o;
+            if (!to_utf8(named.native(), name) || name.empty()) name = o;
             L.overlay_names.push_back(name);
             overlay_hosts.push_back(ov.host);
         }
@@ -815,8 +935,8 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
         L.files.push_back({f->host, f->size, img, f->src, f->path, f->mem});
         // a file from a RomFS mod: its host path lies in that mod's folder (the last mod laid down wins, as in merge)
         for (size_t o = overlay_hosts.size(); o-- > 0;) {
-            const std::wstring& oh = overlay_hosts[o];
-            if (f->host.size() > oh.size() && f->host.compare(0, oh.size(), oh) == 0 && (f->host[oh.size()] == L'\\' || f->host[oh.size()] == L'/')) {
+            const HostStr& oh = overlay_hosts[o];
+            if (f->host.size() > oh.size() && f->host.compare(0, oh.size(), oh) == 0 && is_sep(f->host[oh.size()])) {
                 L.files.back().overlay = static_cast<int16_t>(o);
                 break;
             }
@@ -843,13 +963,11 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
 
 // One host file kept open. The box closes its handle when the last reader and the cache have let go of it.
 struct HandleBox {
-    HANDLE h = INVALID_HANDLE_VALUE;
+    os::File* h = nullptr;
     HandleBox() = default;
     HandleBox(const HandleBox&) = delete;
     HandleBox& operator=(const HandleBox&) = delete;
-    ~HandleBox() {
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    }
+    ~HandleBox() { os::file_close(h); }
 };
 
 struct OpenSlot {
@@ -893,9 +1011,10 @@ struct RomfsImage::Impl {
             }
         }
         const FileRec& f = l.files[idx];
-        HANDLE h = CreateFileW(f.host.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return nullptr;
+        std::string host;
+        if (!to_utf8(f.host, host)) return nullptr;
+        os::File* h = os::file_open_read(host);
+        if (!h) return nullptr;
         auto box = std::make_shared<HandleBox>();
         box->h = h;
         if (cache.size() < kOpenFiles) {
@@ -908,59 +1027,46 @@ struct RomfsImage::Impl {
         return box;
     }
 
-    // Positioned reads (OVERLAPPED offset), so concurrent readers of one handle need no seek lock.
+    // Positioned reads (os::file_read_at), so concurrent readers of one handle need no seek lock.
     bool read_host(uint32_t idx, uint64_t ofs, uint8_t* out, uint64_t n) const {
         std::shared_ptr<HandleBox> box = acquire(idx);
         if (!box) return false;
         struct ReadEvent {   // [diag] file_events: every RomFS read with its size and time, after it (read order = what a prefetch would need)
             const FileRec* f;
             uint64_t ofs, n;
-            LARGE_INTEGER t0{};
+            uint64_t t0 = 0;
             bool on = runlog_file_events();
-            ReadEvent(const FileRec* f_, uint64_t o, uint64_t n_) : f(f_), ofs(o), n(n_) { if (on) QueryPerformanceCounter(&t0); }
+            ReadEvent(const FileRec* f_, uint64_t o, uint64_t n_) : f(f_), ofs(o), n(n_) { if (on) t0 = os::time_ticks(); }
             ~ReadEvent() {
                 if (!on) return;
-                LARGE_INTEGER t1, fq;
-                QueryPerformanceCounter(&t1);
-                QueryPerformanceFrequency(&fq);
+                const uint64_t t1 = os::time_ticks();
                 char b[96];
                 std::snprintf(b, sizeof b, ",\"ofs\":%llu,\"n\":%llu,\"us\":%.0f,\"tid\":%lu", static_cast<unsigned long long>(ofs),
-                              static_cast<unsigned long long>(n), static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e6 / static_cast<double>(fq.QuadPart),
-                              GetCurrentThreadId());
+                              static_cast<unsigned long long>(n), static_cast<double>(t1 - t0) * 1e6 / static_cast<double>(os::time_frequency()),
+                              static_cast<unsigned long>(os::thread_current_id()));
                 runlog_event("read", "\"path\":" + runlog_str(f->path) + b);
             }
         } rev(&l.files[idx], ofs, n);
-        mem::heap_touch(reinterpret_cast<uint64_t>(out), n);   // [memory] heap_lazy_commit: ReadFile fails on uncommitted pages
-        const mem::ww::OsWriteScope ws(out, n);   // ReadFile fails on a page the write tracker made read-only
-        while (n > 0) {
-            const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(n, 1ull << 30));
-            OVERLAPPED ov{};
-            ov.Offset = static_cast<DWORD>(ofs & 0xFFFFFFFFull);
-            ov.OffsetHigh = static_cast<DWORD>(ofs >> 32);
-            DWORD got = 0;
-            // A short read means the file shrank since build(): an error, not zeros.
-            if (!ReadFile(box->h, out, chunk, &got, &ov) || got != chunk) return false;
-            out += chunk;
-            ofs += chunk;
-            n -= chunk;
-        }
-        return true;
+        mem::heap_touch(reinterpret_cast<uint64_t>(out), n);   // [memory] heap_lazy_commit: the read fails on uncommitted pages
+        const mem::ww::OsWriteScope ws(out, n);   // the read fails on a page the write tracker made read-only
+        // A short read means the file shrank since build(): an error, not zeros.
+        return os::file_read_at(box->h, ofs, out, n) == n;
     }
 };
 
 void romfs_prescan(const std::vector<std::string>& folders) {
     PrescanState& ps = prescan_state();
     if (ps.started.exchange(true)) return;
-    std::vector<std::wstring> hosts;
+    std::vector<HostStr> hosts;
     {
         std::lock_guard<std::mutex> lk(ps.mu);
         for (const std::string& f : folders) {
-            std::wstring w;
+            HostStr w;
             std::error_code ec;
-            if (f.empty() || nup::is_nup(f) || !to_wide(f, w)) continue;
+            if (f.empty() || nup::is_nup(f) || !to_host(f, w)) continue;
             const std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(w), ec);
             if (ec || !std::filesystem::is_directory(abs, ec)) continue;
-            const std::wstring host = long_path(abs.wstring());
+            const HostStr host = long_path(abs.native());
             if (ps.trees.count(host)) continue;
             ps.trees[host];   // pending: a build() that needs it waits
             hosts.push_back(host);
@@ -971,7 +1077,7 @@ void romfs_prescan(const std::vector<std::string>& folders) {
     try {
     std::thread([hosts] {
         PrescanState& ps = prescan_state();
-        for (const std::wstring& h : hosts) {
+        for (const HostStr& h : hosts) {
             Node n;
             n.is_dir = true;
             n.host = h;

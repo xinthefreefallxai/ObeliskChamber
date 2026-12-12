@@ -19,8 +19,14 @@ namespace nxrt::gfx::timeline {
 
 bool wanted();              // [prof] submit_timeline > 0 (read once): the device asks for VK_EXT_calibrated_timestamps
 bool recording();           // inside the window: callers take their CPU stamps only then
-uint64_t cpu_now();         // QueryPerformanceCounter ticks
-void set_qpc_domain(bool ok);   // the device: VK_EXT_calibrated_timestamps with the QPC domain is enabled
+uint64_t cpu_now();         // os::time_ticks: QueryPerformanceCounter ticks on Windows, CLOCK_MONOTONIC ns on Linux
+void set_qpc_domain(bool ok);   // the device: VK_EXT_calibrated_timestamps with the host domain (kHostTimeDomain) is enabled
+// The Vulkan time domain of cpu_now(): QPC on Windows, CLOCK_MONOTONIC on Linux (VkTimeDomainEXT values, so this header needs no Vulkan).
+#ifdef _WIN32
+constexpr int kHostTimeDomain = 3;   // VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT
+#else
+constexpr int kHostTimeDomain = 1;   // VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT
+#endif
 void attach(const Device* dev);   // the NVN back end's device, for calibration (nvn_gpu.cpp init)
 
 // The window: called once per present (render thread) with the presents counter; starts after [prof] submit_timeline_skip presents and

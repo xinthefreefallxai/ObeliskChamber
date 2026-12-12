@@ -8,6 +8,7 @@
 //   * [gfx] astc_gpu_cache = on: the blocks reach the cache folder, and a second texture with the same storage is served from that entry
 //     with the same blocks
 // Each case checks the validation layer (when it is installed) and the allocation count after the back end is shut down.
+#include "nxrt/os/os.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -60,12 +61,8 @@ namespace {
 uint32_t g_next_id = 9000;
 
 void set_env(const char* name, const char* value) {
-#ifdef _WIN32
-    _putenv_s(name, value);
-#else
-    if (*value) setenv(name, value, 1);
-    else unsetenv(name);
-#endif
+    if (*value) nxrt::os::setenv_utf8(name, value);
+    else nxrt::os::unsetenv_utf8(name);
 }
 
 struct Tex {
