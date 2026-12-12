@@ -3,13 +3,11 @@
 // WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables), WaitForAddress/SignalToAddress, WaitSynchronization and
 // CancelSynchronization. The recompiled SDK's nn::os mutexes and condition variables sit on these.
 // Logic ported from SuperMarioWonderRecomp runtime/src/kernel.cpp (MIT, Copyright (c) 2026 BelmanteGu; see THIRD_PARTY_NOTICES.md),
-// reworked: one kernel lock (a std::mutex), a condition variable per thread, waiters woken in priority order, a pending
+// reworked: one SRWLOCK kernel lock (os::Mutex; std::mutex on Linux), a condition variable per thread, waiters woken in priority order, a pending
 // CancelSynchronization is remembered until the next wait.
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
-#include <chrono>
-#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -30,7 +28,7 @@
 namespace nxrt::kernel {
 namespace detail {
 
-std::mutex g_k;
+os::Mutex g_k;
 
 namespace {
 std::vector<KThread*> g_sync_waiters;    // in WaitSynchronization: woken by any change of waitable state
@@ -157,7 +155,7 @@ uint32_t self_tid() {   // the calling thread's host id (a system call on Linux:
     static thread_local const uint32_t id = static_cast<uint32_t>(os::thread_current_id());
     return id;
 }
-constexpr uint32_t kInfiniteMs = 0xFFFFFFFFu;   // INFINITE
+constexpr uint32_t kInfiniteMs = os::kWaitForever;   // INFINITE
 
 // [kernel] wait_stats = <seconds> (env NXRT_KERNEL_WAIT_STATS, default 0 = off): per guest thread, how often it blocked in WaitForAddress,
 // ArbitrateLock and WaitProcessWideKeyAtomic, for how long, and the wake latency (wake_thread to the thread running again with the kernel
@@ -262,7 +260,7 @@ void stats_report_loop(int64_t seconds) {
         os::sleep_for_ms(static_cast<uint32_t>(seconds * 1000));
         std::unordered_map<const KThread*, WaitStats> snap;
         {
-            std::lock_guard<std::mutex> lk(g_k);
+            std::lock_guard<os::Mutex> lk(g_k);
             snap.swap(*g_stats.load(std::memory_order_acquire));
         }
         std::vector<const WaitStats*> rows;
@@ -302,7 +300,7 @@ void lock_report_loop(int64_t seconds) {
         os::sleep_for_ms(static_cast<uint32_t>(seconds * 1000));
         std::unordered_map<uint64_t, LockStat> snap;
         {
-            std::lock_guard<std::mutex> lk(g_k);
+            std::lock_guard<os::Mutex> lk(g_k);
             snap.swap(*g_lock_stats.load(std::memory_order_acquire));
             g_handed.clear();
         }
@@ -348,27 +346,18 @@ void lock_report_loop(int64_t seconds) {
 
 }  // namespace
 
-std::condition_variable& thread_cv(KThread& t) {
+#ifndef _WIN32
+os::Cond* thread_cv(KThread& t) {
     std::atomic_ref<void*> slot(t.cv_storage[0]);
     void* cur = slot.load(std::memory_order_acquire);
     if (!cur) {   // made by whichever of the sleeper and its waker comes first
-        auto* fresh = new std::condition_variable;
-        if (slot.compare_exchange_strong(cur, fresh, std::memory_order_acq_rel)) return *fresh;
+        auto* fresh = new os::Cond;
+        if (slot.compare_exchange_strong(cur, fresh, std::memory_order_acq_rel)) return fresh;
         delete fresh;
     }
-    return *static_cast<std::condition_variable*>(cur);
+    return static_cast<os::Cond*>(cur);
 }
-
-// Sleeps on t's condition variable with g_k held (released while sleeping, held again on return, as SleepConditionVariableSRW did). False
-// when the time ran out; true for a wake, possibly a spurious one: every caller loops and re-checks its condition.
-bool cv_wait(KThread& t, uint32_t ms) {
-    std::unique_lock<std::mutex> lk(g_k, std::adopt_lock);   // g_k is held by the caller
-    bool signalled = true;
-    if (ms == kInfiniteMs) thread_cv(t).wait(lk);
-    else signalled = thread_cv(t).wait_for(lk, std::chrono::milliseconds(ms)) != std::cv_status::timeout;
-    lk.release();
-    return signalled;
-}
+#endif
 
 // One sleep on t's condition variable (g_k held, released while sleeping). On the thread set_blocked_hook names it sleeps 10 ms at most and,
 // when that runs out, calls the hook with g_k released. Every caller loops and re-checks its condition, so a wake that comes while the hook
@@ -376,14 +365,14 @@ bool cv_wait(KThread& t, uint32_t ms) {
 void sleep_locked(KThread& t, uint32_t ms) {
     void (*fn)() = g_blocked_fn.load(std::memory_order_acquire);
     if (fn && self_tid() == g_blocked_tid.load(std::memory_order_relaxed)) {
-        if (!cv_wait(t, std::min<uint32_t>(ms, 10))) {
+        if (!thread_cv(t)->wait_ms(g_k, std::min<uint32_t>(ms, 10))) {
             g_k.unlock();
             fn();
             g_k.lock();
         }
         return;
     }
-    cv_wait(t, ms);
+    thread_cv(t)->wait_ms(g_k, ms);
 }
 
 // Waits (g_k held, released while sleeping) until t.wake or the timeout; false on timeout.
@@ -442,7 +431,7 @@ bool block_on_wake(KThread& t, int64_t timeout_ns, int kind) {
 
 // Wakes t's condition variable. g_k held. (Deferring the wake until g_k is released, [kernel] wake_after_unlock, measured within 1% on a
 // 13700K, 2026-11-20, and was removed.)
-void wake_cv(KThread& t) { thread_cv(t).notify_one(); }
+void wake_cv(KThread& t) { thread_cv(t)->notify_one(); }
 
 void wake_thread(KThread& t, uint32_t result) {
     t.wait_result = result;                                // before the flag: a spinner reads the result once it sees the flag
@@ -473,7 +462,7 @@ using namespace detail;
 
 std::string sync_wait_report() {
     // Called from the watchdog thread while the process may be frozen: never block on the kernel lock.
-    std::unique_lock<std::mutex> lk(g_k, std::try_to_lock);
+    std::unique_lock<os::Mutex> lk(g_k, std::try_to_lock);
     if (!lk.owns_lock()) return "kernel sync report: the kernel lock is held (a thread is inside a sync call)\n";
     std::string out = "kernel sync waiters:\n";
     char b[256];
@@ -787,7 +776,7 @@ struct GaugeHook {
 
 // Length of one wait queue under the kernel lock. The sampler never waits for the kernel lock: -1 while a thread holds it.
 int64_t queue_len(const std::vector<KThread*>& v) {
-    std::unique_lock<std::mutex> lk(g_k, std::try_to_lock);
+    std::unique_lock<os::Mutex> lk(g_k, std::try_to_lock);
     if (!lk.owns_lock()) return -1;
     return static_cast<int64_t>(v.size());
 }

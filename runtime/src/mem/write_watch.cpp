@@ -5,7 +5,7 @@
 //   written the CPU wrote it since the owner last asked (take_written)
 //   ban     never arm (another view of the page exists)
 // The fault handler and before_os_write may run on any thread at any time; they only use atomics, page protection changes and the
-// region's reader/writer lock (std::shared_mutex: an SRWLOCK on Windows, a pthread rwlock on Linux): whoever makes pages writable holds
+// region's reader/writer lock (os::SharedMutex: an SRWLOCK on Windows, a std::shared_mutex on Linux): whoever makes pages writable holds
 // it shared, arm() and region_destroy() hold it exclusive, so a page's bit and its protection change together as seen by
 // everybody else (no page ends up read-only without its bit, or armed and writable). Regions are published in stable, dynamically
 // appended slot blocks. Readers count themselves in g_busy while looking at a region;
@@ -24,7 +24,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <thread>
 #include <utility>
 
@@ -35,6 +34,7 @@
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/os/lock.h"
 #include "nxrt/os/os.h"
 
 namespace nxrt::mem::ww {
@@ -47,7 +47,7 @@ struct Region {
     std::unique_ptr<std::atomic<uint64_t>[]> prot, valid, written, ban;
     std::unique_ptr<std::atomic<uint64_t>[]> guard;     // PAGE_NOACCESS because of guard() (a subset of prot)
     std::atomic<Region*>* slot = nullptr;
-    std::shared_mutex lock;
+    os::SharedMutex lock;
     std::unique_ptr<std::atomic<uint16_t>[]> releasing;   // per page: releasers that saw it armed and have not finished their protect call (release_page)
     std::atomic<bool> any_written{false};                 // a written bit was set since take_written_if_any last scanned
 };
@@ -55,7 +55,7 @@ struct Region {
 // Protection belongs to the physical page, not a Region. Arming must exclude
 // transitions in every overlapping region, including destruction and unguarding.
 // Lock order: this lock, then Region::lock. Guard callbacks run outside both.
-std::shared_mutex g_transitions;
+os::SharedMutex g_transitions;
 struct SharedLock {
     explicit SharedLock(Region* r) : r_(r) { g_transitions.lock_shared(); r_->lock.lock_shared(); }
     ~SharedLock() { r_->lock.unlock_shared(); g_transitions.unlock_shared(); }

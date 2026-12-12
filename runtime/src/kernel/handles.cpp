@@ -7,16 +7,17 @@
 
 #include "nxrt/gauge.h"
 #include "nxrt/kernel.h"
+#include "nxrt/os/lock.h"
 
 namespace nxrt::kernel {
 namespace {
-std::shared_mutex g_lock;
+os::SharedMutex g_lock;
 std::unordered_map<uint32_t, std::shared_ptr<KObject>> g_handles;
 uint32_t g_next = 0x10000;
 }  // namespace
 
 uint32_t handle_add(std::shared_ptr<KObject> o) {
-    std::unique_lock<std::shared_mutex> lk(g_lock);
+    std::unique_lock<os::SharedMutex> lk(g_lock);
     uint32_t h = 0;
     if (g_handles.size() < 0x3000) {          // Horizon's per-process handle table holds 0x400..0x3000 entries
         h = g_next;
@@ -33,7 +34,7 @@ std::shared_ptr<KObject> handle_get(uint32_t h) {
         KThread* t = current_thread();
         return t ? t->self.lock() : nullptr;
     }
-    std::shared_lock<std::shared_mutex> lk(g_lock);
+    std::shared_lock<os::SharedMutex> lk(g_lock);
     auto it = g_handles.find(h);
     std::shared_ptr<KObject> r = it == g_handles.end() ? nullptr : it->second;
     lk.unlock();
@@ -42,7 +43,7 @@ std::shared_ptr<KObject> handle_get(uint32_t h) {
 
 void handle_close(uint32_t h) {
     std::shared_ptr<KObject> dying;   // destroyed outside the lock
-    std::unique_lock<std::shared_mutex> lk(g_lock);
+    std::unique_lock<os::SharedMutex> lk(g_lock);
     auto it = g_handles.find(h);
     if (it != g_handles.end()) {
         dying = std::move(it->second);
@@ -52,7 +53,7 @@ void handle_close(uint32_t h) {
 }
 
 size_t handle_count() {
-    std::shared_lock<std::shared_mutex> lk(g_lock);
+    std::shared_lock<os::SharedMutex> lk(g_lock);
     size_t n = g_handles.size();
     lk.unlock();
     return n;
@@ -60,7 +61,7 @@ size_t handle_count() {
 
 void handles_reset() {
     std::unordered_map<uint32_t, std::shared_ptr<KObject>> old;
-    std::unique_lock<std::shared_mutex> lk(g_lock);
+    std::unique_lock<os::SharedMutex> lk(g_lock);
     old.swap(g_handles);
     g_next = 0x10000;
     lk.unlock();
@@ -77,7 +78,7 @@ struct GaugeHook {
 
 // Handle-table entries of one object type: a walk of at most 0x3000 entries under the table lock (shared).
 size_t count_type(ObjType t) {
-    std::shared_lock<std::shared_mutex> lk(g_lock);
+    std::shared_lock<os::SharedMutex> lk(g_lock);
     size_t n = 0;
     for (const auto& kv : g_handles)
         if (kv.second->type() == t) n++;

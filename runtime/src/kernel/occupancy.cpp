@@ -71,7 +71,7 @@ void drain_waits() {
     fresh.reserve(kMaxWaitRecs);   // allocated here, so the wait path never grows the vector under g_k
     uint64_t dropped;
     {
-        std::lock_guard<std::mutex> lk(detail::g_k);
+        std::lock_guard<os::Mutex> lk(detail::g_k);
         recs.swap(g_wait_recs);
         g_wait_recs.swap(fresh);
         dropped = g_wait_dropped;
@@ -159,7 +159,7 @@ void sampler() {
         {   // who main waited for
             std::unordered_map<std::string, Waker> w;
             {
-                std::lock_guard<std::mutex> lk(detail::g_k);
+                std::lock_guard<os::Mutex> lk(detail::g_k);
                 w.swap(g_wakers);
             }
             std::vector<std::pair<std::string, Waker>> v(w.begin(), w.end());
@@ -182,7 +182,7 @@ void sampler() {
             Split sp;
             uint64_t ln[kLenBins], lt[kLenBins];
             {
-                std::lock_guard<std::mutex> lk(detail::g_k);
+                std::lock_guard<os::Mutex> lk(detail::g_k);
                 sp = g_split;
                 g_split = Split{};
                 for (int i = 0; i < kLenBins; i++) ln[i] = g_len_n[i], lt[i] = g_len_ticks[i], g_len_n[i] = 0, g_len_ticks[i] = 0;

@@ -6,7 +6,6 @@
 // no destructors); every host thread that runs guest code gets the fault handlers' alternate signal stack (os::fault_thread_init).
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -27,7 +26,7 @@
 namespace nxrt::kernel {
 namespace {
 
-std::shared_mutex g_list_lock;
+os::SharedMutex g_list_lock;
 std::vector<std::shared_ptr<KThread>> g_all;
 std::atomic<uint64_t> g_next_id{0x50};
 thread_local KThread* t_self = nullptr;
@@ -42,7 +41,7 @@ struct GaugeHook {
 // Thread objects in the list: live threads plus exited ones that something still refers to (a game handle, a waiter). thread_create drops the
 // exited, unreferenced ones, and kernel_reset() drops all of them.
 GaugeHook gauge_threads("kernel.threads", [] {
-    std::shared_lock<std::shared_mutex> lk(g_list_lock);
+    std::shared_lock<os::SharedMutex> lk(g_list_lock);
     return static_cast<int64_t>(g_all.size());
 });
 
@@ -98,7 +97,9 @@ void host_thread_main(void* param) {
 // few hundred KiB an hour at the S34 soak rate, against the 4 GiB kernel region.
 KThread::~KThread() {
     if (host_handle) os::thread_detach(static_cast<os::Thread*>(host_handle));
-    delete static_cast<std::condition_variable*>(cv_storage[0]);
+#ifndef _WIN32
+    delete static_cast<os::Cond*>(cv_storage[0]);   // made on first use (kernel_internal.h); Windows keeps the CONDITION_VARIABLE in place
+#endif
 }
 
 KThread* current_thread() { return t_self; }
@@ -145,7 +146,7 @@ uint32_t thread_create(const ThreadParams& p) {
     // The kernel's ThreadLocalRegion current_thread_handle (TLS +0x110): SDK 22's InternalCriticalSection compares a lock's owner with it, so
     // a zero there makes every free mutex look held by its caller (Eden-NS2 k_process.cpp Run, svc_thread.cpp CreateThread write it too).
     *reinterpret_cast<uint32_t*>(t->tls + 0x110) = t->handle;
-    std::unique_lock<std::shared_mutex> list_lk(g_list_lock);
+    std::unique_lock<os::SharedMutex> list_lk(g_list_lock);
     // Thread objects of threads that have exited and that nothing else refers to (the game closed the handle, the host thread dropped its
     // own reference) leave the list. Without this the list grew by every thread the game ever made (S34 soak: 60 an hour).
     g_all.erase(std::remove_if(g_all.begin(), g_all.end(), [](const std::shared_ptr<KThread>& o) { return o->exited && o.use_count() == 1; }), g_all.end());
@@ -158,7 +159,7 @@ uint32_t thread_start(uint32_t handle) {
     auto t = handle_as<KThread>(handle);
     if (!t) return kInvalidHandle;
     {
-        std::lock_guard<std::mutex> lk(detail::g_k);
+        std::lock_guard<os::Mutex> lk(detail::g_k);
         const bool already = t->started;
         t->started = true;
         if (already) return kInvalidState;
@@ -226,7 +227,7 @@ void main_thread_release() {
 }
 
 std::vector<std::shared_ptr<KThread>> threads() {
-    std::shared_lock<std::shared_mutex> lk(g_list_lock);
+    std::shared_lock<os::SharedMutex> lk(g_list_lock);
     return g_all;
 }
 
@@ -298,7 +299,7 @@ void kernel_reset() {
             NXLOG_E("thread", "kernel_reset: %s is still running after 5 s", t->name.c_str());
     }
     {
-        std::unique_lock<std::shared_mutex> lk(g_list_lock);
+        std::unique_lock<os::SharedMutex> lk(g_list_lock);
         g_all.clear();
     }
     handles_reset();

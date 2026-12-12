@@ -116,7 +116,7 @@ struct KThread : KObject {
     uint32_t wait_result = 0;
     uint64_t wait_mutex = 0, wait_key = 0, wait_addr = 0;
     uint32_t wait_tag = 0;
-    void* cv_storage[1] = {nullptr};    // this thread's own wake-up, a std::condition_variable made on first use (kernel_internal.h)
+    void* cv_storage[1] = {nullptr};    // this thread's own wake-up: a CONDITION_VARIABLE on Windows, a pointer to one made on first use on Linux (kernel_internal.h)
     std::weak_ptr<KThread> self;
     // [kernel] spin_threads / lock_spin_threads (kernel_sync.cpp): this thread spins on its wake flag before it sleeps / polls a held mutex
     // word before it queues. Set when the game names the thread (main: when it is adopted). Read by the thread itself.
