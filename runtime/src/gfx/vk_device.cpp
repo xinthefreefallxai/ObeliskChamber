@@ -993,7 +993,12 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     // features the device was created without. Enabled wherever offered, like the derivatives above.
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR acmx = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDeviceShaderFloat8FeaturesEXT af8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
-    if (add_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, &acmx)) add_ext(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, &af8);
+    // its shaders also declare SPV_NV_cooperative_matrix2 (CooperativeMatrixConversionsNV), which RADV offers on RDNA 4
+    VkPhysicalDeviceCooperativeMatrix2FeaturesNV acmx2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
+    if (add_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, &acmx)) {
+        add_ext(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, &af8);
+        add_ext(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME, &acmx2);   // requires VK_KHR_cooperative_matrix
+    }
     // FSR 3's DLLs take the last device-local type an image allows that the CPU cannot map. Mesa 26.3.1's RADV lists the device coherent
     // types for an image only on a device with this feature, which left a protected type last on a Ryzen Z1 Extreme: the upscaled scene
     // was plain white. With it, FSR gets the type it got from earlier Mesa. VMA leaves those types alone (its allocator flag is not set)
