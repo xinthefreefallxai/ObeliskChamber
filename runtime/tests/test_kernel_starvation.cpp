@@ -24,6 +24,7 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
 #include "nxrt/memory.h"
+#include "nxrt/os/thread.h"
 #include "nxrt/svc.h"
 #include "test_framework.h"
 
@@ -45,7 +46,7 @@ void spinning_guest(::Ctx*) {
 uint64_t cpu_ms(const k::KThread& t) {
 #ifdef _WIN32
     FILETIME c, e, kt, ut;
-    if (!GetThreadTimes(static_cast<HANDLE>(t.host_handle), &c, &e, &kt, &ut)) return 0;
+    if (!GetThreadTimes(static_cast<HANDLE>(nxrt::os::thread_native_handle(static_cast<nxrt::os::Thread*>(t.host_handle))), &c, &e, &kt, &ut)) return 0;   // host_handle is an os::Thread
     auto to_ms = [](const FILETIME& f) { return ((static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime) / 10000; };
     return to_ms(kt) + to_ms(ut);
 #else

@@ -33,6 +33,7 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
+#include "nxrt/os/thread.h"
 #include "nxrt/runtime.h"
 #include "nxrt/svc.h"
 #include "test_framework.h"
@@ -203,7 +204,7 @@ uint64_t process_affinity() {
 uint64_t thread_affinity(const k::KThread& t) {
 #ifdef _WIN32
     GROUP_AFFINITY ga{};
-    GetThreadGroupAffinity(static_cast<HANDLE>(t.host_handle), &ga);
+    GetThreadGroupAffinity(static_cast<HANDLE>(nxrt::os::thread_native_handle(static_cast<nxrt::os::Thread*>(t.host_handle))), &ga);   // host_handle is an os::Thread
     return static_cast<uint64_t>(ga.Mask);
 #else
     cpu_set_t set;
@@ -218,7 +219,7 @@ uint64_t thread_affinity(const k::KThread& t) {
 
 int host_priority(const k::KThread& t) {
 #ifdef _WIN32
-    return GetThreadPriority(static_cast<HANDLE>(t.host_handle));
+    return GetThreadPriority(static_cast<HANDLE>(nxrt::os::thread_native_handle(static_cast<nxrt::os::Thread*>(t.host_handle))));
 #else
     (void)t;
     return kPrioUnknown;
