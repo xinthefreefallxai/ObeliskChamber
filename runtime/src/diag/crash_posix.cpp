@@ -487,7 +487,7 @@ void crash_install(const CrashOptions& opt) {
     g_user = opt.user;
     if (g_installed) return;
     os::fault_thread_init();
-    g_fault_token = os::fault_add_handler(-1000000, on_memory_fault, nullptr);   // after every handler that can repair the fault
+    g_fault_token = os::fault_add_handler(os::kFaultLastChance, on_memory_fault, nullptr);   // after every handler that can repair the fault, and after fault_guarded
     for (int sig : {SIGILL, SIGFPE, SIGABRT, SIGTRAP}) hook_signal(sig);
     {
         struct sigaction sa{};

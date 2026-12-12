@@ -3,7 +3,8 @@
 // The registered handlers live in an append-only list sorted by priority; readers (the signal handler) walk it with acquire loads and
 // skip nodes marked dead, so adding and removing needs no lock on the fault path. A handler that returns Retry makes the kernel re-run the
 // faulting instruction when the signal handler returns. When none does, the previously installed action gets the signal (a chained handler
-// is called, SIG_DFL is restored and the access retried so the process dies with the usual signal). A fault inside a handler that itself
+// is called, SIG_DFL is restored and the access retried so the process dies with the usual signal). Inside fault_guarded, a fault no
+// repairing handler fixed leaves through the guard before any last-chance handler (kFaultLastChance: the crash report) runs. A fault inside a handler that itself
 // faults, three deep, also falls to the default action instead of recursing forever.
 #include <setjmp.h>
 #include <signal.h>
@@ -85,6 +86,7 @@ void on_signal(int sig, siginfo_t* si, void* uc) {
     t_depth++;
     for (Node* n = g_head.load(std::memory_order_acquire); n; n = n->next.load(std::memory_order_acquire)) {
         if (n->dead.load(std::memory_order_relaxed)) continue;
+        if (n->priority <= kFaultLastChance && t_guard) break;   // a guarded call catches it before the crash report sees it (Windows' order)
         if (n->fn(fi, n->user) == FaultAction::Retry) {
             t_depth--;
             errno = saved_errno;

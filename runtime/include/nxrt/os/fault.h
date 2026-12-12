@@ -22,6 +22,10 @@ using FaultHandler = FaultAction (*)(const FaultInfo&, void* user);
 // Registers a handler; higher priority runs first (equal: registration order; Windows: priority > 0 is a "first" vectored handler,
 // ahead of handlers added by other code). Returns a token for fault_remove_handler, nullptr on failure. Installs the hook on first use.
 void* fault_add_handler(int priority, FaultHandler fn, void* user = nullptr);
+// Priority of a last-chance handler (the crash report): at this priority or below, a handler does not see a fault that a fault_guarded
+// call catches. That is Windows' order: vectored handlers repair, then the guard's __except, and only a fault nothing caught reaches the
+// unhandled-exception filter. POSIX: the dispatcher leaves through the guard before the first such handler.
+constexpr int kFaultLastChance = -1000000;
 void fault_remove_handler(void* token);
 // Per-thread setup. POSIX: an alternate signal stack, so a fault on a small or exhausted guest stack can still be handled
 // (thread_create calls it for its threads; call it on threads created otherwise, including main). Windows: no-op.
@@ -29,7 +33,7 @@ void fault_thread_init();
 
 // Added for code that reads memory the game may have unmapped (texture storage hashing and preparation). Runs fn(arg) and returns true
 // when it finished; returns false when a memory fault inside it was left unhandled by every registered handler (the lowest-priority
-// outcome: lazy commit, write watches and the like still get the fault first). Windows: __try / __except (EXCEPTION_EXECUTE_HANDLER: any
+// outcome: lazy commit, write watches and the like still get the fault first; a last-chance handler, kFaultLastChance, never sees it). Windows: __try / __except (EXCEPTION_EXECUTE_HANDLER: any
 // structured exception, as the call sites did). POSIX: sigsetjmp, and the signal handler siglongjmps back, so fn must hold no object whose
 // destructor matters (nothing is unwound). Calls nest, per thread.
 bool fault_guarded(void (*fn)(void*), void* arg);

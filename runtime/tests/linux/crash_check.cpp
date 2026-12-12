@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Linux crash-path check (nxrt_crash_check): the crash handler installed by nxrt::crash_install must turn a deliberate failure in a forked
 // child into a report file and the exit code the handler is told to use. Cases: a null-pointer write, abort(), a guest trap
-// (crash_raise_guest) and a write to a read-only page from a second thread registered in the diag registry. Standalone: it links only the
+// (crash_raise_guest) and a write to a read-only page from a second thread registered in the diag registry. Also: a fault inside
+// os::fault_guarded leaves through the guard and is never reported (as on Windows, where the crash report is the last-chance filter). Standalone: it links only the
 // nxrt library, not the test framework of the full suite (which needs the rest of the runtime to build).
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -108,6 +110,34 @@ void run(const char* name, Mode mode, int want_exit, const char* header_has, con
     std::printf("[ %s ] crash.%s\n", g_failures == before ? " OK " : "FAIL", name);
 }
 
+// A guarded read of a no-access page above 4 GiB (a texture read from a heap page the game unmapped) with the crash handler installed and
+// not terminating: fault_guarded returns false and no report is made. In a child, so a regression (the report path _exits or the default
+// action kills it) cannot take the checker down. Child exit: 0 ok, 1 fault_guarded returned true, 2 a report was made, 3 no page.
+std::atomic<int> g_reports{0};
+volatile uint8_t g_sink = 0;
+void guarded_check() {
+    std::printf("[ RUN  ] crash.guarded_read_not_reported\n");
+    const int before = g_failures;
+    const pid_t pid = fork();
+    if (pid == 0) {
+        nxrt::os::fault_thread_init();
+        nxrt::CrashOptions opt;
+        opt.report_path = "";
+        opt.terminate = false;
+        opt.on_report = [](const char*, void*) { g_reports.fetch_add(1); };
+        nxrt::crash_install(opt);
+        void* page = mmap(reinterpret_cast<void*>(0x7000000000ull), 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (page == MAP_FAILED || reinterpret_cast<uint64_t>(page) < (4ull << 30)) _exit(3);
+        const bool finished = nxrt::os::fault_guarded([](void* p) { g_sink = *static_cast<volatile uint8_t*>(p); }, page);
+        _exit(finished ? 1 : g_reports.load() ? 2 : 0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "guarded read: returns false, no report (child exit 0)",
+          WIFEXITED(status) ? std::to_string(WEXITSTATUS(status)) : "signal " + std::to_string(WTERMSIG(status)));
+    std::printf("[ %s ] crash.guarded_read_not_reported\n", g_failures == before ? " OK " : "FAIL");
+}
+
 // The freeze watchdog's thread dump (no thread is suspended on Linux): a registered, spinning thread must show up with a symbolised stack.
 std::atomic<bool> g_spin_stop{false};
 std::atomic<bool> g_spin_ready{false};
@@ -143,6 +173,7 @@ int main() {
     run("abort", Abort, 4, "0xC0000409 (ABORT", nullptr);
     run("guest_trap", GuestTrap, 4, "0xE0000001 (GUEST TRAP)", nullptr);
     run("thread_null_write", ThreadNullWrite, 4, "writing address 0x0", "crash-check-worker");
+    guarded_check();
     dump_check();
     std::printf("SUMMARY crash: %s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
