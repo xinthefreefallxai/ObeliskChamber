@@ -25,6 +25,90 @@ jobs:
       - name: docs/CODEMAP.md is current (else run python tools/dev/codemap.py and commit it)
         run: python3 -I tools/dev/codemap.py --check
 
+  # The native Linux port: the runtime and its CTest suite, built with the same Zig toolchain the Linux release uses
+  # (game-build/cmake/zig-linux.cmake, x86_64-linux-gnu.2.31), so a change that only builds on Windows fails here instead of on the
+  # next person who builds the port. What a hosted runner cannot do: the lifted-code tests (tests/lift) need tools/.venv and the
+  # AArch64 clang toolchain, so they are off; windowed gfx cases skip themselves through tests/gfx/display_probe.h (no display
+  # server); the GPU cases run on Mesa's lavapipe (a CPU Vulkan device, mesa-vulkan-drivers).
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Packages (Ninja, NASM, FFmpeg headers, SDL's X11/Wayland/PipeWire/... headers, lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build nasm pkg-config \
+            ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev \
+            libvulkan-dev libvulkan1 mesa-vulkan-drivers vulkan-tools \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
+            libxcb1-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev libusb-1.0-0-dev \
+            libdrm-dev libegl1-mesa-dev libgl1-mesa-dev
+          # proves the software Vulkan device the gfx tests need is there before a 30-minute build fails at test time
+          vulkaninfo --summary
+
+      # Zig comes from the release's pin (game-build/scripts/make-release-linux.sh: ZIG_VERSION/ZIG_SHA256), not from a package: the
+      # port needs its glibc headers and libc++ and the version that was tested, and the runner has no Zig.
+      - name: Zig 0.17.0 (the port's pinned toolchain)
+        run: |
+          url=https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz
+          sha=1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+          curl -fsSL -o "$RUNNER_TEMP/zig.tar.xz" "$url"
+          echo "$sha  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c --quiet
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1 --exclude='*/doc/*'
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig/zig" version
+
+      # System headers of the libraries SDL3 loads with dlopen (X11, Wayland, PipeWire, Pulse, ALSA, D-Bus, udev): a folder of symlinks,
+      # because Zig compiles against its own glibc headers and /usr/include as a whole must not shadow them. Ubuntu keeps the D-Bus arch
+      # header under the multiarch libdir, not /usr/lib64.
+      - name: Library headers for SDL3
+        run: |
+          FEFW_SYS_LIBDIR=/usr/lib/x86_64-linux-gnu game-build/cmake/zig/sys-headers.sh "$PWD/build/linux-zig/sys-headers"
+
+      # FFmpeg's headers only (the runtime dlopens the libraries): their pkg-config -I points into Ubuntu's multiarch include folder,
+      # which also holds glibc's own headers (bits/, gnu/, sys/); handing that to Zig as -I would shadow Zig's glibc 2.31 headers. A
+      # private copy of the five .pc files points at a folder that holds just the libav* headers instead.
+      - name: FFmpeg header path without Ubuntu's glibc headers
+        run: |
+          inc="$(pkg-config --cflags-only-I libavcodec | sed -e 's/^-I//' -e 's/ .*$//')"
+          hdr="$RUNNER_TEMP/ffmpeg-headers"
+          pcdir="$RUNNER_TEMP/ffmpeg-pc"
+          mkdir -p "$hdr" "$pcdir"
+          for m in libavformat libavcodec libavutil libswresample libswscale; do
+            ln -s "$inc/$m" "$hdr/$m"
+            sed -E "s#^Cflags:.*#Cflags: -I$hdr#" "$(pkg-config --variable=pcfiledir "$m")/$m.pc" > "$pcdir/$m.pc"
+          done
+          echo "PKG_CONFIG_PATH=$pcdir" >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="$pcdir" pkg-config --cflags libavformat libavcodec
+
+      # libvpx (host VP9/VP8 decoders) is built static from the pinned sources, as on the build host: without them the runtime builds
+      # without the decoders and test_media_libvpx is not registered.
+      - name: libvpx sources (pinned v1.16.0)
+        run: runtime/scripts/fetch_libvpx.sh
+
+      - name: Configure (Release, tests, gfx, Zig toolchain)
+        run: |
+          cmake -S runtime -B build/linux-zig -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/game-build/cmake/zig-linux.cmake" \
+            -DFEFW_ZIG="$(command -v zig)" \
+            -DFEFW_SYS_HEADERS="$PWD/build/linux-zig/sys-headers" \
+            -DNXRT_DAV1D_ASM=ON \
+            -DNXRT_FFMPEG=ON \
+            -DNXRT_LIBVPX_JOBS="$(nproc)" \
+            -DNXRT_BUILD_LIFT_TESTS=OFF
+
+      - name: Build the runtime, the tests and their fixtures
+        run: cmake --build build/linux-zig -j "$(nproc)"
+
+      - name: CTest (the Linux suite)
+        run: ctest --test-dir build/linux-zig -j "$(nproc)" --timeout 900 --output-on-failure
+
   fefw_rt:
     runs-on: windows-latest
     timeout-minutes: 150
