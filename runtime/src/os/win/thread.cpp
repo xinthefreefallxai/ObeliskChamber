@@ -121,7 +121,11 @@ bool thread_set_ideal_processor(Thread* t, int cpu) {
     return SetThreadIdealProcessorEx(t->h, &pn, nullptr) != 0;
 }
 bool thread_set_dynamic_boost(Thread* t, bool on) { return SetThreadPriorityBoost(t->h, on ? FALSE : TRUE) != 0; }
-int thread_current_cpu() { return static_cast<int>(GetCurrentProcessorNumber()); }
+int thread_current_cpu() {
+    PROCESSOR_NUMBER pn{};
+    GetCurrentProcessorNumberEx(&pn);
+    return pn.Group == 0 ? static_cast<int>(pn.Number) : -1;   // the masks name processors of group 0 only
+}
 uint64_t thread_cpu_time_ns(Thread* t) {
     FILETIME created{}, exited{}, kernel_time{}, user_time{};
     if (!GetThreadTimes(t ? t->h : GetCurrentThread(), &created, &exited, &kernel_time, &user_time)) return 0;

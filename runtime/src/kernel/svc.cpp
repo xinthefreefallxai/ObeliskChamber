@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SVC table and dispatcher (see include/nxrt/svc.h). Dispatch pattern from SuperMarioWonderRecomp runtime/src/kernel.cpp (MIT).
 #include "nxrt/svc.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "nxrt/tl_counts.h"
 
 #include <algorithm>
@@ -190,7 +193,11 @@ void svc_set_busy_hook(void (*fn)()) { g_busy_hook.store(fn, std::memory_order_r
 
 void svc_dispatch(::Ctx* c, uint32_t number, uint64_t pc) {
     GameSvcTimer game_timer(number);
-    if (kernel::KThread* self = kernel::current_thread()) self->last_proc.store(os::thread_current_cpu(), std::memory_order_relaxed);   // the starvation line
+#ifdef _WIN32
+    if (kernel::KThread* self = kernel::current_thread()) self->last_proc.store(static_cast<int>(GetCurrentProcessorNumber()), std::memory_order_relaxed);   // the starvation line
+#else
+    if (kernel::KThread* self = kernel::current_thread()) self->last_proc.store(os::thread_current_cpu(), std::memory_order_relaxed);
+#endif
     if (auto fn = g_busy_hook.load(std::memory_order_relaxed)) fn();
     if (tt::detail::svc_every.load(std::memory_order_relaxed)) tt::detail::on_svc(c);      // test tooling: frame_source = svc:N
     SvcHandler h = svc_handler(number);

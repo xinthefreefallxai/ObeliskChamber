@@ -74,7 +74,7 @@ bool thread_priority_reversible();
 // Preferred processor and the scheduler's dynamic priority boost. POSIX: no ideal processor and no boost exist, both return false.
 bool thread_set_ideal_processor(Thread*, int cpu);   // logical CPU number (group 0 on Windows)
 bool thread_set_dynamic_boost(Thread*, bool on);     // Windows: SetThreadPriorityBoost(!on)
-// Logical CPU the calling thread runs on right now (GetCurrentProcessorNumber / sched_getcpu), -1 when unknown.
+// Logical CPU the calling thread runs on right now (GetCurrentProcessorNumberEx, -1 outside processor group 0 / sched_getcpu), -1 when unknown.
 int thread_current_cpu();
 // CPU time (user + kernel) the thread has used, in nanoseconds; null: the calling thread. 0 when it cannot be read.
 uint64_t thread_cpu_time_ns(Thread*);
