@@ -11,7 +11,9 @@
 
 namespace nxrt::os {
 
-enum class Prot : uint8_t { None, R, RW, RX, RWX };
+// The last three only come back from Windows (vm_query, vm_prot_at, vm_protect's old protection) for pages Windows mapped that way: execute
+// only, and copy-on-write (PAGE_WRITECOPY / PAGE_EXECUTE_WRITECOPY), which callers do not treat as plain RW / RWX.
+enum class Prot : uint8_t { None, R, RW, RX, RWX, X, WriteCopy, XWriteCopy };
 
 size_t page_size();          // commit / protect granularity (4 KiB)
 size_t alloc_granularity();  // reserve / view granularity (64 KiB on Windows, the page size on Linux)

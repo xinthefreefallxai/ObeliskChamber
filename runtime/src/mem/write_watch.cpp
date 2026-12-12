@@ -205,7 +205,7 @@ os::Prot page_prot(uint64_t addr) {
     return p;
 }
 bool writable(os::Prot p) { return p == os::Prot::RW || p == os::Prot::RWX; }
-bool readable(os::Prot p) { return p != os::Prot::None; }
+bool readable(os::Prot p) { return p == os::Prot::R || p == os::Prot::RX || writable(p); }
 
 // Where a wait loop gives the processor away: a pause for a while, then a yield, then a 1 ms sleep.
 void backoff(int i, int spins) {

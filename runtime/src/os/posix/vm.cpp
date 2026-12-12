@@ -27,6 +27,9 @@ int prot_flags(Prot p) {
         case Prot::RW: return PROT_READ | PROT_WRITE;
         case Prot::RX: return PROT_READ | PROT_EXEC;
         case Prot::RWX: return PROT_READ | PROT_WRITE | PROT_EXEC;
+        case Prot::X: return PROT_EXEC;
+        case Prot::WriteCopy: return PROT_READ | PROT_WRITE;               // Windows only; never asked for here
+        case Prot::XWriteCopy: return PROT_READ | PROT_WRITE | PROT_EXEC;
     }
     return PROT_NONE;
 }

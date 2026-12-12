@@ -30,15 +30,21 @@ inline DWORD page_protect(Prot p) {
         case Prot::RW: return PAGE_READWRITE;
         case Prot::RX: return PAGE_EXECUTE_READ;
         case Prot::RWX: return PAGE_EXECUTE_READWRITE;
+        case Prot::X: return PAGE_EXECUTE;
+        case Prot::WriteCopy: return PAGE_WRITECOPY;
+        case Prot::XWriteCopy: return PAGE_EXECUTE_WRITECOPY;
     }
     return PAGE_NOACCESS;
 }
 inline Prot prot_of(DWORD protect) {
     switch (protect & 0xFF) {
         case PAGE_READONLY: return Prot::R;
-        case PAGE_READWRITE: case PAGE_WRITECOPY: return Prot::RW;
-        case PAGE_EXECUTE: case PAGE_EXECUTE_READ: return Prot::RX;
-        case PAGE_EXECUTE_READWRITE: case PAGE_EXECUTE_WRITECOPY: return Prot::RWX;
+        case PAGE_READWRITE: return Prot::RW;
+        case PAGE_WRITECOPY: return Prot::WriteCopy;
+        case PAGE_EXECUTE: return Prot::X;
+        case PAGE_EXECUTE_READ: return Prot::RX;
+        case PAGE_EXECUTE_READWRITE: return Prot::RWX;
+        case PAGE_EXECUTE_WRITECOPY: return Prot::XWriteCopy;
         default: return Prot::None;
     }
 }

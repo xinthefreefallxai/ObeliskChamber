@@ -217,7 +217,7 @@ uint64_t hash_region_memory(State& s, uint64_t h) {
             if (!os::vm_query(reinterpret_cast<void*>(a), &vi)) break;
             const uint64_t end = std::min<uint64_t>(hi, reinterpret_cast<uint64_t>(vi.base) + vi.size);
             const bool readable = vi.committed && vi.prot != os::Prot::None;      // vm_query: committed excludes guard and no-access pages
-            const bool rw = vi.prot == os::Prot::RW;
+            const bool rw = vi.prot == os::Prot::RW || vi.prot == os::Prot::WriteCopy;
             if (readable && (!rw_only || rw)) spans.emplace_back(a, end - a);
             if (end <= a) break;
             a = end;

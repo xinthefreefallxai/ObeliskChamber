@@ -86,8 +86,9 @@ bool page_info(uint64_t addr, uint32_t* flags) {
     *flags = 0;
     if (!os::vm_query(reinterpret_cast<const void*>(addr), &vi) || !vi.committed || vi.prot == os::Prot::None) return false;
     uint32_t& f = *flags;
-    if (vi.prot == os::Prot::RW || vi.prot == os::Prot::RWX) f |= kW;
-    if (vi.prot == os::Prot::RX || vi.prot == os::Prot::RWX) f |= kX;
+    const os::Prot p = vi.prot;
+    if (p == os::Prot::RW || p == os::Prot::WriteCopy || p == os::Prot::RWX || p == os::Prot::XWriteCopy) f |= kW;
+    if (p == os::Prot::RX || p == os::Prot::RWX || p == os::Prot::X || p == os::Prot::XWriteCopy) f |= kX;
     return true;
 }
 
