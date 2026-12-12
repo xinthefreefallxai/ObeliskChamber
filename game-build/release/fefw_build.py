@@ -93,10 +93,9 @@ CPU_VARIANTS = {
     'compat': {'mcpu': 'x86_64+cx16+sse4_2+popcnt', 'needs': 'FEFW_CPU_NEEDS_COMPAT_BUILD', 'features': ('cx16', 'sse4_2', 'popcnt'),
                'link': ['fefw_fma.c']},
 }
-# Builds for one processor family (a build farm builds them for the machines that play, native Linux; --cpu names one, 'auto' never picks
-# one): the lifted code is compiled with -mcpu=<family>, so it may use whatever that family has beyond FMA3 (AVX2, BMI2, and AVX-512 on
+# Builds for one processor family (native Linux; --cpu names one, 'auto' never picks one): the lifted code is compiled with -mcpu=<family>, so it may use whatever that family has beyond FMA3 (AVX2, BMI2, and AVX-512 on
 # znver5). fefw_rt checks only the FMA build's features at start (FEFW_CPU_NEEDS_FMA_BUILD): running one on an older processor is the
-# publisher's mistake to avoid (setup.py writes the variant into .farm/manifest), the host does not stop it before an illegal instruction.
+# builder's mistake to avoid (build/done.json names the variant), the host does not stop it before an illegal instruction.
 #   znver2  AMD Zen 2: Steam Deck (Van Gogh), Ryzen 3000 / 4000     znver3  Zen 3 and 3+: Ryzen 5000 / 6000 / 7035
 #   znver4  Zen 4: Steam Machine, Ryzen 7000 (AVX-512)     znver5  Zen 5: Ryzen 9000 (AVX-512)
 for _v in ('znver2', 'znver3', 'znver4', 'znver5'):
@@ -1602,7 +1601,7 @@ def main():
     ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument('--keep', action='store_true', help='keep the generated sources and all build files')
     ap.add_argument('--check', action='store_true', help='only say whether <game>/build/done.json matches these tools')
-    ap.add_argument('--cpu', default='auto', help='the build for the processor: fma, compat, auto, or one family for a build farm: znver2, znver3, znver4, znver5 (CPU_VARIANTS)')
+    ap.add_argument('--cpu', default='auto', help='the build for the processor: fma, compat, auto, or one processor family (only for that family or newer): znver2, znver3, znver4, znver5 (CPU_VARIANTS)')
     ap.add_argument('--pgo-gen', help='developer: build instrumented for a profile, linking this profile runtime library (.a)')
     ap.add_argument('--pgo-use', help='developer: build with this profile (.profdata)')
     ap.add_argument('--mcpu', help='developer: -mcpu for the lifted code instead of the variant one (e.g. znver2: this PC only)')

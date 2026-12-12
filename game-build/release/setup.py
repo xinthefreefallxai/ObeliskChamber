@@ -14,19 +14,11 @@ current, so running it again after a stop continues where it stopped:
   2. build    fefw_build.py: lift the six NSOs and compile them with the bundled Zig into the ELF <install>/ObeliskChamber.
   3. shaders  extract_corpus.py finds the shaders in the romfs and main, spirv_harness translates them to <install>/shader_cache/spirv.
               --lighting-edit also runs tools/shaders/lighting_edit.py (experimental, needs spirv-cross and glslang; off by default).
-  4. ini      <install>/ObeliskChamber.ini: [fs] exefs/romfs/mods, [aoc] dir, [nvn] shader_cache/bc7_cache. A path inside the install folder is
-              written relative to it (the runtime resolves relative paths against the working directory, which is the install folder),
-              so the whole folder can be moved or copied to another machine. The fonts and locales of the package are copied into the
-              install folder when it is not the package folder.
-
-  5. farm     <install>/.farm/manifest (key=value: the game's main build id, the CPU variant, a romfs_id) and the two file lists a publisher
-              needs: .farm/per-host (files that belong to the machine that plays: never published, never overwritten by a pull) and
-              .farm/build-only (build intermediates a client does not need). Both are rsync filter patterns (--exclude-from).
-              The install folder is relocatable when its ini paths are relative (a dump folder outside it keeps romfs absolute: manifest
-              says relocatable=0).
+  4. ini      <install>/ObeliskChamber.ini: [fs] exefs/romfs/mods, [aoc] dir, [nvn] shader_cache/bc7_cache, as absolute paths (settings.rs
+              owned). The fonts and locales of the package are copied into the install folder when it is not the package folder.
 
 Linux differences from the launcher: paths are plain host paths (no Z: prefix), and the default install folder is the package folder.
-Tools: the Python that runs this script runs the others; Zig is tools/build/zig/zig, else FEFW_ZIG, else `zig` from PATH (development, farm).
+Tools: the Python that runs this script runs the others; Zig is tools/build/zig/zig, else FEFW_ZIG, else `zig` from PATH (development).
 --check prints one JSON line {"current": bool, "steps": {...}} and exits 0 when every step is current, 3 when not; nothing is changed.
 Output, one per line on stdout:  @progress <phase> <done> <total> <text>  /  @error <text>   (fefw_build.py's lines pass through).
 Exit codes: 0 done, 1 error, 2 cancelled (Ctrl-C or fefw_build.py cancelled).
@@ -538,10 +530,8 @@ class Install:
     log = property(lambda s: s.p('setup.log'))
 
     def ini_path(self, path):
-        """A path as the ini holds it: relative to the install folder when it is inside it, else absolute."""
-        path = os.path.abspath(path)
-        rel = os.path.relpath(path, self.dir)
-        return path if rel == '.' or rel.startswith('..' + os.sep) or rel == '..' else rel.replace(os.sep, '/')
+        """A path as the ini holds it: absolute."""
+        return os.path.abspath(path)
 
     def owned(self):
         """The ini values setup owns (settings.rs owned)."""
@@ -819,75 +809,6 @@ def step_ini(inst):
         write_atomic(path, ini.text())
 
 
-# ---- the build farm's files (.farm/) ----------------------------------------------------------------------------------------------
-
-# Files that belong to the machine that plays: a publisher drops them from what it publishes and a client's pull never overwrites or
-# deletes them. rsync filter syntax, anchored at the install folder.
-PER_HOST = [
-    '/ObeliskChamber.ini', '/controls.ini', '/fefw.ini',              # the player's settings and key bindings
-    '/pipeline_cache.bin', '/pipeline_keys.bin*',                    # Vulkan pipeline cache and its keys: this GPU and driver
-    '/ObeliskChamber.log*', '/ObeliskChamber_crash*.txt', '/setup.log', '/shot_*', '/shots/', '/album/',
-    '/save/',                                                         # saves
-    '/mods/',                                                         # the player's mods
-    '/build_options.json',                                            # build tuning of the machine that builds
-    '/shader_cache/bc7/', '/shader_cache/spirv.preload.pack*',        # made while playing (texture transcodes, preload order), GPU-specific
-    '/shader_cache/shader_order.txt', '/shader_order.txt',
-]
-# Intermediates of a build that the game does not read: left out of a publish.
-BUILD_ONLY = [
-    '/build/', '/nup_dump/base/', '/nup_dump/.nup_done', '/shader_cache/corpus/', '/shader_cache/.dotnet/', '/*.tmp',
-]
-
-
-def romfs_id(romfs):
-    """A hash of every romfs file's path, size and modification time (16 hex digits): a client that has the same id skips comparing
-    the files (the Longshot farm's romfs_id, docs/longshot-farm.md). A romfs unpacked again gets new times, so a new id."""
-    import hashlib
-    h = hashlib.sha256()
-    rows = []
-    stack = [romfs]
-    while stack:
-        d = stack.pop()
-        with os.scandir(d) as it:
-            for e in it:
-                if e.is_dir(follow_symlinks=False):
-                    stack.append(e.path)
-                else:
-                    st = e.stat(follow_symlinks=False)
-                    rows.append((os.path.relpath(e.path, romfs), st.st_size, st.st_mtime_ns))
-    for rel, size, mt in sorted(rows):
-        h.update(('%s\0%d\0%d\n' % (rel, size, mt)).encode('utf-8', 'surrogateescape'))
-    return h.hexdigest()[:16]
-
-
-def farm_files(inst):
-    want = read_json(os.path.join(HERE, 'dump_hashes.json')) or {}
-    done = read_json(inst.p('build', 'done.json')) or {}
-    rom = inst.ini_path(inst.romfs)
-    fields = [('format', 1), ('game', '%s (%s)' % (want.get('title', ''), want.get('program_id', ''))), ('version', want.get('version', '')),
-              ('main_build_id', want.get('main_build_id', '')), ('variant', (done.get('tools') or {}).get('cpu', '')),
-              ('exe', EXE), ('exe_sha256', done.get('exe_sha256', '')), ('built', done.get('finished', '')),
-              ('build_id', '%s.%s' % ((done.get('tools') or {}).get('cpu', ''), done.get('exe_sha256', '')[:12])),
-              ('romfs', rom), ('romfs_id', romfs_id(inst.romfs)), ('relocatable', 0 if any(os.path.isabs(v) for _, _, v in inst.owned() if v) else 1)]
-    return {'manifest': ''.join('%s=%s\n' % kv for kv in fields), 'per-host': '\n'.join(PER_HOST) + '\n', 'build-only': '\n'.join(BUILD_ONLY) + '\n'}
-
-
-def step_farm(inst):
-    for name, text in farm_files(inst).items():
-        path = inst.p('.farm', name)
-        try:
-            if open(path, encoding='utf-8').read() == text:
-                continue
-        except OSError:
-            pass
-        write_atomic(path, text)
-
-
-def farm_current(inst):
-    return all(os.path.isfile(inst.p('.farm', n)) for n in ('manifest', 'per-host', 'build-only')) and \
-        open(inst.p('.farm', 'per-host'), encoding='utf-8').read() == '\n'.join(PER_HOST) + '\n'
-
-
 def resolve(args, inst_dir):
     """The dump to use: (Install, the .nup to unpack or None, whether that unpack is still to do)."""
     want = read_json(os.path.join(HERE, 'dump_hashes.json')) or {}
@@ -912,7 +833,6 @@ def steps_current(inst, nup, root, cpu, lighting):
     cur['build'] = build_current(inst, cpu)
     cur['shaders'] = shaders_current(inst) and lighting_current(inst, lighting)
     cur['ini'] = ini_current(inst) and locales_current(inst)
-    cur['farm'] = farm_current(inst)
     return cur
 
 
@@ -921,7 +841,7 @@ def main():
     ap.add_argument('--game', required=True, help='your decrypted dump (a folder with exefs/ and romfs/, or a dump root) or a .nup package; only read')
     ap.add_argument('--install', help='the install folder (default: the package folder); the ELF, exefs, shader cache, save/ and the ini go here')
     ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) - 1), help='parallel compile and translation jobs (memory: about 2 GiB each)')
-    ap.add_argument('--cpu', default='auto', help='the build for the processor: fma, compat, auto, or a family for a build farm: znver2 (Steam Deck), znver3, znver4, znver5')
+    ap.add_argument('--cpu', default='auto', help='the build for the processor: fma, compat, auto, or one processor family (only for that family or newer): znver2 (Steam Deck), znver3, znver4, znver5')
     ap.add_argument('--lighting-edit', action='store_true', help='experimental decompiled lighting shader (needs spirv-cross and glslang)')
     ap.add_argument('--check', action='store_true', help='only say whether every step is current (JSON line); exit 0 current, 3 not')
     args = ap.parse_args()
@@ -938,7 +858,7 @@ def main():
         if not os.path.isfile(os.path.join(HERE, 'zig', 'zig')) and not os.environ.get('FEFW_ZIG'):
             zig = shutil.which('zig')
             if zig:
-                os.environ['FEFW_ZIG'] = zig               # development and farm builders: the system Zig
+                os.environ['FEFW_ZIG'] = zig               # development: the system Zig
             elif not args.check:
                 raise Fail('No Zig compiler: tools/build/zig/zig is missing, FEFW_ZIG is not set and there is no zig on PATH.')
         if args.check:
@@ -986,7 +906,6 @@ def main():
         # 4. ini
         progress('ini', 0, 1, 'Writing %s' % INI)
         step_ini(inst)
-        step_farm(inst)
         progress('ini', 1, 1, 'Ready: run ./%s in %s (%d s; %s)' % (EXE, inst.dir, time.time() - t0,
                                                                      ', '.join('%s %ss' % kv for kv in times.items())))
         return 0

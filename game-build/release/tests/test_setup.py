@@ -308,18 +308,17 @@ class IniTests(unittest.TestCase):
 
 
 class InstallTests(unittest.TestCase):
-    def test_paths_inside_the_install_are_relative_and_others_stay_absolute(self):
+    def test_ini_paths_are_absolute(self):
         i = S.Install('/play/game', '/dump/exefs', '/play/game/nup_dump/updates/131072/romfs', '/elsewhere/dlc')
-        self.assertEqual(i.ini_path(i.exefs), 'exefs')
-        self.assertEqual(i.ini_path(i.romfs), 'nup_dump/updates/131072/romfs')
+        self.assertEqual(i.ini_path(i.exefs), '/play/game/exefs')
+        self.assertEqual(i.ini_path(i.romfs), '/play/game/nup_dump/updates/131072/romfs')
         self.assertEqual(i.ini_path(i.dlc), '/elsewhere/dlc')
-        self.assertEqual(dict(((s, k), v) for s, k, v in i.owned())[('nvn', 'shader_cache')], 'shader_cache/spirv')
-        self.assertEqual(dict(((s, k), v) for s, k, v in i.owned())[('nvn', 'bc7_cache')], 'shader_cache/bc7')
-        self.assertEqual(dict(((s, k), v) for s, k, v in i.owned())[('fs', 'mods')], 'mods')
+        self.assertEqual(dict(((s, k), v) for s, k, v in i.owned())[('nvn', 'shader_cache')], '/play/game/shader_cache/spirv')
+        self.assertEqual(dict(((s, k), v) for s, k, v in i.owned())[('nvn', 'bc7_cache')], '/play/game/shader_cache/bc7')
+        self.assertEqual(dict(((s, k), v) for s, k, v in i.owned())[('fs', 'mods')], '/play/game/mods')
 
-    def test_a_sibling_folder_with_the_same_prefix_is_not_inside(self):
-        i = S.Install('/play/game', '/dump/exefs', '/play/game2/romfs', None)
-        self.assertEqual(i.ini_path('/play/game2/romfs'), '/play/game2/romfs')
+    def test_no_addons_leave_the_aoc_dir_empty(self):
+        i = S.Install('/play/game', '/dump/exefs', '/dump/romfs', None)
         self.assertEqual(dict(((s, k), v) for s, k, v in i.owned())[('aoc', 'dir')], '')
 
 

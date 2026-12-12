@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Lays out the tools of the native Linux build in a folder (what make-release.ps1 does for the Windows zip), so setup.py and fefw_build.py run
-# here as they do for a player or a build farm: tools/build (the sdk from build_fefw_rt.sh, the lifter, dump_hashes.json, nso_unpack.py,
+# here as they do for a player: tools/build (the sdk from build_fefw_rt.sh, the lifter, dump_hashes.json, nso_unpack.py,
 # fefw_build.py, setup.py), tools/shaders (extract_corpus.py, lighting_edit.py), tools/spirv_harness (the translator, when a folder is given),
 # fonts/ and locales/. zig is not copied: setup.py takes FEFW_ZIG or the zig on PATH. Python is the repo's tools/.venv (or any 3.13 with
 # recomp/requirements.txt).

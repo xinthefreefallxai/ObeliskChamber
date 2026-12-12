@@ -129,6 +129,30 @@ Other distributions need the equivalent packages. In WSL2 the Windows `PATH` is 
 `/mnt/...` entries, because `linuxdeploy` (the AppImage step) crashes on an unreadable one. Build from a checkout on the Linux
 filesystem (`~/fefw-recomp`), not `/mnt/c/...`: it is much faster.
 
+## Native Linux build
+
+The native build makes an x86_64 Linux ELF `ObeliskChamber` instead of the Windows executable, with no Proton. It is set up from a checkout
+with the system Zig (`FEFW_ZIG`, else `zig` on PATH; releases pin 0.17.0), the repository's `tools/.venv` Python and the .NET 10 SDK for the
+shader translator:
+
+```
+game-build/scripts/build_fefw_rt.sh --build-dir work/rt --sdk work/sdk            # libfefw_rt.a + sdk/
+game-build/scripts/build_harness_linux.sh work/harness-linux                       # shader translator (tools/shaders)
+game-build/scripts/stage_release_linux.sh work/sdk work/stage work/harness-linux   # tools/build, tools/shaders, tools/spirv_harness, fonts, locales
+tools/.venv/bin/python -I work/stage/tools/build/setup.py --game <.nup | dump> --install <folder> [--cpu auto|fma|compat|znver2|znver3|znver4|znver5]
+```
+
+`setup.py` unpacks a .nup into `<install>/nup_dump` (or reads a dump folder where it is), builds the ELF (`fefw_build.py`), translates the
+shaders into `shader_cache/spirv` and writes `ObeliskChamber.ini` with absolute paths. Every step is skipped when it is current, so a run
+after a stop continues; `--check` changes nothing, prints one JSON line and exits 0 when every step is current, 3 when not. Then run
+`./ObeliskChamber` in the install folder; started from elsewhere (a shortcut, Steam), it moves to its own folder when the ini is there.
+
+CPU variants: `fma` (what `auto` picks on a processor with FMA3) and `compat` are the portable builds. `znver2` (Steam Deck, Ryzen
+3000/4000), `znver3` (Ryzen 5000/6000), `znver4` (Ryzen 7000) and `znver5` (Ryzen 9000) compile the lifted code with `-mcpu=znverN`:
+faster, but they run only on that family or newer, and `auto` never picks them. The runtime checks only the FMA build's features at start,
+so a family build on an older processor stops at an illegal instruction. The variant is recorded in `build/done.json`; changing `--cpu`
+recompiles (the lift is kept).
+
 ## Repository layout
 
 | Folder | What |
