@@ -32,6 +32,9 @@ Thread* thread_create(const ThreadDesc& desc, ThreadFn fn, void* arg);   // null
 void thread_start(Thread*);          // for a thread created suspended
 void thread_join(Thread*);           // waits for the thread to end and frees the handle
 void thread_detach(Thread*);         // frees the handle; the thread runs on
+#ifdef _WIN32
+bool thread_wait_exit(Thread*, uint32_t timeout_ms);   // Windows: waits on the thread handle (WaitForSingleObject); true once it has ended
+#endif
 uint64_t thread_id(const Thread*);   // OS thread id (valid once the thread runs)
 uint64_t thread_current_id();
 void thread_set_name(const char* name);   // the calling thread

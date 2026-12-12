@@ -54,14 +54,19 @@ void finish_current(KThread& t) {
 }
 
 // The host thread has run its last guest instruction: thread_join / kernel_reset wait for this. Before the keepalive is dropped (the
-// object may die with it).
-void signal_host_done(KThread& t) {
+// object may die with it). Linux only: Windows waits on the thread handle (os::thread_wait_exit), as before the port.
+void signal_host_done([[maybe_unused]] KThread& t) {
+#ifndef _WIN32
     t.host_done.store(1, std::memory_order_release);
     os::futex_wake_all(&t.host_done);
+#endif
 }
 
-// Waits until the host thread of t is done, up to timeout_ms; true when it is.
+// Waits until the host thread of t has ended (Windows: its handle is signalled) or is done (Linux), up to timeout_ms; true when it is.
 bool wait_host_done(KThread& t, uint32_t timeout_ms) {
+#ifdef _WIN32
+    return os::thread_wait_exit(static_cast<os::Thread*>(t.host_handle), timeout_ms);
+#else
     const uint64_t start = os::time_ticks(), freq = os::time_frequency();
     while (!t.host_done.load(std::memory_order_acquire)) {
         const uint64_t waited_ms = (os::time_ticks() - start) * 1000 / freq;
@@ -69,6 +74,7 @@ bool wait_host_done(KThread& t, uint32_t timeout_ms) {
         os::futex_wait(&t.host_done, 0, static_cast<uint32_t>(std::min<uint64_t>(timeout_ms - waited_ms, 1000)));
     }
     return true;
+#endif
 }
 
 void host_thread_main(void* param) {
