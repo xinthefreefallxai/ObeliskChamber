@@ -259,8 +259,9 @@ void feedback_record(PoolFeedback* fb, Frame& f) {
     vkCmdCopyBuffer(f.cb, fb->dev.buffer, fb->rb.buffer, 1, &c);
     // The clear writes the buffer the copy reads: without a dependency between them the GPU may clear before the copy has read
     // (synchronization validation: SYNC-HAZARD-WRITE-AFTER-READ, vkCmdFillBuffer after vkCmdCopyBuffer), and the readback then
-    // says nothing was sampled, so textures in use count as idle. Seen on RADV; NVIDIA happened to order them.
-    memory_barrier(f.cb);
+    // says nothing was sampled, so textures in use count as idle. Seen on RADV; NVIDIA happened to order them. A write after a read
+    // needs only an execution dependency: copy (transfer) before clear (transfer), no access scopes.
+    scoped_barrier(f.cb, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0);
     vkCmdFillBuffer(f.cb, fb->dev.buffer, 0, kFbBytes, 0);
     memory_barrier(f.cb);
     fb->pending = true;
