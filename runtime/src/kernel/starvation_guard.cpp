@@ -123,7 +123,7 @@ const char* band_name(int host_prio) {
 std::string placement(const KThread& t) {
     PROCESSOR_NUMBER pn{};
     char ideal[24] = "?";
-    if (GetThreadIdealProcessorEx(static_cast<HANDLE>(t.host_handle), &pn)) std::snprintf(ideal, sizeof ideal, "%u:%u", pn.Group, pn.Number);
+    if (GetThreadIdealProcessorEx(static_cast<HANDLE>(os::thread_native_handle(static_cast<os::Thread*>(t.host_handle))), &pn)) std::snprintf(ideal, sizeof ideal, "%u:%u", pn.Group, pn.Number);
     char buf[128];
     std::snprintf(buf, sizeof buf, "host affinity 0x%llx, ideal processor %s, last ran on processor %d (at its last SVC)",
                   static_cast<unsigned long long>(t.host_affinity.load(std::memory_order_relaxed)), ideal, t.last_proc.load(std::memory_order_relaxed));
@@ -258,7 +258,7 @@ void loop(Guard* g, int poll_ms, int need_polls, bool lean, int idle_poll_ms) {
             else s.ready_polls = ready ? 1 : 0;
             if (s.ready_polls >= 1 || s.boosted) watching = true;   // ready now: poll again soon
             s.switches = r.context_switches;
-            HANDLE h = static_cast<HANDLE>(t->host_handle);
+            HANDLE h = static_cast<HANDLE>(os::thread_native_handle(static_cast<os::Thread*>(t->host_handle)));   // host_handle is an os::Thread
             if (s.boosted) {                                    // boosted: keep it for boost_polls polls, then back to its band
                 if (++s.boost_polls >= boost_polls) {
                     sched_apply(*t);                            // its band, and under strict its own processor again

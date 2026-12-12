@@ -71,6 +71,7 @@ void thread_join(Thread* t) {
     release(t);
 }
 bool thread_wait_exit(Thread* t, uint32_t timeout_ms) { return WaitForSingleObject(t->h, timeout_ms) == WAIT_OBJECT_0; }
+void* thread_native_handle(Thread* t) { return t->h; }
 void thread_detach(Thread* t) {
     CloseHandle(t->h);
     release(t);

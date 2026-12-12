@@ -34,6 +34,7 @@ void thread_join(Thread*);           // waits for the thread to end and frees th
 void thread_detach(Thread*);         // frees the handle; the thread runs on
 #ifdef _WIN32
 bool thread_wait_exit(Thread*, uint32_t timeout_ms);   // Windows: waits on the thread handle (WaitForSingleObject); true once it has ended
+void* thread_native_handle(Thread*);                    // Windows: the thread's HANDLE (still owned by the Thread)
 #endif
 uint64_t thread_id(const Thread*);   // OS thread id (valid once the thread runs)
 uint64_t thread_current_id();
