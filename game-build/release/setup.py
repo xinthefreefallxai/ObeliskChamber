@@ -48,7 +48,7 @@ EXE = 'ObeliskChamber'
 INI = 'ObeliskChamber.ini'
 EXEFS_FILES = ['main', 'sdk', 'subsdk0', 'subsdk1', 'subsdk2', 'rtld']
 # the launcher's SHADER_TRANSLATOR_VERSION (setup.rs) and fefw_build.py's: the three are kept equal
-SHADER_TRANSLATOR_VERSION = 4
+SHADER_TRANSLATOR_VERSION = 5
 
 
 def say(kind, *parts):

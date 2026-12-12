@@ -323,5 +323,18 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(dict(((s, k), v) for s, k, v in i.owned())[('aoc', 'dir')], '')
 
 
+class VersionTests(unittest.TestCase):
+    def test_shader_translator_version_matches_fefw_build_and_launcher(self):
+        """fefw_build.py --check compares the shader stamp setup.py writes with its own number: unequal, a fresh install is never current."""
+        import re
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+        fb = open(os.path.join(here, 'fefw_build.py'), encoding='utf-8').read()
+        self.assertEqual(int(re.search(r'^SHADER_TRANSLATOR_VERSION = (\d+)', fb, re.M).group(1)), S.SHADER_TRANSLATOR_VERSION)
+        rs = os.path.join(here, '..', '..', 'launcher', 'src-tauri', 'src', 'setup.rs')
+        if os.path.isfile(rs):   # a staged release has no launcher sources
+            m = re.search(r'const SHADER_TRANSLATOR_VERSION: u32 = (\d+);', open(rs, encoding='utf-8').read())
+            self.assertEqual(int(m.group(1)), S.SHADER_TRANSLATOR_VERSION)
+
+
 if __name__ == '__main__':
     unittest.main()
