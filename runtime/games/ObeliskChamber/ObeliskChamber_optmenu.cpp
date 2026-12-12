@@ -356,7 +356,7 @@ int upscaler_count() {
 }
 int upscaler_get() {
     std::string now = norm(ini("dlss", "upscaler", "taau"));
-    if (now == "fsr" || now == "fsr4") now = "fsr3";   // the same upscaler under its other words
+    if (now == "fsr" || (extras::kFsr4Word && now == "fsr4")) now = "fsr3";   // the same upscaler under its other words
     for (int pos = 0, v; (v = upscaler_val(pos)) >= 0; ++pos)
         if (norm(kUpscalerVals[v]) == now) return pos;
     return -1;
@@ -1333,7 +1333,7 @@ void menu_help(::Ctx* c) {
 bool row_shown(const Row& r) {
     if (!r.sec || std::strcmp(r.sec, "dlss") != 0) return true;
     std::string u = lower(ini("dlss", "upscaler", "taau"));
-    if (u == "fsr" || u == "fsr4") u = "fsr3";
+    if (u == "fsr" || (extras::kFsr4Word && u == "fsr4")) u = "fsr3";
     if (!nxrt::extras::vendor_upscalers_built() && (!std::strcmp(r.key, "preset") || (!std::strcmp(r.key, "sharpness") && !nxrt::extras::ffx_upscaler_built())))
         return false;   // DLSS / FSR 3 only
     if (u == "auto") return true;

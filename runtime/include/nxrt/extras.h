@@ -26,6 +26,14 @@
 
 namespace nxrt::extras {
 
+// [dlss] upscaler = fsr4 is a Linux word (the fsr4-vk library runs FSR 4 there). Windows does not know it, as master: there it is an
+// unknown word like any other, not FSR 3.
+#ifdef _WIN32
+constexpr bool kFsr4Word = false;
+#else
+constexpr bool kFsr4Word = true;
+#endif
+
 // ---- settings --------------------------------------------------------------------------------------------------------------------
 // Auto: HDR when the display offers it. On: the HDR scene pipeline even without an HDR display (the runtime expands the game's SDR picture).
 // Native: the game's own HDR picture, as on a Switch 2 with an HDR TV: with an HDR10 swapchain the display is reported to the game as HDR
@@ -142,7 +150,8 @@ UpscaleMode upscale_mode();
 // default; off on Linux). Without them every use of one falls back to the built-in TAAU.
 constexpr bool vendor_upscalers_built() { return NXRT_VENDOR_UPSCALERS != 0; }
 // The AMD FidelityFX upscaler (temporal_ffx.cpp, FSR 3 / FSR 4) is in the build: with the vendor upscalers (Windows), or alone on Linux, where it
-// loads the user-supplied fsr4-vk library. [dlss] upscaler fsr3 / fsr / fsr4 and [upscale] mode fsr3 are the same upscaler.
+// loads the user-supplied fsr4-vk library. [dlss] upscaler fsr3 / fsr / fsr4 (Linux only: kFsr4Word) and [upscale] mode fsr3 are the same
+// upscaler.
 constexpr bool ffx_upscaler_built() { return NXRT_FFX_UPSCALER != 0; }
 // An upscaler word of [dlss] upscaler ("taau", "bilinear", "fsr3", "dlss", "xess", "auto", ...) as this build can run it: unchanged when the
 // vendor upscalers are built or the word is a built-in one; otherwise "taau" for a vendor word and for "auto" (which would pick a vendor

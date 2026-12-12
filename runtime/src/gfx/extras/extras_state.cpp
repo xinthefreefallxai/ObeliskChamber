@@ -356,7 +356,7 @@ void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_pe
 std::string upscaler_word_for_build(const std::string& word) {
     if (vendor_upscalers_built()) return word;
     const std::string w = lower(word);
-    const bool ffx = w == "fsr3" || w == "fsr" || w == "fsr4";   // the FidelityFX upscaler: the fsr4-vk library on Linux
+    const bool ffx = w == "fsr3" || w == "fsr" || (kFsr4Word && w == "fsr4");   // the FidelityFX upscaler: the fsr4-vk library on Linux
     if (ffx && ffx_upscaler_built()) return word;
     const bool vendor = ffx || w == "dlss" || w == "dlaa" || w == "xess" || w == "auto";
     if (!vendor) return word;

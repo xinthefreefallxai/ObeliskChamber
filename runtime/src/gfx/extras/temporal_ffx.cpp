@@ -334,7 +334,7 @@ void ffx_device_setup(const std::vector<VkExtensionProperties>& have, std::vecto
     for (char& c : word) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     std::string mode = nxrt::config_get_str("upscale", "mode", "off");
     for (char& c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (word != "fsr3" && word != "fsr" && word != "fsr4" && mode != "fsr3") return;
+    if (word != "fsr3" && word != "fsr" && !(kFsr4Word && word == "fsr4") && mode != "fsr3") return;
     if (!temporal_ffx_available()) return;   // load() names the missing file when the upscaler is asked for
     auto has = [&have](const char* n) {
         for (const VkExtensionProperties& e : have)

@@ -887,7 +887,7 @@ void upscaler_group(Menu& m) {
                       "before the GPU is set up, XeSS needs the GPU set up for it); otherwise TAAU runs until the next start.",
                       upscaler_list().names, upscaler_list().vals, upscaler_list().n);
         std::string u = lower(ini_now(up));
-        if (u == "fsr" || u == "fsr4") u = "fsr3";
+        if (u == "fsr" || (extras::kFsr4Word && u == "fsr4")) u = "fsr3";
         if (!env_locked(up) && !nxrt::nvn::backend_upscaler_ready(u.c_str()))
             ImGui::TextColored(kOrange, "%s", tr("This upscaler was not set up when the game started: TAAU runs until the next start."));
         if (extras::vendor_upscalers_built() && (u == "dlss" || u == "auto")) {

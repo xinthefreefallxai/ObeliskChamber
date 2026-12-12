@@ -62,9 +62,9 @@ std::atomic<int> g_upscaler_live{-1};   // an Upscaler
 // An [dlss] upscaler word; false (and Taau) for an unknown one.
 bool parse_upscaler(std::string u, Upscaler* out) {
     for (char& c : u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    *out = u == "bilinear" || u == "spatial" ? Upscaler::Bilinear : u == "fsr3" || u == "fsr" || u == "fsr4" ? Upscaler::Fsr3 : u == "dlss" ? Upscaler::Dlss
+    *out = u == "bilinear" || u == "spatial" ? Upscaler::Bilinear : u == "fsr3" || u == "fsr" || (extras::kFsr4Word && u == "fsr4") ? Upscaler::Fsr3 : u == "dlss" ? Upscaler::Dlss
          : u == "xess" ? Upscaler::Xess : u == "auto" ? Upscaler::Auto : Upscaler::Taau;
-    return u == "taau" || u == "bilinear" || u == "spatial" || u == "fsr3" || u == "fsr" || u == "fsr4" || u == "dlss" || u == "xess" || u == "auto";
+    return u == "taau" || u == "bilinear" || u == "spatial" || u == "fsr3" || u == "fsr" || (extras::kFsr4Word && u == "fsr4") || u == "dlss" || u == "xess" || u == "auto";
 }
 
 const Settings& settings() {
