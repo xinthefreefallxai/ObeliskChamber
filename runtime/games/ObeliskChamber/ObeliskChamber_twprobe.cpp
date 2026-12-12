@@ -49,7 +49,7 @@ void sleep_ms(uint32_t ms) { os::sleep_for_ms(ms); }
 bool protect_page(uint64_t page, os::Prot p) { return os::vm_protect(reinterpret_cast<void*>(page), 0x1000, p); }
 unsigned long last_error() {
 #ifdef _WIN32
-    return last_error();
+    return GetLastError();
 #else
     return static_cast<unsigned long>(errno);
 #endif
@@ -115,7 +115,7 @@ LONG CALLBACK watch_veh(EXCEPTION_POINTERS* e) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 void* add_watch_handler() { return AddVectoredExceptionHandler(1, &watch_veh); }
-void remove_watch_handler(void* h) { remove_watch_handler(h); }
+void remove_watch_handler(void* h) { RemoveVectoredExceptionHandler(h); }
 #else
 // Linux: the same handler through os::fault_add_handler at priority 1 (ahead of the priority 0 crash and unmapped-page handlers, like the
 // first vectored handler on Windows). There is no single-step trap there: the store is retried with the page writable and the wait loops
