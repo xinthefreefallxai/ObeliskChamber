@@ -84,9 +84,14 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 ```
 
+Linux: the same pinned SDL 3.4.18, built static into the runtime (`libfefw_rt.a`). At run time SDL loads the system's own X11, Wayland,
+PipeWire, PulseAudio, ALSA, D-Bus and udev libraries with `dlopen` (only their headers are used at build time,
+`game-build/scripts/build_fefw_rt.sh`); they are the player's installed libraries, not linked into or shipped with this project.
+
 ### volk (MIT)
 
-Copyright (c) 2018-2026 Arseny Kapoulkine. MIT licence, same text as the Wonder notice above.
+Copyright (c) 2018-2026 Arseny Kapoulkine. MIT licence, same text as the Wonder notice above. Linux: volk opens the system's Vulkan loader
+(`libvulkan.so.1`, Khronos, Apache-2.0) at run time; the loader is the player's own, not shipped.
 
 ### VulkanMemoryAllocator (MIT)
 
@@ -163,6 +168,9 @@ Copyright 2015-2026 The Khronos Group Inc. Files fall under Apache-2.0 or MIT (S
 
 Linked statically into Switch 2 builds for the host nn::codec VP9/VP8 decoders (src/media/video_codec.cpp, cmake/media_deps.cmake), built
 by vcpkg (`vcpkg install libvpx:x64-windows-static`, port libvpx 1.16.0#3). Upstream: https://chromium.googlesource.com/webm/libvpx.
+Linux: the same release (tag v1.16.0, commit `1024874c5919305883187e2953de8fcb4c3d7fa6`), cloned by `scripts/fetch_libvpx.sh` and built
+static by its own configure script (`cmake/libvpx_linux.cmake`) into the runtime; same licences (`LICENSE`, `PATENTS` and
+`third_party/x86inc/LICENSE` of that source).
 Licence text as installed by vcpkg (`share/libvpx/copyright`), reproduced verbatim:
 
 ```text
@@ -300,6 +308,9 @@ two-motor rumble.
 The file is used unmodified through its C ABI (`renhdrum_engine_*`, `renhdrum_dualsense_dsp_*`, `renhdrum_set_nx2_mode`); no
 RenHDrum source is compiled into this project and nothing is linked. Its GPL-3.0 `integrations/brontide/` patches are not used.
 
+Linux: `src/gfx/haptic.cpp` loads `librenhdrum.so` from the executable's folder with `dlopen` if the player puts one there; nothing in this
+repository builds or ships it, and without it the game uses the standard rumble.
+
 Copyright (c) 2026 Three-Dola. Licence texts: `third_party/renhdrum/LICENSE-MIT` and `third_party/renhdrum/LICENSE-APACHE`;
 the upstream NOTICE, including its MIT-licensed Ryujinx/Ryuhdr heritage and the dekuNukem and Switchbrew documentation
 credits, is reproduced in `third_party/renhdrum/NOTICE` and shipped as `licenses/NOTICE.RenHDrum.txt`. The build recipe and
@@ -334,7 +345,7 @@ units with `xessSetVelocityScale`, inverted depth. MIT licence, same text as the
 `third_party/dav1d`: the AV1 decoder of the Switch 2 movie player (`src/media/movie_vdec.cpp`), 8-bit, built from source. The C
 sources come from nxnative-penis6's vendored copy (`dm/third_party/dav1d`, MIT repository, dav1d itself BSD-2-Clause) without its arm64
 assembly; the x86-64 assembly (`src/x86`, `src/ext/x86`) is upstream 1.5.1's and is built when NASM is found (`src/ext/x86/x86inc.asm`
-is under the ISC licence stated in its header); `config/config.h` is written for Windows x64 and `src/win32/thread.c` is upstream's. Upstream: https://code.videolan.org/videolan/dav1d.
+is under the ISC licence stated in its header); `config/config.h` and `config/config.asm` are written for Windows x64 and Linux x86-64 (ELF; the Linux build uses dav1d's own pthread code) and `src/win32/thread.c` is upstream's. Upstream: https://code.videolan.org/videolan/dav1d.
 Licence: `third_party/dav1d/COPYING` (Copyright © 2018-2019, VideoLAN and dav1d authors; BSD-2-Clause).
 
 ## nxnative-penis6 (MIT)
@@ -400,3 +411,41 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Linux build: toolchain and run-time libraries
+
+The native Linux build adds the components below. None of them is in this repository; each entry says how it reaches the game.
+
+### Zig toolchain and the LLVM runtime libraries (MIT; Apache-2.0 with LLVM exceptions)
+
+The Linux runtime and the game are compiled by Zig (https://ziglang.org, MIT; `game-build/cmake/zig-linux.cmake`, release builds pin
+0.17.0). Zig is not shipped: `setup.py` uses the player's own. Zig links its bundled LLVM libc++, libc++abi and libunwind statically into
+the executable (Apache License v2.0 with LLVM Exceptions, https://llvm.org/LICENSE.txt; the exception waives the attribution requirement
+for these runtime libraries in compiled form), together with Zig's own compiler_rt (MIT).
+
+### GNU C library (LGPL-2.1-or-later, system)
+
+The executable links glibc dynamically against a 2.31 floor (`x86_64-linux-gnu.2.31`); glibc is the player's system library and is not
+shipped. Zig builds glibc's startup objects (`crt1.o`, `crti.o`, `crtn.o`) from glibc sources for the link; these files carry glibc's
+exception that permits linking them into any program.
+
+### FFmpeg (LGPL-2.1-or-later, system; loaded, not linked)
+
+The Linux movie player (`src/media/movie_ffmpeg*.cpp`; Windows uses Media Foundation) uses FFmpeg's libavformat, libavcodec, libavutil,
+libswresample and libswscale (https://ffmpeg.org). The build reads only the system's FFmpeg headers (`cmake/media_deps.cmake`); nothing from
+FFmpeg is linked or shipped. At run time `src/media/ffmpeg_dl.cpp` loads the player's installed libraries with `dlopen` by soname; without
+them movies are skipped with a log line. Which licence those libraries are under (LGPL, or GPL for builds configured with GPL parts) and
+which decoders they contain (for example H.264 from a distribution's full libavcodec, or Cisco's libopenh264, BSD-2-Clause) is the player's
+distribution's choice.
+
+### fsr4-vk (GPL-3.0, player-supplied; loaded, not linked)
+
+`amd_fidelityfx_upscaler_vk.so` from fsr4-vk (https://github.com/Astyyyyy/fsr4-vk, GPL-3.0) runs AMD FSR 4 on Vulkan behind the FidelityFX
+API. It is not in this repository or the release package: the player builds or downloads it and puts it in `upscalers/fsr/` (or names it
+with `[upscale] fsr_dll`), and `src/gfx/extras/temporal_ffx.cpp` loads it with `dlopen` (`src/gfx/extras/ffx_files.cpp` finds it). The calls
+go through the FidelityFX API headers listed above (AMD FidelityFX SDK v2.4.0, MIT); no fsr4-vk code is compiled in.
+
+### Other system libraries loaded at run time
+
+`src/diag/runlog.cpp` loads NVIDIA's management library (`libnvidia-ml.so.1`, part of the NVIDIA driver, NVIDIA licence) if it is
+installed, for the GPU line of the run record, as it loads `nvml.dll` on Windows. It is the player's driver file, not shipped.
