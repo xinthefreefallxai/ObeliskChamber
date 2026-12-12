@@ -158,5 +158,24 @@ Priority thread_priority_by_id(uint64_t tid) {
     CloseHandle(h);
     return p == THREAD_PRIORITY_ERROR_RETURN ? Priority::Normal : static_cast<Priority>(p);
 }
+bool thread_sample(uint64_t tid, ThreadPos* out, uint32_t) {
+    if (!tid || !out) return false;
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, static_cast<DWORD>(tid));
+    if (!h) return false;
+    bool ok = false;
+    if (SuspendThread(h) != static_cast<DWORD>(-1)) {
+        CONTEXT c{};
+        c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(h, &c)) {
+            out->pc = static_cast<uintptr_t>(c.Rip);
+            out->sp = static_cast<uintptr_t>(c.Rsp);
+            out->bp = static_cast<uintptr_t>(c.Rbp);
+            ok = true;
+        }
+        ResumeThread(h);
+    }
+    CloseHandle(h);
+    return ok;
+}
 
 }  // namespace nxrt::os

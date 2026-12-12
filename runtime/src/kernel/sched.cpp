@@ -39,7 +39,7 @@ namespace {
 std::mutex g_lock;
 bool g_done = false;
 SchedInfo g_info;
-void* g_slot_lock = nullptr;   // the cross-process lock of the slot this process took (os::named_lock_acquire)
+void* g_slot_lock = nullptr;   // the cross-process lock of the slot this process took (os::slot_lock_try_acquire)
 
 // The physical cores of processor group 0 inside `proc`, fastest first (a hybrid CPU reports a higher EfficiencyClass for its performance cores), each
 // as the mask of ONE hardware thread of the core (its lowest): a guest thread never shares a core with another guest thread, and never lands on an
@@ -104,10 +104,10 @@ uint64_t take_core_slot(const std::vector<uint64_t>& cores, size_t n, int* slot_
         if (n == 3) snprintf(name, sizeof name, "nxrt_core_slot_%zu", k / n);
         else snprintf(name, sizeof name, "nxrt_core_slot%zu_%zu", n, k / n);
         void* m = nullptr;
-        const int got = os::named_lock_acquire(name, &m);
+        const int got = os::slot_lock_try_acquire(name, &m);
         if (got < 0) break;
         if (got == 0) continue;
-        os::named_lock_release(g_slot_lock);
+        os::slot_lock_release(g_slot_lock);
         g_slot_lock = m;
         uint64_t mask = 0;
         for (size_t i = 0; i < n; ++i) mask |= cores[k + i];
@@ -129,10 +129,10 @@ uint64_t take_slot(uint64_t proc, int* slot_out) {
         char name[64];
         snprintf(name, sizeof name, "nxrt_console_cores_%d", k);
         void* m = nullptr;
-        const int got = os::named_lock_acquire(name, &m);
+        const int got = os::slot_lock_try_acquire(name, &m);
         if (got < 0) break;
         if (got == 0) continue;
-        os::named_lock_release(g_slot_lock);
+        os::slot_lock_release(g_slot_lock);
         g_slot_lock = m;
         uint64_t mask = 0;
         for (int i = per * k; i < per * k + per; i++) mask |= 1ull << bits[i];
@@ -291,7 +291,7 @@ void sched_reset_for_tests() {
     std::lock_guard<std::mutex> lk(g_lock);
     g_done = false;
     g_info = SchedInfo{};
-    os::named_lock_release(g_slot_lock);     // so the next sched_info() can take the same slot again
+    os::slot_lock_release(g_slot_lock);     // so the next sched_info() can take the same slot again
     g_slot_lock = nullptr;                  // released once: a second reset must not close the handle again (a double free on Linux)
 }
 

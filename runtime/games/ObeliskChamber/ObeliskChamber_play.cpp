@@ -299,7 +299,7 @@ void rate_thread() {
 
 void exit_writing_profile(int code) {
     profile_flush();
-    os::exit_now(code);
+    os::process_terminate(code);
 }
 
 }  // namespace

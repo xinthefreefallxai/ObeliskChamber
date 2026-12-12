@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test tooling core (S5): configuration, the frame boundary, virtual clock, seeded RNG, per-frame hash and trace, result file,
 // input recording / replay, crash and freeze plumbing. See include/nxrt/tt.h.
-#ifdef _WIN32
-#include <windows.h>
-#include <psapi.h>
-#endif
-
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -257,20 +252,6 @@ uint64_t hash_state(State& s, uint64_t frame, const GameState& g, bool valid) {
     return h;
 }
 
-// Private commit for the trace's "mem" field. Windows: PrivateUsage (PagefileUsage under Wine, memguard.h); Linux: the resident set (VmRSS), the
-// nearest figure /proc gives without parsing smaps. 0 when unavailable (the field keeps its last value).
-uint64_t private_bytes() {
-#ifdef _WIN32
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc))
-        return memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage);
-    return 0;
-#else
-    os::MemUse mu{};
-    return os::mem_use(&mu) ? mu.resident : 0;
-#endif
-}
-
 double now_ms(State& s) {
     return static_cast<double>(os::time_ticks() - s.t_start) * 1000.0 / static_cast<double>(s.qpf);
 }
@@ -334,7 +315,7 @@ void flush_files(State& s) {
 
 void default_exit(int code) {
     log_flush();
-    os::exit_now(code);
+    os::process_terminate(code);
 }
 
 void on_crash_report(const char* text, void*) {
@@ -732,7 +713,7 @@ void frame_boundary(::Ctx* c) {
     s.last_ms = t;
     if (k - s.last_mem_frame >= 30 || k == 0) {
         s.last_mem_frame = k;
-        if (const uint64_t pb = private_bytes()) s.mem_mb = static_cast<double>(pb) / 1048576.0;
+        if (const uint64_t pb = os::private_bytes()) s.mem_mb = static_cast<double>(pb) / 1048576.0;
         write_trace_line(s, k, h, g, valid, ms, s.mem_mb);
     } else {
         write_trace_line(s, k, h, g, valid, ms, 0);

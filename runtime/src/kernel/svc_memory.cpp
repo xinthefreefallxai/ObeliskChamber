@@ -20,6 +20,7 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
+#include "nxrt/os/os.h"
 #include "nxrt/svc.h"
 
 namespace nxrt {

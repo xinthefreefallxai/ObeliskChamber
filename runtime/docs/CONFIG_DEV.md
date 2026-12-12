@@ -431,7 +431,7 @@ host_stack_mb = 64
 operation_mode = docked
 
 [audio]
-sink = auto              ; auto (XAudio2, null sink when no device), xaudio2, paced (simulated device), null
+sink = auto              ; auto (XAudio2 on Windows, SDL3 on Linux; null sink when no device), xaudio2, sdl, paced (simulated device), null
 ; volume = 1.0           ; master volume 0.0 .. 2.0 (XAudio2; above 1.0 a limited boost)
 ; device = default       ; default, an endpoint id, or part of a device name
 ; wav_dump = game.wav    ; also write everything the game plays to a WAV file

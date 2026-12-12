@@ -71,6 +71,32 @@ void* section_map(Section* s, uint64_t offset, size_t size, uintptr_t addr, Prot
 }
 bool section_unmap(void* view, size_t) { return UnmapViewOfFile(view) != 0; }
 
+void* section_map_over(Section* s, uint64_t offset, size_t size, void* addr, Prot prot) {
+    // Windows cannot map a view over part of a reservation (no placeholders here): the reservation at addr goes, the view takes its place
+    if (!VirtualFree(addr, 0, MEM_RELEASE)) return nullptr;
+    void* v = section_map(s, offset, size, reinterpret_cast<uintptr_t>(addr), prot);
+    if (!v) vm_reserve(reinterpret_cast<uintptr_t>(addr), size);   // put the reservation back
+    return v;
+}
+bool section_unmap_to_reserved(void* view, size_t size) {
+    if (!UnmapViewOfFile(view)) return false;
+    return vm_reserve(reinterpret_cast<uintptr_t>(view), size) != nullptr;
+}
+
+bool vm_prot_at(const void* addr, Prot* out) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(addr, &mbi, sizeof mbi) != sizeof mbi) return false;
+    const bool committed = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+    *out = committed ? win::prot_of(mbi.Protect) : Prot::None;
+    return true;
+}
+bool vm_readable(const void* p, size_t n) { return !IsBadReadPtr(p, n); }
+
+uint32_t vm_last_error() { return GetLastError(); }
+bool vm_error_is_out_of_memory(uint32_t err) {
+    return err == ERROR_COMMITMENT_LIMIT || err == ERROR_NOT_ENOUGH_MEMORY || err == ERROR_COMMITMENT_MINIMUM;
+}
+
 bool vm_read_guarded(const void* src, void* dst, size_t n) {
     SIZE_T got = 0;
     return ReadProcessMemory(GetCurrentProcess(), src, dst, n, &got) && got == n;
