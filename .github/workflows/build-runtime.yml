@@ -91,6 +91,13 @@ jobs:
       - name: libvpx sources (pinned v1.16.0)
         run: runtime/scripts/fetch_libvpx.sh
 
+      # The ASTC -> BC7 transcoder's third-party sources (ARM astcenc 5.7.1, bc7enc_rdo: pinned and commit-verified, no ISPC). With
+      # them runtime/cmake/gfx.cmake builds the transcoder from source (cmake/a2b_cpp.cmake, the same C++ build tools/textures'
+      # README describes; the runtime needs no build.sh) and the gfx tests get the BC7 reference decoder. Without them the build falls
+      # back to src/gfx/nvn/nvn_a2b_off.cpp and the astc / texdata / texgpu / tex_edit groups fail on "no ASTC transcoder in this build".
+      - name: ASTC transcoder sources (pinned astc-encoder + bc7enc_rdo)
+        run: tools/textures/scripts/fetch_third_party.sh
+
       - name: Configure (Release, tests, gfx, Zig toolchain)
         run: |
           cmake -S runtime -B build/linux-zig -G Ninja \
