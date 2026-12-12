@@ -154,11 +154,17 @@ bool alias_alloc(uint64_t addr, uint64_t size) {
     return true;
 }
 
-// Releases a window made by alias_alloc (its base address, whole allocation).
+// Releases a window made by alias_alloc (its base address, whole allocation). With no reservation recorded, Windows releases the
+// allocation at addr itself, as before the port (VirtualFree needs no size); Linux cannot unmap without the size and only logs it.
 void alias_free(uint64_t addr) {
     auto it = g_reserve_base.find(addr);
     if (it == g_reserve_base.end()) {
+#ifdef _WIN32
+        if (!os::vm_release(reinterpret_cast<void*>(addr), 0))
+            NXLOG_E(kTag, "releasing %llx failed, error %lu", U(addr), static_cast<unsigned long>(os::vm_last_error()));
+#else
         NXLOG_E(kTag, "alias window %llx: no host reservation recorded", U(addr));
+#endif
         return;
     }
     const HostRes r = it->second;
