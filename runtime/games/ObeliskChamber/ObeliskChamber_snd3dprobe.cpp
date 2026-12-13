@@ -63,11 +63,11 @@ Cam g_cams[kMaxCams];
 int g_ncams = 0;
 std::atomic<uint64_t> g_cam_bad{0};
 
-// m = 16 floats as stored. Tries both layouts: rotation rows R and translation t with eye = -R^T t; forward = -R row 2 (looking down -z).
+// m = 16 floats as stored; the last row is 0 0 0 1 or 0 0 0 0. Tries both layouts: rotation rows R and translation t with eye = -R^T t; forward = -R row 2 (looking down -z).
 bool decode_view(const float* m, float eye[3], float fwd[3]) {
     for (int layout = 0; layout < 2; ++layout) {
         auto at = [&](int r, int c) { return layout == 0 ? m[r * 4 + c] : m[c * 4 + r]; };
-        if (std::fabs(at(3, 0)) > 1e-3f || std::fabs(at(3, 1)) > 1e-3f || std::fabs(at(3, 2)) > 1e-3f || std::fabs(at(3, 3) - 1.0f) > 1e-3f) continue;
+        if (std::fabs(at(3, 0)) > 1e-3f || std::fabs(at(3, 1)) > 1e-3f || std::fabs(at(3, 2)) > 1e-3f || (std::fabs(at(3, 3) - 1.0f) > 1e-3f && std::fabs(at(3, 3)) > 1e-3f)) continue;   // the game stores 0 there (a 3x4 in a 4x4)
         bool ortho = true;
         for (int r = 0; r < 3 && ortho; ++r) {
             const float len = at(r, 0) * at(r, 0) + at(r, 1) * at(r, 1) + at(r, 2) * at(r, 2);
