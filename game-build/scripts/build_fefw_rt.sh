@@ -50,7 +50,8 @@ for f in fefw_rt_api.h fefw_stub.cpp fefw_fma.c fefw_hle.cpp; do cp "$GB/fefw/sr
 cp -r "$GB/fefw/third_party/zstd" "$SDK/zstd"
 # Licence texts of the third-party code in libfefw_rt.a. The FetchContent sources are under the build's FETCHCONTENT_BASE_DIR, libvpx, dav1d
 # and the FSR 1 / NIS shader headers under runtime/third_party, astcenc and bc7enc_rdo (the ASTC transcoder, built from source on Linux)
-# under tools/textures/third_party. A missing one stops the build: a package must not go out without it.
+# under tools/textures/third_party. A missing one stops the build: a package must not go out without it. libvpx and the ASTC transcoder are
+# optional (without their sources the runtime builds without them): their texts are copied when their sources are there, i.e. when built in.
 DEPS=$(sed -n 's/^FETCHCONTENT_BASE_DIR:PATH=//p' "$BD/CMakeCache.txt")
 RTP=$ROOT/runtime/third_party TXP=$ROOT/tools/textures/third_party
 mkdir -p "$SDK/licenses"
@@ -64,12 +65,20 @@ lic "$DEPS/vma-src/LICENSE.txt" LICENSE.VulkanMemoryAllocator.MIT.txt
 lic "$DEPS/imgui-src/LICENSE.txt" LICENSE.DearImGui.MIT.txt
 lic "$DEPS/vulkan_headers-src/LICENSES/MIT.txt" LICENSE.Vulkan-Headers.MIT.txt
 lic "$DEPS/zstd-src/LICENSE" LICENSE.zstd.BSD-3-Clause.txt
-lic "$RTP/libvpx/LICENSE" LICENSE.libvpx.BSD-3-Clause.txt
-lic "$RTP/libvpx/PATENTS" PATENTS.libvpx.txt
-lic "$RTP/libvpx/third_party/x86inc/LICENSE" LICENSE.libvpx-x86inc.ISC.txt
 lic "$RTP/dav1d/COPYING" LICENSE.dav1d.BSD-2-Clause.txt
 lic "$RTP/ffx_fsr1/LICENSE.txt" LICENSE.FidelityFX-FSR1.MIT.txt
 lic "$RTP/nvidia_nis/LICENSE.txt" LICENSE.NVIDIA-NIS.MIT.txt
-lic "$TXP/astc-encoder/LICENSE.txt" LICENSE.astc-encoder.Apache-2.0.txt
-lic "$TXP/bc7enc_rdo/LICENSE" LICENSE.bc7enc_rdo.txt
+if [ -d "$RTP/libvpx" ]; then
+    lic "$RTP/libvpx/LICENSE" LICENSE.libvpx.BSD-3-Clause.txt
+    lic "$RTP/libvpx/PATENTS" PATENTS.libvpx.txt
+    lic "$RTP/libvpx/third_party/x86inc/LICENSE" LICENSE.libvpx-x86inc.ISC.txt
+else
+    echo "note: runtime/third_party/libvpx absent: built without libvpx, no libvpx licence copied" >&2
+fi
+if [ -d "$TXP/astc-encoder" ] || [ -d "$TXP/bc7enc_rdo" ]; then
+    lic "$TXP/astc-encoder/LICENSE.txt" LICENSE.astc-encoder.Apache-2.0.txt
+    lic "$TXP/bc7enc_rdo/LICENSE" LICENSE.bc7enc_rdo.txt
+else
+    echo "note: tools/textures/third_party absent: built without the ASTC transcoder, no astc-encoder / bc7enc_rdo licence copied" >&2
+fi
 echo "sdk: $SDK"; ls -la "$SDK"
