@@ -20,6 +20,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <nxrt/config.h>
@@ -609,6 +610,21 @@ NXTEST(encoded_blocks_reach_the_cache) {
             b.t->mem = b.mem.data();
             const uint64_t n0 = gpu_transcodes();
             gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(a.t.get(), f); });
+            // nvn_astc_gpu.h: a texture the GPU is done with sooner than the render thread would be with its stand-in (1.5 ms at the
+            // measured rate) is transcoded in the frame that first uses it; a larger one on a slow GPU is queued instead and
+            // astc_gpu_pump records it over the next presents, the image holding the CPU stand-in meanwhile. Run those presents, as a
+            // game's frames would, until the transcode has landed -- otherwise this checks the cache for blocks the GPU has not made
+            // yet. On a fast GPU the first frame already did it and the loop does nothing.
+            const auto pending = [&] {
+                std::unordered_set<const Texture*> p;
+                gpu::astc_gpu_pending_textures(p);
+                return p.count(a.t.get()) != 0;
+            };
+            for (int i = 0; i < 200 && pending(); ++i) {
+                gpu::counters().presents.fetch_add(1);   // a present went by
+                gpu::run_frame_sync([&](Frame& f) { gpu::astc_gpu_pump(f); });
+            }
+            CHECK_MSG(!pending(), "the transcode of the texture never landed");
             CHECK(read_image(*r.dev, a.t.get(), a.L, true, got_a));
             // the entry appears once the GPU has run the frame and the writer thread has written it
             size_t files = 0;
