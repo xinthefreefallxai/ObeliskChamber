@@ -327,13 +327,36 @@ bool temporal_jitter_block(uint32_t* words, size_t n_words, uint32_t width, uint
     return true;
 }
 
-// Local probe addition ([fefw] snd3d_trace): the last kept G-buffer camera, false when none (no temporal mode on).
+// Local probe addition ([fefw] snd3d_trace): the scene camera without a temporal mode. The replay offers every G-buffer camera block
+// (at most every 50 ms are parsed); temporal_debug_camera() returns the latest valid one.
+namespace {
+std::mutex g_dbg_mu;
+Camera g_dbg_cam;
+bool g_dbg_have = false;
+std::chrono::steady_clock::time_point g_dbg_last{};
+}  // namespace
+bool temporal_debug_camera_wanted() {
+    static const bool on = config_get_bool("fefw", "snd3d_trace", false);
+    return on;
+}
+void temporal_debug_note(const uint32_t* words, size_t n_words) {
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(g_dbg_mu);
+        if (g_dbg_have && now - g_dbg_last < std::chrono::milliseconds(50)) return;
+    }
+    Camera c;
+    if (!words || !parse_camera(words, n_words, c)) return;
+    std::lock_guard<std::mutex> lk(g_dbg_mu);
+    if (!g_dbg_have) NXLOG_I(kTag, "snd3d probe: first scene camera at %.1f %.1f %.1f, forward %.2f %.2f %.2f", c.pos[0], c.pos[1], c.pos[2], c.fwd[0], c.fwd[1], c.fwd[2]);
+    g_dbg_cam = c;
+    g_dbg_have = true;
+    g_dbg_last = now;
+}
 bool temporal_debug_camera(float pos[3], float fwd[3]) {
-    State& s = st();
-    std::lock_guard<std::mutex> lk(s.mu);
-    const Camera* c = s.have_cam ? &s.cam : (s.have_prev ? &s.prev : nullptr);
-    if (!c) return false;
-    for (int i = 0; i < 3; ++i) { pos[i] = static_cast<float>(c->pos[i]); fwd[i] = static_cast<float>(c->fwd[i]); }
+    std::lock_guard<std::mutex> lk(g_dbg_mu);
+    if (!g_dbg_have) return false;
+    for (int i = 0; i < 3; ++i) { pos[i] = static_cast<float>(g_dbg_cam.pos[i]); fwd[i] = static_cast<float>(g_dbg_cam.fwd[i]); }
     return true;
 }
 

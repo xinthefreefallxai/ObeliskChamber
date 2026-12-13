@@ -3646,6 +3646,16 @@ void temporal_gbuffer_note() {
     if (extras::temporal_camera_ready()) g_tsr_depth = S.depth_tex;
 }
 
+// Local probe ([fefw] snd3d_trace): the same camera block, parsed without a temporal mode and without the jitter.
+void temporal_debug_gbuffer_note() {
+    if (S.ncolor < 4 || !S.depth_tex || !S.stage[kVertex]) return;
+    const GState::Bind& u = S.ubo[kVertex][0];
+    if (!u.addr || u.size < 272) return;
+    uint32_t w[68];
+    std::memcpy(w, host_ptr(u.addr), sizeof w);
+    extras::temporal_debug_note(w, 68);
+}
+
 // The tone-map draw with a temporal mode: the largest 2D colour input is the HDR scene; the SDK's result (target size) replaces it for this draw.
 void temporal_for_draw(const ProgLayout& pl) {
     ++g_tsr_frame;                                                        // one tone-map draw per frame: the next frame's jitter phase
@@ -3988,6 +3998,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         if (!ubo_fast) g_dirty |= kDesc;
     }
     if (extras::temporal_wanted()) temporal_gbuffer_note();
+    else if (extras::temporal_debug_camera_wanted()) temporal_debug_gbuffer_note();
     rs_mark(kRsHead);
     if (g_dirty & (kDesc | kPipe)) {
         ++g_rs.draws_desc;

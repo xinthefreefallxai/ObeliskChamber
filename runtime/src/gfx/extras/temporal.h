@@ -58,6 +58,10 @@ public:
 bool temporal_wanted();   // a temporal mode is selected
 // A G-buffer draw: `words` is the vertex stage's uniform slot 0 (bytes / 4 words). Keeps the first block that holds a valid camera this frame.
 void temporal_note_gbuffer(const uint32_t* words, size_t n_words);
+// Local probe ([fefw] snd3d_trace): the scene camera without a temporal mode (temporal.cpp).
+bool temporal_debug_camera_wanted();
+void temporal_debug_note(const uint32_t* words, size_t n_words);
+bool temporal_debug_camera(float pos[3], float fwd[3]);
 bool temporal_camera_ready();   // a camera was kept since the last evaluation
 // The scene camera's jitter. Pokopia's own TAA jitter (0x7102574a18, written into a view object's projection at +0xc0) never reaches the
 // G-buffer camera block (its view-projection stays unjittered with the enable forced, run b7), so the runtime jitters every vertex uniform
