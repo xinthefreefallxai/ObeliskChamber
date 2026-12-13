@@ -327,6 +327,16 @@ bool temporal_jitter_block(uint32_t* words, size_t n_words, uint32_t width, uint
     return true;
 }
 
+// Local probe addition ([fefw] snd3d_trace): the last kept G-buffer camera, false when none (no temporal mode on).
+bool temporal_debug_camera(float pos[3], float fwd[3]) {
+    State& s = st();
+    std::lock_guard<std::mutex> lk(s.mu);
+    const Camera* c = s.have_cam ? &s.cam : (s.have_prev ? &s.prev : nullptr);
+    if (!c) return false;
+    for (int i = 0; i < 3; ++i) { pos[i] = static_cast<float>(c->pos[i]); fwd[i] = static_cast<float>(c->fwd[i]); }
+    return true;
+}
+
 void temporal_note_gbuffer(const uint32_t* words, size_t n_words) {
     State& s = st();
     std::lock_guard<std::mutex> lk(s.mu);
