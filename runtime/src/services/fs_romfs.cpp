@@ -543,12 +543,6 @@ bool merge(Node& base, Node& add, uint32_t& taken, std::string& msg) {
     return true;
 }
 
-uint32_t count_files(const Node& n) {
-    uint32_t c = 0;
-    for (const Node& k : n.kids) c += k.is_dir ? count_files(k) : 1;
-    return c;
-}
-
 // Takes out of n's subtree every entry `removed` names (RomfsEdits::removed, romfs_ext stubs). Returns how many files it took out
 // (those in removed folders too).
 uint32_t prune(Node& n, const std::function<bool(const std::string&, bool)>& removed) {
