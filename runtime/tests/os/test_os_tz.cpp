@@ -13,6 +13,11 @@ NXTEST_GROUP(os_tz)
 
 using namespace nxrt::services::tz;
 
+#ifdef _WIN32
+// Windows builds the host rule from GetDynamicTimeZoneInformation (the zone set in Windows), not from TZ, so these zone checks
+// cannot pick a zone there.
+NXTEST(zones_need_tz) { nxtest::skip("the Windows host rule comes from the system zone, not TZ"); }
+#else
 namespace {
 struct Zone {
     std::vector<uint8_t> rule = std::vector<uint8_t>(kRuleSize);
@@ -66,3 +71,4 @@ NXTEST(zone_without_dst_and_numeric_abbreviation) {
     CHECK_EQ(ny.at(1705320000).utc_offset, -5 * 3600);
     CHECK_EQ(ny.at(1721044800).utc_offset, -4 * 3600);
 }
+#endif  // _WIN32
