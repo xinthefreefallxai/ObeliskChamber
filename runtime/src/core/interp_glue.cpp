@@ -6,7 +6,7 @@
 // table, code it placed in .data or after a module's text), as an emulator would run them. A target outside every module (address
 // 0, a heap pointer) still traps as before; a garbage target inside a module (a freed object's vtable slot) now runs until the
 // interpreter meets something it cannot run, and the crash report then names both the bad call and the interpreted guest pc. Each address the interpreter is entered at is logged once, so a mod's log shows which of its code was not lifted.
-#include "core/interp/interp.h"
+#include "interp/interp.h"
 
 #include <mutex>
 #include <unordered_set>
