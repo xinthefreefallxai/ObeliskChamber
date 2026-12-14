@@ -110,6 +110,19 @@ class Segments(Base):
         self.assertEqual(applied, ['cave'])
         self.assertTrue([n for n in self.notes if 'no B or BL' in n], self.notes)
 
+    def test_cave_reached_by_a_pointer_in_data(self):
+        cave = TEXT[1] + 0x10                       # the lifter takes it from the relocated pointer (program.mod_code_refs)
+        self.apply([('cave', 'cave/exefs/c.ips', [(cave, bytes.fromhex('c0035fd6')), (DATA[0] + 8, cave.to_bytes(8, 'little'))])])
+        self.assertFalse([n for n in self.notes if 'no B or BL' in n], self.notes)
+
+    def test_cave_reached_by_adrp_add(self):
+        cave = TEXT[1] + 0x10
+        adrp = 0x90000002 | ((((cave & ~0xFFF) - (0x100 & ~0xFFF)) >> 12 & 3) << 29) | ((((cave & ~0xFFF) - (0x100 & ~0xFFF)) >> 14) << 5)
+        add = 0x91000042 | ((cave & 0xFFF) << 10)   # add x2, x2, #lo12
+        self.apply([('cave', 'cave/exefs/c.ips', [(0x100, adrp.to_bytes(4, 'little') + add.to_bytes(4, 'little')),
+                                                   (cave, bytes.fromhex('c0035fd6'))])])
+        self.assertFalse([n for n in self.notes if 'no B or BL' in n], self.notes)
+
     def test_cave_reached_by_a_tail_branch(self):
         cave = TEXT[1]
         self.apply([('cave', 'cave/exefs/c.ips', [(0x80, b(0x80, cave)), (cave, bytes(8))])])
