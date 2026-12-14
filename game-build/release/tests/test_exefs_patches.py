@@ -15,6 +15,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
+sys.path.append(os.path.join(ROOT, 'tools', 'nso'))   # nso_unpack: next to fefw_build.py in the release
 spec = importlib.util.spec_from_file_location('fefw_build', os.path.join(HERE, '..', 'fefw_build.py'))
 fb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fb)
@@ -771,7 +772,7 @@ class LayeredExeFS(unittest.TestCase):
         rules = {}
         fb.collect_exefs_patches(self.game, BID, None, rules)
         notes = []
-        out, left, stamp = fb.collect_layered(self.game, self.dump, rules, notes)
+        out, left, stamp, _ = fb.collect_layered(self.game, self.dump, rules, notes)
         return out, left, stamp, notes
 
     def changed_main(self, at=0x140, val=0xBB):
@@ -893,18 +894,55 @@ class LayeredExeFS(unittest.TestCase):
         recs, _ = fb.layered_records(make_nso(), bytes(nso))
         self.assertEqual(recs, [(0x10, b'\x01'), (0x18, b'\x02')])
 
-    def test_bigger_image_and_module_switch_off_leave_the_mod_out(self):
-        big = bytearray(make_nso())
-        big[0x3C:0x40] = (0x40 + 0x2000).to_bytes(4, 'little')
-        recs, why = fb.layered_records(make_nso(), bytes(big))
-        self.assertIsNone(recs)
-        self.assertIn('past the end', why)
+    def test_bigger_image_grows_bss_first(self):
+        big = bytearray(make_nso())                                  # data 0x80 bytes longer and 0x2000 more .bss: a bigger image
+        segs = fb.nso_segments(big)
+        big[0x38:0x3C] = (DATA[1] + 0x80).to_bytes(4, 'little')
+        big[0x3C:0x40] = (0x2000).to_bytes(4, 'little')
+        big = bytes(big[:segs[2][0] + DATA[1]]) + b'\x5A' * 0x80
+        self.put('a', 'main', big)
+        out, left, _, grows = fb.collect_layered(self.game, self.dump, {'a': 'eden'}, [])
+        self.assertEqual(left, {})
+        self.assertEqual(grows, {'main': ('a', fb.nso_image_end(big, fb.nso_segments(big)))})
+        self.assertEqual(out['main'][0][2], [(DATA[0] + DATA[1], b'\x5A' * 0x80)])
+        plain, build = os.path.join(self.game, 'plain'), os.path.join(self.game, 'build')
+        os.makedirs(build)
+        sites, say = fb.site_addresses, fb.say
+        fb.site_addresses = lambda module=0: {}
+        fb.say = lambda *a: None
+        try:
+            applied, left, _ = fb.apply_mod_patches(self.dump, plain, build, out['main'], {}, {'a': 'eden'}, {}, (), [], True, grows)
+        finally:
+            fb.site_addresses, fb.say = sites, say
+        self.assertEqual((applied, left), (['a'], {}))
+        with open(os.path.join(plain, 'main'), 'rb') as f:
+            data = f.read()
+        self.assertEqual(fb.nso_image_end(data, fb.nso_segments(data)), grows['main'][1])
+
+    def test_refused_mod_takes_its_growth_back(self):
+        plain, build = os.path.join(self.game, 'plain'), os.path.join(self.game, 'build')
+        os.makedirs(build)
+        grows = {'main': ('a', 0x6000)}
+        sites, say = fb.site_addresses, fb.say
+        fb.site_addresses = lambda module=0: {0x140: 'patch'}
+        fb.say = lambda *a: None
+        try:
+            applied, left, _ = fb.apply_mod_patches(self.dump, plain, build, [('a', 'a/exefs/main', [(0x140, b'\xBB')])], {},
+                                                    {'a': 'eden'}, {}, (), [], True, grows)
+        finally:
+            fb.site_addresses, fb.say = sites, say
+        self.assertEqual((applied, list(left)), ([], ['a']))
+        with open(os.path.join(plain, 'main'), 'rb') as f:
+            data = f.read()
+        self.assertEqual(fb.nso_image_end(data, fb.nso_segments(data)), fb.nso_image_end(make_nso(), fb.nso_segments(make_nso())))
+
+    def test_module_switch_off_leaves_a_whole_sdk_out(self):
         sdk = os.path.join(self.dump, 'sdk')
         shutil.copyfile(os.path.join(self.dump, 'main'), sdk)
         self.put('a', 'sdk', self.changed_main())
         rules = {}
         fb.collect_exefs_patches(self.game, BID, None, rules)
-        out, left, _ = fb.collect_layered(self.game, self.dump, rules, [], modules_on=False)
+        out, left, _, _ = fb.collect_layered(self.game, self.dump, rules, [], modules_on=False)
         self.assertEqual(out, {})
         self.assertIn('module_patches', left['a'])
         self.put('c', 'main.npdm', b'META')
@@ -922,6 +960,87 @@ class LayeredExeFS(unittest.TestCase):
             sys.path[:] = old
         self.assertEqual(out, {})
         self.assertIn('cannot be read', left['a'])
+
+
+class EdenLayout(unittest.TestCase):
+    """[mods] eden_layout: Eden's back-to-back module layout, and the entries mod code reaches across modules or in .data."""
+    MAIN, SDK = 0x7100000000, 0x7500000000
+
+    def setUp(self):
+        self.plain = tempfile.mkdtemp()
+        with open(os.path.join(self.plain, 'main'), 'wb') as f:
+            f.write(make_nso())
+        with open(os.path.join(self.plain, 'sdk'), 'wb') as f:
+            f.write(make_nso())
+
+    def tearDown(self):
+        shutil.rmtree(self.plain, ignore_errors=True)
+
+    def poke(self, nso, off, word):
+        p = os.path.join(self.plain, nso)
+        with open(p, 'rb') as f:
+            data = bytearray(f.read())
+        fo = next(f for f, m, z in fb.nso_segments(data) if m <= off < m + z) + off - next(m for f, m, z in fb.nso_segments(data) if m <= off < m + z)
+        data[fo:fo + 4] = word.to_bytes(4, 'little')
+        with open(p, 'wb') as f:
+            f.write(data)
+
+    @staticmethod
+    def bl(pc, target):
+        return 0x94000000 | (((target - pc) >> 2) & 0x3FFFFFF)
+
+    def test_layout_is_back_to_back_in_load_order(self):
+        size = fb.nso_image_end(make_nso(), fb.nso_segments(make_nso()))
+        self.assertEqual(fb.eden_layout(self.plain), [('main', self.MAIN, 0, size), ('sdk', self.SDK, size, size)])
+
+    def test_branch_into_another_module_and_into_mod_code_in_data(self):
+        layout = fb.eden_layout(self.plain)
+        size = layout[0][3]
+        pc = self.MAIN + 0x100
+        self.poke('main', 0x100, self.bl(pc, self.MAIN + size + 0x10))                 # Eden: sdk text +0x10
+        self.poke('main', 0x104, self.bl(pc + 4, self.MAIN + size + DATA[0] + 0x10))   # Eden: sdk .data +0x10 (mod code there)
+        self.poke('sdk', DATA[0] + 0x10, self.bl(self.SDK + DATA[0] + 0x10, self.SDK - size + 0x200))   # back into main +0x200
+        ranges = {'main': [(0x100, 0x108)], 'sdk': [(DATA[0] + 0x10, DATA[0] + 0x20)]}
+        got = fb.mod_code_entries(self.plain, layout, ranges)
+        self.assertEqual(got, {'sdk': [(self.SDK + 0x10, 0), (self.SDK + DATA[0] + 0x10, self.SDK + DATA[0] + 0x20)],
+                               'main': [(self.MAIN + 0x200, 0)]})
+
+    def test_code_in_data_is_read_to_its_first_return(self):
+        layout = fb.eden_layout(self.plain)
+        size = layout[0][3]
+        pc = self.MAIN + 0x100
+        self.poke('main', 0x100, self.bl(pc, self.MAIN + size + DATA[0] + 0x10))
+        self.poke('sdk', DATA[0] + 0x10, 0xD65F03C0)                                    # ret
+        self.poke('sdk', DATA[0] + 0x14, self.bl(self.SDK + DATA[0] + 0x14, self.SDK - size + 0x200))   # data after it
+        got = fb.mod_code_entries(self.plain, layout, {'main': [(0x100, 0x104)], 'sdk': [(DATA[0] + 0x10, DATA[0] + 0x20)]})
+        self.assertEqual(got, {'sdk': [(self.SDK + DATA[0] + 0x10, self.SDK + DATA[0] + 0x14)]})   # ends after the ret
+
+    def test_adrp_pairing_stops_at_another_write(self):
+        self.assertEqual(fb.pcrel_targets(0x90000001, 0x1000, [0xD2800021, 0x91004021]), [])    # mov x1, #1 between: no pair
+
+    def test_own_text_branches_and_data_tables_add_nothing(self):
+        layout = fb.eden_layout(self.plain)
+        pc = self.MAIN + 0x100
+        self.poke('main', 0x100, self.bl(pc, self.MAIN + 0x400))                       # inside main: the lifter finds it
+        self.poke('sdk', DATA[0] + 0x10, self.bl(self.SDK + DATA[0] + 0x10, self.SDK + 0x40))   # a .data word nothing branches to
+        got = fb.mod_code_entries(self.plain, layout, {'main': [(0x100, 0x104)], 'sdk': [(DATA[0] + 0x10, DATA[0] + 0x14)]})
+        self.assertEqual(got, {})
+
+    def test_pcrel_targets_and_map(self):
+        pc = 0x1000
+        self.assertEqual(fb.pcrel_targets(0x54000040, pc), [('branch', pc + 8)])                  # b.eq +8
+        self.assertEqual(fb.pcrel_targets(0xB4000060, pc), [('branch', pc + 12)])                 # cbz x0, +12
+        self.assertEqual(fb.pcrel_targets(0x10000080, pc), [('addr', pc + 16)])                   # adr x0, +16
+        self.assertEqual(fb.pcrel_targets(0x90000001, pc, [0x91004021]), [('addr', 0x1010)])     # adrp x1 / add x1, x1, #0x10
+        layout = [('main', self.MAIN, 0, 0x4000), ('sdk', self.SDK, 0x4000, 0x4000)]
+        self.assertEqual(fb.eden_map(layout, self.MAIN, self.MAIN, self.MAIN + 0x4008), ('sdk', self.SDK + 8))
+        self.assertEqual(fb.eden_map(layout, self.MAIN, self.MAIN, self.MAIN + 0x10), ('main', self.MAIN + 0x10))
+        self.assertEqual(fb.eden_map(layout, self.MAIN, self.MAIN, self.MAIN + 0x9000), (None, self.MAIN + 0x9000))
+
+    def test_stamp_names_the_switch_only_when_off(self):
+        p = [('m', 'm/exefs/p.ips', [(0x10, b'\x01')])]
+        self.assertEqual(fb.exefs_patch_stamp(p, {}, 'eden'), fb.exefs_patch_stamp(p, {}, 'eden', True, True))
+        self.assertNotEqual(fb.exefs_patch_stamp(p, {}, 'eden'), fb.exefs_patch_stamp(p, {}, 'eden', True, False))
 
 
 if __name__ == '__main__':

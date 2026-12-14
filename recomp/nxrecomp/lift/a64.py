@@ -112,6 +112,12 @@ class Fn:
         self.has_br_fallback = False     # an unresolved `br`: the function ends in a dispatch over all its instructions
         self.targets = set()             # addresses inside the function that a goto needs a label for
 
+    def pcrel(self, pc, target):
+        """A PC-relative target as the module layout maps it (program.Env.pcrel); environments without one (the oracle tools'
+        stubs) keep it as it is."""
+        f = getattr(self.env, 'pcrel', None)
+        return f(pc, target) if f is not None else target
+
     def jump(self, target):
         if self.entry <= target < self.end:
             self.targets.add(target)
@@ -142,7 +148,7 @@ class Fn:
         g = bits(w, 25, 23)
         if g in (0, 1):
             imm = sext((bits(w, 23, 5) << 2) | bits(w, 30, 29), 21)
-            val = ((pc & ~0xfff) + (imm << 12)) if sf else pc + imm
+            val = self.pcrel(pc, ((pc & ~0xfff) + (imm << 12)) if sf else pc + imm)   # pcrel: Eden layout (program.Env)
             return SET(rd, 1, '0x%xULL' % (val & (2 ** 64 - 1)))
         if g == 2:
             imm = bits(w, 21, 10) << (12 if bits(w, 22, 22) else 0)
@@ -191,19 +197,19 @@ class Fn:
     # ---- branches and system
     def branch(self, w, pc):
         if bits(w, 30, 26) == 5:
-            target = pc + sext(bits(w, 25, 0), 26) * 4
+            target = self.pcrel(pc, pc + sext(bits(w, 25, 0), 26) * 4)
             if bits(w, 31, 31):
                 return 'c->x[30] = 0x%xULL; %s' % (pc + 4, self.env.call(target))
             return self.jump(target)
         if bits(w, 31, 24) == 0x54:
-            target = pc + sext(bits(w, 23, 5), 19) * 4
+            target = self.pcrel(pc, pc + sext(bits(w, 23, 5), 19) * 4)
             return 'if (cond(c, %d)) %s' % (bits(w, 3, 0), self.jump(target))
         if bits(w, 30, 25) == 0x1a:
-            target = pc + sext(bits(w, 23, 5), 19) * 4
+            target = self.pcrel(pc, pc + sext(bits(w, 23, 5), 19) * 4)
             return 'if (%s %s 0) %s' % (R(bits(w, 4, 0), bits(w, 31, 31)), '!=' if bits(w, 24, 24) else '==', self.jump(target))
         if bits(w, 30, 25) == 0x1b:
             bit = (bits(w, 31, 31) << 5) | bits(w, 23, 19)
-            target = pc + sext(bits(w, 18, 5), 14) * 4
+            target = self.pcrel(pc, pc + sext(bits(w, 18, 5), 14) * 4)
             return 'if (((%s >> %d) & 1) %s 0) %s' % (X(bits(w, 4, 0)), bit, '!=' if bits(w, 24, 24) else '==', self.jump(target))
         if bits(w, 31, 25) == 0x6b:
             opc, rn = bits(w, 24, 21), bits(w, 9, 5)
@@ -351,7 +357,7 @@ class Fn:
             return '{ %s uint64_t a = %s; %s %s }' % (pre, a, body, post)
         if g == 3 and bits(w, 24, 24) == 0:              # literal
             opc = bits(w, 31, 30)
-            a = '0x%xULL' % (pc + sext(bits(w, 23, 5), 19) * 4)
+            a = '0x%xULL' % self.pcrel(pc, pc + sext(bits(w, 23, 5), 19) * 4)
             if v:
                 return 'c->v[%d] = rdv(%s, %d);' % (rt, a, 4 << opc)
             if opc == 3:

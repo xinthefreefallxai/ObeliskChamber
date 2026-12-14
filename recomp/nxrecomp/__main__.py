@@ -21,13 +21,37 @@ def load_plain(path):
     return sorted(out)
 
 
+def load_layout(path):
+    """--layout: Eden's module layout, one `name base eden_offset size` line per module (hex; # comments). See program.Env.layout."""
+    out = []
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            t = line.split('#', 1)[0].split()
+            if len(t) >= 4:
+                out.append((t[0], int(t[1], 16), int(t[2], 16), int(t[3], 16)))
+    return out
+
+
+def load_entries(path):
+    """--entries: function entries found in mod code, one `entry [end]` line per entry (absolute guest addresses, hex; # comments)."""
+    out = []
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            t = line.split('#', 1)[0].split()
+            if t:
+                out.append((int(t[0], 16), int(t[1], 16) if len(t) > 1 else 0))
+    return out
+
+
 def spec_from(a):
     kind = a.kind
     if not kind:
         magic = open(a.input, 'rb').read(4)
         kind = 'nso' if magic == b'NSO0' else 'static_elf'
     return {'kind': kind, 'path': a.input, 'base': int(a.base, 16), 'name': a.name, 'game': a.game, 'patches': a.patches, 'sites': a.sites, 'index': a.index,
-            'plain': load_plain(a.plain) if getattr(a, 'plain', None) else []}
+            'plain': load_plain(a.plain) if getattr(a, 'plain', None) else [],
+            'layout': load_layout(a.layout) if getattr(a, 'layout', None) else [],
+            'entries': load_entries(a.entries) if getattr(a, 'entries', None) else []}
 
 
 def main(argv=None):
@@ -49,6 +73,9 @@ def main(argv=None):
         p.add_argument('--sites', help='site list: patches, inline callouts, hooks (see program.load_sites)')
         p.add_argument('--plain', help='ranges of mod-patched bytes: the functions holding them are lifted without the flags and '
                                        'tregs optimizations (program.Env.plain)')
+        p.add_argument('--layout', help="Eden's module layout: PC-relative targets that leave this module from mod-patched code are "
+                                        'mapped through it (program.Env.layout)')
+        p.add_argument('--entries', help='function entries found in mod code (program.add_entries)')
     a = ap.parse_args(argv)
     spec = spec_from(a)
     from . import program
