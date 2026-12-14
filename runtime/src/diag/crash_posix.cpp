@@ -171,6 +171,57 @@ std::string maps_line_for(uint64_t addr) {
     return result;
 }
 
+// Which part of the guest address space `a` is in (memory.h layout), for the bad-call section below (crash.cpp's, the same text).
+const char* region_name(uint64_t a) {
+    using namespace mem;
+    if (a - kMainBase < kRemoteBase - kMainBase) return "main module";
+    if (a - kSdkBase < kHeapBase - kSdkBase) return "sdk modules";
+    if (a - kHeapBase < kHeapMax) return "heap";
+    if (a - kAliasBase < kAliasSize) return "heap alias view";
+    if (a - kStackBase < kStackSize) return "thread stacks";
+    if (a - kKernelBase < kKernelSize) return "kernel region (also the native small-allocator slots)";
+    return "outside the guest regions";
+}
+
+// 8 bytes of this process's memory when the page is mapped readable (crash.cpp uses ReadProcessMemory).
+bool read_u64(uint64_t addr, uint64_t* v) {
+    if (!addr || !readable(addr, sizeof *v)) return false;
+    std::memcpy(v, reinterpret_cast<const void*>(static_cast<uintptr_t>(addr)), sizeof *v);
+    return true;
+}
+
+// Up to `n` bytes at `addr` as 64-bit words, stopping at the first one that cannot be read.
+void append_bytes(std::string& out, const char* label, uint64_t addr, uint64_t n) {
+    appendf(out, "  %s 0x%llx (%s):", label, static_cast<unsigned long long>(addr), region_name(addr));
+    uint64_t i = 0;
+    for (; i < n; i += 8) {
+        uint64_t v = 0;
+        if (!read_u64(addr + i, &v)) break;
+        if (i % 32 == 0) appendf(out, "\n    +0x%03llx", static_cast<unsigned long long>(i));
+        appendf(out, " %016llx", static_cast<unsigned long long>(v));
+    }
+    if (i == 0) out += " not readable";
+    else if (i < n) appendf(out, "\n    (not readable from +0x%llx)", static_cast<unsigned long long>(i));
+    out += "\n";
+}
+
+// A guest indirect call to an address with no function: x0 and its first word (the vtable of a virtual call), as crash.cpp reports it.
+void append_bad_call(std::string& out, ::Ctx* gctx) {
+    uint64_t target = 0;
+    if (!gctx || !last_bad_call(&target)) return;
+    appendf(out, "bad call target 0x%llx, returning to 0x%llx; object in x0 and its first word (vtable of a virtual call):\n",
+            static_cast<unsigned long long>(target), static_cast<unsigned long long>(lr(gctx)));
+    const uint64_t obj = reg(gctx, 0);
+    if (obj < 0x10000) {
+        appendf(out, "  x0 0x%llx: NULL (for a virtual call, its vtable read was answered with zeros by [memory] unmapped_access)\n",
+                static_cast<unsigned long long>(obj));
+        return;
+    }
+    append_bytes(out, "x0", obj, 64);
+    uint64_t vt = 0;
+    if (read_u64(obj, &vt)) append_bytes(out, "vtable", vt, 256);
+}
+
 std::string build_report(const Crash& cr, uint32_t tid) {
     g_reports.fetch_add(1, std::memory_order_relaxed);
     std::string out;
@@ -241,6 +292,8 @@ std::string build_report(const Crash& cr, uint32_t tid) {
         appendf(out, "  sp %016llx   tpidr %016llx   tpidrro %016llx\n", static_cast<unsigned long long>(sp(gctx)),
                 static_cast<unsigned long long>(tpidr_el0(gctx)), static_cast<unsigned long long>(tpidrro_el0(gctx)));
     }
+
+    if (cr.code == kTrapCode) append_bad_call(out, gctx);
 
     // Guest frame chain: lr of the Ctx, then the return address of every frame reachable through x29.
     if (!gctx) {

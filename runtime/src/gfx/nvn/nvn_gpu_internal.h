@@ -286,7 +286,23 @@ VkExtent3D tex_image_extent(Texture* t, uint32_t level = 0);   // the image's ow
 float tex_scale_wanted(Texture* t);
 // Remakes the image at scale `to`, content blitted over (a render target made unscaled, storage use, a pass mixing scales). Going to 1 is
 // for good. No render pass open.
-bool tex_rescale(Texture* t, Frame& f, float to, const char* why);
+bool tex_rescale(Texture* t, Frame& f, float to, const char* why, bool for_good = true);
+// Some texture may have a resolution scale other than 1 ([gfx] render_scale, or [nvn] dynres_host once it scaled): draws fill the
+// support buffer's scales (support_for_draw).
+bool scale_in_use();
+// [nvn] dynres_host (nvn_gpu_texture.cpp): dynamic resolution on the host's images instead of the game's rebuild. The scene's render
+// targets (bound in a frame before its upscaler evaluation, never after it) take the controller's scale; all of them are remade at one
+// frame start. dynres_host_targets: the render targets of a pass about to open (no pass open), before attach_targets scales them;
+// dynres_host_upscale: an upscaler evaluation into `out`; dynres_host_present: a present (the frame window ends there);
+// dynres_host_frame: where a new scale is taken, before the first render pass or submission after a present (no pass open); compute
+// and copies before it see the old size, which their binds read.
+bool dynres_host_on();
+void dynres_host_prepare();
+void dynres_host_targets(Texture* const* ts, uint32_t n);
+void dynres_host_upscale(Texture* out);
+void dynres_host_present();
+void dynres_host_frame(Frame& f);
+bool tex_dyn_scene(Texture* t);   // a [nvn] dynres_host scene target: brought to 1 by a pass, it is not blocked for good
 // [nvn] dynres (nvn_gpu_texture.cpp): a frame-rate controller for a render scale the game module applies.
 void dynres_enable(void (*apply)(float scale));                           // turns it on; apply runs on the render thread
 void dynres_on(bool on);                                                 // from a menu, after dynres_enable: off puts the scale back to 1

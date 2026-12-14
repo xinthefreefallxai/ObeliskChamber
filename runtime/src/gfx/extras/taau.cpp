@@ -2,10 +2,13 @@
 // The built-in temporal upscaler of the NVN2 DLSS API (taau.h).
 #include "extras/taau.h"
 
+#include <cctype>
 #include <mutex>
+#include <string>
 
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
+#include "nxrt/config.h"
 
 namespace nxrt::extras {
 namespace {
@@ -120,14 +123,31 @@ bool Taau::init() {
         vkDestroyShaderModule(d, mod, nullptr);
         return r == VK_SUCCESS;
     };
-    return make_pipe(set_layout_, sizeof(TaauPush), kTaauComp, sizeof(kTaauComp), &layout_, &pipe_) &&
-           make_pipe(prep_set_layout_, sizeof(PrepPush), kTaauPrepComp, sizeof(kTaauPrepComp), &prep_layout_, &prep_pipe_);
+    if (!make_pipe(set_layout_, sizeof(TaauPush), kTaauComp, sizeof(kTaauComp), &layout_, &pipe_) ||
+        !make_pipe(prep_set_layout_, sizeof(PrepPush), kTaauPrepComp, sizeof(kTaauPrepComp), &prep_layout_, &prep_pipe_))
+        return false;
+    // [dlss] sdk_direct_inputs = on or all (built only then; `all` uses it when the colour cannot be tagged directly; without it that switch keeps the full prep pass)
+    std::string direct = nxrt::config_get_str("dlss", "sdk_direct_inputs", "off");
+    for (char& ch : direct) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const bool want_color = direct == "1" || direct == "on" || direct == "true" || direct == "yes" || direct == "all";
+    if (want_color && !make_pipe(prep_set_layout_, sizeof(PrepPush), kTaauPrepColorComp, sizeof(kTaauPrepColorComp), &prep_color_layout_, &prep_color_pipe_)) {
+        if (prep_color_pipe_) vkDestroyPipeline(d, prep_color_pipe_, nullptr);
+        if (prep_color_layout_) vkDestroyPipelineLayout(d, prep_color_layout_, nullptr);
+        prep_color_pipe_ = VK_NULL_HANDLE;
+        prep_color_layout_ = VK_NULL_HANDLE;
+        NXLOG_W(kTag, "the colour-only input pass could not be made: [dlss] sdk_direct_inputs keeps the full pass");
+    }
+    return true;
 }
 
 void Taau::destroy() {
     VkDevice d = dev_->device();
     if (pipe_) vkDestroyPipeline(d, pipe_, nullptr);
     if (prep_pipe_) vkDestroyPipeline(d, prep_pipe_, nullptr);
+    if (prep_color_pipe_) vkDestroyPipeline(d, prep_color_pipe_, nullptr);
+    if (prep_color_layout_) vkDestroyPipelineLayout(d, prep_color_layout_, nullptr);
+    prep_color_pipe_ = VK_NULL_HANDLE;
+    prep_color_layout_ = VK_NULL_HANDLE;
     if (layout_) vkDestroyPipelineLayout(d, layout_, nullptr);
     if (prep_layout_) vkDestroyPipelineLayout(d, prep_layout_, nullptr);
     if (set_layout_) vkDestroyDescriptorSetLayout(d, set_layout_, nullptr);
@@ -214,6 +234,30 @@ void Taau::record_prep(VkCommandBuffer cb, VkDescriptorSet set, const TaauPrepFr
     vkCmdPushConstants(cb, prep_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
     const uint32_t w0 = static_cast<uint32_t>(f.in_size[0]), h0 = static_cast<uint32_t>(f.in_size[1]);
     vkCmdDispatch(cb, (w0 + 7) / 8, (h0 + 7) / 8, 1);
+}
+
+bool Taau::record_prep_color(VkCommandBuffer cb, VkDescriptorSet set, const TaauPrepFrame& f) {
+    if (!prep_color_pipe_) return false;
+    const VkDescriptorImageInfo ii[2] = {{nearest_, f.color, f.color_layout}, {VK_NULL_HANDLE, f.out_color, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet w[2];
+    for (uint32_t i = 0; i < 2; ++i) {
+        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[i].dstSet = set;
+        w[i].dstBinding = i == 0 ? 0 : 3;   // bindings 1, 2, 4 and 5 of the set are not used by this shader
+        w[i].descriptorCount = 1;
+        w[i].descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w[i].pImageInfo = &ii[i];
+    }
+    vkUpdateDescriptorSets(dev_->device(), 2, w, 0, nullptr);
+    PrepPush p = {};
+    copy2(p.in_size, f.in_size);
+    copy2(p.in_base, f.in_base);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, prep_color_pipe_);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, prep_color_layout_, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(cb, prep_color_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
+    const uint32_t w0 = static_cast<uint32_t>(f.in_size[0]), h0 = static_cast<uint32_t>(f.in_size[1]);
+    vkCmdDispatch(cb, (w0 + 7) / 8, (h0 + 7) / 8, 1);
+    return true;
 }
 
 }  // namespace nxrt::extras

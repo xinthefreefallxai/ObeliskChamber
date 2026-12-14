@@ -332,6 +332,18 @@ void host_callback_restore(uint32_t flags) { t_host_cb_flags = flags; }
 
 // ---- dispatch ---------------------------------------------------------------------------------------------------------
 
+namespace {
+// Per thread: two threads can trap on the same freed object at once, and each report must name its own target.
+thread_local uint64_t t_bad_call_addr = 0;
+thread_local bool t_bad_call = false;
+}
+
+bool last_bad_call(uint64_t* addr) {
+    if (!t_bad_call) return false;
+    *addr = t_bad_call_addr;
+    return true;
+}
+
 void trap(const char* what, uint64_t addr) {
     NXLOG_E("guest", "GUEST TRAP: %s (0x%llx)", what, static_cast<unsigned long long>(addr));
     log_flush();
@@ -415,6 +427,8 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
         t_hle_name = saved;
         return;
     }
+    t_bad_call_addr = addr;
+    t_bad_call = true;
     trap("indirect call to an address that is not a known function", addr);
 }
 

@@ -63,6 +63,10 @@ public:
     // caller orders the inputs' writes before the pass and the outputs' readers after it.
     void record(VkCommandBuffer cb, VkDescriptorSet set, const TaauFrame& f);
     void record_prep(VkCommandBuffer cb, VkDescriptorSet set, const TaauPrepFrame& f);
+    // [dlss] sdk_direct_inputs: the colour part of record_prep alone (f.color into f.out_color; the depth and motion fields are not used).
+    // False when its pipeline could not be made (nothing recorded).
+    bool record_prep_color(VkCommandBuffer cb, VkDescriptorSet set, const TaauPrepFrame& f);
+    bool has_prep_color() const { return prep_color_pipe_ != VK_NULL_HANDLE; }
 
 private:
     explicit Taau(gfx::Device& dev) : dev_(&dev) {}
@@ -73,6 +77,8 @@ private:
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE, prep_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE, prep_layout_ = VK_NULL_HANDLE;
     VkPipeline pipe_ = VK_NULL_HANDLE, prep_pipe_ = VK_NULL_HANDLE;
+    VkPipelineLayout prep_color_layout_ = VK_NULL_HANDLE;   // [dlss] sdk_direct_inputs (made with the others; its failure is not fatal)
+    VkPipeline prep_color_pipe_ = VK_NULL_HANDLE;
 };
 
 }  // namespace nxrt::extras

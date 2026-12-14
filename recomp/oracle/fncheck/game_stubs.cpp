@@ -79,4 +79,7 @@ void nx_hle_job_drain(Ctx *c, void (*orig)(Ctx *)) { orig(c); }
 #ifndef FNC_REAL_nx_hle_job_wait
 void nx_hle_job_wait(Ctx *c, void (*orig)(Ctx *)) { orig(c); }
 #endif
+#ifndef FNC_REAL_nx_hle_atk_sound_update
+void nx_hle_atk_sound_update(Ctx *c, void (*orig)(Ctx *)) { orig(c); }
+#endif
 }

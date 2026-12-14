@@ -26,6 +26,7 @@
 #include "bridge.h"
 #include "dsp_switch.h"
 #include "generator.h"
+#include "positional.h"
 #include "state.h"
 #include "updater.h"
 #include "audio_log.h"
@@ -175,6 +176,20 @@ class Session {
         pools_.assign(pool_count, MemoryPoolInfo{});
         gauge_set(g_gauge_pools, gauge_pools_, pool_count);
         mix_buffer_.assign(static_cast<size_t>(sample_count_) * (ar::VoiceChannelCountMax + mix_buffer_count_), 0.0f);
+        pos_.reset();
+        if (positional::mode() == positional::Mode::Pan) {
+            // [audio] positional = true: the bus's buffers after the voice channels' (our renderer at 48 kHz only: the bus skips the upsampler)
+            if (renderer_mode() != RendererMode::Native) {
+                AN_LOG_I("audio", "positional: session %d not panned: [audio] renderer isn't native", session_id_);
+            } else if (sample_rate_ != 48000 || sample_count_ != static_cast<uint32_t>(ar::Constants::TargetSampleCount)) {
+                AN_LOG_I("audio", "positional: session %d not panned: it renders at %u Hz, %u samples a frame", session_id_, sample_rate_, sample_count_);
+            } else {
+                const uint32_t bus = mix_buffer_count_ + ar::VoiceChannelCountMax;
+                mix_buffer_.assign(static_cast<size_t>(sample_count_) * (bus + positional::kBusChannels), 0.0f);
+                pos_ = std::make_unique<positional::Mixer>(session_id_, c.voice_count, bus, mix_buffer_.data() + static_cast<size_t>(bus) * sample_count_,
+                                                           sample_count_);
+            }
+        }
         depop_.assign(layout::align_up(c.mix_buffer_count, ar::Constants::BufferAlignment), 0.0f);
         upsamplers_ = std::make_unique<UpsamplerManager>(c.sink_count + c.sub_mix_buffer_count);
         voices_.Initialize(c.voice_count);
@@ -218,6 +233,7 @@ class Session {
         const ar::ResultCode r = update(refs, in, out, perf_out, &retired_);
         if (r != ar::ResultCode::Success) return r;
         if (event_ != nullptr) event_->Clear();
+        if (positional::mode() == positional::Mode::Log) positional::log_status(voices_, pos3d_next_ms_);
         track_usage();
         update_ticks_ += system_ticks() - start;
         return r;
@@ -345,6 +361,13 @@ class Session {
         frame_buffers_.Buffers = Span<float>(mix_buffer_.data(), mix_buffer_.size());
         frame_buffers_.SampleCount = sample_count_, frame_buffers_.SampleRate = sample_rate_;
         frame_buffers_.BufferCount = mix_buffer_count_ + ar::VoiceChannelCountMax;
+        if (pos_) {  // [audio] positional = true: the bus's buffers, the layout the output takes this frame
+            frame_buffers_.BufferCount += positional::kBusChannels;
+            uint32_t layout = device != nullptr ? device->GetPositionalChannelCount() : 0;
+            if (layout == 0 && device != nullptr) layout = device->GetChannelCount();
+            pos_->begin_frame(layout);
+            frame_buffers_.Pos = pos_.get();
+        }
         RendererContext ctx;
         ctx.ChannelCount = device != nullptr ? device->GetChannelCount() : 2;
         ctx.Behaviour = &behaviour_;
@@ -354,12 +377,13 @@ class Session {
         ctx.Upsamplers = upsamplers_.get();
         frame_.clear();
         voices_.Sort();
-        Generator g(frame_, sample_count_, ctx, voices_, mixes_, effects_, sinks_, splitters_, perf_.get(), &estimator_);
+        Generator g(frame_, sample_count_, ctx, voices_, mixes_, effects_, sinks_, splitters_, perf_.get(), &estimator_, pos_.get());
         g.voices();
         const uint32_t voices_estimated = static_cast<uint32_t>(voice_drop_parameter_ * static_cast<float>(g.estimated()));
         g.sub_mixes();
         g.final_mixes();
         g.sinks(frame_buffers_);
+        if (pos_) pos_->end_frame();
         const uint32_t total_estimated = static_cast<uint32_t>(voice_drop_parameter_ * static_cast<float>(g.estimated()));
         if (voice_drop_enabled_) {
             const int64_t max_dsp = max_dsp_time();
@@ -465,6 +489,8 @@ class Session {
     Estimator estimator_;
     uint64_t elapsed_frames_ = 0;
     uint64_t rendering_start_tick_ = 0, update_ticks_ = 0, generate_ticks_ = 0;
+    std::unique_ptr<positional::Mixer> pos_;   // [audio] positional = true: our panning of 3D voices (positional.h)
+    int64_t pos3d_next_ms_ = 0;   // [audio] positional: when this session logs its next debug line (positional.h)
     Frame frame_;
     FrameBuffers frame_buffers_;
     NativeDsp dsp_;

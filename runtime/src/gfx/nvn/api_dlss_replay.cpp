@@ -497,11 +497,126 @@ bool direct_output(Frame& f, const DlssEval& e, Texture* out, const Region& o, V
     return true;
 }
 
+// [dlss] sdk_direct_inputs (switch, default off; A/B pending): DLSS (through Streamline) gets the game's own depth and motion vector images,
+// tagged with their region (subrect base) and the motion scale as Streamline's mvecScale, instead of the copies the input pass (record_prep)
+// writes; the colour then goes through a colour-only pass (record_prep_color), which keeps the pass's NaN, negative and 65000 clamp. `all`
+// also tags the game's colour image and runs no input pass at all: that drops the clamp, so it is exact only where the colour holds no NaN,
+// negative or over-65000 value (an A/B with screenshots decides). Taken per evaluation only when it is exact, else the full pass runs as before
+// (each reason logged once): depth and motion both read 1:1 from the colour region's size (DLAA, or motion at render size), one level and one
+// layer, the view's format the image's, sampled usage, the region inside the image, no jitter offset to take out of the motion
+// ([dlss] flag MvJittered after a built-in frame), and no frame generation (it is fed the prepared depth and motion). Only DLSS; FSR 3 and
+// XeSS keep the pass. Read once.
+int sdk_direct_inputs() {   // 0 off, 1 depth and motion, 2 also colour
+    static const int mode = [] {
+        std::string v = config_get_str("dlss", "sdk_direct_inputs", "off");
+        for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const int m = v == "all" ? 2 : (v == "1" || v == "on" || v == "true" || v == "yes") ? 1 : 0;
+        if (m) NXLOG_I(kTag, "[dlss] sdk_direct_inputs = %s: DLSS reads the game's own depth and motion%s where that is exact", m == 2 ? "all" : "on",
+                       m == 2 ? " and colour" : " (colour through a colour-only pass)");
+        return m;
+    }();
+    return mode;
+}
+struct DirectInputs {
+    bool color = false, depth = false, motion = false;
+    extras::TemporalImage ci, di, mi;
+    float mvec_scale[2] = {1.0f, 1.0f};
+};
+// Why an input cannot go direct (once per input and reason), or false with *img filled in.
+bool direct_input_no(int input, int why, const char* text) {
+    static bool told[3][10] = {};
+    static const char* const kName[3] = {"colour", "depth", "motion"};
+    if (!told[input][why]) {
+        told[input][why] = true;
+        NXLOG_I(kTag, "[dlss] sdk_direct_inputs: %s prepared (%s)", kName[input], text);
+    }
+    return false;
+}
+bool direct_input(int input, Texture* t, const TextureViewInfo& v, bool has_view, const Region& r, VkImageView view, VkImageLayout layout,
+                  const float base[2], const float ratio[2], VkExtent2D in, extras::TemporalImage* img) {
+    if (!t || !gpu::tex_gpu(t) || !view) return direct_input_no(input, 0, "no image");
+    if (r.level != 0 || r.layer != 0 || gpu::tex_levels(t) != 1 || gpu::tex_layers(t) != 1) return direct_input_no(input, 1, "more than one level or layer");
+    const VkFormat fmt = gpu::tex_vk_format(t);
+    if (has_view && v.has_format && !gpu::tex_is_depth(t)) {
+        const FormatInfo* fi = format_info(v.format);
+        if (!fi || fi->vk != fmt) return direct_input_no(input, 2, "a view of another format");
+    }
+    bool fmt_ok = false;
+    switch (input) {
+        case 0: fmt_ok = fmt == VK_FORMAT_R16G16B16A16_SFLOAT || fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32; break;   // the pass stores rgba16f
+        case 1: fmt_ok = fmt == VK_FORMAT_D32_SFLOAT || fmt == VK_FORMAT_R32_SFLOAT; break;   // the pass stores r32f: exact for these. Not the
+                // combined depth-stencil formats: a depth-only layout change on them needs separateDepthStencilLayouts (Streamline untested)
+        default: fmt_ok = fmt == VK_FORMAT_R16G16_SFLOAT || fmt == VK_FORMAT_R32G32_SFLOAT; break;
+    }
+    if (!fmt_ok) return direct_input_no(input, 3, "a format whose values the pass changes, or DLSS may not take");
+    if (!(gpu::tex_usage(t) & VK_IMAGE_USAGE_SAMPLED_BIT)) return direct_input_no(input, 4, "no sampled usage");
+    if (ratio[0] != 1.0f || ratio[1] != 1.0f) return direct_input_no(input, 5, "not read 1:1 over the colour region (another size)");
+    const int64_t x0 = static_cast<int64_t>(base[0]), y0 = static_cast<int64_t>(base[1]);
+    if (x0 < 0 || y0 < 0 || x0 + in.width > static_cast<int64_t>(r.img_w) || y0 + in.height > static_cast<int64_t>(r.img_h))
+        return direct_input_no(input, 6, "the region is not inside the image");
+    img->image = gpu::tex_image(t);
+    img->view = view;
+    img->format = fmt;
+    img->width = static_cast<uint32_t>(r.img_w);
+    img->height = static_cast<uint32_t>(r.img_h);
+    img->usage = gpu::tex_usage(t);
+    img->x = static_cast<uint32_t>(x0);
+    img->y = static_cast<uint32_t>(y0);
+    img->layout = layout;
+    return true;
+}
+// Which inputs DLSS reads from the game's images this evaluation (see sdk_direct_inputs). Depth and motion go together or not at all: the
+// full pass writes both, so one alone saves nothing.
+DirectInputs decide_direct_inputs(const DlssEval& e, const extras::TaauPrepFrame& prep, const Region& rc, const Region& rd, const Region& rm,
+                                  VkExtent2D in, bool color_pass_ok) {
+    DirectInputs d;
+    const int mode = sdk_direct_inputs();
+    if (!mode) return d;
+    if (extras::framegen_requested()) {
+        direct_input_no(1, 7, "frame generation is fed the prepared depth and motion");
+        return d;
+    }
+    if (!e.depth || prep.depth == prep.color) {
+        direct_input_no(1, 0, "no image");
+        return d;
+    }
+    if (!e.motion || prep.motion == prep.color) {
+        direct_input_no(2, 0, "no image");
+        return d;
+    }
+    if (prep.mv_offset[0] != 0.0f || prep.mv_offset[1] != 0.0f) {
+        direct_input_no(2, 7, "a jitter offset to take out this frame");
+        return d;
+    }
+    extras::TemporalImage di, mi;
+    const bool dd = direct_input(1, e.depth.get(), e.depth_view, e.has_depth_view, rd, prep.depth, prep.depth_layout, prep.depth_base, prep.depth_ratio, in, &di);
+    const bool dm = direct_input(2, e.motion.get(), e.motion_view, e.has_motion_view, rm, prep.motion, prep.motion_layout, prep.mv_base, prep.mv_ratio, in, &mi);
+    if (!dd || !dm) return d;
+    if (mode == 2) {
+        static const float kOne[2] = {1.0f, 1.0f};
+        d.color = direct_input(0, e.color.get(), e.color_view, e.has_color_view, rc, prep.color, prep.color_layout, prep.in_base, kOne, in, &d.ci);
+    }
+    if (!d.color && !color_pass_ok) {
+        direct_input_no(1, 8, "the colour-only pass could not be made");
+        return d;
+    }
+    d.depth = d.motion = true;
+    d.di = di;
+    d.mi = mi;
+    d.mvec_scale[0] = prep.mv_scale[0];   // the pass stored texel * mv_scale (+ mv_offset, 0 here); DLSS does the multiply itself
+    d.mvec_scale[1] = prep.mv_scale[1];
+    return d;
+}
+struct InputRegions {
+    Region c, d, m;
+};
+uint64_t g_direct_evals = 0, g_direct_color_evals = 0, g_sdk_dlss_evals = 0;   // render thread only
+
 // The SDK upscalers through the TemporalFrame interface (temporal.h). False: nothing recorded. *direct: DLSS wrote into `out` itself
 // ([dlss] sdk_direct), so the caller has nothing to copy.
 bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::TaauPrepFrame& prep, VkExtent2D in, VkExtent2D out, const float jitter[2],
              bool reset, float frame_ms, const char** why = nullptr, Texture* out_tex = nullptr, const Region* out_region = nullptr,
-             bool* direct = nullptr) {
+             bool* direct = nullptr, const InputRegions* regions = nullptr) {
     extras::TemporalBackend* be = u == Upscaler::Fsr3   ? extras::temporal_ffx(&device())
                                   : u == Upscaler::Xess ? extras::temporal_xess(&device())
                                                         : extras::temporal_dlss(&device(), e.net->method == 2);
@@ -518,14 +633,18 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     const bool use_direct = try_direct && direct_output(f, e, out_tex, *out_region, out, &direct_img);   // its layout change before the barrier
     if (use_direct) retire(n.sdk[3]);   // a scratch output from an earlier frame (another upscaler, or a frame the copy ran) is not needed
     else if (!ensure(n.sdk[3], out, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss sdk output")) return false;
+    const DirectInputs din = u == Upscaler::Dlss && regions ? decide_direct_inputs(e, prep, regions->c, regions->d, regions->m, in, t->has_prep_color())
+                                                             : DirectInputs();
     gpu::memory_barrier(f.cb);
-    for (int i = 0; i < (use_direct ? 3 : 4); ++i) to_general(f, n.sdk[i]);
+    for (int i = 0; i < (use_direct ? 3 : 4); ++i)
+        if (!((i == 0 && din.color) || (i == 1 && din.depth) || (i == 2 && din.motion))) to_general(f, n.sdk[i]);
     extras::TaauPrepFrame p = prep;
     p.out_color = n.sdk[0].img.view;
     p.out_depth = n.sdk[1].img.view;
     p.out_motion = n.sdk[2].img.view;
-    t->record_prep(f.cb, set, p);
-    gpu::memory_barrier(f.cb);
+    if (!din.depth) t->record_prep(f.cb, set, p);   // as before
+    else if (!din.color) t->record_prep_color(f.cb, set, p);   // [dlss] sdk_direct_inputs: depth and motion are the game's
+    if (!din.color || !din.depth) gpu::memory_barrier(f.cb);   // (all three direct: no pass, nothing to order)
     auto as_input = [](const Img& i) {
         extras::TemporalImage o;
         o.image = i.img.image;
@@ -537,9 +656,11 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
         return o;
     };
     extras::TemporalFrame tf;
-    tf.color = as_input(n.sdk[0]);
-    tf.depth = as_input(n.sdk[1]);
-    tf.motion = as_input(n.sdk[2]);
+    tf.color = din.color ? din.ci : as_input(n.sdk[0]);
+    tf.depth = din.depth ? din.di : as_input(n.sdk[1]);
+    tf.motion = din.motion ? din.mi : as_input(n.sdk[2]);
+    tf.dlss_mvec_scale[0] = din.mvec_scale[0];
+    tf.dlss_mvec_scale[1] = din.mvec_scale[1];
     tf.output = use_direct ? direct_img : as_input(n.sdk[3]);
     tf.render = in;
     tf.out = out;
@@ -557,6 +678,24 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
         return false;
     }
     gpu::memory_barrier(f.cb);
+    if (u == Upscaler::Dlss && sdk_direct_inputs()) {
+        ++g_sdk_dlss_evals;
+        g_direct_evals += din.depth ? 1 : 0;
+        g_direct_color_evals += din.color ? 1 : 0;
+        static int last = -1, changes = 0;   // the per-input line at the first evaluation and when it changes (at most 20 times)
+        const int now = (din.color ? 1 : 0) | (din.depth ? 2 : 0) | (din.motion ? 4 : 0);
+        if (now != last && changes < 20) {
+            ++changes;
+            last = now;
+            NXLOG_I(kTag, "[dlss] sdk_direct_inputs: colour %s, depth %s, motion %s (mvecScale %g %g)", din.color ? "direct" : "prepped",
+                    din.depth ? "direct" : "prepped", din.motion ? "direct" : "prepped", static_cast<double>(din.mvec_scale[0]),
+                    static_cast<double>(din.mvec_scale[1]));
+        }
+        if (g_sdk_dlss_evals % 1800 == 0)
+            NXLOG_I(kTag, "[dlss] sdk_direct_inputs: %llu of %llu DLSS evaluations with direct depth and motion, %llu with direct colour",
+                    static_cast<unsigned long long>(g_direct_evals), static_cast<unsigned long long>(g_sdk_dlss_evals),
+                    static_cast<unsigned long long>(g_direct_color_evals));
+    }
     if (use_direct) {
         *direct = true;
         static bool told = false;
@@ -617,6 +756,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         }
         return;
     }
+    gpu::dynres_host_upscale(out);     // [nvn] dynres_host: targets bound from here to the frame's end keep their size
     DlssNet& net = *e->net;
     const DlssParamsData& p = e->p;
     const Settings& s = settings();
@@ -729,7 +869,8 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
                                n.sdk_in.height != in_img.height || n.sdk_out.width != out_img.width || n.sdk_out.height != out_img.height;
         const char* why = nullptr;
         bool direct = false;
-        if (run_sdk(f, u, n, *e, prep, in_img, out_img, tf.jitter, sdk_reset, frame_ms, &why, out, &ro, &direct)) {
+        const InputRegions regions{c, rd, rm};
+        if (run_sdk(f, u, n, *e, prep, in_img, out_img, tf.jitter, sdk_reset, frame_ms, &why, out, &ro, &direct, &regions)) {
             if (!direct) blit_out(f, n.sdk[3].img, out, ro);
             n.sdk_valid = true;
             n.sdk_u = static_cast<int>(u);

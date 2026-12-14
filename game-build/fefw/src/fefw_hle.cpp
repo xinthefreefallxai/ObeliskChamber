@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <emmintrin.h>
 #if defined(__SSE4_1__)
@@ -468,7 +470,9 @@ void cull_screen_call(Ctx* c, void (*orig)(Ctx*), const char* name, int which, i
 extern "C" void nx_hle_cull_screen_area(Ctx* c, void (*orig)(Ctx*)) {
     cull_screen_call<cull_screen_area>(c, orig, "screen area / box", 2, 0xdc, 0x20);
 }
+namespace { void pos3d_camera_seen(uint64_t o); }   // positional audio (below): the camera the occlusion test sees
 extern "C" void nx_hle_cull_occlusion_box(Ctx* c, void (*orig)(Ctx*)) {
+    pos3d_camera_seen(c->x[0]);
     cull_screen_call<cull_occlusion_box>(c, orig, "occlusion / box", 3, 0xf4, 0x20);
 }
 extern "C" void nx_hle_cull_depth_tiles(Ctx* c, void (*orig)(Ctx*)) {
@@ -1910,4 +1914,130 @@ extern "C" void nx_hle_job_wait(Ctx* c, void (*orig)(Ctx*)) {
     js_add(g_js.wait_ns, t1 - t0);
     js_add(g_js.wait_invoke_ns, t_invoke_ns - inv0);
     js_maybe_log(t1);
+}
+
+// ---- Positional audio: which renderer voice plays which 3D sound, and where (off by default) ----
+// nn::atk's BasicSound::Update (main 0x7100280a00; one direct caller, the sound player's per-frame loop) is wrapped: the lifted original
+// runs unchanged, then, when the runtime's [audio] positional is on, a wave, sequence or stream sound with a 3D actor reports each of its renderer
+// voices (nn::audio VoiceInfo id and node id) with the sound's position in the listener's space. The runtime keeps the latest report
+// per voice id (services/audio_native/positional.h); the renderer matches it against the voice's node id, which changes each time a
+// voice slot is acquired, so a stale report is never used for another sound. Nothing here writes guest memory: the game's audio is the
+// same with the switch on or off.
+// The walk (this build of main; the nn::atk library linked into it), each field as the code that uses it reads it:
+//   sound: vtable 0x7101fbced8 = WaveSound; +0x40 the ambient parameter callback (a Sound3DManager when its table's slot 2 is
+//     0x7100277f50, Sound3DManager's ambient update), +0x58 the sound's own 3D parameters (position: 3 floats at +0);
+//     its driver player at +0x250 (WaveSound's player getter, slot 8, adds 0x250).
+//   manager: listener list at +0x28 (end) / +0x30 (first node; node +8 = next); the listener is node - 0x88, its matrix 4 x float4 at +0.
+//     The listener-space position is col0 * x + col1 * y + col2 * z + col3, multiply then two fused multiply-adds then an add, as the
+//     engine's pan step (0x71002776b0) computes it. The engine's pan reads atan2(x, -z): x is right, -z ahead.
+//   player +0x168 the channel (0 when none) -> channel +0x190 the voice -> voice +0xc4 its channel count (1 or 2), +0x60 * c + 0x58 the
+//     pooled nn::audio voice of channel c -> that +0x31 set while it holds a voice slot, +0x20 its nn::audio::VoiceType (one pointer:
+//     the VoiceInfo) -> VoiceInfo +0x10 id (the renderer's voice slot), +0x14 node id.
+// The camera: the listener's matrix may not follow the camera's tilt, so with each report the walk also sends the view direction of the
+// camera the occlusion test (FEFW_HLE_CULL_SCREEN's occlusion box, the main view's coarse depth test) last ran with: its object holds a
+// view-projection matrix at +0xb0 (four columns of four floats), whose w row (each column's fourth value) points along the camera's view
+// in world space; an orthographic projection (w row 0, 0, 0) is skipped. It goes with how long ago the test last ran (a scene without
+// it, a menu or a cutscene, then stops using it). The runtime turns the sounds by the difference in tilt.
+// Sequence sounds (vtable 0x7101fbc3f0): player at +0x248 (slot 8 adds 0x248), its tracks at player +0x158 (16 pointers, 0 = unused),
+//   each track's channels a list from track +0x260 (next at channel +0x198), a channel live while its +0xc1 is set, its voice at +0x190
+//   as for a wave sound. Stream sounds (vtable 0x7101fbc848): player at +0x300 (slot 8 adds 0x300), channel count at player +0x470,
+//   channel i's voice at player +0x488 + i * 0x1080 (at most 16). Each report says which kind of sound it came from.
+// Guest memory read across threads (the sound player's thread reading the atk driver's
+// pools, which are never unmapped) may be a frame old; the node id check covers a voice that was reused meanwhile.
+extern "C" int nx_audio_pos3d_on(void);                                                   // fefw_rt.dll (runtime positional.cpp)
+extern "C" void nx_audio_pos3d_put(uint32_t id, uint32_t node_id, float x, float y, float z, uint32_t kind);
+extern "C" void nx_audio_pos3d_view(float cam_x, float cam_y, float cam_z, float lis_x, float lis_y, float lis_z, int32_t cam_age_ms);
+
+namespace {
+
+std::atomic<float> g_pos3d_cam[3] = {};   // the occlusion test's camera view direction (world space), 0, 0, 0 until one was seen
+std::atomic<bool> g_pos3d_cam_seen{false};  // set by the occlusion test, taken by the sound reports (which time it)
+
+// Called for every box the occlusion test checks (possibly from several job threads): it writes only when the camera changed, so the
+// shared line is read, not bounced, while the view holds still.
+void pos3d_camera_seen(uint64_t o) {
+    static const int on = nx_audio_pos3d_on();
+    if (!on) return;
+    const float* m = reinterpret_cast<const float*>(o + 0xb0);
+    const float f[3] = {m[3], m[7], m[11]};
+    if (!(f[0] * f[0] + f[1] * f[1] + f[2] * f[2] > 1e-12f)) return;   // orthographic (or NaN): not a view we can hear from
+    for (int k = 0; k < 3; k++)
+        if (g_pos3d_cam[k].load(std::memory_order_relaxed) != f[k]) g_pos3d_cam[k].store(f[k], std::memory_order_relaxed);
+    if (!g_pos3d_cam_seen.load(std::memory_order_relaxed)) g_pos3d_cam_seen.store(true, std::memory_order_relaxed);
+}
+
+// How long ago (ms) the occlusion test last ran with a camera, as the sound reports see it; -1 before the first.
+int32_t pos3d_camera_age() {
+    static std::atomic<int64_t> last{0};
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (g_pos3d_cam_seen.exchange(false, std::memory_order_relaxed)) last.store(now, std::memory_order_relaxed);
+    const int64_t t = last.load(std::memory_order_relaxed);
+    return t == 0 ? -1 : static_cast<int32_t>(std::min<int64_t>(now - t, INT32_MAX));
+}
+
+constexpr uint64_t kWaveSoundVtable = 0x7101fbced8ull;
+constexpr uint64_t kSequenceSoundVtable = 0x7101fbc3f0ull;
+constexpr uint64_t kStreamSoundVtable = 0x7101fbc848ull;
+constexpr uint64_t kSound3DManagerAmbientUpdate = 0x7100277f50ull;
+
+// Each renderer voice of one atk Voice (1 or 2 channels), with the sound's listener-space position.
+void pos3d_voice(uint64_t voice, const float* l, uint32_t kind) {
+    if (!voice) return;
+    const int32_t n = static_cast<int32_t>(rd32(voice + 0xc4));
+    if (n < 1 || n > 2) return;
+    for (int32_t c = 0; c < n; c++) {
+        const uint64_t impl = rd64(voice + 0x60 * static_cast<uint64_t>(c) + 0x58);
+        if (!impl || rd8(impl + 0x31) != 1) continue;
+        const uint64_t info = rd64(impl + 0x20);
+        if (!info) continue;
+        nx_audio_pos3d_put(rd32(info + 0x10), rd32(info + 0x14), l[0], l[1], l[2], kind);
+    }
+}
+
+void pos3d_report(uint64_t sound) {
+    const uint64_t vt = rd64(sound);
+    const uint32_t kind = vt == kWaveSoundVtable ? 0 : vt == kSequenceSoundVtable ? 1 : vt == kStreamSoundVtable ? 2 : 3;
+    if (kind == 3) return;
+    const uint64_t manager = rd64(sound + 0x40), param = rd64(sound + 0x58);
+    if (!manager || !param) return;
+    const uint64_t mtable = rd64(manager);
+    if (!mtable || rd64(mtable + 0x10) != kSound3DManagerAmbientUpdate) return;
+    const uint64_t node = rd64(manager + 0x30);
+    if (!node || node == manager + 0x28) return;    // no listener
+    const uint64_t listener = node - 0x88;
+    float m[16], p[3];
+    memcpy(m, reinterpret_cast<const void*>(listener), sizeof m);
+    memcpy(p, reinterpret_cast<const void*>(param), sizeof p);
+    float l[3];
+    for (int k = 0; k < 3; k++) l[k] = fmaf(m[8 + k], p[2], fmaf(m[4 + k], p[1], m[k] * p[0])) + m[12 + k];
+    // the listener's ahead (-z) in world space: minus its matrix's third row
+    nx_audio_pos3d_view(g_pos3d_cam[0].load(std::memory_order_relaxed), g_pos3d_cam[1].load(std::memory_order_relaxed),
+                        g_pos3d_cam[2].load(std::memory_order_relaxed), -m[2], -m[6], -m[10], pos3d_camera_age());
+    if (kind == 0) {            // wave sound: its player's one channel
+        const uint64_t channel = rd64(sound + 0x250 + 0x168);
+        if (channel) pos3d_voice(rd64(channel + 0x190), l, kind);
+    } else if (kind == 1) {     // sequence sound: up to 16 tracks, each a list of channels (live while +0xc1 is set)
+        const uint64_t player = sound + 0x248;
+        for (uint64_t t = 0; t < 16; t++) {
+            const uint64_t track = rd64(player + 0x158 + 8 * t);
+            if (!track) continue;
+            uint64_t ch = rd64(track + 0x260);
+            for (int i = 0; ch && i < 64; i++, ch = rd64(ch + 0x198))   // bounded: the driver thread may relink it meanwhile
+                if (rd8(ch + 0xc1) != 0) pos3d_voice(rd64(ch + 0x190), l, kind);
+        }
+    } else {                    // stream sound: up to 16 channels of 0x1080 bytes, each with its voice
+        const uint64_t player = sound + 0x300;
+        const int32_t n = std::clamp(static_cast<int32_t>(rd32(player + 0x470)), 0, 16);
+        for (int32_t i = 0; i < n; i++) pos3d_voice(rd64(player + 0x488 + static_cast<uint64_t>(i) * 0x1080), l, kind);
+    }
+}
+
+}  // namespace
+
+// nn::atk BasicSound::Update(sound): the lifted original, then the report above when [audio] positional is on
+extern "C" void nx_hle_atk_sound_update(Ctx* c, void (*orig)(Ctx*)) {
+    static const int on = nx_audio_pos3d_on();
+    const uint64_t sound = c->x[0];
+    orig(c);
+    if (on) pos3d_report(sound);
 }

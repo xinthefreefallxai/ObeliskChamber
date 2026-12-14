@@ -8,6 +8,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "../Constants.h"
 #include "../audren_common.h"
@@ -33,10 +34,17 @@ class HostAudioDevice : public IHardwareDevice {
     // The host sink's queue level when the sink has a device clock (XAudio2, paced), else -1.
     int64_t GetQueuedNanoseconds() override;
 
+    // [audio] positional = true: the host sink's positional channel count (AudioSink::positional_channels), and the bus for the next
+    // AppendBuffer, scaled by the device volume as the frames are.
+    uint32_t GetPositionalChannelCount() override;
+    bool AppendPositional(const float* const* bus, uint32_t channels, uint32_t frames) override;
+
   private:
     uint32_t _sampleRate;
     uint32_t _channelCount;
     float _volume = 1.0f;
+    std::vector<float> _positional;      // interleaved bus frames for the next AppendBuffer (empty: none)
+    uint32_t _positionalChannels = 0;
 };
 
 class HostAudioDeviceDriver : public IHardwareDeviceDriver {

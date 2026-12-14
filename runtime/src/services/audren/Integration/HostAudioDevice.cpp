@@ -38,6 +38,9 @@ uint32_t HostAudioDevice::GetChannelCount() { return _channelCount; }
 void HostAudioDevice::AppendBuffer(Span<const int16_t> data, uint32_t channelCount) {
     NXAUDREN_ASSERT(channelCount > 0);
 
+    std::vector<float> positional;  // [audio] positional: the bus AppendPositional left for these frames (used once, whatever happens)
+    positional.swap(_positional);
+
     const size_t frames = data.Length / channelCount;
 
     if (frames == 0) {
@@ -79,7 +82,31 @@ void HostAudioDevice::AppendBuffer(Span<const int16_t> data, uint32_t channelCou
         gOpenChannels = _channelCount;
     }
 
+    if (!positional.empty()) {
+        // [audio] positional: the bus frames go with these frames; dropped if the sink stopped taking them
+        if (positional.size() == frames * _positionalChannels && sink->positional_channels() == _positionalChannels)
+            sink->write_positional(positional.data(), static_cast<uint32_t>(frames), _positionalChannels);
+    }
+
     sink->write(out.data(), static_cast<uint32_t>(frames));
+}
+
+uint32_t HostAudioDevice::GetPositionalChannelCount() {
+    std::lock_guard<std::mutex> guard(gSinkMutex);
+    std::shared_ptr<::nxrt::audio::AudioSink> sink = ::nxrt::audio::sink();
+    // Only a sink this device has open at its rate: a sink about to be (re)opened takes plain frames first.
+    if (sink == nullptr || sink != gOpenSink || _sampleRate != gOpenRate || _channelCount != gOpenChannels) return 0;
+    return sink->positional_channels();
+}
+
+bool HostAudioDevice::AppendPositional(const float* const* bus, uint32_t channels, uint32_t frames) {
+    _positional.clear();
+    if (channels == 0 || frames == 0 || channels != GetPositionalChannelCount()) return false;
+    _positional.resize(static_cast<size_t>(frames) * channels);
+    for (uint32_t c = 0; c < channels; c++)
+        for (uint32_t s = 0; s < frames; s++) _positional[static_cast<size_t>(s) * channels + c] = bus[c][s] * _volume;
+    _positionalChannels = channels;
+    return true;
 }
 
 int64_t HostAudioDevice::GetQueuedNanoseconds() {

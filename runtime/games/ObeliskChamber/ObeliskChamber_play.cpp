@@ -56,6 +56,7 @@
 namespace nxrt::games::ObeliskChamber {
 
 void twprobe_start(uint64_t base);      // ObeliskChamber_twprobe.cpp (debug)
+void atkprobe_start(uint64_t base);     // ObeliskChamber_atkprobe.cpp (debug, [fefw] atk_rx_trace)
 
 namespace {
 
@@ -315,6 +316,7 @@ void play_install(uint64_t base, play::GameHost*, const play::Settings&) {
     detail_install();   // before the game's file system is set up: the graphics settings files are edited as the RomFS is laid out
     msg_install();      // the same: our messages in the dialogs' message files (the System menu's Quit Game)
     twprobe_start(base);
+    atkprobe_start(base);
     const bool fps60 = config_get_bool("fefw", "fps60", false), fps120 = config_get_bool("fefw", "fps120", false);
     const bool fps240 = config_get_bool("fefw", "fps240", false);   // testing: gameplay that does not stop at 120 before the CPU does
     const int rate = fps240 ? 240 : fps120 ? 120 : fps60 ? 60 : 30;

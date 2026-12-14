@@ -133,6 +133,18 @@
           "tested": "Not tested on Intel Arc or Intel integrated GPUs yet."
         }
       }
+    },
+    {
+      "section": "gfx", "key": "astc_gpu_hints", "on": "true", "default": "false", "compare": "bool",
+      "group": "speed", "vendors": [], "restart": true, "where": "both", "setup": false,
+      "owner": "ASTC GPU hints (PR 359)", "review_by": "0.4.2",
+      "text": {
+        "en": {
+          "title": "Faster GPU texture transcodes",
+          "help": "The GPU transcodes game textures with a shorter search, so the burst of work after a load is shorter. While on, GPU-transcoded textures are not saved to the texture cache, so a slower or integrated GPU transcodes them again on every load.",
+          "tested": "RTX 3090 Ti at 4K DLAA: GPU transcode time -40%, first seconds after a load: 1% low +22.9% (5 runs a side). RTX 3070 Laptop at 1440p: no change (5 runs a side). Not tested on AMD or Intel."
+        }
+      }
     }
   ]
 }

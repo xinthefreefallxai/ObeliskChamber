@@ -50,6 +50,7 @@ void nx_hle_sa_get_size_of(Ctx *c, void (*orig)(Ctx *)) { orig(c); }
 void nx_hle_job_group_invoke(Ctx *c, void (*orig)(Ctx *)) { orig(c); }
 void nx_hle_job_drain(Ctx *c, void (*orig)(Ctx *)) { orig(c); }
 void nx_hle_job_wait(Ctx *c, void (*orig)(Ctx *)) { orig(c); }
+void nx_hle_atk_sound_update(Ctx *c, void (*orig)(Ctx *)) { orig(c); }
 
 extern const NxModule nxmod_main, nxmod_sdk, nxmod_subsdk0, nxmod_subsdk1, nxmod_subsdk2, nxmod_rtld;
 extern const uint32_t nxmod_main_abi, nxmod_sdk_abi, nxmod_subsdk0_abi, nxmod_subsdk1_abi, nxmod_subsdk2_abi, nxmod_rtld_abi;

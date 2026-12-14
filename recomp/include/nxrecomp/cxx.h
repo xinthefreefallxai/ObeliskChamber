@@ -142,6 +142,8 @@ extern "C" void nx_hle_sa_get_size_of(Ctx *NX_NOESC c, void (*orig)(Ctx *));
 extern "C" void nx_hle_job_group_invoke(Ctx *NX_NOESC c, void (*orig)(Ctx *));
 extern "C" void nx_hle_job_drain(Ctx *NX_NOESC c, void (*orig)(Ctx *));
 extern "C" void nx_hle_job_wait(Ctx *NX_NOESC c, void (*orig)(Ctx *));
+// nn::atk BasicSound::Update: the original, then the 3D sound voice report when the runtime's [audio] positional is on
+extern "C" void nx_hle_atk_sound_update(Ctx *NX_NOESC c, void (*orig)(Ctx *));
 
 namespace nx {
 

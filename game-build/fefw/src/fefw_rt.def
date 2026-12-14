@@ -16,6 +16,10 @@ EXPORTS
     stx_diag
     nx_small_chunk
     nx_catch_call
+    ; fefw_hle.cpp's positional audio report ([audio] positional; runtime services/audio_native/positional.cpp)
+    nx_audio_pos3d_on
+    nx_audio_pos3d_put
+    nx_audio_pos3d_view
     ; the flat function table the lifted code reads at indirect call sites (recomp cxx.h, NX_INLINE_INDIRECT; runtime core/dispatch.cpp)
     nx_fn_flat DATA
     nx_fn_flat_n DATA

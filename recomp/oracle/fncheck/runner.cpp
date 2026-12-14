@@ -108,6 +108,10 @@ int nx_hook_entry(Ctx *c, uint64_t addr) { (void)c; (void)addr; return 0; }
 void stx_diag(Ctx *c, uint64_t a, uint64_t e, uint64_t s, uint64_t v, int b) { (void)c; (void)a; (void)e; (void)s; (void)v; (void)b; }
 uint64_t nx_small_chunk(uint64_t bytes) { stop(ST_LEAVES, "runtime allocation of %#llx bytes", bytes); }
 void nx_catch_call(Ctx *c, void (*body)(Ctx *, uint64_t)) { body(c, 0); }
+// fefw_hle.cpp's positional audio report (fefw_rt.dll in the game): off here
+int nx_audio_pos3d_on(void) { return 0; }
+void nx_audio_pos3d_put(uint32_t, uint32_t, float, float, float, uint32_t) {}
+void nx_audio_pos3d_view(float, float, float, float, float, float, int32_t) {}
 }
 
 static bool map_block(uint64_t addr, uint64_t size) {

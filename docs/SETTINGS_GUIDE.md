@@ -30,7 +30,7 @@ Most `auto` defaults look at your hardware and write what they chose to `Obelisk
 |---|---|---|
 | **A slower GPU** (GTX 10 / 16 series, RX 500 / 5000, an integrated GPU, a handheld PC) | The **Low** graphics preset; `[dlss] upscaler` = FSR 3 or DLSS if you have the files; dynamic resolution | Low renders at half size per side, lowers shadows to 1024, uses the handheld quality and turns down reflections, ambient occlusion, crowd and scenery detail |
 | **Little video memory** (6 GB or less) | Keep `[gfx] texture_detail`, `astc_bc` and `residency` at `auto`; lower `[fefw] shadow_size` | The `auto` values already halve the largest textures and store opaque ones at half size on small cards |
-| **A 4-core CPU, or an older one without FMA3** | Leave the CPU keys at `auto`. If loading still stutters, try `[nvn] compile_pace_ms = 12` | `replay_threads`, `wait_spin`, `gpl_cold` and the compile thread counts already scale down on small CPUs. Set up builds the compatible game code for CPUs without FMA3 by itself |
+| **A 4-core CPU, or an older one without FMA3** | Leave the CPU keys at `auto`. If loading still stutters, try `[nvn] compile_pace_ms = 12` | `replay_threads`, `gpl_cold` and the compile thread counts already scale down on small CPUs (`wait_spin` is now on with 4 cores and SMT: it measured faster there). Set up builds the compatible game code for CPUs without FMA3 by itself |
 | **A fast CPU with 8 or more cores** | Nothing: `wait_spin` and `replay_threads = 2` are on for you | |
 | **An Intel GPU** (Arc or integrated) | Nothing. Don't copy old test lines into your ini | `[gfx] intel_compat = auto` turns off the paths that lost the GPU on Intel. A line you set by hand undoes that |
 | **An AMD GPU** | Nothing. If you see corrupted pictures, report it with your log | The tracked GPU barrier set (`[nvn] dispatch_barriers`, `game_barriers`) has only been tested on NVIDIA |
@@ -199,7 +199,7 @@ the cache, not a setting to keep. A driver update clears this cache by itself, s
 |---|---|---|---|
 | `[nvn] replay_threads` | `auto` | `2`: a worker thread makes the render thread's Vulkan calls. `auto` picks 2 with 6 or more physical cores, 1 below | A 4-core CPU stutters with `2` forced: set `1`. A 4-core CPU with a slow GPU might gain from `2`: try it |
 | `[nvn] replay_batch` | `16` | Calls handed to that worker at a time | Leave it |
-| `[kernel] wait_spin` | `auto` | Game threads `main` and `Basic_Worker` spin 30 µs before sleeping, cutting wake-up delay. `auto`: on with 8 or more physical cores | A laptop on battery: `false` saves a little power. 6 physical cores: try `true` |
+| `[kernel] wait_spin` | `auto` | Game threads `main` and `Basic_Worker` spin 30 µs before sleeping, cutting wake-up delay. `auto`: on with 8 or more physical cores, or 4 or more with SMT (8+ threads) | A laptop on battery or a handheld: `false` saves a little power |
 | `[kernel] spin_us`, `lock_spin_us`, `spin_threads`, `lock_spin_threads` | set by `wait_spin` | The spin times and the threads they apply to | Only for testing |
 | `[sched] pool` | `all` | (Experimental tab) `fast` keeps the game's threads off the E-cores on an Intel CPU with 8 P-cores and E-cores (i7/i9 12th-14th gen desktop); no effect on other CPUs yet. One test batch gained, a second was within noise | Try `fast` on such a CPU; set `all` back if it is no better |
 | `[sched] starvation_lean` | `true` | A cheaper guard for starved threads | Leave it |
@@ -241,6 +241,7 @@ All of these are on by default on NVIDIA and AMD. On Intel, `[gfx] intel_compat`
 | `camera_patch_cached` | `true` | Faster camera block patching with an upscaler | Leave it |
 | `reaper` | `true` | Vulkan objects are destroyed on a low-priority thread instead of the render thread | Leave it |
 | `split_submit_ms` | `0` (off) | Long submissions go to the GPU in parts, so the GPU starts sooner (Experimental tab) | A GPU-bound PC (4K): try `auto` (the Experimental tab sets it); `1` or `2` split every N ms |
+| `astc_gpu_hints` | `false` | The GPU transcodes game textures with a shorter search, so the burst after a load is shorter; GPU-transcoded textures are not saved to the texture cache while it is on (Experimental tab) | RTX 3090 Ti at 4K: area 1 1% low +22.9%; RTX 3070 Laptop: no change. On a slow or integrated GPU leave it off |
 | `narrow_pass_conflicts`, `narrow_copy_barriers` | `true` | Barriers between passes on the same target and after texture copies wait only for that kind of work (GPU time -2% at 4K on an RTX 3090 Ti) | Corrupted pictures: `false` and report it |
 | `narrow_transfer_pass_ends`, `narrow_shadow_barriers`, `narrow_update_barriers` | `false` | The same for barriers around copies, clears, compute shadow copies and uniform updates. No gain measured on NVIDIA | AMD or Intel testers: turn them on in the Experimental tab and compare |
 | `stat_counters` | `always` | The game's statistics counters are written every time (`once` saved 30 µs a frame but could hang) | Leave it |
@@ -298,6 +299,9 @@ when `ObeliskChamber.ini` doesn't set the same key.
 | `[audio] channels` | `2` | `6` for 5.1 speakers | You have 5.1 |
 | `[audio] spatial` | `false` | `true` plays through Windows spatial audio (Windows Sonic / Dolby Atmos for Headphones, turned on in Windows' sound settings); use with `[audio] channels = 6` for surround on headphones | You use headphones with Windows Sonic or Atmos |
 | `[audio] upmix` | `off` | `7.1` fills the side speakers of a 7.1 setup from the game's 5.1 surrounds (needs `[audio] channels = 6`) | You have 7.1 speakers |
+| `[audio] positional` | `false` | `true` (experimental): our renderer places each 3D sound at its own direction on your speakers instead of the game's front / rear pan: the centre speaker for sounds ahead, and with `[audio] spatial = true` on a Dolby Atmos or 7.1.4 setup the height speakers too. Needs `[audio] channels = 6` (with the default stereo mix nothing is panned) and the native renderer. `log` only writes what it would do to the log. If a scene's 3D sounds stay loud when the game should fade or muffle them, try `[audio] positional_aux_bypass = false` (pans nothing in this game, but tells us the cause) | You have surround speakers or Atmos and want sounds to come from where they are |
+| `[audio] positional_camera` | `false` | With `positional = true`: sounds also follow the camera's tilt, so one at the top of the screen sounds higher and one in the middle sounds ahead | You use height speakers and want more from them |
+| `[audio] positional_height` | `0.6` | With `positional = true`: how much of a sound's height reaches the top speakers (0 to 1) | Taste; `1.0` for the most height |
 | `[audio] mute_unfocused` | `0` | `1` silences the game when its window isn't focused | Taste |
 | `[audio] renderer` | `native` | Our own audio renderer. `ryujinx` switches back to the old one (the Ryujinx.Audio port), kept for one more release | Sound breaks, crackles or goes missing: try `ryujinx`, and say so in your bug report |
 

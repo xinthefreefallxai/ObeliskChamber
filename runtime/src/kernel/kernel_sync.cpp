@@ -19,6 +19,7 @@
 
 #include "kernel_internal.h"
 #include "nxrt/config.h"
+#include "nxrt/cpu_limit.h"
 #include "nxrt/gauge.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
@@ -202,20 +203,24 @@ bool name_listed(const std::vector<std::string>& v, const char* name) {
 }
 void stats_report_loop(int64_t seconds);
 void lock_report_loop(int64_t seconds);
-// Physical cores of processor group 0 (SMT siblings counted once). 0 when the system cannot say.
-int physical_core_count() { return static_cast<int>(os::cpu_cores().size()); }
 // [kernel] wait_spin (default auto): the measured spin set as the defaults of spin_us = 30, spin_threads = main,Basic_Worker,
 // lock_spin_us = 30 and lock_spin_threads = main; each of those keys set in the ini or the environment still wins. Technique and numbers
 // from EmblemWeave (metrist38, e5fc38d: 0.4-0.8 ms off main's frame work in the street, 10-35 % fewer frames over 20 ms on a Ryzen 3700X).
-// A spinning thread keeps its core busy instead of sleeping, so auto turns it on only with 8 or more physical cores (the six guest cores,
-// the render thread and the driver keep a smaller CPU busy already). true / false force it.
+// A spinning thread keeps its core busy instead of sleeping, so auto first turned it on only with 8 or more physical cores (the six
+// guest cores, the render thread and the driver keep a smaller CPU busy already). Measured since on 4 cores / 8 threads ([sched]
+// cpu_limit = 4 on the laptop's i7-10870H, Dec 13 2026, two batches of 5 runs a side, forced on vs off): on was faster, area 3 +2.9 %
+// and +1.7 % mean fps with the ranges apart (batch 1 also area 1 +2.7 % and area 5 +2.5 % apart), nothing worse beyond noise. So auto is
+// on with 8 or more physical cores, or 4 or more with 8 or more hardware threads (SMT gives the thread that wakes a spinner a processor
+// next to it; 4 cores without SMT, and fewer cores, are unmeasured and stay off; 6 cores with SMT are between measured points). Both
+// counts are those the process may use (nxrt::host_cores / host_threads: the cores [sched] cpu_limit keeps). true / false force it.
 bool wait_spin_on() {
     std::string v = config_get_str("kernel", "wait_spin", "auto");
     for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (v.empty() || v == "auto") {
-        const int cores = physical_core_count();
-        const bool r = cores >= 8;
-        NXLOG_I("kernel", "[kernel] wait_spin = auto: %s (%d physical cores)", r ? "on" : "off", cores);
+        const int cores = host_cores();
+        const unsigned threads = host_threads();
+        const bool r = cores >= 8 || (cores >= 4 && threads >= 8);
+        NXLOG_I("kernel", "[kernel] wait_spin = auto: %s (%d physical cores, %u hardware threads)", r ? "on" : "off", cores, threads);
         return r;
     }
     return !(v == "false" || v == "0" || v == "off" || v == "no");

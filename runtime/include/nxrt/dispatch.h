@@ -57,5 +57,8 @@ void host_callback_restore(uint32_t flags);
 // 0xE0000001, handled by the crash handler).
 void dispatch_call(::Ctx* c, uint64_t addr);
 [[noreturn]] void trap(const char* what, uint64_t addr);   // logs "GUEST TRAP: what (0xaddr)" and raises 0xE0000001
+// The target of an indirect call to an address with no function, when that is what this thread trapped on: the crash report
+// (built on the trapping thread) reads it to describe the bad call. False on a thread that has not trapped that way.
+bool last_bad_call(uint64_t* addr);
 
 }  // namespace nxrt

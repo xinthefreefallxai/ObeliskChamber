@@ -9,31 +9,31 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `fefw_build_pipelines.h` (74) `ObeliskChamber.exe --build-pipelines` (S1): the lines it prints and the status file it keeps, for the launcher (launcher/src-tauri/src/ pipelines.rs reads the file) and for a p...
 - `fefw_cpu.h` (133) The CPU features the game needs, checked before any game code runs (fefw_main.cpp check_cpu_or_exit, first thing).
 - `fefw_fma.c` (247) fma and fmaf for the compatible build of fefw.exe (processors without FMA3: tools/build/fefw_build.py, variant "compat").
-- `fefw_hle.cpp` (1913) Native routines that the lifted game code calls in place of a lifted guest function (GameConfig.inline_replace bodies;
+- `fefw_hle.cpp` (2043) Native routines that the lifted game code calls in place of a lifted guest function (GameConfig.inline_replace bodies;
 - `fefw_main.cpp` (928) ObeliskChamber.exe (Linux: the ELF ObeliskChamber): Fire Emblem: Fortune's Weave (Switch 2, 04007EF01F8AE000, update 131072) as a native Windows process.
 - `fefw_rt_api.h` (36) The one call between fefw.exe (linked on the player's PC: the lifted game libraries + fefw_stub.cpp) and fefw_rt.dll (the runtime, shipped prebuilt with no game code).
 - `fefw_stub.cpp` (42) fefw.exe of the release package: built on the player's PC (tools/build/fefw_build.py, bundled Zig) from this file and the six libraries lifted out of their own dump.
 
 ## game-build/release
 
-- `fefw_build.py` (1724) First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
+- `fefw_build.py` (1723) First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
 - `object_cache_test.py` (84) Ported from fefw-recomp #208 (metrist38).
-- `setup.py` (1008) One-command setup for the native Linux build: the player's own dump (or .nup) becomes a playable install (run from a staged tools/build folder, game-build/scripts/stage_release_...
+- `setup.py` (927) One-command setup for the native Linux build: the player's own dump (or .nup) becomes a playable install (run from a staged tools/build folder, game-build/scripts/stage_release_...
 
 ## game-build/release/tests
 
 - `test_exefs_patches.py` (359) Tests of Set up's exefs patch handling (fefw_build.py) on a synthetic NSO: patches inside a segment, code caves in the padding after text, mods left out instead of failing Set u...
-- `test_setup.py` (340) setup.py: the .nup unpacker against nup.rs's behaviour, the dump scan (dump.rs) and the ini editor (ini.rs).
+- `test_setup.py` (339) setup.py: the .nup unpacker against nup.rs's behaviour, the dump scan (dump.rs) and the ini editor (ini.rs).
 
 ## game-build/scripts
 
 - `build_fefw.ps1` (42) Configure + build ObeliskChamber.exe into game-build\fefw\build\<config> (runtime sources are compiled in;
 - `build_fefw.sh` (37)
-- `build_fefw_rt.sh` (49)
+- `build_fefw_rt.sh` (84)
 - `build_harness_linux.sh` (20)
 - `make-release-linux.sh` (158)
 - `make-release.ps1` (252) Packs the player zip: no game code or data in it.
-- `stage_release_linux.sh` (28)
+- `stage_release_linux.sh` (39)
 
 ## launcher
 
@@ -97,7 +97,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## recomp/include/nxrecomp
 
 - `ctx.h` (326) nxrecomp: the generated-code ABI. Everything the lifted code (the output of the nxrecomp lifter) needs from the outside, in one header: - the guest CPU context `Ctx` and the 128...
-- `cxx.h` (798) C++ helpers for the code the lifter's tier 2 emits (nxrecomp/lift/tier2).
+- `cxx.h` (800) C++ helpers for the code the lifter's tier 2 emits (nxrecomp/lift/tier2).
 - `cxx_fp.h` (152) Helpers for tier-2 code of one instruction family (see nxrecomp/lift/tier2/x_*.py).
 - `cxx_ldst.h` (56) Helpers for tier-2 code of one instruction family (see nxrecomp/lift/tier2/x_*.py).
 - `cxx_lse.h` (8) Helpers for tier-2 code of one instruction family (see nxrecomp/lift/tier2/x_*.py).
@@ -147,23 +147,23 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## runtime/include/nxrt
 
 - `abi.h` (30) The generated-code ABI as the runtime sees it.
-- `audio_sink.h` (171) Host audio output for the audio services (S3c).
+- `audio_sink.h` (182) Host audio output for the audio services (S3c).
 - `boot_gpu.h` (15) [boot] gpu_thread (C1, a shorter start): the graphics device, the renderer and the NVN back end are made on their own thread while the main thread loads and links the game's mod...
 - `boot_timeline.h` (13) Start-up timeline (M4): the moments of a start, in seconds since the log began, gathered into one log line at the first presented frame, with the longest step named.
 - `config.h` (70) Configuration: an ini file plus environment-variable switches.
 - `cpu_info.h` (58) The host processor for the F1 menu's Debug page and the log: what it is (read once) and how busy the game keeps it (sampled).
 - `cpu_limit.h` (19) "Potato mode" for performance tests (M5, Road to 0.4.0): [sched] cpu_limit = N holds the whole process to N physical cores, so a fast PC runs the game the way a small one would.
-- `diag.h` (151) Diagnostics: crash report ("HOST EXCEPTION"), thread registry, recent-file ring, freeze watchdog.
-- `dispatch.h` (61) Indirect-call dispatch: guest address -> lifted function (hash table), and HLE thunks (placeholder guest addresses for host functions: imports, run-time handed-out function poin...
+- `diag.h` (152) Diagnostics: crash report ("HOST EXCEPTION"), thread registry, recent-file ring, freeze watchdog.
+- `dispatch.h` (64) Indirect-call dispatch: guest address -> lifted function (hash table), and HLE thunks (placeholder guest addresses for host functions: imports, run-time handed-out function poin...
 - `eh.h` (160) C++ exception support for lifted code: the unwinder (the runtime IS _Unwind_RaiseException / _Unwind_Resume), Itanium-ABI typeinfo matching (__do_catch semantics) and the catch ...
 - `experimental.h` (54) Experimental features: off-by-default switches offered to players in the launcher's Settings > Experimental tab and the F1 menu's Experimental tab.
-- `extras.h` (247) Display extras (S14): HDR output, upscaling, frame generation and low-latency modes.
+- `extras.h` (256) Display extras (S14): HDR output, upscaling, frame generation and low-latency modes.
 - `frame_limiter.h` (96) Frame limiter for the low-latency design: begin_frame() waits for the frame's scheduled start BEFORE the caller samples input, so input is read as late as possible and the displ...
 - `ftrace.h` (47) Frame trace: a tiny zone recorder for frame-time work.
 - `game.h` (93) The game boundary (docs/GAME_BOUNDARY.md): everything one title supplies to the game-independent base.
 - `gauge.h` (159) Gauges for long-session monitoring (S34).
 - `gfx.h` (450) Vulkan 1.3 device layer of the graphics shell (S4b).
-- `gfx_tuning.h` (23) Display tuning that the NVN back end reads on the render thread (S10): texture filtering overrides.
+- `gfx_tuning.h` (26) Display tuning that the NVN back end reads on the render thread (S10): texture filtering overrides.
 - `gpu_capture.h` (35) [gfx] renderdoc: one-frame GPU captures through RenderDoc's in-application API (src/gfx/gpu_capture.cpp).
 - `haptic.h` (105) Haptic feedback for the play-mode gamepads (S-haptic).
 - `hipc.h` (64) HIPC message encoding/decoding (the wire format of the Horizon IPC command buffer, thread-local region +0).
@@ -216,16 +216,16 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## runtime/include/nxrt/os
 
 - `dynlib.h` (18) nxrt::os dynamic libraries: LoadLibrary / dlopen with UTF-8 paths or bare names (searched by the platform loader).
-- `fault.h` (37) nxrt::os memory-fault dispatch: one place that owns the process's access-violation hook (Windows vectored exception handler, POSIX SIGSEGV/SIGBUS sigaction) and calls the regist...
-- `file.h` (39) nxrt::os files: handle-based I/O with UTF-8 paths and explicit offsets (ReadFile/WriteFile with OVERLAPPED offsets / pread, pwrite), so concurrent readers need no seek lock.
+- `fault.h` (42) nxrt::os memory-fault dispatch: one place that owns the process's access-violation hook (Windows vectored exception handler, POSIX SIGSEGV/SIGBUS sigaction) and calls the regist...
+- `file.h` (42) nxrt::os files: handle-based I/O with UTF-8 paths and explicit offsets (ReadFile/WriteFile with OVERLAPPED offsets / pread, pwrite), so concurrent readers need no seek lock.
 - `futex.h` (15) nxrt::os futex: wait on a 32-bit word until it changes (WaitOnAddress / FUTEX_WAIT_PRIVATE) and wake waiters.
 - `lock.h` (134) Inline lock and condition variable types for the runtime's hot paths (the kernel lock, guest sync objects, write tracking).
 - `os.h` (13) nxrt::os: the portability layer under the runtime (docs: one header per area, a Windows implementation in src/os/win and a POSIX one in src/os/posix).
 - `proc.h` (83) nxrt::os process facts: executable path, memory use (psapi / /proc/self/status), CPU count, process id, environment.
 - `spawn.h` (35) nxrt::os child processes: start an executable with arguments, extra environment variables, a working directory and an optional CPU affinity, wait for it with a timeout, kill it.
-- `thread.h` (96) nxrt::os threads: native threads with a chosen stack size, names, priorities and affinity (Windows CreateThread + SetThreadPriority, POSIX pthreads + nice values).
+- `thread.h` (97) nxrt::os threads: native threads with a chosen stack size, names, priorities and affinity (Windows CreateThread + SetThreadPriority, POSIX pthreads + nice values).
 - `time.h` (19) nxrt::os time: a monotonic tick counter (QueryPerformanceCounter / clock_gettime(CLOCK_MONOTONIC) in ns) and a precise sleep to a deadline (high-resolution waitable timer / cloc...
-- `vm.h` (79) nxrt::os virtual memory: the host side of the guest address space (memory.h: guest pointers are host pointers).
+- `vm.h` (84) nxrt::os virtual memory: the host side of the guest address space (memory.h: guest pointers are host pointers).
 
 ## runtime/src
 
@@ -236,7 +236,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `abi_glue.cpp` (98) The runtime-provided half of the generated-code ABI (recomp/include/nxrecomp/ctx.h, ABI version 2, section "runtime-provided"): call_indirect, host_import, guest_trap, guest_uni...
 - `boot_gpu.cpp` (18) [boot] gpu_thread: the wait every graphics entry point takes first (nxrt/boot_gpu.h).
 - `build_info.cpp` (16)
-- `dispatch.cpp` (421) Function table + HLE thunks. Pattern from smo-recomp runtime/core/hostrt.c (open-addressing hash, hostfn thunks) and SuperMarioWonderRecomp runtime/src/loader.cpp (thunks, loggi...
+- `dispatch.cpp` (435) Function table + HLE thunks. Pattern from smo-recomp runtime/core/hostrt.c (open-addressing hash, hostfn thunks) and SuperMarioWonderRecomp runtime/src/loader.cpp (thunks, loggi...
 - `hooks.cpp` (251) Site hooks (hooks.h): nx_site_inline / nx_site_midhook / nx_hook_entry, the runtime half of the lifter's site lists.
 - `nxmodule.cpp` (297) Registry of lifted modules (nxmodule.h) and import resolution for host_import(c, import_id).
 - `pgo.cpp` (43) Profile-guided builds (docs/PGO.md). See nxrt/pgo.h.
@@ -248,11 +248,11 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `boot_timeline.cpp` (65) Start-up timeline (M4, nxrt/boot_timeline.h).
 - `config.cpp` (577)
 - `cpu_info.cpp` (541) The host processor: what it is and how busy the game keeps it (nxrt/cpu_info.h).
-- `crash.cpp` (597) Crash handler (declared in nxrt/diag.h): an unhandled-exception filter that writes the "HOST EXCEPTION" report, plus a vectored handler that catches stack overflow on a fresh he...
+- `crash.cpp` (656) Crash handler (declared in nxrt/diag.h): an unhandled-exception filter that writes the "HOST EXCEPTION" report, plus a vectored handler that catches stack overflow on a fresh he...
 - `crash_posix.cpp` (550) Crash handler on Linux (declared in nxrt/diag.h;
 - `experimental.cpp` (179) Experimental features (nxrt/experimental.h): the table from docs/experimental.json, what is on now, the start-up log line, the freeze dump and crash report lines, and <exe>_gpu....
 - `fault_watch.cpp` (238) [diag] fault_watch: where the process' page faults land and which code takes them (declared in nxrt/gauge.h).
-- `fn_record.cpp` (327) Call recorder for the lifter's whole-function tests (recomp/oracle/fncheck, [diag] fn_record;
+- `fn_record.cpp` (328) Call recorder for the lifter's whole-function tests (recomp/oracle/fncheck, [diag] fn_record;
 - `ftrace.cpp` (331) Frame trace recorder (include/nxrt/ftrace.h).
 - `gauge.cpp` (1100) Gauges and the soak sampler (declared in nxrt/gauge.h).
 - `gpu_diag.cpp` (277) GPU failure diagnostics (declared in nxrt/diag.h), from metrist38's fefw-recomp #100: - the first unexpected Vulkan result, and apart from it the first VK_ERROR_DEVICE_LOST, so ...
@@ -334,11 +334,11 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `overlay_composite.cpp` (285) HDR overlay composite (overlay_composite.h).
 - `overlay_composite.h` (60) HDR overlay composite (overlay.cpp draws ImGui here when the swapchain is HDR).
 - `spatial_upscaler.h` (24) The common face of the spatial upscalers (AMD FSR 1 in fsr1_spatial.h, NVIDIA Image Scaling in nis_spatial.h), so the output pass and the scene upscaler can run either one.
-- `taau.cpp` (219) The built-in temporal upscaler of the NVN2 DLSS API (taau.h).
-- `taau.h` (78) The built-in temporal upscaler behind the NVN2 DLSS API (src/gfx/nvn/api_dlss_replay.cpp): one compute pass per frame, no SDK and no DLL.
+- `taau.cpp` (263) The built-in temporal upscaler of the NVN2 DLSS API (taau.h).
+- `taau.h` (84) The built-in temporal upscaler behind the NVN2 DLSS API (src/gfx/nvn/api_dlss_replay.cpp): one compute pass per frame, no SDK and no DLL.
 - `temporal.cpp` (540) Temporal upscaling: the camera from the G-buffer uniform block, the input pass (motion vectors, depth and colour copies) and the backend call (temporal.h).
-- `temporal.h` (108) Temporal upscaling / anti-aliasing on the HDR scene before the game's tone map: AMD FSR 3.1 (FidelityFX API, temporal_ffx.cpp), NVIDIA DLSS / DLAA (Streamline, temporal_dlss.cpp...
-- `temporal_dlss.cpp` (600) NVIDIA DLSS Super Resolution / DLAA through Streamline (temporal.h).
+- `temporal.h` (109) Temporal upscaling / anti-aliasing on the HDR scene before the game's tone map: AMD FSR 3.1 (FidelityFX API, temporal_ffx.cpp), NVIDIA DLSS / DLAA (Streamline, temporal_dlss.cpp...
+- `temporal_dlss.cpp` (642) NVIDIA DLSS Super Resolution / DLAA through Streamline (temporal.h).
 - `temporal_ffx.cpp` (390) AMD FSR 3.1 through the FidelityFX API (temporal.h).
 - `temporal_xess.cpp` (588) Intel XeSS Super Resolution (temporal.h).
 - `vendor_stubs.cpp` (67) The vendor upscalers and frame generation, compiled out (cmake option NXRT_VENDOR_UPSCALERS=OFF, the Linux default): AMD FSR 3 / FSR 4 (temporal_ffx.cpp, framegen_ffx.cpp, ffx_f...
@@ -357,7 +357,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `api_device.cpp` (674) NVNdevice, NVNqueue, NVNsync, NVNevent and NVNwindow (S4d).
 - `api_dlss.cpp` (357) NVN2 DLSS entry points (api_dlss.h): the network builder, the network, the evaluation parameters and nvnCommandBufferEvaluateDlss.
 - `api_dlss.h` (112) NVN2 DLSS on the host (api_dlss.cpp: the entry points;
-- `api_dlss_replay.cpp` (855) The render-thread half of NVN2 DLSS (api_dlss.h): an EvaluateDlss command upscales the input colour region into the output region with the host upscaler of [dlss] upscaler, then...
+- `api_dlss_replay.cpp` (996) The render-thread half of NVN2 DLSS (api_dlss.h): an EvaluateDlss command upscales the input colour region into the output region with the host upscaler of [dlss] upscaler, then...
 - `api_memory.cpp` (571) NVNmemoryPool, NVNbuffer, NVNtexturePool and NVNsamplerPool (family memory).
 - `api_program.cpp` (271) NVNprogram: the host Program object (nvn_core.h) behind the 0xC0-byte guest object, and the entry points that set its stages.
 - `api_sampler.cpp` (322) NVNsamplerBuilder and NVNsampler through the typed thunks: plain data in the guest objects, no host resource.
@@ -389,10 +389,10 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_gpl.cpp` (1402) Pipelines linked from separately compiled parts (S24, VK_EXT_graphics_pipeline_library).
 - `nvn_gpu.cpp` (2137) The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory), the timeline semaphore, deferred destruction, barrier...
 - `nvn_gpu.h` (74) The boundary between the NVN entry points (host side, api_*.cpp) and the GPU back end (render thread, nvn_gpu*.cpp, nvn_replay.cpp).
-- `nvn_gpu_internal.h` (464) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
+- `nvn_gpu_internal.h` (480) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
 - `nvn_gpu_pool.cpp` (2496) Memory pools as Vulkan memory. A pool's storage is the game's own memory (a view of the runtime's pagefile-backed heap);
 - `nvn_gpu_stub.cpp` (46) GPU boundary without a GPU: for unit tests of the api files (scripts\nvn_unit.ps1 links this file instead of the real back end).
-- `nvn_gpu_texture.cpp` (4761) Texture images of the NVN back end (render thread only).
+- `nvn_gpu_texture.cpp` (5089) Texture images of the NVN back end (render thread only).
 - `nvn_impl.h` (34) Registration of the NVN implementations (S4d).
 - `nvn_loader.cpp` (288) NVN front-end shell (declarations in include/nxrt/nvn.h): nvnBootstrapLoader / nvnDeviceGetProcAddress and a logging stub for every entry point of the generated table.
 - `nvn_mask_clear.cpp` (284) Masked colour clear (declarations in nvn_mask_clear.h): one layout with a fragment push constant range, one pipeline per (format, attachment count, attachment, mask, kind, sampl...
@@ -404,12 +404,12 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_pipeline.h` (324) Pipeline layouts and pipelines of the NVN back end (render thread only).
 - `nvn_pipeline_stats.cpp` (154) [nvn] pipeline_stats: the driver's statistics of chosen pipelines next to the console's register counts (nvn_pipeline_stats.h).
 - `nvn_pipeline_stats.h` (34) [nvn] pipeline_stats (measurement, default empty): what the driver's compiler made of chosen shaders.
-- `nvn_present.cpp` (256) nvnQueuePresentTexture: the window texture is drawn into the Renderer's frame (swapchain or headless image) and presented.
+- `nvn_present.cpp` (257) nvnQueuePresentTexture: the window texture is drawn into the Renderer's frame (swapchain or headless image) and presented.
 - `nvn_present_pass.cpp` (251) Present pass (declarations in nvn_present_pass.h): one graphics pipeline with dynamic rendering, a linear and a nearest sampler, and a ring of descriptor sets.
 - `nvn_present_pass.h` (56) Present pass of the NVN-on-Vulkan back end: draws a game's window texture (a VkImageView in SHADER_READ_ONLY_OPTIMAL) onto a destination image (the swapchain image or the headle...
 - `nvn_prewarm.cpp` (1280) Pipeline prewarm (S10). A graphics pipeline is created the first time a draw needs its combination of shaders and baked state, and on the real GPU that costs from a few to a few...
 - `nvn_register.cpp` (32)
-- `nvn_replay.cpp` (7145) The command list interpreter of the NVN back end (render thread).
+- `nvn_replay.cpp` (7152) The command list interpreter of the NVN back end (render thread).
 - `nvn_residency.cpp` (295) Texture residency: the pool feedback marks (nvn_residency.h).
 - `nvn_residency.h` (79) Texture residency ([gfx] residency, #133, #116, #123, #137): which textures the shaders still sample, and the video memory of the ones they stopped sampling given back while thi...
 - `nvn_shaders.cpp` (1963) Also: the reflection of Wonder's runtime/src/nvn/nvn_spirv_reflect.cpp is in this file too (one source file builds it).
@@ -483,14 +483,16 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `handles.cpp` (99) Kernel handle table (include/nxrt/kernel.h).
 - `host_place.cpp` (109) Placement of the runtime's own busy host threads next to the console core model (notes/threads.md).
 - `kernel_internal.h` (49) Internal to src/kernel: state shared by thread.cpp, kernel_sync.cpp and svc_thread.cpp.
-- `kernel_sync.cpp` (791) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
+- `kernel_sync.cpp` (796) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
+- `kernel_sync.cpp` (796) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
+- `kernel_sync.cpp` (796) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
 - `occupancy.cpp` (317) [kernel] occupancy = <seconds> (diagnostic, off by default;
 - `sched.cpp` (374) Console core model. The application cores of the console (3 on Switch 1, 6 on Switch 2) are as many host processors;
 - `starvation_guard.cpp` (454) Aging for guest threads that the host scheduler leaves ready but never runs (S20, debug note 422).
-- `svc.cpp` (271) SVC table and dispatcher (see include/nxrt/svc.h).
+- `svc.cpp` (278) SVC table and dispatcher (see include/nxrt/svc.h).
 - `svc_info.cpp` (280) Info SVCs (include/nxrt/svc.h): GetInfo 0x29, GetSystemInfo 0x6F, GetResourceLimitLimitValue 0x30, GetResourceLimitCurrentValue 0x31, GetResourceLimitPeakValue 0x37, GetProcessI...
 - `svc_ipc.cpp` (40) IPC SVCs: ConnectToNamedPort (0x1F), SendSyncRequest (0x21), SendSyncRequestWithUserBuffer (0x22).
-- `svc_memory.cpp` (808) Memory SVC group (include/nxrt/svc.h): heap, MapMemory/UnmapMemory, QueryMemory, permission and attribute calls, shared, transfer and physical memory views in the alias region.
+- `svc_memory.cpp` (814) Memory SVC group (include/nxrt/svc.h): heap, MapMemory/UnmapMemory, QueryMemory, permission and attribute calls, shared, transfer and physical memory views in the alias region.
 - `svc_thread.cpp` (279) Thread, event, synchronisation, time and diagnostic SVCs.
 - `thread.cpp` (315) Guest threads: one host thread per guest thread (nxrt::os threads: CreateThread on Windows, pthreads on Linux), a TLS region per thread (TPIDRRO_EL0) and a static TLS block (TPI...
 - `thread_diag.cpp` (216) [kernel] thread_log (diagnostic, off by default): how a game sizes its thread pools.
@@ -517,9 +519,9 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## runtime/src/mem
 
-- `memory.cpp` (1103) Guest address space on the host (layout and contract: include/nxrt/memory.h).
+- `memory.cpp` (1104) Guest address space on the host (layout and contract: include/nxrt/memory.h).
 - `unmapped.cpp` (861) Reads (and writes) of guest addresses nothing is mapped at: [memory] unmapped_access = zero (default) answers them the way the yuzu family of emulators (yuzu, Eden, Citron, Suyu...
-- `write_watch.cpp` (1045) Page write tracking by page protection (include/nxrt/write_watch.h).
+- `write_watch.cpp` (1069) Page write tracking by page protection (include/nxrt/write_watch.h).
 
 ## runtime/src/os
 
@@ -528,27 +530,27 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## runtime/src/os/posix
 
 - `dynlib.cpp` (33) nxrt::os dynamic libraries on Linux: dlopen(RTLD_NOW / RTLD_LOCAL) / dlsym / dlclose;
-- `fault.cpp` (174) nxrt::os fault dispatch on Linux: one SIGSEGV + SIGBUS sigaction (SA_SIGINFO / SA_ONSTACK / SA_NODEFER) installed on first use.
-- `file.cpp` (103) nxrt::os files on Linux: open(2) with O_CLOEXEC, pread/pwrite looped over short transfers and EINTR, fsync, statx for the times.
+- `fault.cpp` (177) nxrt::os fault dispatch on Linux: one SIGSEGV + SIGBUS sigaction (SA_SIGINFO / SA_ONSTACK / SA_NODEFER) installed on first use.
+- `file.cpp` (114) nxrt::os files on Linux: open(2) with O_CLOEXEC, pread/pwrite looped over short transfers and EINTR, fsync, statx for the times.
 - `futex.cpp` (33) nxrt::os futex on Linux: the futex(2) syscall with FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE on the 32-bit word (relative timeout).
 - `proc.cpp` (306) nxrt::os process facts on Linux: /proc/self/exe, /proc/self/status (VmRSS, VmHWM) and getrusage for page faults, sched_getaffinity for the CPU count (honours taskset / cgroup cp...
 - `spawn.cpp` (167) nxrt::os child processes on Linux: fork + execve.
 - `thread.cpp` (296) nxrt::os threads on Linux: pthreads with an explicit stack size, names through pthread_setname_np (15 characters), priorities as nice values on the thread's kernel tid (setprior...
 - `time.cpp` (39) nxrt::os time on Linux: CLOCK_MONOTONIC in nanoseconds (frequency 1e9) and clock_nanosleep(TIMER_ABSTIME) for deadline sleeps.
-- `vm.cpp` (230) nxrt::os virtual memory on Linux. A reservation is an anonymous PROT_NONE MAP_NORESERVE mapping placed with MAP_FIXED_NOREPLACE (never replaces a mapping);
+- `vm.cpp` (233) nxrt::os virtual memory on Linux. A reservation is an anonymous PROT_NONE MAP_NORESERVE mapping placed with MAP_FIXED_NOREPLACE (never replaces a mapping);
 
 ## runtime/src/os/win
 
 - `dynlib.cpp` (41) nxrt::os dynamic libraries on Windows: LoadLibraryW (UTF-8 converted), GetProcAddress, FreeLibrary.
 - `fault.cpp` (71) nxrt::os fault dispatch on Windows: two vectored exception handlers (one added "first", one "last", as memory.cpp / write_watch.cpp and crash.cpp do with AddVectoredExceptionHan...
-- `file.cpp` (113) nxrt::os files on Windows: CreateFileW with shared read/write/delete, positional ReadFile/WriteFile through an OVERLAPPED that carries only the offset (synchronous handles compl...
+- `file.cpp` (135) nxrt::os files on Windows: CreateFileW with shared read/write/delete, positional ReadFile/WriteFile through an OVERLAPPED that carries only the offset (synchronous handles compl...
 - `futex.cpp` (18) nxrt::os futex on Windows: WaitOnAddress / WakeByAddressSingle / WakeByAddressAll (synchronization.lib), 4-byte compare.
 - `proc.cpp` (190) nxrt::os process facts on Windows: GetModuleFileNameW, GetProcessMemoryInfo (psapi), GetActiveProcessorCount, the wide environment.
 - `spawn.cpp` (139) nxrt::os child processes on Windows: CreateProcessW with one quoted command line.
-- `thread.cpp` (182) nxrt::os threads on Windows: CreateThread with a stack *reservation* (STACK_SIZE_PARAM_IS_A_RESERVATION, as kernel/thread.cpp does), SetThreadPriority with the THREAD_PRIORITY_*...
+- `thread.cpp` (197) nxrt::os threads on Windows: CreateThread with a stack *reservation* (STACK_SIZE_PARAM_IS_A_RESERVATION, as kernel/thread.cpp does), SetThreadPriority with the THREAD_PRIORITY_*...
 - `time.cpp` (52) nxrt::os time on Windows: QueryPerformanceCounter ticks, and a sleep to a deadline on a per-thread high-resolution waitable timer (CreateWaitableTimerExW CREATE_WAITABLE_TIMER_H...
-- `vm.cpp` (113) nxrt::os virtual memory on Windows: VirtualAlloc/VirtualFree/VirtualProtect/VirtualQuery and file-mapping sections, with the flags memory.cpp uses today (MEM_RESERVE + PAGE_NOAC...
-- `win_util.h` (46) Windows-only helpers of the nxrt::os implementation: UTF-8 <-> UTF-16 and the nxrt::os::Prot mapping.
+- `vm.cpp` (114) nxrt::os virtual memory on Windows: VirtualAlloc/VirtualFree/VirtualProtect/VirtualQuery and file-mapping sections, with the flags memory.cpp uses today (MEM_RESERVE + PAGE_NOAC...
+- `win_util.h` (52) Windows-only helpers of the nxrt::os implementation: UTF-8 <-> UTF-16 and the nxrt::os::Prot mapping.
 
 ## runtime/src/services
 
@@ -562,14 +564,14 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `audio_paced.cpp` (129) The paced sink: a simulated output device.
 - `audio_sdl.cpp` (334) SDL3 host sink: the AudioSink of Linux (the counterpart of the XAudio2 sink of Windows, src/services/audio_xaudio2.cpp).
 - `audio_sink.cpp` (301) The active host audio sink (include/nxrt/audio_sink.h): a NullSink until replaced.
-- `audio_spatial.cpp` (441) Spatial audio sink ([audio] spatial = true, off by default): plays the game's mix through the Windows spatial audio API (ISpatialAudioClient), so the spatial sound format the pl...
-- `audio_wav.cpp` (299) 16-bit PCM WAV writer (WavWriter) and the tee sink behind [audio] wav_dump (include/nxrt/audio_sink.h).
+- `audio_spatial.cpp` (524) Spatial audio sink ([audio] spatial = true, off by default): plays the game's mix through the Windows spatial audio API (ISpatialAudioClient), so the spatial sound format the pl...
+- `audio_wav.cpp` (301) 16-bit PCM WAV writer (WavWriter) and the tee sink behind [audio] wav_dump (include/nxrt/audio_sink.h).
 - `audio_xaudio2.cpp` (612) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
 - `common.cpp` (640) Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
 - `fs.cpp` (1044) fsp-srv (S3c): the file system service of the application.
 - `fs_romfs.cpp` (1178) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
 - `fs_romfs.h` (72) A RomFS image synthesised from a host folder: the byte-addressed storage nn::fs::MountRom reads (fsp-srv OpenDataStorageByCurrentProcess returns it as an IStorage;
-- `fs_volume.cpp` (853) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
+- `fs_volume.cpp` (855) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
 - `fs_volume.h` (106) Host-folder file systems for fsp-srv (S3c): the volume behind an IFileSystem.
 - `hid.cpp` (1422) hid service (IHidServer, S3c): the applet resource, the shared memory the SDK reads controller state from, the sampling that fills it from nxrt::hid::input_source(), and the com...
 - `hid_shm.h` (169) HID shared memory (S3c): the 0x40000-byte block the guest reads controller state from, and the sampling hooks of the hid service.
@@ -595,14 +597,14 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `audio_log.h` (113) Log lines from the audio thread, written by a helper thread.
 - `audio_thread.h` (113) Our audio thread: runs each 5 ms audio frame on one thread: build every session's frame, render it to the session's device, then wait until the device needs the next frame.
 - `aux_io.h` (137) Our own audio renderer: the steps that hand mix buffers to the game's own code and back.
-- `bridge.h` (724) Our own DSP: runs a frame's records (cmd.h) on its mix buffers (FrameBuffers), with the voice, filter, depop and effect-result memory the records point at.
-- `cmd.h` (287) Our own command list: what one audio frame asks the DSP to do, as plain records.
+- `bridge.h` (732) Our own DSP: runs a frame's records (cmd.h) on its mix buffers (FrameBuffers), with the voice, filter, depop and effect-result memory the records point at.
+- `cmd.h` (300) Our own command list: what one audio frame asks the DSP to do, as plain records.
 - `compressor.h` (109) Our own audio renderer: the compressor (linked across channels: mean-square level, soft knee 3 dB wide around the threshold, attack and release smoothing with a hold band, optio...
 - `delay.h` (243) Our own audio renderer: the delay effect (echo with feedback, channel spread and a one-pole low pass in the loop) for 1, 2, 4 or 6 channels, and the delay line the reverbs share.
 - `dsp_switch.cpp` (168) [audio] renderer, fast_dsp and profile (see dsp_switch.h).
 - `dsp_switch.h` (38) [audio] renderer: which audio renderer the game's audren sessions get.
 - `estimate.h` (359) The console DSP's estimated processing time of each of our records (cmd.h), for voice dropping (session.h): what the Ryujinx.Audio port's CommandProcessingTimeEstimatorVersion1 ...
-- `generator.h` (682) Our own command generator. It walks our session's state (state.h) and builds one frame's records (cmd.h) directly, in the order the Ryujinx.Audio port's CommandGenerator builds ...
+- `generator.h` (713) Our own command generator. It walks our session's state (state.h) and builds one frame's records (cmd.h) directly, in the order the Ryujinx.Audio port's CommandGenerator builds ...
 - `graph.h` (279) Our own update of the mix graph. It reads the splitter part of the game's update (splitter states and their destination lists), updates each mix's volumes, destination and effec...
 - `limiter.h` (75) Our own audio renderer: the limiter (peak detector and gain smoother with attack/release coefficients, plus a look-ahead delay) for 1, 2, 4 or 6 channels.
 - `manager.h` (200) Our audio renderer manager ([audio] renderer = native or shadow): hands out the session ids, opens one output device per session slot through the host driver (6 channels when it...
@@ -610,10 +612,12 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `port_bridge.h` (399) The Ryujinx.Audio port's command lists on our DSP: each port command becomes one of our records (cmd.h) and our DSP (bridge.h) runs it, or, with `shadow`, runs it on private cop...
 - `port_shadow.h` (236) [audio] renderer = shadow: each game session gets one of our sessions and one of the Ryujinx.Audio port's, fed the same updates and rendered in step on our audio thread (manager...
 - `port_thread.h` (30) [audio] thread = native for the Ryujinx.Audio port ([audio] renderer = ryujinx): the port's sessions rendered on our audio thread (audio_thread.h) instead of the port's manager ...
+- `positional.cpp` (847) [audio] positional: the per-voice table of 3D sound positions the game side reports, the renderer's debug check of it, and our own panning of those voices (positional.h).
+- `positional.h` (197) [audio] positional (off by default): positional audio for the game's 3D sounds.
 - `protocol.h` (128) Formats the game reads or writes that the Ryujinx.Audio port keeps inside its server headers (audren/Server), copied here so that our own renderer (state.h, session.h) does not ...
 - `reverb.h` (188) Our own audio renderer: the standard reverb effect (early reflections tapped off a pre-delay line, then a 4-line feedback delay network with decaying all-pass stages and a high-...
 - `reverb3d.h` (438) Our own audio renderer: the I3DL2 reverb (the "3D" reverb with room, reflections and late-reverb levels in millibels, decay and damping in seconds and ratios, density and diffus...
-- `session.h` (474) One audio renderer session of our own ([audio] renderer = native): what the Ryujinx.Audio port's AudioRenderSystem does for a session, on our own state (state.h), update reader ...
+- `session.h` (500) One audio renderer session of our own ([audio] renderer = native): what the Ryujinx.Audio port's AudioRenderSystem does for a session, on our own state (state.h), update reader ...
 - `sort.h` (108) .NET's Array.Sort for int keys with a comparison (introsort: insertion sort up to 16 elements, median-of-three quicksort, heap sort past the depth limit).
 - `src_tables.h` (311) Our own audio renderer: the coefficient tables of the console DSP's resampler (4-tap "default" and 8-tap "high" quality, three curves each, picked by the rate ratio).
 - `state.h` (1016) Our own audio renderer's server state: everything a session keeps between the game's updates and the frames it renders.
@@ -703,9 +707,9 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `Census.cpp` (115) Implementation of the [audio] census (see Census.h).
 - `Census.h` (21) [audio] census: a log of which renderer features the title uses, counted from the DSP command lists the renderer runs.
-- `HostAudioDevice.cpp` (105) Implementation of HostAudioDevice / HostAudioDeviceDriver (see HostAudioDevice.h).
-- `HostAudioDevice.h` (57) Host output for the audio renderer: an IHardwareDevice that plays the renderer's PCM16 on the host audio sink (nxrt::audio::sink()).
-- `IHardwareDevice.h` (29) Port of Ryujinx.Audio/Integration/IHardwareDevice.cs (Ryubing fork, MIT): the output device a DeviceSinkCommand writes PCM16 to.
+- `HostAudioDevice.cpp` (132) Implementation of HostAudioDevice / HostAudioDeviceDriver (see HostAudioDevice.h).
+- `HostAudioDevice.h` (65) Host output for the audio renderer: an IHardwareDevice that plays the renderer's PCM16 on the host audio sink (nxrt::audio::sink()).
+- `IHardwareDevice.h` (37) Port of Ryujinx.Audio/Integration/IHardwareDevice.cs (Ryubing fork, MIT): the output device a DeviceSinkCommand writes PCM16 to.
 - `IHardwareDeviceDriver.h` (30) Port of the output side of Ryujinx.Audio/Integration/IHardwareDeviceDriver.cs (Ryubing fork, MIT).
 - `IWritableEvent.h` (19) Port of Ryujinx.Audio/Integration/IWritableEvent.cs (Ryubing fork, MIT): the system event an audio renderer session signals after each update.
 - `ThreadBoost.h` (159) Scheduling for the audio renderer's two threads (the DSP thread and the thread that paces it).

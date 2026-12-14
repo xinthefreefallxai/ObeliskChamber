@@ -319,6 +319,28 @@ NXTEST_CHILD(crash_trap) {
     nxrt::trap("test trap", 0x1234);  // logs "GUEST TRAP: test trap", raises 0xE0000001
 }
 
+// A virtual call through a vtable whose slot holds 0 (the pattern of a freed object): the report dumps x0 and its vtable.
+namespace {
+uint64_t g_vcall_vtable[32] = {};
+uint64_t g_vcall_obj[8] = {};
+}  // namespace
+
+NXTEST_CHILD(crash_trap_vcall) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    ensure_symbols();
+    nxrt::crash_install(o);
+    GuestFixture fx;
+    fx.setup();
+    g_vcall_vtable[6] = 0x7100004444ull;   // slot +48; slot +56 stays 0
+    g_vcall_obj[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_vcall_vtable[0]));
+    g_vcall_obj[1] = 0x0000beef0000cafeull;
+    nxrt::reg(&fx.ctx, 0) = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_vcall_obj[0]));
+    nxrt::diag_register_thread("child-main", &fx.ctx);
+    nxrt::dispatch_call(&fx.ctx, 0);   // no function at 0: traps the way a lifted virtual call through a zero slot does
+    return 3;
+}
+
 NXTEST_CHILD(crash_stackoverflow) {
     nxrt::CrashOptions o;
     child_options(argc, argv, o);
@@ -362,6 +384,20 @@ NXTEST(child_guest_trap_terminates_and_logs) {
     CHECK_MSG(has(text, "HOST EXCEPTION"), "trap header missing");
 #endif
     CHECK_MSG(has(read_file(log), "test trap"), "log does not contain the trap message");
+    remove_temp(report);
+    remove_temp(log);
+}
+
+NXTEST(child_guest_trap_dumps_the_object_of_a_bad_call) {
+    const std::string report = temp_file("nxr");
+    const std::string log = temp_file("nxl");
+    int code = 0;
+    CHECK_MSG(run_child("crash_trap_vcall", report, log, code), "child did not finish within 30 s");
+    CHECK_EQ(code, kChildExitCode);
+    const std::string text = read_file(report);
+    CHECK_MSG(has(text, "bad call target 0x0, returning to 0x7100000aaa"), "bad call header missing");
+    CHECK_MSG(has(text, "0000beef0000cafe"), "object bytes missing");
+    CHECK_MSG(has(text, "0000007100004444"), "vtable bytes missing");
     remove_temp(report);
     remove_temp(log);
 }

@@ -75,6 +75,17 @@ enum class CommandType : uint8_t {
 uint64_t dsp_now_ns();
 void set_dsp_clock_for_tests(uint64_t (*now)());  // null: the steady clock again
 
+// [audio] positional = true (positional.h): what the device sink does with the frame's positional bus. It may replace `inputs` (the final
+// mix channels the sink sends, `count` of them) with its own copies that have the bus added, or hand the bus to the device's spatial output.
+struct PosSink {
+    virtual void out(const float** inputs, uint32_t count, uint32_t samples, ar::IHardwareDevice& dev) = 0;
+    // An aux effect on the final mix ran on `buffer` (0..5): what it sent and what came back this frame.
+    virtual void aux_probe(uint32_t buffer, const float* send, const float* ret, uint32_t samples) = 0;
+
+  protected:
+    ~PosSink() = default;
+};
+
 // One frame's mix buffers and where it goes: BufferCount buffers of SampleCount floats (voice channels after the mixes').
 struct FrameBuffers {
     ar::Span<float> Buffers;
@@ -83,6 +94,7 @@ struct FrameBuffers {
     uint32_t BufferCount = 0;
     ar::IHardwareDevice* OutputDevice = nullptr;
     uint64_t StartTime = 0;  // dsp_now_ns() when the frame began (performance markers count from it)
+    PosSink* Pos = nullptr;  // [audio] positional = true: the device sink hands it the frame (null: off)
     uint64_t GetTimeElapsedSinceDspStartedProcessing() const { return dsp_now_ns() - StartTime; }
 };
 
@@ -220,6 +232,7 @@ struct AuxCmd {
     uint64_t ret_ring = 0, send_ring = 0;  // game rings: read (return) and written (send)
     uint32_t size = 0, update = 0, offset = 0;
     bool enabled = false;
+    int8_t probe = -1;  // [audio] positional on: the final mix's buffer this aux channel reads (FrameBuffers::Pos measures it), else -1
     bool operator==(const AuxCmd&) const = default;
 };
 struct CaptureCmd {

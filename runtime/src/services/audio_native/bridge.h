@@ -460,6 +460,7 @@ class NativeDsp {
     Memory mem_;
     Record rec_;
     std::vector<float> mix_;
+    std::vector<float> probe_send_;                                       // [audio] positional: a final-mix aux channel's send (AuxCmd::probe)
     std::vector<int16_t> sink_scratch_;                                   // the device sink's interleaved samples, kept between frames
     static inline const float silence_[ar::Constants::TargetSampleCount] = {};  // a sink input past the buffers reads silence
     std::unordered_map<const void*, Slot<DelayEffect>> delays_;
@@ -592,7 +593,13 @@ inline void NativeDsp::execute(const Record& r, const FrameBuffers& list, float*
         RingInfo* ret = mem_.at_addr<RingInfo>(c->info.return_buffer_info);
         int32_t* send_ring = c->size && c->send_ring ? mem_.at_addr<int32_t>(c->send_ring, c->size) : nullptr;
         const int32_t* ret_ring = c->size && c->ret_ring ? reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(c->ret_ring)) : nullptr;
-        aux_process(out, in, list.SampleCount, c->enabled, send, ret, send_ring, ret_ring, c->size, c->offset, c->update);
+        if (c->probe >= 0 && list.Pos != nullptr && in && out) {  // [audio] positional: what the final mix's aux does to the sound
+            probe_send_.assign(in, in + list.SampleCount);
+            aux_process(out, in, list.SampleCount, c->enabled, send, ret, send_ring, ret_ring, c->size, c->offset, c->update);
+            list.Pos->aux_probe(static_cast<uint32_t>(c->probe), probe_send_.data(), out, list.SampleCount);
+        } else {
+            aux_process(out, in, list.SampleCount, c->enabled, send, ret, send_ring, ret_ring, c->size, c->offset, c->update);
+        }
     } else if (auto* c = std::get_if<CaptureCmd>(&cmd)) {
         float* in = buf(list, base, c->in);
         const RingInfo* cpu = reinterpret_cast<const RingInfo*>(static_cast<uintptr_t>(c->cpu_info));
@@ -635,6 +642,7 @@ inline void NativeDsp::execute(const Record& r, const FrameBuffers& list, float*
             const size_t at = static_cast<size_t>(c->in[i]) * kSamples;
             inputs[i] = at + kSamples <= c->buffers_len ? c->buffers + at : silence_;
         }
+        if (list.Pos != nullptr) list.Pos->out(inputs, c->count, kSamples, *list.OutputDevice);  // [audio] positional = true
         device_sink(*list.OutputDevice, inputs, c->count, kSamples, sink_scratch_);
     } else if (auto* c = std::get_if<PerfCmd>(&cmd)) {
         if (mem_.shadow() || c->base == nullptr) return;

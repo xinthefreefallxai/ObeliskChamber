@@ -91,6 +91,7 @@ void crash_uninstall();
 //     reading|writing|executing address 0x...        (access violations only)
 //   last guest function entered: f_<hex>             (guest_function_of(rip), else Ctx-based when the ABI has one)
 //   guest registers: x0..x30, sp, pc-ish, tpidr, tpidrro   (from the thread's registered Ctx)
+//   bad call target 0x.., returning to 0x..; x0 and vtable words   (guest traps on an indirect call to no function only)
 //   guest frame chain (x29): lr=<hex> <- <hex> ...
 //   host call stack (innermost first): module+0xOFFSET (symbol+0x..)   up to 32 frames, via RtlVirtualUnwind
 //   guest call stack (innermost first): f_<hex> ...        (lifted functions found on the host stack)

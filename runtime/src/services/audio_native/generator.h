@@ -15,6 +15,7 @@
 #include "bridge.h"
 #include "cmd.h"
 #include "estimate.h"
+#include "positional.h"
 #include "state.h"
 
 namespace nxrt::audio_native {
@@ -43,11 +44,13 @@ inline CommandType v2_type(ar::SampleFormat f) {
 
 class Generator {
   public:
-    // `estimator`: each record's estimated processing time (none: 0).
+    // `estimator`: each record's estimated processing time (none: 0). `pos`: [audio] positional = true, our panning of 3D voices
+    // (positional.h; null: off, the port's frame exactly).
     Generator(Frame& out, uint32_t sample_count, RendererContext& ctx, VoiceContext& voices, MixContext& mixes,
-              EffectContext& effects, SinkContext& sinks, SplitterContext& splitters, PerformanceManager* perf, const Estimator* estimator = nullptr)
+              EffectContext& effects, SinkContext& sinks, SplitterContext& splitters, PerformanceManager* perf, const Estimator* estimator = nullptr,
+              positional::Mixer* pos = nullptr)
         : out_(out), n_(sample_count), ctx_(ctx), voices_(voices), mixes_(mixes), effects_(effects), sinks_(sinks), splitters_(splitters),
-          perf_(perf), estimator_(estimator) {
+          perf_(perf), estimator_(estimator), pos_(pos) {
         emit(ar::Constants::InvalidNodeId, CommandType::ClearMixBuffer, ClearCmd{});
     }
 
@@ -336,14 +339,40 @@ class Generator {
                 MixInfo& mix = mixes_.GetState(v.MixId);
                 timed = timed_detail(pe, ar::PerformanceDetailType::Mix, ar::PerformanceEntryType::Voice, node);
                 if (timed) performance(pe, PerfMark::Start, node);
-                voice_mix(ar::Span<const float>(res.Mix.data(), res.Mix.size()), ar::Span<const float>(res.PreviousMix.data(), res.PreviousMix.size()), dsp, mix.BufferOffset,
-                          mix.BufferCount, index, node);
+                if (pos_ != nullptr)
+                    positional_mix(v, resource_ids[ch], res, mix, dsp, index, node);
+                else
+                    voice_mix(ar::Span<const float>(res.Mix.data(), res.Mix.size()), ar::Span<const float>(res.PreviousMix.data(), res.PreviousMix.size()), dsp,
+                              mix.BufferOffset, mix.BufferCount, index, node);
                 if (timed) performance(pe, PerfMark::End, node);
                 res.UpdateState();
             }
 
             ar::Span<bool> need_init = v.BiquadFilterNeedInitialization();
             for (size_t i = 0; i < need_init.Length; i++) need_init[i] = filters[i].enable;
+        }
+    }
+
+    // [audio] positional = true: the voice channel's mix, with the bus in place of the destination mix's first six buffers when the
+    // Mixer pans it (or did last frame: the game's ramp to those buffers then starts from 0, the bus ramps out).
+    void positional_mix(const VoiceInfo& v, int32_t resource, const VoiceChannelResource& res, MixInfo& mix, ar::Span<ar::VoiceState> dsp,
+                        uint32_t index, int32_t node) {
+        positional::Plan p;
+        pos_->plan(v, resource, res, mixes_, effects_, p);
+        std::array<float, ar::MixBufferCountMax> vol = res.Mix, prev = res.PreviousMix;
+        const uint32_t dry = std::min<uint32_t>(p.dry, static_cast<uint32_t>(vol.size()));
+        for (uint32_t i = 0; i < dry; i++) {
+            if (p.zero_now) vol[i] = 0.0f;
+            if (p.zero_before) prev[i] = 0.0f;
+        }
+        voice_mix(ar::Span<const float>(vol.data(), vol.size()), ar::Span<const float>(prev.data(), prev.size()), dsp, mix.BufferOffset,
+                  mix.BufferCount, index, node);
+        for (uint32_t k = 0; k < p.channels; k++) {
+            if (p.v0[k] == 0.0f && p.v1[k] == 0.0f) continue;
+            Record& r = emit(node, CommandType::MixRamp, MixRampCmd{static_cast<int32_t>(index), static_cast<int32_t>(p.bus + k), p.v0[k], p.v1[k],
+                                                                    pos_->ramp_state(resource), static_cast<int32_t>(k)});
+            estimated_ -= r.estimate;   // not counted toward the game's DSP time (voice dropping sees the frame it would without the bus)
+            r.estimate = 0;
         }
     }
 
@@ -406,6 +435,7 @@ class Generator {
                         a.info = e.State;
                         a.send_ring = e.State.send_buffer_info_base, a.ret_ring = e.State.return_buffer_info_base;
                         a.size = e.Parameter.buffer_storage_size, a.update = left != 1 ? 0 : next, a.offset = write, a.enabled = e.IsEnabled;
+                        if (pos_ != nullptr && is_final && e.Parameter.input[i] < positional::kDry) a.probe = static_cast<int8_t>(e.Parameter.input[i]);
                         emit(node, CommandType::AuxiliaryBuffer, a);
                         write = next;
                     }
@@ -676,6 +706,7 @@ class Generator {
     SplitterContext& splitters_;
     PerformanceManager* perf_;
     const Estimator* estimator_;
+    positional::Mixer* pos_;
     uint32_t estimated_ = 0;
 };
 

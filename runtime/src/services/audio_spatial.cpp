@@ -17,6 +17,12 @@
 // the stream's event and fills each object's buffer from a queue of the written frames (about 200 ms at most; write() drops what
 // doesn't fit and counts it). queued_frames() is that queue, so the renderer paces itself by it (has_device_clock). The master
 // volume applies as on XAudio2: up to 1.0 as a gain, the boost above it through apply_boost's limiter.
+//
+// [audio] positional = true (on our renderer): the stream opens the 7.1.4 bed (12 static objects: front left/right/centre, LFE, back
+// left/right, side left/right and the four top objects) when the format takes it; the game's channels go to the same objects as above
+// and the renderer's positional bus (write_positional, 12 channels in that order) is added to all twelve. The bus gets the master volume
+// as a gain up to 1.0 (not the boost above it). When the 12 objects can't open, the 6 above open as without positional and the renderer
+// pans onto the game's channels instead (positional_channels() is 0).
 #include <windows.h>
 #include <objbase.h>
 #include <mmdeviceapi.h>
@@ -139,6 +145,14 @@ class SpatialSink : public AudioSink {
     }
 
     uint32_t write(const int16_t* pcm, uint32_t frames) override {
+        std::vector<float> bus;  // [audio] positional: the bus frames for these frames (12 channels), used once
+        if (has_pending_.load(std::memory_order_acquire)) {   // only the renderer's thread that left it takes it (audout writes here too)
+            std::lock_guard<std::mutex> pl(pending_mu_);
+            if (pending_owner_ == std::this_thread::get_id()) {
+                bus.swap(pending_);
+                has_pending_.store(false, std::memory_order_relaxed);
+            }
+        }
         check_route();
         if (!spatial_.load()) return fallback_open_.load() ? fallback_->write(pcm, frames) : 0;
         std::lock_guard<std::mutex> lk(mu_);
@@ -146,11 +160,27 @@ class SpatialSink : public AudioSink {
         const uint32_t room = queued_ < kMaxQueuedFrames ? kMaxQueuedFrames - queued_ : 0;
         const uint32_t take = std::min(room, frames);
         queue_.insert(queue_.end(), pcm, pcm + static_cast<size_t>(take) * channels_);
+        if (objects_count_ == 12) {  // the bus queue keeps step with the frames' queue: zeros where no bus came
+            const size_t n = static_cast<size_t>(take) * 12;
+            if (bus.size() >= n) bus_queue_.insert(bus_queue_.end(), bus.begin(), bus.begin() + static_cast<ptrdiff_t>(n));
+            else bus_queue_.insert(bus_queue_.end(), n, 0.0f);
+        }
         queued_ += take;
         stats_.frames_accepted += take;
         stats_.frames_dropped += frames - take;
         stats_.queued_peak_frames = std::max(stats_.queued_peak_frames, queued_);
         return take;
+    }
+
+    uint32_t positional_channels() override { return spatial_.load() && objects_count_ == 12 ? 12u : 0u; }
+
+    // Kept for the next write() from the same thread (the renderer's device calls both on its thread, under the device's lock).
+    void write_positional(const float* bus, uint32_t frames, uint32_t channels) override {
+        if (channels != 12) return;
+        std::lock_guard<std::mutex> pl(pending_mu_);
+        pending_.assign(bus, bus + static_cast<size_t>(frames) * channels);
+        pending_owner_ = std::this_thread::get_id();
+        has_pending_.store(true, std::memory_order_release);
     }
 
     uint32_t queued_frames() override {
@@ -202,8 +232,8 @@ class SpatialSink : public AudioSink {
             }
             failed_id_.clear();
             last_why_.clear();
-            NXLOG_I("audio", "spatial: opened %u Hz, %u channels as %u bed objects (Windows spatial audio)", want_rate_, want_channels_,
-                    want_channels_);
+            NXLOG_I("audio", "spatial: opened %u Hz, %u channels as %u bed objects (Windows spatial audio)%s", want_rate_, want_channels_,
+                    objects_count_, objects_count_ == 12 ? ", with the positional bus on the 7.1.4 bed" : "");
             return true;
         }
         failed_id_ = id;
@@ -278,13 +308,36 @@ class SpatialSink : public AudioSink {
         hr = client_->IsAudioObjectFormatSupported(&format_);
         if (hr != S_OK) return fail("the spatial format doesn't take 48 kHz float objects", hr);
 
-        const AudioObjectType types6[6] = {AudioObjectType_FrontLeft, AudioObjectType_FrontRight, AudioObjectType_FrontCenter,
-                                           AudioObjectType_LowFrequency, AudioObjectType_SideLeft, AudioObjectType_SideRight};
-        UINT32 mask = 0;
-        for (uint32_t c = 0; c < want_channels_; c++) mask |= types6[c];
-
         event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!event_) return fail("CreateEvent failed", HRESULT_FROM_WIN32(GetLastError()));
+        // [audio] positional: the 7.1.4 bed first; when it doesn't open, the game's channels alone (as without positional).
+        if (positional_bed_wanted()) {
+            hr = activate_objects(12);
+            if (SUCCEEDED(hr)) return started(id, fail);
+            NXLOG_I("audio", "spatial: the 7.1.4 bed for the positional bus didn't open (0x%08lx); the game's channels only",
+                    static_cast<unsigned long>(hr));
+            release_objects();
+        }
+        hr = activate_objects(want_channels_);
+        if (FAILED(hr)) return fail(stream_ ? "ActivateSpatialAudioObject failed" : "ActivateSpatialAudioStream failed", hr);
+        return started(id, fail);
+    }
+
+    // The game's channel c goes to object game_object_[c] (the bed's FL FR FC LFE and the sides).
+    static constexpr AudioObjectType kTypes12[12] = {
+        AudioObjectType_FrontLeft,    AudioObjectType_FrontRight,    AudioObjectType_FrontCenter, AudioObjectType_LowFrequency,
+        AudioObjectType_BackLeft,     AudioObjectType_BackRight,     AudioObjectType_SideLeft,    AudioObjectType_SideRight,
+        AudioObjectType_TopFrontLeft, AudioObjectType_TopFrontRight, AudioObjectType_TopBackLeft, AudioObjectType_TopBackRight};
+
+    // Activates the stream with `count` static objects: 12 (the 7.1.4 bed above) or the game's 2 or 6 channels.
+    HRESULT activate_objects(uint32_t count) {
+        static constexpr AudioObjectType types6[6] = {AudioObjectType_FrontLeft, AudioObjectType_FrontRight, AudioObjectType_FrontCenter,
+                                                      AudioObjectType_LowFrequency, AudioObjectType_SideLeft, AudioObjectType_SideRight};
+        static constexpr uint32_t on12[6] = {0, 1, 2, 3, 6, 7};
+        const AudioObjectType* types = count == 12 ? kTypes12 : types6;
+        UINT32 mask = 0;
+        for (uint32_t c = 0; c < count; c++) mask |= types[c];
+        for (uint32_t c = 0; c < 6; c++) game_object_[c] = count == 12 ? on12[c] : c;
         SpatialAudioObjectRenderStreamActivationParams p{};
         p.ObjectFormat = &format_;
         p.StaticObjectTypeMask = static_cast<AudioObjectType>(mask);
@@ -298,16 +351,29 @@ class SpatialSink : public AudioSink {
         pv.vt = VT_BLOB;
         pv.blob.cbSize = sizeof(p);
         pv.blob.pBlobData = reinterpret_cast<BYTE*>(&p);
-        hr = client_->ActivateSpatialAudioStream(&pv, __uuidof(ISpatialAudioObjectRenderStream), reinterpret_cast<void**>(&stream_));
-        if (FAILED(hr)) return fail("ActivateSpatialAudioStream failed", hr);
-        for (uint32_t c = 0; c < want_channels_; c++) {
-            hr = stream_->ActivateSpatialAudioObject(types6[c], &objects_[c]);
-            if (FAILED(hr)) return fail("ActivateSpatialAudioObject failed", hr);
+        HRESULT hr = client_->ActivateSpatialAudioStream(&pv, __uuidof(ISpatialAudioObjectRenderStream), reinterpret_cast<void**>(&stream_));
+        if (FAILED(hr)) return hr;
+        for (uint32_t c = 0; c < count; c++) {
+            hr = stream_->ActivateSpatialAudioObject(types[c], &objects_[c]);
+            if (FAILED(hr)) return hr;
         }
+        objects_count_ = count;
+        return S_OK;
+    }
 
+    void release_objects() {
+        for (ISpatialAudioObject*& o : objects_) release(o);
+        release(stream_);
+        objects_count_ = 0;
+    }
+
+    template <class Fail>
+    bool started(const std::wstring& id, Fail& fail) {
+        HRESULT hr = S_OK;
         {
             std::lock_guard<std::mutex> lk(mu_);
             queue_.clear();
+            bus_queue_.clear();
             queued_ = 0;
             channels_ = want_channels_;
             started_ = false;
@@ -337,8 +403,7 @@ class SpatialSink : public AudioSink {
         if (event_) SetEvent(event_);
         if (thread_.joinable()) thread_.join();
         if (stream_) stream_->Stop();
-        for (ISpatialAudioObject*& o : objects_) release(o);
-        release(stream_);
+        release_objects();
         release(client_);
         if (event_) CloseHandle(event_), event_ = nullptr;
         if (com_owned_ && com_thread_ == GetCurrentThreadId()) CoUninitialize();
@@ -352,6 +417,7 @@ class SpatialSink : public AudioSink {
         if (mm) AvSetMmThreadPriority(mm, AVRT_PRIORITY_HIGH);
         else SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         std::vector<int16_t> chunk;
+        std::vector<float> bus;  // [audio] positional: the bus frames for this chunk (12 per frame)
         int timeouts = 0;
         while (!stop_.load()) {
             if (WaitForSingleObject(event_, 200) != WAIT_OBJECT_0) {
@@ -376,6 +442,11 @@ class SpatialSink : public AudioSink {
                 const auto n = static_cast<ptrdiff_t>(have) * channels_;
                 chunk.assign(queue_.begin(), queue_.begin() + n);
                 queue_.erase(queue_.begin(), queue_.begin() + n);
+                if (objects_count_ == 12) {
+                    const auto b = static_cast<ptrdiff_t>(have) * 12;
+                    bus.assign(bus_queue_.begin(), bus_queue_.begin() + b);
+                    bus_queue_.erase(bus_queue_.begin(), bus_queue_.begin() + b);
+                }
                 queued_ -= have;
                 if (have > 0) started_ = true;
                 // One underrun per starved stretch, as XAudio2 counts them.
@@ -387,13 +458,18 @@ class SpatialSink : public AudioSink {
             const float v = effective_volume();
             if (v > 1.0f && have > 0) apply_boost(chunk.data(), have, channels_, v, kRate, boost_);
             const float gain = std::min(v, 1.0f) / 32768.0f;
-            for (uint32_t c = 0; c < channels_; c++) {
+            for (uint32_t o = 0; o < objects_count_; o++) {
                 BYTE* buf = nullptr;
                 UINT32 len = 0;
-                if (FAILED(objects_[c]->GetBuffer(&buf, &len)) || !buf) continue;
+                if (FAILED(objects_[o]->GetBuffer(&buf, &len)) || !buf) continue;
                 float* out = reinterpret_cast<float*>(buf);
                 const uint32_t n = std::min<uint32_t>(frames, len / sizeof(float));
-                for (uint32_t s = 0; s < n; s++) out[s] = s < have ? chunk[static_cast<size_t>(s) * channels_ + c] * gain : 0.0f;
+                for (uint32_t s = 0; s < n; s++) out[s] = 0.0f;
+                for (uint32_t c = 0; c < channels_; c++)  // the game's channels on their objects
+                    if (game_object_[c] == o)
+                        for (uint32_t s = 0; s < n && s < have; s++) out[s] = chunk[static_cast<size_t>(s) * channels_ + c] * gain;
+                if (objects_count_ == 12)  // [audio] positional: the bus on all twelve
+                    for (uint32_t s = 0; s < n && s < have; s++) out[s] += bus[static_cast<size_t>(s) * 12 + o] * gain;
             }
             hr = stream_->EndUpdatingAudioObjects();
             if (FAILED(hr)) {
@@ -416,7 +492,13 @@ class SpatialSink : public AudioSink {
 
     ISpatialAudioClient* client_ = nullptr;
     ISpatialAudioObjectRenderStream* stream_ = nullptr;
-    ISpatialAudioObject* objects_[6] = {};
+    ISpatialAudioObject* objects_[12] = {};
+    uint32_t objects_count_ = 0;     // objects open: the game's channel count, or 12 (the 7.1.4 bed for [audio] positional)
+    uint32_t game_object_[6] = {};   // the object each game channel plays on
+    std::vector<float> pending_;     // [audio] positional: the bus frames for the next write() from pending_owner_ (under pending_mu_)
+    std::mutex pending_mu_;
+    std::thread::id pending_owner_;
+    std::atomic<bool> has_pending_{false};
     WAVEFORMATEX format_{};
     HANDLE event_ = nullptr;
     bool com_owned_ = false;
@@ -427,6 +509,7 @@ class SpatialSink : public AudioSink {
 
     std::mutex mu_;  // the queue and the counters below
     std::deque<int16_t> queue_;  // interleaved frames written and not yet played
+    std::deque<float> bus_queue_;  // [audio] positional: the bus frames that go with them (12 per frame), when 12 objects are open
     uint32_t queued_ = 0;
     uint32_t channels_ = 2;
     bool started_ = false, starved_ = false;

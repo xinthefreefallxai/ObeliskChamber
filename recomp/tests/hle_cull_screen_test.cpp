@@ -10,7 +10,8 @@
 //   clang++ -O2 -mfma -std=c++20 -fno-exceptions -ffp-contract=off -I recomp/include -I recomp/tests -I game-build/fefw/third_party/zstd
 //       recomp/tests/hle_cull_screen_test.cpp game-build/fefw/src/fefw_hle.cpp <zstd decoder objects or stubs> -o hle_cull_screen_test
 //       (plus stubs for what fefw_hle.cpp takes from the game and runtime: f_750015d330, call_indirect, nx_fn_flat, nx_fn_flat_n,
-//       nx_fn_flat_host, nx_small_chunk)
+//       nx_fn_flat_host, nx_small_chunk, nx_audio_pos3d_on, nx_audio_pos3d_put,
+//       nx_audio_pos3d_view)
 //   hle_cull_screen_test [cases, default 1000000]        exit 0 when no answer differs
 // Run it for each way the game code is built: -mfma, and without it with and without -DNX_FAST_FMA.
 #include <nxrecomp/cxx.h>

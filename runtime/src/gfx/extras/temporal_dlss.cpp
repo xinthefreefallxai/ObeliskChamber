@@ -23,6 +23,7 @@
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
 #include "nxrt/gfx.h"
+#include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
 
 #include "../../../third_party/nvidia_streamline/include/sl.h"
@@ -226,11 +227,48 @@ public:
         // The mode: kept while the input size stays in its dynamic range (the game may change its render size per frame), else the one
         // whose scale is nearest the actual ratio and whose range holds the input (DLAA at the same size).
         const bool same_out = f.out.width == last_out_.width && f.out.height == last_out_.height;
-        if (!same_out || !in_range(range_, f.render) || effective_preset() != last_preset_) {   // also when the model preset changed (F1)
+        // [nvn] dynres_host back at the full size: DLAA again (when chosen, or at render ratio 1), though the input may still be in the
+        // scaling mode's range
+        const float host_scale = gfx::tuning().dynres_host_scale.load(std::memory_order_relaxed);   // [nvn] dynres_host (0: off)
+        // [nvn] dynres_host: one mode for every scale, so a step never re-creates the feature (DLSS's dynamic range takes the input)
+        const bool one_mode = host_scale > 0.0f && gfx::tuning().dynres_host_one_mode.load(std::memory_order_relaxed);
+        const bool dlaa_back = !one_mode && last_mode_ != sl::DLSSMode::eDLAA && host_scale >= 1.0f && f.render.width > 0 &&
+                               static_cast<double>(f.out.width) / static_cast<double>(f.render.width) <= (dlaa_ ? 1e9 : 1.01);
+        if (!same_out || !in_range(range_, f.render) || effective_preset() != last_preset_ || dlaa_back || one_mode != picked_one_) {   // also when the model preset changed (F1)
+            picked_one_ = one_mode;
             sl::DLSSMode m = sl::DLSSMode::eDLAA;
             Range rg{f.out.width, f.out.height, f.out.width, f.out.height};
+            // [nvn] dynres_host at the full size renders 8 pixels under the output at render ratio 1: still DLAA (as at ratio 1 without it), whose own dynamic range holds that (3802..3840 wide at 4K),
+            // so the mode is not picked again every frame
+            if (host_scale >= 1.0f) {
+                Range dr;
+                if (range_for(s, sl::DLSSMode::eDLAA, f.out, &dr) && dr.max_w >= f.out.width) rg = dr;
+            }
+            bool one_found = false;
+            if (one_mode) {   // the best-quality mode whose range holds half the output up to the output itself (the scales 0.5 .. 1)
+                const Range need{(f.out.width + 1) / 2, (f.out.height + 1) / 2, f.out.width, f.out.height};
+                for (sl::DLSSMode k : {sl::DLSSMode::eUltraQuality, sl::DLSSMode::eMaxQuality, sl::DLSSMode::eBalanced, sl::DLSSMode::eMaxPerformance,
+                                       sl::DLSSMode::eUltraPerformance}) {
+                    Range kr;
+                    if (range_for(s, k, f.out, &kr) && kr.min_w <= need.min_w && kr.min_h <= need.min_h && kr.max_w >= need.max_w && kr.max_h >= need.max_h &&
+                        in_range(kr, f.render)) {   // and the input itself (a render under half the output takes the usual pick)
+                        m = k;
+                        rg = kr;
+                        one_found = true;
+                        break;
+                    }
+                }
+                static bool warned = false;
+                if (!one_found && !warned) {
+                    warned = true;
+                    NXLOG_W(kTag, "%s: no mode's range holds %ux%u .. %ux%u: [nvn] dynres_host picks the mode again at each step", name(), need.min_w,
+                            need.min_h, need.max_w, need.max_h);
+                }
+            }
             const double r = static_cast<double>(f.out.width) / static_cast<double>(f.render.width);
-            if (!dlaa_ && r > 1.0005) {   // any smaller input is a scaling mode's: DLAA's range is the output size alone ([nvn] dynres renders 1/120 under it)
+            // any smaller input is a scaling mode's: DLAA's range is the output size alone. Chosen DLAA too while [nvn] dynres_host has the scene
+            // under the full size (the input is smaller only for that while).
+            if (!one_found && (!dlaa_ || (host_scale > 0.0f && host_scale < 1.0f)) && r > (host_scale >= 1.0f ? 1.01 : 1.0005)) {   // those 8 pixels are not a smaller input
                 static constexpr struct { sl::DLSSMode m; double scale; } kModes[] = {
                     {sl::DLSSMode::eUltraQuality, 1.3}, {sl::DLSSMode::eMaxQuality, 1.5}, {sl::DLSSMode::eBalanced, 1.0 / 0.58},
                     {sl::DLSSMode::eMaxPerformance, 2.0}, {sl::DLSSMode::eUltraPerformance, 3.0}};
@@ -276,7 +314,8 @@ public:
         c.clipToPrevClip = mat(f.clip_to_prev_clip);
         c.prevClipToClip = mat(f.prev_clip_to_clip);
         c.jitterOffset = sl::float2(f.jitter_px[0], f.jitter_px[1]);
-        c.mvecScale = sl::float2(1.0f, 1.0f);   // the motion vectors are already in UV units ([-1, 1] of the render size)
+        // the prepared motion vectors are already in UV units ([-1, 1] of the render size): 1; the game's own ([dlss] sdk_direct_inputs): its scale
+        c.mvecScale = sl::float2(f.dlss_mvec_scale[0], f.dlss_mvec_scale[1]);
         c.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
         c.cameraPos = sl::float3(f.cam_pos[0], f.cam_pos[1], f.cam_pos[2]);
         c.cameraUp = sl::float3(f.cam_up[0], f.cam_up[1], f.cam_up[2]);
@@ -293,10 +332,12 @@ public:
         c.motionVectorsJittered = sl::Boolean::eFalse;
         if (s.constants(c, *frame, vp) != sl::Result::eOk) return fail_frame(s, vp, "slSetConstants");
         sl::Resource col = resource(f.color), dep = resource(f.depth), mv = resource(f.motion), out = resource(f.output);
-        const sl::Extent in_ext{0, 0, f.render.width, f.render.height}, out_ext{f.output.y, f.output.x, f.out.width, f.out.height};   // sl::Extent is {top, left, ...}
-        sl::ResourceTag tags[4] = {sl::ResourceTag(&col, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent, &in_ext),
-                                   sl::ResourceTag(&dep, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &in_ext),
-                                   sl::ResourceTag(&mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &in_ext),
+        // sl::Extent is {top, left, ...}; an input's x, y are 0 except for a game image tagged directly ([dlss] sdk_direct_inputs)
+        const sl::Extent col_ext{f.color.y, f.color.x, f.render.width, f.render.height}, dep_ext{f.depth.y, f.depth.x, f.render.width, f.render.height},
+            mv_ext{f.motion.y, f.motion.x, f.render.width, f.render.height}, out_ext{f.output.y, f.output.x, f.out.width, f.out.height};
+        sl::ResourceTag tags[4] = {sl::ResourceTag(&col, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent, &col_ext),
+                                   sl::ResourceTag(&dep, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &dep_ext),
+                                   sl::ResourceTag(&mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &mv_ext),
                                    sl::ResourceTag(&out, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent, &out_ext)};
         auto* slcb = reinterpret_cast<sl::CommandBuffer*>(cb);
         if (s.tag(*frame, vp, tags, 4, slcb) != sl::Result::eOk) return fail_frame(s, vp, "slSetTagForFrame");
@@ -403,6 +444,7 @@ private:
     std::chrono::steady_clock::time_point retry_at_{}, free_at_{}, first_eval_{};
     char failure_[96] = {};
     sl::DLSSMode last_mode_ = sl::DLSSMode::eCount;
+    bool picked_one_ = false;   // [nvn] dynres_host: the mode was picked as the one mode for every scale
     int last_preset_ = -1;
     VkExtent2D last_out_ = {};
     Range range_;

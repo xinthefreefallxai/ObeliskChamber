@@ -122,6 +122,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     nxrt::HitchTimer ht_present(nxrt::kHpRenderPresent);
     CaptureEnd capture_end;
     replay_frame_presented(again);   // the frame's [hdr] ui_nits verdict, before the output pass and the overlay read it
+    if (!again) gpu::dynres_host_present();   // [nvn] dynres_host: the frame window for telling scene targets from output ones ends here
     gfx::Renderer* rend = renderer();
     PresentPass* pp = present_pass();
     if (!w || index < 0 || static_cast<size_t>(index) >= w->textures.size()) return;

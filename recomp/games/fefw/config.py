@@ -101,6 +101,9 @@ class Config(GameConfig):
         0x7100a9bb60: ('nx_hle_job_group_invoke(c, NX_ORIG);', (0xd503237f, 0xa9bc7bfd, 0xa9015ff8, 0xa90257f6)),   # GroupCallable::Invoke
         0x710197e6e0: ('nx_hle_job_drain(c, NX_ORIG);', (0xd503237f, 0xa9bc7bfd, 0xf9000bf7, 0xa90257f6)),          # JobContext::Drain
         0x710197e800: ('nx_hle_job_wait(c, NX_ORIG);', (0xd503237f, 0xa9bb7bfd, 0xf9000bf9, 0xa9025ff8)),           # JobContext::Wait
+        # nn::atk BasicSound::Update: the lifted original, then (runtime [audio] positional, off by default) each 3D wave, sequence or stream sound's renderer
+        # voices and listener-space position for the renderer (game-build/fefw/src/fefw_hle.cpp; reads guest memory only)
+        0x7100280a00: ('nx_hle_atk_sound_update(c, NX_ORIG);', (0xd503237f, 0xd10243ff, 0xa9047bfd, 0xf9002bf9)),
     }
     # hot code packed together (guest entries from the perf push's profiles, hottest first; see hot.txt's header)
     hot_order = 'hot.txt'

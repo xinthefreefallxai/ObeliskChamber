@@ -44,7 +44,18 @@ public:
     virtual const char* name() const = 0;
     // The counters above. The base class has no write path of its own, so by default it reports zeros.
     virtual SinkStats stats() { return {}; }
+    // [audio] positional = true: the channel count of the extra bus the sink takes beside the game's mix (12: the 7.1.4 bed objects of
+    // the spatial sink, in the order FL FR FC LFE BL BR SL SR TFL TFR TBL TBR), 0 when it takes none (the renderer then pans onto the
+    // game's own channels).
+    virtual uint32_t positional_channels() { return 0; }
+    // The bus frames that go with the next write(): `frames` frames of `channels` interleaved floats in 16-bit scale. The sink queues or
+    // drops them with that write's frames.
+    virtual void write_positional(const float* bus, uint32_t frames, uint32_t channels) { (void)bus, (void)frames, (void)channels; }
 };
+
+// [audio] positional = true on our renderer: the spatial sink opens the 7.1.4 bed objects for the positional bus
+// (src/services/audio_native/positional.cpp).
+bool positional_bed_wanted();
 
 // The null sink: accepts everything, plays nothing, reports an empty queue. Counts frames for tests.
 class NullSink : public AudioSink {
