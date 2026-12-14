@@ -1068,6 +1068,25 @@ class EdenLayout(unittest.TestCase):
         self.assertIn((S + 0x1c, S + 0x20), got['sdk'])
         self.assertIn((S + 0x28, S + 0x2c), got['sdk'])
 
+    def test_inner_return_point_further_on_and_inner_call_reusing_rd(self):
+        layout = fb.eden_layout(self.plain)
+        size = layout[0][3]
+        d = DATA[0]
+        S = self.SDK + d
+        self.poke('main', 0x100, self.bl(self.MAIN + 0x100, self.MAIN + size + d + 0x10))
+        self.poke('sdk', d + 0x10, 0x1000006F)                                          # adr x15, +12 (-> d + 0x1c)
+        self.poke('sdk', d + 0x14, 0x14000003)                                          # b +12 (-> d + 0x20)
+        self.poke('sdk', d + 0x1c, 0xD65F03C0)                                          # r1: ret
+        self.poke('sdk', d + 0x20, 0x1000008D)                                          # adr x13, +16 (-> d + 0x30)
+        self.poke('sdk', d + 0x24, 0xD61F0200)                                          # br x16
+        self.poke('sdk', d + 0x28, 0xD65F03C0)                                          # ret (not on the path)
+        self.poke('sdk', d + 0x30, 0xD61F01E0)                                          # r2: br x15
+        got = fb.mod_code_entries(self.plain, layout, {'main': [(0x100, 0x104)], 'sdk': [(d + 0x10, d + 0x40)]})
+        self.assertIn((S + 0x1c, S + 0x20), got['sdk'])
+        self.poke('sdk', d + 0x20, 0x1000008F)                                          # adr x15, +16: overwrites the return
+        got = fb.mod_code_entries(self.plain, layout, {'main': [(0x100, 0x104)], 'sdk': [(d + 0x10, d + 0x40)]})
+        self.assertNotIn(S + 0x1c, [a for a, _ in got['sdk']])
+
     def test_routine_ending_in_another_register_is_no_hand_call(self):
         layout = fb.eden_layout(self.plain)
         size = layout[0][3]
@@ -1076,6 +1095,7 @@ class EdenLayout(unittest.TestCase):
         self.poke('sdk', d + 0x10, 0x1000006F)                                          # adr x15, +12 (-> d + 0x1c)
         self.poke('sdk', d + 0x14, 0x14000003)                                          # b +12 (-> d + 0x20)
         self.poke('sdk', d + 0x20, 0xD61F0200)                                          # br x16, no ADR before it
+        self.poke('sdk', d + 0x24, 0xD61F01E0)                                          # br x15 after it: not read
         got = fb.mod_code_entries(self.plain, layout, {'main': [(0x100, 0x104)], 'sdk': [(d + 0x10, d + 0x30)]})
         self.assertNotIn(self.SDK + d + 0x1c, [a for a, _ in got['sdk']])
 

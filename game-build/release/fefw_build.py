@@ -1938,9 +1938,10 @@ def mod_code_entries(plain, layout, ranges):
                 if x & 0xFFFFFC1F == 0xD61F0000:                       # BR xN
                     if (x >> 5) & 31 == rd:
                         return True
-                    if prev is None or prev & 0x9F000000 != 0x10000000:   # not an inner call made by hand (ADR; BR): no
-                        return False
-                    a, prev = a + 4, x                                 # an inner call: its return point follows, read on
+                    if prev is None or prev & 0x9F000000 != 0x10000000 or prev & 31 == rd:
+                        return False                                   # not an inner call made by hand (ADR; BR), or it reuses rd
+                    # an inner call: read on at its return point (the inner ADR's target, in this module)
+                    a, prev = a - 4 + sext(((prev >> 29) & 3) | (((prev >> 5) & 0x7FFFF) << 2), 21), None
                     continue
                 if x & 0xFFFFFC1F == 0xD65F0000:                       # RET
                     return False
