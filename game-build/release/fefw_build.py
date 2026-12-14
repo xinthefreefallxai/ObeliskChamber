@@ -1918,8 +1918,8 @@ def mod_code_entries(plain, layout, ranges):
     def is_hand_call(name, base, pc, w, after):
         """A call made by hand (the Chore-less mod's `adr x15, ret; b routine` ... `br x15`, and `adr x13, ret; br x16` ... `br x13`):
         the ADR's target is a return point, code reached only by an indirect branch. B form: the routine B reaches (following up to 4
-        further B's, 256 words each) must end with BR of the ADR's register; an `adr x0, table; b helper` tail call passing an address
-        does not. BR form (routine unknown): the target must lie just after the BR (within 16 words)."""
+        further B's, 256 words each) must end with BR of the ADR's register, read past inner calls made by hand (ADR; BR of another
+        register, as Chore-less's routine at sdk+0x1104108 makes); an `adr x0, table; b helper` tail call passing an address does not. BR form (routine unknown): the target must lie just after the BR (within 16 words)."""
         rd = w & 31
         imm = sext(((w >> 29) & 3) | (((w >> 5) & 0x7FFFF) << 2), 21)
         if after & 0xFFFFFC1F == 0xD61F0000:                           # BR
@@ -1930,18 +1930,24 @@ def mod_code_entries(plain, layout, ranges):
         for _ in range(5):
             if mname is None:
                 return False
+            prev = None
             for _ in range(256):
                 x = word(mname, a)
                 if x is None:
                     return False
                 if x & 0xFFFFFC1F == 0xD61F0000:                       # BR xN
-                    return (x >> 5) & 31 == rd
+                    if (x >> 5) & 31 == rd:
+                        return True
+                    if prev is None or prev & 0x9F000000 != 0x10000000:   # not an inner call made by hand (ADR; BR): no
+                        return False
+                    a, prev = a + 4, x                                 # an inner call: its return point follows, read on
+                    continue
                 if x & 0xFFFFFC1F == 0xD65F0000:                       # RET
                     return False
                 if x & 0xFC000000 == 0x14000000:                       # B: follow it
                     mname, a = eden_map(layout, mods[mname][0], a, a + sext(x & 0x3FFFFFF, 26) * 4)
                     break
-                a += 4
+                a, prev = a + 4, x
             else:
                 return False
         return False
