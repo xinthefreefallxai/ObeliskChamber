@@ -25,6 +25,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/os/file.h"
 #include "nvn_enums.h"
 #include "nvn_paths.h"
 #include "nvn_format.h"
@@ -152,13 +153,16 @@ void ensure_cache() {
     g_cache_path = config_get_str("nvn", "pipeline_cache", "pipeline_cache.bin");
     std::vector<char> data;
     if (!g_cache_path.empty()) {
-        std::error_code fe;
-        const uintmax_t len = std::filesystem::file_size(fs_path(g_cache_path), fe);   // 64-bit: the file can be hundreds of MB
-        if (!fe && len > 0) {
-            if (std::ifstream f(fs_path(g_cache_path), std::ios::binary); f) {   // one read
+        // One read straight into the buffer (ReadFile / pread): the file can be hundreds of MB after a shader preparation. Not a
+        // std::ifstream: on Windows its read of an 843 MB cache took 6.3-8.9 s against 0.85-0.92 s for master's single fread
+        // (desktop, Dec 14 2026, 3 runs a side), most of the first frame's delay on the native Linux port's branch.
+        if (os::File* f = os::file_open_read(g_cache_path)) {
+            uint64_t len = 0;
+            if (os::file_size(f, &len) && len > 0) {
                 data.resize(static_cast<size_t>(len));
-                if (!f.read(data.data(), static_cast<std::streamsize>(data.size()))) data.clear();
+                if (os::file_read_at(f, 0, data.data(), data.size()) != data.size()) data.clear();
             }
+            os::file_close(f);
         }
     }
     if (!data.empty()) {
