@@ -176,6 +176,14 @@ Priority thread_priority_by_id(uint64_t tid) {
 }
 bool thread_sample(uint64_t tid, ThreadPos* out, uint32_t) {
     if (!tid || !out) return false;
+    if (tid == GetCurrentThreadId()) {   // a thread cannot suspend itself and go on: its own registers, here
+        CONTEXT c{};
+        RtlCaptureContext(&c);
+        out->pc = static_cast<uintptr_t>(c.Rip);
+        out->sp = static_cast<uintptr_t>(c.Rsp);
+        out->bp = static_cast<uintptr_t>(c.Rbp);
+        return true;
+    }
     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, static_cast<DWORD>(tid));
     if (!h) return false;
     bool ok = false;

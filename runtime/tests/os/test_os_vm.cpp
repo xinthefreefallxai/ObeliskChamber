@@ -37,8 +37,10 @@ NXTEST(reserve_commit_protect_query_release) {
     REQUIRE(vm_query(p + 3 * ps, &vi));
     CHECK(vi.committed);
     CHECK(vi.prot == Prot::RW);
-    CHECK(vi.base == p + 2 * ps);
-    CHECK_EQ(vi.size, 2 * ps);
+    // the region holding the address runs to the end of the commit (Windows' VirtualQuery starts it at the queried page, POSIX at the
+    // commit's start)
+    CHECK(static_cast<char*>(vi.base) >= p + 2 * ps && static_cast<char*>(vi.base) <= p + 3 * ps);
+    CHECK(static_cast<char*>(vi.base) + vi.size == p + 4 * ps);
 
     Prot old = Prot::None;
     REQUIRE(vm_protect(p + 2 * ps, ps, Prot::R, &old));
@@ -73,6 +75,7 @@ NXTEST(section_two_views_share_bytes) {
     char* b = static_cast<char*>(section_map(s, 0, 8 * ps, kBase + 0x2000'0000ull, Prot::RW));
     REQUIRE(a == reinterpret_cast<char*>(kBase + 0x1000'0000ull));
     REQUIRE(b == reinterpret_cast<char*>(kBase + 0x2000'0000ull));
+    REQUIRE(vm_commit(a, 8 * ps, Prot::RW));   // Windows: a SEC_RESERVE section's pages are used once committed (memory.cpp's heap does this)
     std::strcpy(a + ps, "shared bytes");
     CHECK(std::strcmp(b + ps, "shared bytes") == 0);
     b[3 * ps] = 42;
@@ -103,6 +106,7 @@ NXTEST(section_view_over_own_reservation_and_back) {
     REQUIRE(a == res);
     char* b = static_cast<char*>(section_map(s, 0, 16 * ps, kBase + 0x3800'0000ull, Prot::RW));   // a second view
     REQUIRE(b != nullptr);
+    REQUIRE(vm_commit(a, 16 * ps, Prot::RW));   // Windows: commit the SEC_RESERVE section's pages before use
     std::strcpy(a + ps, "through a");
     CHECK(std::strcmp(b + ps, "through a") == 0);
     b[5 * ps] = 7;
@@ -123,14 +127,17 @@ NXTEST(section_view_over_own_reservation_and_back) {
     // and it can be committed as private memory (zero filled), then released
     REQUIRE(vm_commit(a, ps, Prot::RW));
     CHECK_EQ(a[ps - 1], char(0));
-    // a view of the second half over part of the reservation: offsets and sizes are independent of the reservation's
     REQUIRE(vm_decommit(a, ps));
+#ifndef _WIN32
+    // a view of the second half over part of the reservation: offsets and sizes are independent of the reservation's (POSIX only:
+    // Windows without placeholders can map a view only over a whole reservation, see os/win/vm.cpp section_map_over)
     char* c = static_cast<char*>(section_map_over(s, 8 * ps, 4 * ps, a + 4 * ps, Prot::R));
     REQUIRE(c == a + 4 * ps);
     CHECK_EQ(c[0], char(0));   // section byte 8*ps: untouched
     b[8 * ps + 1] = 9;
     CHECK_EQ(c[1], char(9));
     REQUIRE(section_unmap_to_reserved(c, 4 * ps));
+#endif
     CHECK(section_unmap(b, 16 * ps));
     section_close(s);
     CHECK(vm_release(res, 16 * ps));
