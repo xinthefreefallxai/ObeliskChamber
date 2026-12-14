@@ -1881,7 +1881,7 @@ def mod_code_entries(plain, layout, ranges):
     the applied mods patched (memory offsets, write_plain_ranges). Scanned: every patched word in .text, then the code a branch reaches
     in a patched range of .data (an emulator runs it; here it becomes a code range ending where that patched range ends). Kept: a
     branch or address into another module's .text (mapped through Eden's layout), and a branch into a patched range of any module's
-    .data. A branch inside a module's own .text is left to the lifter's own discovery, as before."""
+    .data; an ADR directly followed by B or BR (a call made by hand, the routine returning with BR of that register) counts as a branch. A branch inside a module's own .text is left to the lifter's own discovery, as before."""
     mods = {}
     for name, base, _, _ in layout:
         path = os.path.join(plain, next(m[1] for m in MODULES if m[0] == name))
@@ -1911,6 +1911,41 @@ def mod_code_entries(plain, layout, ranges):
         base, _, segs, _ = mods[name]
         return segs[0][1] <= a - base < segs[0][1] + segs[0][2]   # text (Set up has grown it over every cave a mod wrote)
 
+    def word(name, a):
+        base, mem = mods[name][0], mods[name][1]
+        return int.from_bytes(mem[a - base:a - base + 4], 'little') if base <= a <= base + len(mem) - 4 else None
+
+    def is_hand_call(name, base, pc, w, after):
+        """A call made by hand (the Chore-less mod's `adr x15, ret; b routine` ... `br x15`, and `adr x13, ret; br x16` ... `br x13`):
+        the ADR's target is a return point, code reached only by an indirect branch. B form: the routine B reaches (following up to 4
+        further B's, 256 words each) must end with BR of the ADR's register; an `adr x0, table; b helper` tail call passing an address
+        does not. BR form (routine unknown): the target must lie just after the BR (within 16 words)."""
+        rd = w & 31
+        imm = sext(((w >> 29) & 3) | (((w >> 5) & 0x7FFFF) << 2), 21)
+        if after & 0xFFFFFC1F == 0xD61F0000:                           # BR
+            return pc + 4 < pc + imm <= pc + 4 + 64
+        if after & 0xFC000000 != 0x14000000:                           # not B
+            return False
+        mname, a = eden_map(layout, base, pc + 4, pc + 4 + sext(after & 0x3FFFFFF, 26) * 4)
+        for _ in range(5):
+            if mname is None:
+                return False
+            for _ in range(256):
+                x = word(mname, a)
+                if x is None:
+                    return False
+                if x & 0xFFFFFC1F == 0xD61F0000:                       # BR xN
+                    return (x >> 5) & 31 == rd
+                if x & 0xFFFFFC1F == 0xD65F0000:                       # RET
+                    return False
+                if x & 0xFC000000 == 0x14000000:                       # B: follow it
+                    mname, a = eden_map(layout, mods[mname][0], a, a + sext(x & 0x3FFFFFF, 26) * 4)
+                    break
+                a += 4
+            else:
+                return False
+        return False
+
     todo = []                             # (module, lo, hi) stretches of mod code to scan
     for name, (base, mem, segs, merged) in mods.items():
         for lo, hi in merged:
@@ -1931,12 +1966,15 @@ def mod_code_entries(plain, layout, ranges):
             w = int.from_bytes(mem[pc - base:pc - base + 4], 'little')
             stops = (w & 0xFC000000 == 0x14000000 or w & 0xFE1FFC1F == 0xD61F0000) and w & 0xFFFFFC1F != 0xD63F0000   # B, BR, RET
             nxt = [int.from_bytes(mem[q - base:q - base + 4], 'little') for q in range(pc + 4, min(pc + 36, base + len(mem) - 3), 4)]
+            hand_call = w & 0x9F000000 == 0x10000000 and bool(nxt) and is_hand_call(name, base, pc, w, nxt[0])
             for kind, t in pcrel_targets(w, pc, nxt):
+                if hand_call:
+                    kind = 'branch'
                 tm, a = eden_map(layout, base, pc, t)
                 if tm is None or a & 3:
                     continue
                 if in_text(tm, a):
-                    if tm != name:
+                    if tm != name or hand_call:   # a return point in the same .text: discovery sees no branch to it either
                         out.setdefault(tm, {}).setdefault(a, 0)
                     continue
                 run = patched_run(tm, a) if kind == 'branch' else None
@@ -2012,12 +2050,6 @@ def lift(runner, exefs, gen, jobs, sites, plain_ranges=None, layout=None, entrie
     for k, (name, nso, base, index, shards) in enumerate(MODULES):
         out = os.path.join(gen, name)
         marker = os.path.join(out, '.lifted')
-        if os.path.isfile(marker):
-            continue
-        progress('lift', k, len(MODULES), 'Translating the game code: %s (%d of %d)' % (name, k + 1, len(MODULES)))
-        if os.path.isdir(out):
-            shutil.rmtree(out)
-        os.makedirs(out)
         args = ['lift', os.path.join(exefs, nso), out, '--name', name, '--base', hex(base), '--shards', str(module_shards(name, shards)),
                 '--jobs', str(jobs), '--game', 'fefw', '--index', str(index)]
         if name == 'main':
@@ -2028,11 +2060,24 @@ def lift(runner, exefs, gen, jobs, sites, plain_ranges=None, layout=None, entrie
                 args += ['--layout', layout]
         if (entries or {}).get(name):
             args += ['--entries', entries[name]]
+        # the marker holds what the module was lifted from: the arguments, with each input file's contents hashed (the Set up stamp
+        # does not cover the files Set up itself writes, such as the mod entries of [mods] eden_layout); any change lifts it again
+        key = json.dumps([sha256(a) if i and args[i - 1] in ('--sites', '--plain', '--layout', '--entries') and os.path.isfile(a) else a
+                          for i, a in enumerate(args)])
+        if os.path.isfile(marker):
+            with open(marker, encoding='utf-8') as f:
+                if f.read() == key:
+                    continue
+        progress('lift', k, len(MODULES), 'Translating the game code: %s (%d of %d)' % (name, k + 1, len(MODULES)))
+        if os.path.isdir(out):
+            shutil.rmtree(out)
+        os.makedirs(out)
         cmd = [sys.executable, '-I', os.path.abspath(__file__), '--lift-one', json.dumps(args)]
         rc, tail = runner.run(cmd, cwd=RECOMP)
         if rc != 0:
             raise Fail('Translating %s failed (exit %d):\n%s' % (name, rc, tail))
-        open(marker, 'w').write('ok\n')
+        with open(marker, 'w', encoding='utf-8') as f:
+            f.write(key)
     progress('lift', len(MODULES), len(MODULES), 'Game code translated')
 
 

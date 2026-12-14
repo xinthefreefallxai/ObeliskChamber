@@ -1015,6 +1015,62 @@ class EdenLayout(unittest.TestCase):
         got = fb.mod_code_entries(self.plain, layout, {'main': [(0x100, 0x104)], 'sdk': [(DATA[0] + 0x10, DATA[0] + 0x20)]})
         self.assertEqual(got, {'sdk': [(self.SDK + DATA[0] + 0x10, self.SDK + DATA[0] + 0x14)]})   # ends after the ret
 
+    def test_return_point_of_a_hand_made_call_is_an_entry(self):
+        # adr x15, ret_point; b routine ... routine: br x15 (the Chore-less mod's pattern): the return point is reached by a BR
+        layout = fb.eden_layout(self.plain)
+        size = layout[0][3]
+        d = DATA[0]
+        self.poke('main', 0x100, self.bl(self.MAIN + 0x100, self.MAIN + size + d + 0x10))
+        self.poke('sdk', d + 0x10, 0x1000006F)                                          # adr x15, +12 (-> d + 0x1c)
+        self.poke('sdk', d + 0x14, 0x14000003)                                          # b +12 (-> d + 0x20)
+        self.poke('sdk', d + 0x1c, 0xD65F03C0)                                          # return point: ret
+        self.poke('sdk', d + 0x20, 0xD61F01E0)                                          # routine: br x15
+        got = fb.mod_code_entries(self.plain, layout, {'main': [(0x100, 0x104)], 'sdk': [(d + 0x10, d + 0x30)]})
+        S = self.SDK + d
+        self.assertEqual(got, {'sdk': [(S + 0x10, S + 0x18), (S + 0x1c, S + 0x20), (S + 0x20, S + 0x24)]})
+
+    def test_adr_not_followed_by_a_branch_adds_no_data_entry(self):
+        layout = fb.eden_layout(self.plain)
+        size = layout[0][3]
+        d = DATA[0]
+        self.poke('main', 0x100, self.bl(self.MAIN + 0x100, self.MAIN + size + d + 0x10))
+        self.poke('sdk', d + 0x10, 0x1000006F)                                          # adr x15, +12: a table, not a return point
+        self.poke('sdk', d + 0x14, 0xD65F03C0)                                          # ret
+        got = fb.mod_code_entries(self.plain, layout, {'main': [(0x100, 0x104)], 'sdk': [(d + 0x10, d + 0x30)]})
+        self.assertEqual(got, {'sdk': [(self.SDK + d + 0x10, self.SDK + d + 0x18)]})
+
+    def test_return_point_of_a_br_call_is_an_entry(self):
+        layout = fb.eden_layout(self.plain)
+        size = layout[0][3]
+        d = DATA[0]
+        self.poke('main', 0x100, self.bl(self.MAIN + 0x100, self.MAIN + size + d + 0x10))
+        self.poke('sdk', d + 0x10, 0x1000004D)                                          # adr x13, +8 (-> d + 0x18)
+        self.poke('sdk', d + 0x14, 0xD61F0200)                                          # br x16
+        self.poke('sdk', d + 0x18, 0xD65F03C0)                                          # return point: ret
+        got = fb.mod_code_entries(self.plain, layout, {'main': [(0x100, 0x104)], 'sdk': [(d + 0x10, d + 0x30)]})
+        S = self.SDK + d
+        self.assertEqual(got, {'sdk': [(S + 0x10, S + 0x18), (S + 0x18, S + 0x1c)]})
+
+    def test_tail_call_passing_an_address_adds_no_entry(self):
+        layout = fb.eden_layout(self.plain)
+        size = layout[0][3]
+        d = DATA[0]
+        self.poke('main', 0x100, self.bl(self.MAIN + 0x100, self.MAIN + size + d + 0x10))
+        self.poke('sdk', d + 0x10, 0x10000060)                                          # adr x0, +12 (-> d + 0x1c: a table)
+        self.poke('sdk', d + 0x14, 0x14000003)                                          # b +12 (-> d + 0x20)
+        self.poke('sdk', d + 0x20, 0xD65F03C0)                                          # helper: ret
+        got = fb.mod_code_entries(self.plain, layout, {'main': [(0x100, 0x104)], 'sdk': [(d + 0x10, d + 0x30)]})
+        S = self.SDK + d
+        self.assertEqual(got, {'sdk': [(S + 0x10, S + 0x18), (S + 0x20, S + 0x24)]})
+
+    def test_return_point_in_the_same_text_is_an_entry(self):
+        layout = fb.eden_layout(self.plain)
+        self.poke('main', 0x100, 0x1000006F)                                            # adr x15, +12 (-> 0x10c)
+        self.poke('main', 0x104, 0x14000000 | ((0x200 - 0x104) >> 2))                  # b 0x200
+        self.poke('main', 0x200, 0xD61F01E0)                                            # br x15
+        got = fb.mod_code_entries(self.plain, layout, {'main': [(0x100, 0x108)]})
+        self.assertEqual(got, {'main': [(self.MAIN + 0x10c, 0)]})
+
     def test_adrp_pairing_stops_at_another_write(self):
         self.assertEqual(fb.pcrel_targets(0x90000001, 0x1000, [0xD2800021, 0x91004021]), [])    # mov x1, #1 between: no pair
 
