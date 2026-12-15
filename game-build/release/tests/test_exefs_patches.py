@@ -481,6 +481,15 @@ class EmulatorPatchRules(Base):
         self.assertNotEqual(fb.exefs_patch_stamp(plain, {}, 'emulator'), fb.exefs_patch_stamp(rle, {}, 'emulator'))
 
 
+    def test_address_past_32_bits_is_skipped_with_a_note(self):
+        n = []
+        out = self.parse('@nsobid-%s\n@enabled\n10000000000000100 AA\n00001000 BB\n' % BID, n)
+        self.assertEqual(out, [(0x1000, b'\xBB')])
+        self.assertTrue([x for x in n if 'not a 32-bit offset' in x], n)
+        self.assertTrue(fb.exefs_patch_stamp([('m', 'm/exefs/p.pchtxt', out)], {}, 'emulator'))
+        with self.assertRaises(fb.Fail):
+            fb.parse_pchtxt('@nsobid-%s\n@enabled\n10000000000000100 AA\n' % BID, 'm/exefs/p.pchtxt', BID, 'recomp')
+
     def test_title_ending_in_hex_is_written_with_a_note(self):
         # Eden's IPSwitchCompiler reads every line in a block as a patch (strtoul of the line, the last group as the value)
         n = []
@@ -1239,6 +1248,7 @@ class CrossFileJumps(unittest.TestCase):
         adds = [0x91000000 | (0x10 << 10) | (9 << 5), 0x91000001 | (0x40 << 10) | (9 << 5)]
         self.assertEqual(fb.pcrel_targets(0x90000009 | (1 << 29), 0x1000, adds), [('addr', 0x2010), ('addr', 0x2040)])
         self.assertEqual(fb.pcrel_targets(0x90000009 | (1 << 29), 0x1000, [adds[0], 0xD65F03C0, adds[1]]), [('addr', 0x2010)])
+        self.assertEqual(fb.pcrel_targets(0x90000009 | (1 << 29), 0x1000, [0xA94027E0, adds[1]]), [])   # ldp x0, x9, [sp]
 
     def test_own_text_branches_and_data_tables_add_nothing(self):
         layout = fb.emulator_file_layout(self.plain)
