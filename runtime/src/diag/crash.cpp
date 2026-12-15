@@ -287,6 +287,8 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
     }
 
     if (rec->ExceptionCode == kTrapCode) append_bad_call(out, gctx);
+    if (const uint64_t ipc = interp_current_pc())
+        appendf(out, "guest interpreter ([mods] interp_fallback) was at guest pc 0x%llx on this thread\n", static_cast<unsigned long long>(ipc));
 
     // Guest frame chain: lr of the Ctx, then the return address of every frame reachable through x29.
     if (!gctx) {

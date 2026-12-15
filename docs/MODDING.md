@@ -145,8 +145,9 @@ Patches go in `exefs/`, as for an emulator.
   made on it can branch, or build an address with ADR / ADRP, from its code in one file into code it put in another (the padding
   after another file's code, or that file's data). Obelisk Chamber gives each file its own place in memory, so Set up reads such a
   jump as Eden would place the files and the translator sends it to the right place here; code a mod put in a file's data is
-  translated too, when a branch from mod code reaches it (from that branch to its first `B`, `BR` or `RET`). Code in data reached
-  only through a register (`BLR` after `ADR`, a stored pointer) is not found. Absolute pointers stored in data are not moved (they
+  translated too, when a branch from mod code reaches it (from that branch to its first `B`, `BR` or `RET`). Code reached only
+  through a register (`BR` / `BLR` to an address the mod computes, a table of routines, a stored pointer) is not translated; when
+  the game gets there it runs it in an interpreter, slower but as an emulator would (`[mods] interp_fallback`). Absolute pointers stored in data are not moved (they
   would not survive Eden's own address choice either). The layout is Eden's on PC; mods tuned on Android Eden with NCE, or with
   program arguments set, may assume other distances. `[mods] cross_file_jumps = false` turns this off.
 - **Offsets:** IPS offsets count from the start of the NSO file, so the code starts at `0x100`. pchtxt addresses are read the
@@ -454,6 +455,7 @@ These go in `ObeliskChamber.ini`. The defaults suit almost every mod.
 | `[mods] module_patches` | `true` | Patches for `sdk`, `subsdk0`..`subsdk2` and `rtld` (by their build IDs) are applied as for `main`, as on Eden (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
 | `[mods] layered_exefs` | `true` | Whole `main` / `sdk` / `subsdk*` / `rtld` files in a mod's `exefs/` are used when they are the same build as the game's (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
 | `[mods] cross_file_jumps` | `true` | Jumps in mod code from one code file into another are read as Eden lays the files out, and mod code in a file's data is translated (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
+| `[mods] interp_fallback` | `true` | Mod code that Set up did not translate (reached by a computed jump, a table of routines, a return address a mod builds itself) runs in an interpreter instead of stopping the game; the log names each such address once (`[interp]`) |
 | `[mods] patch_rules` | `emulator` | How code patches are read: as Eden (see [4](#4-code-patches-ips-and-pchtxt)). `recomp`: as fefw-recomp and EmblemWeave. A mod's own `mod.ini` line `patch_rules = ...` wins for that mod. Read by Set up |
 | `[mods] exefs_order` | `ignore_case` | Being tested. Order of code patches: by name ignoring case. `case_sensitive`: by name bytes, as Eden. Read by Set up |
 | `[fefw] mod_menu` | `true` | The title screen's **DLC / Mods** menu |
