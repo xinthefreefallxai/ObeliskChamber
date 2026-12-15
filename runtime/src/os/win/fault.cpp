@@ -59,9 +59,16 @@ void fault_remove_handler(void* token) {
 }
 void fault_thread_init() {}
 
+// clang's __try only covers calls it cannot prove never throw (see vm.cpp g_guarded_copy). fn is called through a volatile copy, so
+// LTO can't resolve it to a known function, infer nounwind and drop the handler (or inline fn into the __try body).
+static void guarded_call(void (*fn)(void*), void* arg) {
+    void (*volatile f)(void*) = fn;
+    f(arg);
+}
+
 bool fault_guarded(void (*fn)(void*), void* arg) {
     __try {
-        fn(arg);
+        guarded_call(fn, arg);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;

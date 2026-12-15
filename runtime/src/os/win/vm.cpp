@@ -102,9 +102,15 @@ bool vm_read_guarded(const void* src, void* dst, size_t n) {
     SIZE_T got = 0;
     return ReadProcessMemory(GetCurrentProcess(), src, dst, n, &got) && got == n;
 }
+// clang's __try (synchronous SEH, no -fasync-exceptions) only covers calls that may throw, and it knows memcpy never does: with a
+// direct memcpy the whole __try was dropped (no __C_specific_handler in the -O2 output), so a bad address crashed instead of returning
+// false (Windows ctest, laptop Dec 15: os_vm guarded_copy_survives_bad_addresses SegFault). Calling it through a volatile pointer
+// is a call clang cannot see into, so the handler stays and nothing is inlined into the __try body (also under ThinLTO).
+static void* (*volatile g_guarded_copy)(void*, const void*, size_t) = std::memcpy;
+
 bool vm_write_guarded(void* dst, const void* src, size_t n) {
     __try {          // a direct store: WriteProcessMemory costs tens of milliseconds for an address in the guest heap
-        std::memcpy(dst, src, n);
+        g_guarded_copy(dst, src, n);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
