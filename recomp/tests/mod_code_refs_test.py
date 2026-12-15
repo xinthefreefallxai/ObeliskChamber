@@ -106,6 +106,14 @@ def main():
     # CASP x8, x9 (writes x9 as Rs + 1) and SVC (x0..x7) end it
     assert program.may_write_reg(0x48287C40, 9) and program.may_write_reg(0xD4000001, 0)
     assert not program.may_write_reg(0xB9401122, 9) and not program.may_write_reg(0xF9000120, 9)   # ldr w2 / str x0, [x9]
+    # stores keep their sources: stp x0, x9, [sp] and str x9, [sp, #8] leave x9; ldr x9 / ldp x0, x9 / ldxr x9 write it,
+    # stxr w9 (status) writes it, mov x9 writes it
+    assert not program.may_write_reg(0xA90027E0, 9) and not program.may_write_reg(0xF90007E9, 9)
+    assert program.may_write_reg(0xF94007E9, 9) and program.may_write_reg(0xA94027E0, 9) and program.may_write_reg(0xC85F7C49, 9)
+    assert program.may_write_reg(0xC8097C40, 9) and program.may_write_reg(0xAA0003E9, 9)
+    words2e = dict(words2b)
+    words2e[BASE + stub + 8], words2e[BASE + stub + 12] = 0xA90027E0, add_imm(1, 9, other & 0xFFF)   # stp x0, x9, [sp] between
+    assert BASE + other in program.mod_code_refs(FakeEnv(words2e, [], plain, {}))
     # an ADR into the middle of mod data (the word before is patched and falls through) is not code; after a RET it is
     table = 0x1100
     words3 = {BASE + stub: adr(BASE + stub, BASE + table + 8, 4), BASE + stub + 4: adr(BASE + stub + 4, BASE + table + 16, 5),
