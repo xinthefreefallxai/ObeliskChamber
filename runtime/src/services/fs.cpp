@@ -8,7 +8,11 @@
 //   * Mods: the RomFS mods under [fs] mods (installed_mods(), services_internal.h) are laid over that image (LayeredFS style).
 //   * Add-on content: OpenDataStorageByDataId serves the RomFS of the DLC the player supplied from their own dump ([aoc] dir, default
 //     game/dlc; installed_aoc() in services_internal.h).
-//   * SD card, game card, BIS: absent (the results of a console without them).
+//   * SD card: OpenSdCardFileSystem serves the folder [fs] sd_card_dir (default sdmc, relative to the working directory) as a plain,
+//     unjournalled file system, and IsSdCardInserted / IsSdCardAccessible answer yes, as Eden and yuzu do with their sdmc folder
+//     (mods that keep their own files on the SD card, such as Chore-Less's saved looks, need it). [fs] sd_card = false goes back to a
+//     console without one. Save data on the SD card (space ids 2 and 4) stays absent: the game keeps its saves in the system space.
+//   * Game card, BIS: absent (the results of a console without them).
 // Command ids, argument layouts: Switchbrew "Filesystem services", ScarletNX fs.swipc (GPL-3.0-or-later), Ryujinx IFileSystemProxy (MIT).
 // The commit/recovery design is smo-recomp runtime/fs/nnfs.c (GPL-3.0), see fs_volume.h.
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
@@ -49,6 +53,10 @@ using fs::Volume;
 
 constexpr size_t kPathBuf = 0x301;
 constexpr uint32_t kUnsupportedWrite = fs::rc::kReadOnlyFileSystem;
+
+// [fs] sd_card (default on, mod parity with Eden's sdmc folder) and [fs] sd_card_dir.
+bool sd_card_on() { return config_get_bool("fs", "sd_card", true); }
+std::string sd_card_dir() { return config_get_str("fs", "sd_card_dir", "sdmc"); }
 
 // ---- process-wide state ---------------------------------------------------------------------------------------------------------
 
@@ -710,7 +718,7 @@ std::shared_ptr<Service> make_event_notifier() {
 std::shared_ptr<Service> make_device_operator() {
     return make_iface("nn::fssrv::sf::IDeviceOperator", [](Service& s) {
         s.add_cmd(0, "IsSdCardInserted", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push<uint8_t>(0);
+            rsp.push<uint8_t>(sd_card_on() ? 1 : 0);
             return 0;
         });
         s.add_cmd(200, "IsGameCardInserted", [](Request&, Response& rsp) -> uint32_t {
@@ -846,7 +854,20 @@ std::shared_ptr<Service> make_fsp() {
     s->add_cmd(8, "OpenFileSystemWithId", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(9, "OpenDataFileSystemByProgramId", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(11, "OpenBisFileSystem", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
-    s->add_cmd(18, "OpenSdCardFileSystem", [](Request&, Response&) -> uint32_t { return fs::rc::kPortSdCardNoDevice; });
+    s->add_cmd(18, "OpenSdCardFileSystem", [](Request&, Response& rsp) -> uint32_t {
+        if (!sd_card_on()) return fs::rc::kPortSdCardNoDevice;
+        const std::string dir = sd_card_dir();
+        auto v = std::make_shared<Volume>(dir, false, false, 0);
+        if (!v->ok()) {
+            NXLOG_W("fs", "OpenSdCardFileSystem: cannot use the SD card folder '%s' ([fs] sd_card_dir); answering 'no SD card'", dir.c_str());
+            return fs::rc::kPortSdCardNoDevice;
+        }
+        static std::once_flag logged;
+        std::call_once(logged, [&] { NXLOG_I("fs", "SD card opened: folder '%s' ([fs] sd_card)", dir.c_str()); });
+        diag_note_file("sdmc", dir.c_str());
+        rsp.push_object(make_filesystem(v, "sdmc:"));
+        return 0;
+    });
     s->add_cmd(19, "FormatSdCardFileSystem", [](Request&, Response&) -> uint32_t { return fs::rc::kPortSdCardNoDevice; });
     s->add_cmd(22, "CreateSaveDataFileSystem", [](Request& req, Response&) -> uint32_t {
         if (req.in_size < 0x90) return fs::rc::kInvalidArgument;
@@ -998,7 +1019,7 @@ std::shared_ptr<Service> make_fsp() {
     s->add_cmd(620, "SetSdCardEncryptionSeed", [](Request&, Response&) -> uint32_t { return 0; });
     s->add_cmd(630, "SetSdCardAccessibility", [](Request&, Response&) -> uint32_t { return 0; });
     s->add_cmd(631, "IsSdCardAccessible", [](Request&, Response& rsp) -> uint32_t {
-        rsp.push<uint8_t>(0);
+        rsp.push<uint8_t>(sd_card_on() ? 1 : 0);
         return 0;
     });
     s->add_cmd(800, "GetAndClearFileSystemProxyErrorInfo", [](Request&, Response& rsp) -> uint32_t {

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 
 #include "nxrt/config.h"
 #include "nxrt/services_api.h"
@@ -40,6 +41,7 @@ struct Fixture {
         write(rom / "Worlds" / "b.pak", "bee");
         nxrt::config_set("fs", "romfs", rom.string().c_str());
         nxrt::config_set("fs", "save_dir", save.string().c_str());
+        nxrt::config_set("fs", "sd_card_dir", (dir / "sdmc").string().c_str());
         nxrt::services::reset_all();
     }
     ~Fixture() {
@@ -309,8 +311,9 @@ NXTEST(aoc_storage_by_data_id) {
     CHECK_EQ(s.call(202, Args().u8(0).pad(7).u64(id + 1)).result, kTargetNotFound);   // not supplied
 }
 
-NXTEST(sd_card_is_absent) {
+NXTEST(sd_card_is_absent_when_switched_off) {
     Fixture f;
+    nxrt::config_set("fs", "sd_card", "false");
     Session s = open_fsp();
     CHECK_EQ(s.call(18).result, kSdNoDevice);
     Session op = s.sub(s.call(400));
@@ -320,6 +323,34 @@ NXTEST(sd_card_is_absent) {
     CHECK_EQ(r.get<uint8_t>(0), 0u);
     r = s.call(631);
     CHECK_EQ(r.get<uint8_t>(0), 0u);
+    CHECK(!stdfs::exists(f.dir / "sdmc"));
+}
+
+// [fs] sd_card is on by default (Eden's sdmc folder): the folder is served as a plain file system, writes land on disk at once.
+NXTEST(sd_card_is_a_plain_folder_by_default) {
+    Fixture f;
+    Session s = open_fsp();
+    Session op = s.sub(s.call(400));
+    REQUIRE(op.valid());
+    CHECK_EQ(op.call(0).get<uint8_t>(0), 1u);
+    CHECK_EQ(s.call(631).get<uint8_t>(0), 1u);
+    Reply r = s.call(18);
+    REQUIRE(r.ok());
+    Session fsys = s.sub(r);
+    CHECK(stdfs::is_directory(f.dir / "sdmc"));
+    CHECK(fs_call_path(fsys, 2, "/FEFW-Customizer").ok());                                  // CreateDirectory
+    CHECK(fs_call_path(fsys, 0, "/FEFW-Customizer/a.look", Args().u32(0).pad(4).i64(0)).ok());
+    r = fs_call_path(fsys, 8, "/FEFW-Customizer/a.look", Args().u32(6));                     // write | append
+    REQUIRE(r.ok());
+    {
+        Session file = fsys.sub(r);
+        const char data[4] = {'L', 'O', 'O', 'K'};
+        CHECK(file.call(1, Args().u32(1).pad(4).i64(0).i64(4).buf_a(data, 4)).ok());
+    }
+    std::ifstream in(f.dir / "sdmc" / "FEFW-Customizer" / "a.look", std::ios::binary);   // no Commit needed
+    std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK_EQ(got, std::string("LOOK"));
+    CHECK_EQ(open_save(s, attr(1, 1, 1), 4).result, kSdNoDevice);                          // SD save data stays absent
 }
 
 NXTEST(save_open_missing_then_create_open_write_commit) {
