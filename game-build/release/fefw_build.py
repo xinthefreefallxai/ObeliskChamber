@@ -1156,6 +1156,38 @@ def clip_patches_to_image_end(files, img_end, mname='main'):
     return out, notes
 
 
+def may_write_reg(x, r):
+    """Whether instruction word x may change general register r, or ends the run of code after an ADRP of it (when unsure, yes):
+    B / BL, BR / BLR / RET (a call may clobber it); SVC (results in x0..x7); outside loads and stores, an instruction whose Rd
+    (bits 0-4) is r. Loads and stores: a load whose destination (Rt, or Rt2 of a pair) is r; a base r written back (pre / post
+    index); the status register (Rs) of a store-exclusive; CAS / CASP's Rs (and Rs + 1), and the pair exclusives conservatively.
+    A store's source (`stp x0, x9, [sp]`) and a plain load or store off r (`ldr w0, [x8, :lo12:g]`) leave it alone. The ADRP + ADD
+    readers (recomp/nxrecomp/program.py adrp_add_targets, game-build/release/fefw_build.py address_targets and pcrel_targets) share it."""
+    if x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000 or x & 0xFFE0001F == 0xD4000001:
+        return True
+    rt, rn, rt2, rs = x & 31, (x >> 5) & 31, (x >> 10) & 31, (x >> 16) & 31
+    if x & 0x0A000000 != 0x08000000:     # not a load or store
+        return rt == r
+    gpr = not x & 0x04000000             # V clear: Rt / Rt2 are general registers
+    if x & 0x3F000000 == 0x08000000:     # exclusives, LDAR / STLR, CAS / CASP
+        if x & 0x00200000:               # o1: CAS, CASP, LDXP / STXP
+            return r in (rt, rt2, rs, (rs + 1) & 31)
+        return r == (rt if x & 0x00400000 else rs)          # L: the loaded register; else a store-exclusive's status
+    if x & 0x3A000000 == 0x28000000:     # LDP / STP (bit 22: load, bit 23: written back)
+        return (gpr and bool(x & 0x00400000) and r in (rt, rt2)) or (r == rn and bool(x & 0x00800000))
+    if x & 0x3B000000 == 0x18000000:     # load literal
+        return gpr and r == rt
+    if x & 0x3B200C00 == 0x38200000:     # atomic memory operations (LDADD, SWP, ...): Rt gets the old value
+        return gpr and r == rt
+    if x & 0x3A000000 == 0x38000000:     # single register: opc (bits 23-22) 00 is a store
+        load = gpr and bool(x & 0x00C00000) and r == rt
+        back = x & 0x3B200000 == 0x38000000 and bool(x & 0x400) and r == rn      # 9-bit offset, bits 11-10 01 post / 11 pre index
+        return load or back
+    if x & 0xBE000000 == 0x0C000000:     # SIMD LD1..LD4 / ST1..ST4 (bit 23: post index)
+        return r == rn and bool(x & 0x00800000)
+    return r in (rt, rn, rt2, rs)        # anything else: when unsure, yes
+
+
 def address_targets(text, ts, pc):
     """The addresses an ADR at pc makes, or an ADRP at pc with each ADD (64-bit, immediate, unshifted) of the same register within the
     next 8 instructions, up to where the register may stop holding the page (may_write_reg), as recomp/nxrecomp/program.py
@@ -1911,38 +1943,6 @@ def map_cross_file_target(layout, base, pc, target):
         if off <= t < off + size:
             return name, b + (t - off)
     return None, target
-
-
-def may_write_reg(x, r):
-    """Whether instruction word x may change general register r, or ends the run of code after an ADRP of it (when unsure, yes):
-    B / BL, BR / BLR / RET (a call may clobber it); SVC (results in x0..x7); outside loads and stores, an instruction whose Rd
-    (bits 0-4) is r. Loads and stores: a load whose destination (Rt, or Rt2 of a pair) is r; a base r written back (pre / post
-    index); the status register (Rs) of a store-exclusive; CAS / CASP's Rs (and Rs + 1), and the pair exclusives conservatively.
-    A store's source (`stp x0, x9, [sp]`) and a plain load or store off r (`ldr w0, [x8, :lo12:g]`) leave it alone. The ADRP + ADD
-    readers (recomp/nxrecomp/program.py adrp_add_targets, game-build/release/fefw_build.py address_targets and pcrel_targets) share it."""
-    if x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000 or x & 0xFFE0001F == 0xD4000001:
-        return True
-    rt, rn, rt2, rs = x & 31, (x >> 5) & 31, (x >> 10) & 31, (x >> 16) & 31
-    if x & 0x0A000000 != 0x08000000:     # not a load or store
-        return rt == r
-    gpr = not x & 0x04000000             # V clear: Rt / Rt2 are general registers
-    if x & 0x3F000000 == 0x08000000:     # exclusives, LDAR / STLR, CAS / CASP
-        if x & 0x00200000:               # o1: CAS, CASP, LDXP / STXP
-            return r in (rt, rt2, rs, (rs + 1) & 31)
-        return r == (rt if x & 0x00400000 else rs)          # L: the loaded register; else a store-exclusive's status
-    if x & 0x3A000000 == 0x28000000:     # LDP / STP (bit 22: load, bit 23: written back)
-        return (gpr and bool(x & 0x00400000) and r in (rt, rt2)) or (r == rn and bool(x & 0x00800000))
-    if x & 0x3B000000 == 0x18000000:     # load literal
-        return gpr and r == rt
-    if x & 0x3B200C00 == 0x38200000:     # atomic memory operations (LDADD, SWP, ...): Rt gets the old value
-        return gpr and r == rt
-    if x & 0x3A000000 == 0x38000000:     # single register: opc (bits 23-22) 00 is a store
-        load = gpr and bool(x & 0x00C00000) and r == rt
-        back = x & 0x3B200000 == 0x38000000 and bool(x & 0x400) and r == rn      # 9-bit offset, bits 11-10 01 post / 11 pre index
-        return load or back
-    if x & 0xBE000000 == 0x0C000000:     # SIMD LD1..LD4 / ST1..ST4 (bit 23: post index)
-        return r == rn and bool(x & 0x00800000)
-    return r in (rt, rn, rt2, rs)        # anything else: when unsure, yes
 
 
 def pcrel_targets(w, pc, next_words=()):
