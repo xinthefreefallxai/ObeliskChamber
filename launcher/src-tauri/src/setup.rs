@@ -577,11 +577,24 @@ fn lighting_stamp(p: &Paths) -> PathBuf {
     p.edited().join("setup.json")
 }
 
-/// The edit is wanted and the tool ran on these shaders, or it is not wanted and no edited module is left.
+/// The marker written when the tool ran but a tool it needs failed (it exits with EXIT_RETRY and lists them under "failed" in edit.json):
+/// the game plays with the translated shader, and the next Set up runs the tool again.
+fn lighting_retry_marker(p: &Paths) -> serde_json::Value {
+    let mut m = lighting_marker(p);
+    m["retry"] = serde_json::Value::Bool(true);
+    m
+}
+
+fn lighting_have(p: &Paths) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(lighting_stamp(p)).unwrap_or_default()).unwrap_or_default()
+}
+
+/// The edit is wanted and the tool ran on these shaders (a run waiting for a retry counts: the lighting edit never holds back Play), or
+/// it is not wanted and no edited module is left.
 fn lighting_ok(p: &Paths) -> bool {
     if p.lighting_edit {
-        let have: serde_json::Value = serde_json::from_str(&fs::read_to_string(lighting_stamp(p)).unwrap_or_default()).unwrap_or_default();
-        have == lighting_marker(p)
+        let have = lighting_have(p);
+        have == lighting_marker(p) || have == lighting_retry_marker(p)
     } else {
         !edited_modules(p).iter().any(|f| f.is_file())
     }
@@ -597,7 +610,8 @@ fn edited_modules(p: &Paths) -> Vec<PathBuf> {
 /// cannot run or leaves the shader alone, the log says so and the game uses the translated shader.
 fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
     // (lighting_edit is always true from the launcher now; false is left for tests and for a caller that wants the translated shader)
-    if lighting_ok(p) {
+    // a run that is waiting for a retry is not done here: every Set up tries it again
+    if if p.lighting_edit { lighting_have(p) == lighting_marker(p) } else { lighting_ok(p) } {
         return Ok(true);
     }
     if !p.lighting_edit {
@@ -614,15 +628,33 @@ fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
     } else {
         let mut c = Command::new(p.python());
         c.arg("-I").arg(p.lighting_tool()).arg("--spirv").arg(p.spirv()).arg("--out").arg(p.edited());
+        let _ = fs::remove_file(lighting_stamp(p)); // no marker while the tool runs
+        let _ = fs::remove_file(p.edited().join("edit.json")); // and no "failed" list from an earlier run
         match r.run("shaders", "Editing the lighting shader", c, cwd) {
             Ok(true) => {}
             Ok(false) => return Ok(false),
-            Err(e) => r.log(vec![format!("Lighting shader edit: the tool did not finish ({}). The game uses the translated shader.", e.lines().next().unwrap_or(""))]),
+            Err(e) => {
+                let first = e.lines().next().unwrap_or("").to_string();
+                if lighting_tool_failed(p) {
+                    // a tool did not run, crashed or refused a shader the edit was measured on: retried at the next Set up
+                    r.log(vec![format!("Lighting shader edit: a tool it needs failed ({first}). The game uses the translated shader; the next Set up tries again.")]);
+                    let _ = fs::create_dir_all(p.edited());
+                    fs::write(lighting_stamp(p), lighting_retry_marker(p).to_string()).map_err(|e| e.to_string())?;
+                    return Ok(true);
+                }
+                r.log(vec![format!("Lighting shader edit: the tool did not finish ({first}). The game uses the translated shader.")]);
+            }
         }
     }
     let _ = fs::create_dir_all(p.edited());
     fs::write(lighting_stamp(p), lighting_marker(p).to_string()).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// The tool's edit.json lists shaders it could not edit because a tool failed (lighting_edit.py's ToolFail, exit EXIT_RETRY).
+fn lighting_tool_failed(p: &Paths) -> bool {
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(p.edited().join("edit.json")).unwrap_or_default()).unwrap_or_default();
+    v["failed"].as_object().is_some_and(|m| !m.is_empty())
 }
 
 /// What is done already, step by step (the page's checklist).
@@ -1373,6 +1405,36 @@ mod tests {
         nso[0x18..0x1C].copy_from_slice(&0x1000u32.to_le_bytes());
         fs::write(p.plain_exefs().join("main"), &nso).unwrap();
         check("@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\nmidhook 0x7100002000\n", "0x7100002000 is outside main's code");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A lighting run whose tools failed (edit.json "failed") leaves a retry marker: Play is not held back, but the step runs again.
+    #[test]
+    fn lighting_retry_marker_counts_for_play_not_for_the_step() {
+        let root = std::env::temp_dir().join(format!("fefw-lighting-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let p = Paths {
+            repo: root.join("repo"),
+            exefs: root.join("dump"),
+            romfs: root.join("dump"),
+            dlc: None,
+            game_dir: root.join("play"),
+            package: None,
+            lighting_edit: true,
+        };
+        fs::create_dir_all(p.edited()).unwrap();
+        assert!(!lighting_tool_failed(&p)); // no edit.json
+        fs::write(p.edited().join("edit.json"), r#"{"tool_version": 4, "shaders": {}, "left_alone": {}, "failed": {}}"#).unwrap();
+        assert!(!lighting_tool_failed(&p));
+        fs::write(p.edited().join("edit.json"), r#"{"tool_version": 4, "shaders": {}, "left_alone": {}, "failed": {"6385c299": "glslang did not run"}}"#).unwrap();
+        assert!(lighting_tool_failed(&p));
+        assert!(!lighting_ok(&p)); // no marker
+        fs::write(lighting_stamp(&p), lighting_retry_marker(&p).to_string()).unwrap();
+        assert!(lighting_ok(&p)); // Set up counts as finished: the game uses the translated shader
+        assert_ne!(lighting_have(&p), lighting_marker(&p)); // lighting_step's own check: it runs the tool again
+        fs::write(lighting_stamp(&p), lighting_marker(&p).to_string()).unwrap();
+        assert!(lighting_ok(&p));
+        assert_eq!(lighting_have(&p), lighting_marker(&p));
         let _ = fs::remove_dir_all(&root);
     }
 }

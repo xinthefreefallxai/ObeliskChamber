@@ -460,6 +460,8 @@ class ShaderStampTests(unittest.TestCase):
 
         # the real edit_one: a failing spirv-cross on a shader the edit is meant for is a tool failure; on a shader it was not
         # measured on, the edit is taken not to fit and the shader is left alone (not retried every run)
+        if os.name == 'nt':
+            return   # the stand-in tools below are POSIX executables (/bin/false, a shell script)
         h = next(iter(L.TARGETS))
         self.put(os.path.join(self.inst.spirv, h + '.spv'), struct.pack('<5I', 0x07230203, 0x10000, 0, 8, 0))
         L2 = importlib.util.module_from_spec(spec)
@@ -470,6 +472,17 @@ class ShaderStampTests(unittest.TestCase):
         r = L2.edit_one(h, self.inst.spirv, out, '/bin/false', '/bin/false', False, None, verify='/bin/true')
         self.assertIsInstance(r, str)
         self.assertIn('left alone', r)
+        # a tool that does not run (missing, no permission, timeout, crash) is retried on an unmeasured shader too
+        missing = os.path.join(self.tmp, 'no-such-spirv-cross')
+        with self.assertRaises(L2.ToolFail) as cm:
+            L2.edit_one(h, self.inst.spirv, out, missing, missing, False, None, verify='/bin/true')
+        self.assertNotIsInstance(cm.exception, L2.ToolReject)
+        crash = os.path.join(self.tmp, 'crash.sh')
+        self.put(crash, b'#!/bin/sh\nkill -SEGV $$\n')
+        os.chmod(crash, 0o755)
+        with self.assertRaises(L2.ToolFail) as cm:
+            L2.edit_one(h, self.inst.spirv, out, crash, crash, False, None, verify='/bin/true')
+        self.assertNotIsInstance(cm.exception, L2.ToolReject)
 
 
 class VersionTests(unittest.TestCase):

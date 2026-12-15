@@ -72,6 +72,12 @@ class ToolFail(Exception):
     so the run ends with EXIT_RETRY: Set up writes no marker and tries again next time (the game uses the translated shader meanwhile)."""
 
 
+class ToolReject(ToolFail):
+    """spirv-cross or glslang ran and refused this shader. On a shader the edit was measured on that means a broken tool (retried); on
+    one it was not measured on, the edit most likely does not fit it and the shader is left alone. A tool that did not run or timed out
+    is a plain ToolFail and always retried."""
+
+
 EXIT_RETRY = 3
 
 
@@ -410,6 +416,8 @@ def run(cmd):
                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except (OSError, subprocess.TimeoutExpired) as e:
         raise ToolFail(f"{os.path.basename(cmd[0])} did not run ({e})")
+    if r.returncode < 0 or r.returncode >= 0xC0000000:   # killed by a signal (POSIX) or an NTSTATUS crash code (Windows): not a refusal
+        raise ToolFail(f"{os.path.basename(cmd[0])} crashed (exit {r.returncode})")
     return r.returncode, r.stdout.strip()
 
 
@@ -431,12 +439,12 @@ def make_module(path, data, edits, cross, glslang, tmp, keep=None, h=''):
     if not os.path.isfile(frag):
         rc, out = run([cross, path, '--version', '450', '--vulkan-semantics', '--output', frag])
         if rc != 0 or not os.path.isfile(frag):
-            raise ToolFail(f"spirv-cross could not decompile it: {out.splitlines()[-1] if out else rc}")
+            raise ToolReject(f"spirv-cross could not decompile it: {out.splitlines()[-1] if out else rc}")
     text, notes = edit_text(open(frag, encoding='utf-8').read(), edits)
     open(edited, 'w', encoding='utf-8', newline='\n').write(text)
     rc, out = run([glslang, '-V', '--target-env', 'vulkan1.1', '-S', 'frag', edited, '-o', spv])
     if rc != 0 or not os.path.isfile(spv):
-        raise ToolFail(f"glslang could not compile the edited shader: {out.splitlines()[-1] if out else rc}")
+        raise ToolReject(f"glslang could not compile the edited shader: {out.splitlines()[-1] if out else rc}")
     new = open(spv, 'rb').read()
     check_same_interface(data, new)
     if keep:
@@ -507,9 +515,9 @@ def edit_one(h, spirv_dir, out_dir, cross, glslang, allow_untested, keep, edits=
                 return why + "; none of these edits can be checked by the verifier. The game uses the translated shader as before."
             try:
                 new, notes = make_module(path, data, exact, cross, glslang, tmp, keep, h)
-            except (Skip, ToolFail) as e:
-                # on a shader the edit was not measured on, spirv-cross or glslang failing most likely means the edit does not fit it
-                # (it would fail the same way every run), so it is left alone rather than retried
+            except (Skip, ToolReject) as e:
+                # on a shader the edit was not measured on, spirv-cross or glslang refusing it most likely means the edit does not fit
+                # (it would fail the same way every run), so it is left alone; a tool that did not run (ToolFail) is retried
                 return why + f"; the edit does not fit it ({e}). The game uses the translated shader as before."
             print(f"lighting shader edit: {h}: checking the edit on your translated shader with the shader verifier (up to 5 minutes)", flush=True)
             status, detail = verify_exact(verify, spirv_dir, h, new, tmp)
