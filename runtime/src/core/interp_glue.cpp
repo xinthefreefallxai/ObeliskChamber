@@ -6,6 +6,7 @@
 // table, code it placed in .data or after a module's text), as an emulator would run them. A target outside every module (address
 // 0, a heap pointer) still traps as before; a garbage target inside a module (a freed object's vtable slot) now runs until the
 // interpreter meets something it cannot run, and the crash report then names both the bad call and the interpreted guest pc. Each address the interpreter is entered at is logged once, so a mod's log shows which of its code was not lifted.
+#include "interp/eden_layout.h"
 #include "interp/interp.h"
 
 #include <mutex>
@@ -65,21 +66,9 @@ const nxi::Host kHost = {known, dispatch_call, readable, fail, entered};
 // Env.pcrel, from the layout Set up writes for the same patched NSOs); the interpreter maps them the same way, so mod code computes
 // the same addresses whether it runs lifted or interpreted. Unmodded code never reaches outside its own module, so mapping every
 // out-of-module target, as here, changes nothing for it.
-struct Span {
-    uint64_t base, eden, size;
-};
-std::vector<Span> g_layout;               // modules() in load order, written once before the first interpreted instruction
+std::vector<nxi::EdenSpan> g_layout;      // modules() in load order, written once before the first interpreted instruction
 
-uint64_t eden_pcrel(uint64_t pc, uint64_t target) {
-    const Span* me = nullptr;
-    for (const Span& s : g_layout)
-        if (pc - s.base < s.size) me = &s;
-    if (!me || target - me->base < me->size) return target;
-    const uint64_t t = me->eden + (target - me->base);   // the target as an offset in Eden's layout (wraps as unsigned, like the lifter's ints)
-    for (const Span& s : g_layout)
-        if (t - s.eden < s.size) return s.base + (t - s.eden);
-    return target;
-}
+uint64_t eden_pcrel(uint64_t pc, uint64_t target) { return nxi::eden_map(g_layout.data(), g_layout.size(), pc, target); }
 
 void setup_layout() {
     if (!config_get_bool("mods", "eden_layout", true)) return;

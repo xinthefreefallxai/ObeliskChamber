@@ -16,12 +16,12 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## game-build/release
 
-- `fefw_build.py` (2497) First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
+- `fefw_build.py` (2532) First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
 - `object_cache_test.py` (84) Ported from fefw-recomp #208 (metrist38).
 
 ## game-build/release/tests
 
-- `test_exefs_patches.py` (1139) Tests of Set up's exefs patch handling (fefw_build.py) on a synthetic NSO: patches inside a segment, code caves in the padding after text, mods left out instead of failing Set u...
+- `test_exefs_patches.py` (1205) Tests of Set up's exefs patch handling (fefw_build.py) on a synthetic NSO: patches inside a segment, code caves in the padding after text, mods left out instead of failing Set u...
 
 ## game-build/scripts
 
@@ -63,8 +63,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `locale.rs` (112) Language packs: plain data files next to the launcher, `<launcher folder>/locales/<code>.json`.
 - `main.rs` (1401) Launcher for the fefw recomp (ObeliskChamber.exe).
 - `mod_browse.rs` (872) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
-- `mod_install.rs` (1599) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
-- `mods.rs` (963) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
+- `mod_install.rs` (1681) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
+- `mods.rs` (994) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
 - `nup.rs` (267) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
 - `pipelines.rs` (403) The pipeline build before play (S1). `ObeliskChamber.exe --build-pipelines` builds every pipeline the player's own earlier sessions recorded (pipeline_keys.bin in the run folder...
 - `play.rs` (487) Starts ObeliskChamber.exe in the run folder, watches it, and reports how it ended.
@@ -216,9 +216,9 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `abi_glue.cpp` (100) The runtime-provided half of the generated-code ABI (recomp/include/nxrecomp/ctx.h, ABI version 2, section "runtime-provided"): call_indirect, host_import, guest_trap, guest_uni...
 - `boot_gpu.cpp` (18) [boot] gpu_thread: the wait every graphics entry point takes first (nxrt/boot_gpu.h).
 - `build_info.cpp` (16)
-- `dispatch.cpp` (439) Function table + HLE thunks. Pattern from smo-recomp runtime/core/hostrt.c (open-addressing hash, hostfn thunks) and SuperMarioWonderRecomp runtime/src/loader.cpp (thunks, loggi...
+- `dispatch.cpp` (442) Function table + HLE thunks. Pattern from smo-recomp runtime/core/hostrt.c (open-addressing hash, hostfn thunks) and SuperMarioWonderRecomp runtime/src/loader.cpp (thunks, loggi...
 - `hooks.cpp` (251) Site hooks (hooks.h): nx_site_inline / nx_site_midhook / nx_hook_entry, the runtime half of the lifter's site lists.
-- `interp_glue.cpp` (71) [mods] interp_fallback: guest code with no lifted function runs in the guest interpreter (core/interp/interp.h) instead of stopping the game.
+- `interp_glue.cpp` (100) [mods] interp_fallback: guest code with no lifted function runs in the guest interpreter (core/interp/interp.h) instead of stopping the game.
 - `nxmodule.cpp` (299) Registry of lifted modules (nxmodule.h) and import resolution for host_import(c, import_id).
 - `pgo.cpp` (32) Profile-guided builds (docs/PGO.md). See nxrt/pgo.h.
 - `runtime.cpp` (144)
@@ -226,8 +226,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## runtime/src/core/interp
 
-- `interp.cpp` (139) Guest interpreter: the run loop, instruction groups, branches and system instructions (interp.h).
-- `interp.h` (83) Guest interpreter: runs AArch64 code that Set up did not lift ([mods] interp_fallback).
+- `interp.cpp` (145) Guest interpreter: the run loop, instruction groups, branches and system instructions (interp.h).
+- `interp.h` (90) Guest interpreter: runs AArch64 code that Set up did not lift ([mods] interp_fallback).
 - `interp_fp.cpp` (169) Guest interpreter group "fp" (interp.h): scalar floating point, FP <-> integer and FP <-> fixed point (bit 30 = 0, bits 28..24 = 11110 or 11111).
 - `interp_int.cpp` (261) Guest interpreter group "int" (interp.h): A64 data processing, immediate (op0 = 100x) and register (op0 = x101), ARMv8.0 as the Cortex-A57 has it (CRC32 included;
 - `interp_ldst.cpp` (376) Guest interpreter group "ldst" (interp.h): every load and store (op0 = x1x0).
@@ -521,7 +521,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `audio_wav.cpp` (292) 16-bit PCM WAV writer (WavWriter) and the tee sink behind [audio] wav_dump (include/nxrt/audio_sink.h).
 - `audio_xaudio2.cpp` (612) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
 - `common.cpp` (614) Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
-- `fs.cpp` (1139) fsp-srv (S3c): the file system service of the application.
+- `fs.cpp` (1150) fsp-srv (S3c): the file system service of the application.
 - `fs_romfs.cpp` (1201) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
 - `fs_romfs.h` (111) A RomFS image synthesised from a host folder: the byte-addressed storage nn::fs::MountRom reads (fsp-srv OpenDataStorageByCurrentProcess returns it as an IStorage;
 - `fs_volume.cpp` (857) Host-folder volumes for fsp-srv; see fs_volume.h for the model.

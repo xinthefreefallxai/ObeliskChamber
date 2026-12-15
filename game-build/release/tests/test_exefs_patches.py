@@ -927,12 +927,14 @@ class LayeredExeFS(unittest.TestCase):
         self.assertEqual((out, left), ({}, {}))                      # no changed bytes
         self.assertEqual(grows, {'main': ('a', 0x4000)})
         self.assertTrue(any('image 0x4000 bytes long' in n for n in notes))
+        self.assertFalse(any('is the same as' in n for n in notes))   # it changes the module's size
         plain, build = os.path.join(self.game, 'plain'), os.path.join(self.game, 'build')
         os.makedirs(build)
         say = fb.say
         fb.say = lambda *a: None
         try:
-            fb.apply_mod_patches(self.dump, plain, build, [], {}, rules, {}, (), [], False, grows)
+            applied, _, _ = fb.apply_mod_patches(self.dump, plain, build, [], {}, rules, {}, (), [], False, grows)
+            self.assertEqual(applied, ['a'])
             with open(os.path.join(plain, 'main'), 'rb') as f:
                 data = f.read()
             self.assertEqual(fb.nso_image_end(data, fb.nso_segments(data)), 0x4000)

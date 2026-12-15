@@ -1769,7 +1769,7 @@ def collect_layered(game, dump_exefs, rules_by_mod, notes=None, modules_on=True)
             out.setdefault(name, []).append((mod, where, recs))
             if notes is not None:
                 notes.append('%s replaces %s (same build): its %d changed range(s) are applied as patches' % (where, n, len(recs)))
-        elif notes is not None:
+        elif notes is not None and mine_end == dump_end:      # only its .bss differs: the note above says what it changes
             notes.append('%s is the same as the game\'s %s' % (where, n))
     return out, left, layered_stamp(picks, modules_on), grows
 
@@ -1824,6 +1824,8 @@ def apply_mod_patches(exefs, plain, build, patches, left_out, rules_by_mod, modu
                      'the notes above about it no longer apply' % (n, again[n]))
     notes[:] = notes_now
     applied = [n for n in applied if n not in drop] + sorted(n for n in mod_applied if n not in drop and n not in applied)
+    # a whole file that changes only the module's size (its .bss) is applied too: the module now ends where the file does
+    applied += sorted({m for m, _ in (grows or {}).values() if m not in drop and m not in applied})
     return applied, drop, plain_ranges
 
 
@@ -2477,7 +2479,7 @@ def main():
             for n in patch_notes[seen:]:
                 progress('verify', 0, 1, 'Note: %s' % n)
             stamp_patches += lstamp
-            used_whole = {m for recs in lmods.values() for m, _, _ in recs}
+            used_whole = {m for recs in lmods.values() for m, _, _ in recs} | {m for m, _ in grows.values()}
             unused = [n for n in unused if n not in used_whole]
             for n in sorted(lleft):
                 if n not in left_out:
