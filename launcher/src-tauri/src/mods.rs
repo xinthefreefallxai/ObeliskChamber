@@ -463,7 +463,8 @@ fn discover(root: &Path) -> Vec<Found> {
             if sub.is_empty() || sub.starts_with('.') {
                 continue;
             }
-            if is_hex_id(&sub) && u64::from_str_radix(&sub, 16).ok() != Some(crate::setup::PROGRAM_ID) {
+            // the game's own title folder, and a DLC's (its mods change that DLC's files, so they are listed too)
+            if is_hex_id(&sub) && !u64::from_str_radix(&sub, 16).is_ok_and(|id| id == crate::setup::PROGRAM_ID || crate::setup::is_dlc_id(id)) {
                 continue;
             }
             let child = if name.is_empty() { sub.clone() } else { format!("{name}/{sub}") };
@@ -513,10 +514,13 @@ pub fn list(game_dir: &Path) -> Snapshot {
     for f in discover(&root) {
         let manifest: Manifest = fs::read(f.dir.join("mod.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let (romfs_on, exefs_on) = read_state(&f.dir);
+        // a DLC's mods change that DLC's files, not the game's: they never clash with the game's mods here
+        let for_dlc = f.folder.split('/').any(|s| is_hex_id(s) && u64::from_str_radix(s, 16).is_ok_and(crate::setup::is_dlc_id));
         // romfslite/ and romfs_ext/ are data parts too (common.cpp find_mods), switched with romfs in mod.ini
         let has_romfs = ["romfs", "romfslite", "romfs_ext"].iter().any(|p| f.dir.join(p).is_dir());
         let has_exefs = f.dir.join("exefs").is_dir();
-        let (patches, dlls, sites) = if has_exefs { exefs_counts(&f.dir.join("exefs")) } else { (0, 0, 0) };
+        // a DLC's mod: its exefs/ is not used (only the DLC's files are changed), so nothing of it is counted as code
+        let (patches, dlls, sites) = if has_exefs && !for_dlc { exefs_counts(&f.dir.join("exefs")) } else { (0, 0, 0) };
         let (mut files, mut bytes) = (0u64, 0u64);
         let mut paths = Vec::new();
         if has_romfs {
@@ -558,14 +562,21 @@ pub fn list(game_dir: &Path) -> Snapshot {
             source_file_id: source.get("file_id").and_then(|v| v.as_str()).map(String::from),
             folder: f.folder,
         });
-        romfs_of.push(if has_romfs && romfs_on && !f.off_by_name { paths } else { Vec::new() });
+        romfs_of.push(if has_romfs && romfs_on && !f.off_by_name && !for_dlc { paths } else { Vec::new() });
     }
     // The game's order: by name bytes (first wins) or ignoring case (last wins), src/services/fs.cpp.
     let mut order: Vec<usize> = (0..mods.len()).collect();
+    // Sorted by the name inside the title folder (contents/<id>/X and <id>/X sort as X, as Eden's load/<id>/X), then the whole path.
     if priority == "first" {
-        order.sort_by(|&a, &b| mods[a].folder.as_bytes().cmp(mods[b].folder.as_bytes()));
+        order.sort_by(|&a, &b| {
+            let (fa, fb) = (&mods[a].folder, &mods[b].folder);
+            (name_in_title(fa).as_bytes(), fa.as_bytes()).cmp(&(name_in_title(fb).as_bytes(), fb.as_bytes()))
+        });
     } else {
-        order.sort_by(|&a, &b| mods[b].folder.to_ascii_lowercase().cmp(&mods[a].folder.to_ascii_lowercase()));
+        order.sort_by(|&a, &b| {
+            let (fa, fb) = (mods[a].folder.to_ascii_lowercase(), mods[b].folder.to_ascii_lowercase());
+            (name_in_title(&fb), fb.as_str()).cmp(&(name_in_title(&fa), fa.as_str()))
+        });
     }
     // first owner of each path in that order wins
     let mut owner: HashMap<String, (usize, String)> = HashMap::new();
@@ -709,6 +720,21 @@ pub fn dir_of(game_dir: &Path, folder: &str) -> Result<PathBuf, String> {
     resolve(game_dir, folder)
 }
 
+/// The name a mod has inside its title folder, as the game's mod_name_in_title (src/services/fs.cpp): "contents/<id>/X" and
+/// "<id>/X" give "X", other names stay.
+fn name_in_title(name: &str) -> &str {
+    let mut from = 0;
+    let mut at = 0;
+    for seg in name.split('/') {
+        let end = at + seg.len();
+        if seg.len() == 16 && seg.bytes().all(|c| c.is_ascii_hexdigit()) {
+            from = end + 1;
+        }
+        at = end + 1;
+    }
+    if from >= name.len() { name } else { &name[from..] }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,6 +768,19 @@ mod tests {
     }
 
     #[test]
+    fn a_dlcs_mods_are_listed_and_never_clash_with_the_games() {
+        let g = tmp();
+        mk(&g, "04007EF01F8AF001/Dlc", &["romfs/Data/a.bin"]);
+        mk(&g, "0100000000000000/Other", &["romfs/Data/a.bin"]);
+        mk(&g, "Game", &["romfs/Data/a.bin"]);
+        let s = list(&g);
+        let names: Vec<&str> = s.mods.iter().map(|m| m.folder.as_str()).collect();
+        assert_eq!(names, vec!["04007EF01F8AF001/Dlc", "Game"]);
+        assert!(s.clashes.is_empty());
+        assert!(crate::setup::is_dlc_id(0x04007EF01F8AF001) && !crate::setup::is_dlc_id(0x04007EF01F8AF000));
+    }
+
+    #[test]
     fn writing_the_parts_keeps_a_mods_own_lines() {
         let g = tmp();
         fs::write(g.join("mod.ini"), "\u{feff}exefs = off\r\npatch_rules = recomp ; made for EmblemWeave\r\nROMFS = off\n# Written by the game's mod menu.\n").unwrap();
@@ -764,6 +803,15 @@ mod tests {
         assert!(bytes.windows(6).any(|w| w == b"; \x83\x82\x83h"));
         assert!(bytes.windows(20).any(|w| w == b"patch_rules = recomp"));
         assert_eq!(read_state(&g), (false, true));
+    }
+
+    #[test]
+    fn name_in_title_drops_the_title_folders() {
+        assert_eq!(name_in_title("contents/0100A6301214E000/Alpha"), "Alpha");
+        assert_eq!(name_in_title("0100A6301214E000/Alpha"), "Alpha");
+        assert_eq!(name_in_title("Zebra"), "Zebra");
+        assert_eq!(name_in_title("My Pack/x"), "My Pack/x");
+        assert_eq!(name_in_title("0100A6301214E000"), "0100A6301214E000");
     }
 
     #[test]

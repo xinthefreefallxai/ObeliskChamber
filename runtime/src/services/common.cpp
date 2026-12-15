@@ -422,7 +422,9 @@ bool exefs_patch_file(const std::filesystem::path& p) {
     const std::wstring ext = p.extension().wstring();
     return _wcsicmp(ext.c_str(), L".ips") == 0 || _wcsicmp(ext.c_str(), L".ips32") == 0 || _wcsicmp(ext.c_str(), L".pchtxt") == 0;
 }
-void find_mods(const std::filesystem::path& dir, const std::string& name, int depth, std::vector<ModInfo>& out) {
+// `aoc_id`: a DLC data id whose title folder is searched too (0: only the game's); `title`: the title folder above `dir`, 0 when none.
+void find_mods(const std::filesystem::path& dir, const std::string& name, int depth, std::vector<ModInfo>& out, uint64_t aoc_id = 0,
+               uint64_t title = 0) {
     namespace stdfs = std::filesystem;
     std::error_code ec;
     // romfslite/ and romfs_ext/ make a mod too, as on Eden (file_sys/patch_manager.cpp lists them as LayeredFS / ExtLayeredFS)
@@ -438,6 +440,7 @@ void find_mods(const std::filesystem::path& dir, const std::string& name, int de
         m.has_romfslite = lite;
         m.has_romfs_ext = ext;
         m.has_exefs = exefs;
+        m.title = title;
         if (exefs) m.exefs_patches = exefs_patch_files(u8str(dir / "exefs"));
         read_mod_state(dir, &m.romfs_on, &m.exefs_on);
         out.push_back(std::move(m));
@@ -451,8 +454,12 @@ void find_mods(const std::filesystem::path& dir, const std::string& name, int de
             if (!sub.empty() && sub[0] != '.') NXLOG_I("mods", "%s%s%s is off (its name starts with %c)", name.c_str(), name.empty() ? "" : "/", sub.c_str(), sub[0]);
             continue;
         }
-        if (is_hex_id(sub) && std::strtoull(sub.c_str(), nullptr, 16) != profile().program_id) continue;   // another title's mods
-        find_mods(e.path(), name.empty() ? sub : name + "/" + sub, depth + 1, out);
+        uint64_t t = title;
+        if (is_hex_id(sub)) {
+            t = std::strtoull(sub.c_str(), nullptr, 16);
+            if (t != profile().program_id && (aoc_id == 0 || t != aoc_id)) continue;   // another title's mods
+        }
+        find_mods(e.path(), name.empty() ? sub : name + "/" + sub, depth + 1, out, aoc_id, t);
     }
 }
 }  // namespace
@@ -474,13 +481,13 @@ bool exefs_patch_files(const std::string& exefs_dir) {
     return false;
 }
 
-std::vector<ModInfo> mods_list() {
+std::vector<ModInfo> mods_list(uint64_t aoc_id) {
     std::vector<ModInfo> out;
     std::error_code ec;
     const std::filesystem::path root = std::filesystem::u8path(mods_dir());
     if (mods_dir().empty() || !std::filesystem::is_directory(root, ec)) return out;
     try {
-        find_mods(root, "", 0, out);
+        find_mods(root, "", 0, out, aoc_id);
     } catch (const std::exception& e) {   // the iterators' increment throws on an I/O error despite ec; boot must not end over the mods folder
         NXLOG_W("mods", "reading %s stopped: %s", mods_dir().c_str(), e.what());
     }
@@ -537,9 +544,9 @@ bool mods_set(const std::string& dir, bool romfs_on, bool exefs_on, std::string*
 }
 
 // The mods that take part in this run: a part switched off in the mod's mod.ini is left out as if its folder were not there.
-std::vector<RomfsMod> installed_mods() {
+std::vector<RomfsMod> installed_mods(uint64_t aoc_id) {
     std::vector<RomfsMod> out;
-    for (const ModInfo& m : mods_list()) {
+    for (const ModInfo& m : mods_list(aoc_id)) {
         const bool romfs = m.has_romfs && m.romfs_on, exefs = m.has_exefs && m.exefs_on;
         if (m.has_romfs && !m.romfs_on) NXLOG_I("mods", "%s: romfs is off (mod.ini)", m.name.c_str());
         if (m.has_exefs && !m.exefs_on) NXLOG_I("mods", "%s: exefs is off (mod.ini)", m.name.c_str());
@@ -551,6 +558,7 @@ std::vector<RomfsMod> installed_mods() {
         r.romfs = romfs && std::filesystem::is_directory(dir / "romfs", ec) ? u8str(dir / "romfs") : std::string();
         r.has_exefs = exefs;
         r.exefs = exefs ? u8str(dir / "exefs") : std::string();
+        r.title = m.title;
         // [fs] romfs_ext (off switch, default on): the romfslite/ and romfs_ext/ folders, as Eden reads them; off leaves them out as before
         if (romfs) {   // has_romfslite / has_romfs_ext are false under [fs] romfs_ext = false (find_mods)
             if (m.has_romfslite) r.romfslite = u8str(dir / "romfslite");

@@ -50,6 +50,7 @@ The defaults handle mods made for Eden, yuzu, fefw-recomp and EmblemWeave the wa
 |---|---|---|---|
 | `[fs] mods` | `mods` | The mods folder | You keep mods elsewhere |
 | `[fs] mod_priority` | `first` | When two mods have the same file, the mod whose folder name sorts first wins, as on Eden | A mod pack was made for the old order: `last` |
+| `[fs] dlc_mods` | `true` | Mods in a folder named after a DLC's ID change that DLC's files, as on Eden | `false` if a mod breaks a DLC and you want to rule this out |
 | `[fs] romfs_ext` | `true` | Mods' `romfslite/` folders and `romfs_ext/` file removals and patches are used, as on Eden | `false` to rule them out while hunting a problem |
 | `[fs] dll_mods` | `true` | Code mods (`*.dll` in a mod's `exefs/`) are loaded | `false` to rule out code mods while hunting a crash |
 | `[fefw] mod_menu` | `true` | **DLC / Mods** on the title screen | `false` for the game's own DLC entry |

@@ -478,8 +478,22 @@ def find_mod_dirs(root, include_off=False):
     if os.path.isdir(root):
         walk(root, '', 0)
     if exefs_order(os.path.dirname(os.path.abspath(root))) == 'case_sensitive':
-        return sorted(out, key=lambda t: t[0])     # name bytes (str order is code-point order, the UTF-8 byte order), as on Eden
-    return sorted(out, key=lambda t: t[0].lower())
+        return sorted(out, key=lambda t: mod_sort_key(t[0]))     # name bytes (str order is code-point order, the UTF-8 byte order), as on Eden
+    return sorted(out, key=lambda t: mod_sort_key(t[0].lower()))
+
+
+def mod_name_in_title(name):
+    """The name a mod has inside its title folder, as the runtime's mod_name_in_title (services/fs.cpp): contents/<id>/X and <id>/X
+    give X, other names stay. Eden sorts a title's mod folders by that name (load/<title id>/<name>)."""
+    parts = name.split('/')
+    last = max((i for i, p in enumerate(parts) if len(p) == 16 and all(c in '0123456789abcdefABCDEF' for c in p)), default=-1)
+    rest = '/'.join(parts[last + 1:])
+    return rest if rest else name
+
+
+def mod_sort_key(name):
+    """Mods sort by their name inside the title folder, then by the whole path (runtime services/fs.cpp, the same key)."""
+    return (mod_name_in_title(name), name)
 
 
 def game_setting(game, section, key, default):

@@ -342,6 +342,17 @@ class ExefsOrder(Base):
         self.assertEqual([n for n, _ in fb.find_mod_dirs(os.path.join(self.game, 'mods'))], ['B', 'a'])
         self.assertEqual(self.winner(), 0x0A)
 
+    def test_a_mod_in_a_title_folder_sorts_by_its_own_name(self):
+        # mods/contents/<id>/Alpha sorts as Alpha (Eden's load/<id>/Alpha), so it comes before a top-level Zebra
+        d = os.path.join(self.game, 'mods', 'contents', '%016X' % fb.PROGRAM_ID, 'Alpha', 'exefs')
+        os.makedirs(d)
+        os.makedirs(os.path.join(self.game, 'mods', 'Zebra', 'exefs'))
+        names = [n for n, _ in fb.find_mod_dirs(os.path.join(self.game, 'mods'))]
+        self.assertLess(names.index('contents/%016X/Alpha' % fb.PROGRAM_ID), names.index('Zebra'))
+        os.environ['NXRT_MODS_EXEFS_ORDER'] = 'case_sensitive'
+        names = [n for n, _ in fb.find_mod_dirs(os.path.join(self.game, 'mods'))]
+        self.assertLess(names.index('contents/%016X/Alpha' % fb.PROGRAM_ID), names.index('Zebra'))
+
     def write_ini(self, text):
         with open(os.path.join(self.game, 'ObeliskChamber.ini'), 'w', encoding='utf-8') as f:
             f.write(text)

@@ -46,6 +46,12 @@ pub const PACKAGE_STEPS: [(&str, &str); 3] = [
 /// The game's program ID (as Set up's fefw_build.py PROGRAM_ID): a mods/ folder named after another title's ID is skipped.
 pub const PROGRAM_ID: u64 = 0x04007EF01F8AE000;
 
+/// Whether `id` is the data id of one of the game's add-on contents (program ID + 0x1000 + index 1..0xFFF): mods in a folder named by
+/// it are laid over that DLC's files, as on Eden (runtime common.cpp mods_list).
+pub fn is_dlc_id(id: u64) -> bool {
+    id & !0xFFF == PROGRAM_ID + 0x1000 && id & 0xFFF != 0
+}
+
 /// Every path the setup and Play use, derived from the checkout (or the release package), the dump and the run folder.
 #[derive(Clone)]
 pub struct Paths {
