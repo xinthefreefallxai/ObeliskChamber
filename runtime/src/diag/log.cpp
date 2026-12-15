@@ -66,7 +66,8 @@ std::atomic<bool> g_have_file{false};      // g_file is open (read without g_mu 
 // busy cores pre-empt holds up the rest the same way. With it on, a line is formatted and timed on the calling thread with no lock held;
 // the repeat limit takes g_smu and the queue g_qmu, each for a few hundred nanoseconds and never across a file write. Errors still go to
 // disk before logf returns (queued, then the queue is written on the calling thread, holding only the file lock g_fmu), so a crash
-// report is complete as before. Lines of different threads can reach the file a few microseconds out of time order. Warnings to stderr
+// report is complete as before. Lines of different threads can reach the file out of time order (a thread pre-empted between taking its
+// time and queueing the line: up to a time slice or more on busy cores), and a repeat-limit summary can follow a later line of its site. Warnings to stderr
 // (none in the game: it has no console) are written outside any log lock. A sink (tests only) is still called under g_mu. Read at log
 // start.
 std::atomic<bool> g_nonblock{false};
@@ -274,9 +275,9 @@ void log_init(const LogOptions& opt) {
 
 void log_shutdown() {
     std::lock_guard<std::recursive_mutex> g(g_mu);
-    drain_sync(nullptr, true);
     std::lock_guard<std::recursive_mutex> f(g_fmu);
-    g_have_file.store(false, std::memory_order_release);
+    g_have_file.store(false, std::memory_order_release);   // [log] nonblock lines stop queueing; what is queued is written below
+    drain_sync(nullptr, true);
     if (g_file) {
         std::fflush(g_file);
         std::fclose(g_file);

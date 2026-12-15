@@ -248,7 +248,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `gauge.cpp` (1030) Gauges and the soak sampler (declared in nxrt/gauge.h).
 - `gpu_diag.cpp` (271) GPU failure diagnostics (declared in nxrt/diag.h), from metrist38's fefw-recomp #100: - the first unexpected Vulkan result, and apart from it the first VK_ERROR_DEVICE_LOST, so ...
 - `ini_merge.cpp` (245) Writing a player's ini back without losing what they wrote (nxrt/config.h ini_merge;
-- `log.cpp` (510)
+- `log.cpp` (511)
 - `memguard.cpp` (289)
 - `registry.cpp` (130) Thread registry and recent-file ring (declared in nxrt/diag.h).
 - `runlog.cpp` (741) Run record for tests (include/nxrt/runlog.h, docs/TESTING.md): the event file, the in-memory ring of the last events, the exit summary, machine telemetry, hitch stack captures a...

@@ -42,6 +42,8 @@ void clear_env() {
     _putenv_s("NXRT_LOG", "");
     _putenv_s("NXRT_LOG_LEVEL", "");
     _putenv_s("NXRT_LOG_PATH", "");
+    _putenv_s("NXRT_LOG_ASYNC", "");
+    _putenv_s("NXRT_LOG_NONBLOCK", "");
     _putenv_s("NXRT_DIAG_WATCHDOG_SECONDS", "");
 }
 
