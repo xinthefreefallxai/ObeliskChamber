@@ -34,12 +34,13 @@ std::FILE* g_file = nullptr;
 std::string g_path;          // path of the open file; empty when none
 LogSink g_sink = nullptr;
 void* g_sink_user = nullptr;
-bool g_to_stderr = true;
-bool g_stderr_all = false;
-uint64_t g_counts[kLevelCount] = {};
+std::atomic<bool> g_sink_set{false};      // g_sink is not null (read without g_mu by the [log] nonblock path)
+std::atomic<bool> g_to_stderr{true};
+std::atomic<bool> g_stderr_all{false};
+std::atomic<uint64_t> g_counts[kLevelCount] = {};
 unsigned g_since_flush = 0;
-long long g_freq = 1;
-long long g_t0 = 0;         // QueryPerformanceCounter at log_init
+std::atomic<long long> g_freq{1};
+std::atomic<long long> g_t0{0};           // QueryPerformanceCounter at log_init
 
 thread_local char t_name[64] = {};
 
@@ -53,19 +54,62 @@ std::mutex g_qmu;
 std::condition_variable g_qcv;
 std::vector<std::string> g_queue;          // formatted lines, newline included
 bool g_queue_flush = false;                // a queued warning: the writer flushes after this batch
-bool g_writer_started = false;
+std::atomic<bool> g_writer_started{false};
 int g_async = -1;                          // -1: not read yet
+std::atomic<bool> g_have_file{false};      // g_file is open (read without g_mu by the [log] nonblock path)
+
+// [log] nonblock (default false; env NXRT_LOG_NONBLOCK; only with [log] async): a thread that logs no longer takes g_mu. The Dec 7 2026
+// 4-core laptop runs showed every thread that logged (the audio thread, nvn-render) stalled 70-660 ms with no CPU time at each load,
+// queued on g_mu, while threads that did not log ran on (the audio thread has had its own queue since c3dad46; this is the same for
+// every thread). Under g_mu a line could wait for the file: an error writes the queue and flushes on the calling thread while holding it,
+// behind the writer's own batch and flush, and every other thread's next line then waited for both; a holder at normal priority that 4
+// busy cores pre-empt holds up the rest the same way. With it on, a line is formatted and timed on the calling thread with no lock held;
+// the repeat limit takes g_smu and the queue g_qmu, each for a few hundred nanoseconds and never across a file write. Errors still go to
+// disk before logf returns (queued, then the queue is written on the calling thread, holding only the file lock g_fmu), so a crash
+// report is complete as before. Lines of different threads can reach the file a few microseconds out of time order. Warnings to stderr
+// (none in the game: it has no console) are written outside any log lock. A sink (tests only) is still called under g_mu. Read at log
+// start.
+std::atomic<bool> g_nonblock{false};
+std::mutex g_smu;                          // g_sites (the repeat limit), on both paths
 
 // [log] repeat_limit (default 30; env NXRT_LOG_REPEAT_LIMIT; 0 = off): at most this many Info / Debug / Trace lines from one call site
 // (one format string) in 10 s; the rest are counted and named in one line when the site logs again after the window. Errors, warnings
 // and the start-up settings dump (tag "config") are never held back.
-int g_repeat_limit = -1;
+std::atomic<int> g_repeat_limit{-1};
 struct Site {
     long long window_start = 0;     // QPC
     unsigned lines = 0, dropped = 0;
     const char* tag = nullptr;
 };
-std::unordered_map<const char*, Site> g_sites;   // g_mu held
+std::unordered_map<const char*, Site> g_sites;   // g_smu held
+
+// The repeat limit for one line: false when it is left out. `note` gets the summary line of lines left out before, when one is due.
+bool repeat_pass(int li, const char* tag, const char* fmt, std::string& note) {
+    const int limit = g_repeat_limit.load(std::memory_order_relaxed);
+    // the start-up settings dump ("config" lines, all from one format) is always kept whole
+    if (limit <= 0 || li <= static_cast<int>(LogLevel::Warn) || !fmt || (tag && std::strcmp(tag, "config") == 0)) return true;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    std::lock_guard<std::mutex> s(g_smu);
+    Site& st = g_sites[fmt];
+    if (!st.lines || now.QuadPart - st.window_start >= 10 * g_freq.load(std::memory_order_relaxed)) {
+        if (st.dropped) {
+            char b[200];
+            std::snprintf(b, sizeof b, "log: %u more lines from %s's \"%.60s\" in 10 s were left out ([log] repeat_limit = %d)", st.dropped,
+                          st.tag ? st.tag : "?", fmt, limit);
+            note = b;
+        }
+        st.window_start = now.QuadPart;
+        st.lines = 0;
+        st.dropped = 0;
+        st.tag = tag;
+    }
+    if (++st.lines > static_cast<unsigned>(limit)) {
+        st.dropped++;
+        return false;
+    }
+    return true;
+}
 
 // The file part of one batch. g_fmu held.
 void write_lines_locked(const std::vector<std::string>& lines, bool flush) {
@@ -111,6 +155,10 @@ void writer_loop() {
 
 bool async_on() { return g_async > 0; }   // g_mu held
 
+void start_writer() {
+    if (!g_writer_started.load(std::memory_order_acquire) && !g_writer_started.exchange(true)) std::thread(writer_loop).detach();
+}
+
 struct Resolved {
     std::string path;
     LogLevel level;
@@ -118,6 +166,7 @@ struct Resolved {
     bool stderr_all;
     bool keep_previous;
     int async;
+    int nonblock;
     int repeat_limit;
 };
 
@@ -138,6 +187,9 @@ Resolved resolve(const LogOptions& opt) {
     // config.cpp's lookup.
     if (const char* e = std::getenv("NXRT_LOG_ASYNC"); e && *e) r.async = (e[0] != '0' && e[0] != 'f' && e[0] != 'F') ? 1 : 0;
     else r.async = config_get_bool("log", "async", true) ? 1 : 0;
+    if (const char* e = std::getenv("NXRT_LOG_NONBLOCK"); e && *e) r.nonblock = (e[0] != '0' && e[0] != 'f' && e[0] != 'F') ? 1 : 0;
+    else r.nonblock = config_get_bool("log", "nonblock", false) ? 1 : 0;
+    if (!r.async) r.nonblock = 0;   // the writer thread is what takes the file off the logging thread
     if (const char* e = std::getenv("NXRT_LOG_REPEAT_LIMIT"); e && *e) r.repeat_limit = std::atoi(e);
     else r.repeat_limit = static_cast<int>(config_get_int("log", "repeat_limit", 30));
     if (const char* e = std::getenv("NXRT_LOG_LEVEL"); e && *e) {
@@ -165,31 +217,37 @@ void apply(const Resolved& r, bool only_if_uninit) {
     if (only_if_uninit && g_inited.load(std::memory_order_acquire)) return;
     drain_sync(nullptr, true);
     std::lock_guard<std::recursive_mutex> f(g_fmu);
-    g_sites.clear();
+    {
+        std::lock_guard<std::mutex> s(g_smu);
+        g_sites.clear();
+    }
+    g_have_file.store(false, std::memory_order_release);
     if (g_file) {
         std::fclose(g_file);
         g_file = nullptr;
     }
     g_path.clear();
     g_level.store(static_cast<int>(r.level), std::memory_order_relaxed);
-    g_to_stderr = r.to_stderr;
+    g_to_stderr.store(r.to_stderr, std::memory_order_relaxed);
     g_async = r.async;
-    g_repeat_limit = r.repeat_limit;
-    g_stderr_all = r.stderr_all;
-    std::memset(g_counts, 0, sizeof g_counts);
+    g_nonblock.store(r.nonblock > 0, std::memory_order_relaxed);
+    g_repeat_limit.store(r.repeat_limit, std::memory_order_relaxed);
+    g_stderr_all.store(r.stderr_all, std::memory_order_relaxed);
+    for (auto& c : g_counts) c.store(0, std::memory_order_relaxed);
     g_since_flush = 0;
 
     LARGE_INTEGER freq{}, now{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
-    g_freq = freq.QuadPart > 0 ? freq.QuadPart : 1;
-    g_t0 = now.QuadPart;
+    g_freq.store(freq.QuadPart > 0 ? freq.QuadPart : 1, std::memory_order_relaxed);
+    g_t0.store(now.QuadPart, std::memory_order_relaxed);
 
     if (!r.path.empty()) {
         if (r.keep_previous) rotate_previous(r.path);
         if (std::FILE* f = std::fopen(r.path.c_str(), "w")) {
             g_file = f;
             g_path = r.path;
+            g_have_file.store(true, std::memory_order_release);
         } else {
             std::fprintf(stderr, "nxrt: cannot open log file '%s'\n", r.path.c_str());
         }
@@ -200,7 +258,7 @@ void apply(const Resolved& r, bool only_if_uninit) {
 double seconds_since_init_locked() {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
-    return static_cast<double>(now.QuadPart - g_t0) / static_cast<double>(g_freq);
+    return static_cast<double>(now.QuadPart - g_t0.load(std::memory_order_relaxed)) / static_cast<double>(g_freq.load(std::memory_order_relaxed));
 }
 
 }  // namespace
@@ -211,12 +269,14 @@ double log_uptime() { return g_inited.load(std::memory_order_acquire) ? seconds_
 void log_init(const LogOptions& opt) {
     Resolved r = resolve(opt);  // config reads happen before the log lock is taken
     apply(r, false);
+    if (r.nonblock) NXLOG_I("log", "[log] nonblock on: lines are queued without the log lock; errors still reach the file before logf returns");
 }
 
 void log_shutdown() {
     std::lock_guard<std::recursive_mutex> g(g_mu);
     drain_sync(nullptr, true);
     std::lock_guard<std::recursive_mutex> f(g_fmu);
+    g_have_file.store(false, std::memory_order_release);
     if (g_file) {
         std::fflush(g_file);
         std::fclose(g_file);
@@ -282,14 +342,14 @@ const char* log_level_name(LogLevel l) {
 uint64_t log_count(LogLevel l) {
     int i = static_cast<int>(l);
     if (i < 0 || i >= kLevelCount) return 0;
-    std::lock_guard<std::recursive_mutex> g(g_mu);
-    return g_counts[i];
+    return g_counts[i].load(std::memory_order_relaxed);
 }
 
 void log_set_sink(LogSink sink, void* user) {
     std::lock_guard<std::recursive_mutex> g(g_mu);
     g_sink = sink;
     g_sink_user = user;
+    g_sink_set.store(sink != nullptr, std::memory_order_release);
 }
 
 namespace {
@@ -311,6 +371,56 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
     std::vsnprintf(body, sizeof body, fmt ? fmt : "", ap);
     log_text(l, tag, fmt, body);
 }
+
+namespace {
+// [log] nonblock: one line, with no g_mu (see g_nonblock). `msg` is already cut and has no newlines.
+void log_line_nonblock(int li, LogLevel l, const char* tag, const char* fmt, const std::string& msg) {
+    std::string note;   // a repeat-limit summary that goes before this line
+    if (!repeat_pass(li, tag, fmt, note)) return;   // not counted, not written
+    char prefix[256];
+    std::snprintf(prefix, sizeof prefix, "[%10.6f %c t%lu %s] ", seconds_since_init_locked(), kLevelLetters[li],
+                  static_cast<unsigned long>(GetCurrentThreadId()), t_name[0] ? t_name : "-");
+    std::string line = prefix;
+    if (!note.empty()) note = line + note;
+    line += tag ? tag : "";
+    line += ": ";
+    line += msg;
+
+    g_counts[li].fetch_add(1, std::memory_order_relaxed);
+    if (g_have_file.load(std::memory_order_acquire)) {
+        std::string out;
+        out.reserve(note.size() + line.size() + 2);
+        if (!note.empty()) {
+            out = note;
+            out += '\n';
+        }
+        out += line;
+        out += '\n';
+        {
+            std::lock_guard<std::mutex> q(g_qmu);
+            g_queue.push_back(std::move(out));
+            if (li <= static_cast<int>(LogLevel::Warn)) g_queue_flush = true;
+        }
+        if (li <= static_cast<int>(LogLevel::Error)) {
+            drain_sync(nullptr, true);   // on disk before logf returns: the queue up to this line, written here under g_fmu only
+        } else {
+            start_writer();
+            g_qcv.notify_one();
+        }
+    }
+    if (g_to_stderr.load(std::memory_order_relaxed) && (g_stderr_all.load(std::memory_order_relaxed) || li <= static_cast<int>(LogLevel::Warn))) {
+        if (!note.empty()) std::fprintf(stderr, "%s\n", note.c_str());
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
+    if (g_sink_set.load(std::memory_order_acquire)) {   // tests only: a sink is called under g_mu, as on the other path
+        std::lock_guard<std::recursive_mutex> g(g_mu);
+        if (g_sink) {
+            if (!note.empty()) g_sink(LogLevel::Info, note.c_str(), g_sink_user);
+            g_sink(l, line.c_str(), g_sink_user);
+        }
+    }
+}
+}  // namespace
 
 void log_text(LogLevel l, const char* tag, const char* site, const char* text) {
     if (!g_inited.load(std::memory_order_acquire)) {
@@ -334,31 +444,15 @@ void log_text(LogLevel l, const char* tag, const char* site, const char* text) {
     if (li <= static_cast<int>(LogLevel::Info))
         if (LogEventHook h = g_event_hook.load(std::memory_order_acquire)) h(l, tag ? tag : "", msg.c_str());
 
+    if (g_nonblock.load(std::memory_order_relaxed)) {
+        log_line_nonblock(li, l, tag, fmt, msg);
+        return;
+    }
+
     std::lock_guard<std::recursive_mutex> g(g_mu);
     const bool async = async_on();
     std::string note;   // a repeat-limit summary that goes before this line
-    // the start-up settings dump ("config" lines, all from one format) is always kept whole
-    if (g_repeat_limit > 0 && li > static_cast<int>(LogLevel::Warn) && fmt && !(tag && std::strcmp(tag, "config") == 0)) {
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        Site& st = g_sites[fmt];
-        if (!st.lines || now.QuadPart - st.window_start >= 10 * g_freq) {
-            if (st.dropped) {
-                char b[200];
-                std::snprintf(b, sizeof b, "log: %u more lines from %s's \"%.60s\" in 10 s were left out ([log] repeat_limit = %d)", st.dropped,
-                              st.tag ? st.tag : "?", fmt, g_repeat_limit);
-                note = b;
-            }
-            st.window_start = now.QuadPart;
-            st.lines = 0;
-            st.dropped = 0;
-            st.tag = tag;
-        }
-        if (++st.lines > static_cast<unsigned>(g_repeat_limit)) {
-            st.dropped++;
-            return;   // not counted, not written
-        }
-    }
+    if (!repeat_pass(li, tag, fmt, note)) return;   // not counted, not written
     char prefix[256];
     std::snprintf(prefix, sizeof prefix, "[%10.6f %c t%lu %s] ", seconds_since_init_locked(), kLevelLetters[li],
                   static_cast<unsigned long>(GetCurrentThreadId()), t_name[0] ? t_name : "-");
@@ -387,10 +481,7 @@ void log_text(LogLevel l, const char* tag, const char* site, const char* text) {
                 g_queue.push_back(std::move(out));
                 if (li <= static_cast<int>(LogLevel::Warn)) g_queue_flush = true;
             }
-            if (!g_writer_started) {
-                g_writer_started = true;
-                std::thread(writer_loop).detach();
-            }
+            start_writer();
             g_qcv.notify_one();
         } else {
             // synchronous: errors (a crash report must be on disk), or [log] async = false (the old path: flush on warnings and every 100 lines)
@@ -399,7 +490,7 @@ void log_text(LogLevel l, const char* tag, const char* site, const char* text) {
             drain_sync(&out, flush || async);
         }
     }
-    if (g_to_stderr && (g_stderr_all || li <= static_cast<int>(LogLevel::Warn))) {
+    if (g_to_stderr.load(std::memory_order_relaxed) && (g_stderr_all.load(std::memory_order_relaxed) || li <= static_cast<int>(LogLevel::Warn))) {
         if (!note.empty()) std::fprintf(stderr, "%s\n", note.c_str());
         std::fprintf(stderr, "%s\n", line.c_str());
     }

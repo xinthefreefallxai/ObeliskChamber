@@ -285,6 +285,85 @@ NXTEST(log_repeat_limit_per_call_site) {
     remove_log_files(p);
 }
 
+// [log] nonblock: lines reach the file in order from one thread, an error is on disk when logf returns (no log_flush), the repeat limit
+// and the counts still apply, the sink still sees every line, and four threads logging at once lose no line.
+NXTEST(log_nonblock_file_order_errors_and_threads) {
+    std::string p = temp_path("nonblock");
+    REQUIRE(!p.empty());
+    remove_log_files(p);
+    clear_env();
+    config_clear();
+    _putenv_s("NXRT_LOG_NONBLOCK", "1");
+    _putenv_s("NXRT_LOG_REPEAT_LIMIT", "3");
+    LogOptions o;
+    o.path = p.c_str();
+    o.level = LogLevel::Info;
+    o.to_stderr = false;
+    o.keep_previous = false;
+    log_init(o);
+    for (int i = 0; i < 10; i++) logf(LogLevel::Info, "nb", "same site %d", i);
+    logf(LogLevel::Error, "nb", "an error");
+    std::string text = read_file(p);   // no log_flush: an error writes the queue before it returns
+    CHECK(contains(text, "log: [log] nonblock on"));
+    CHECK(contains(text, "nb: same site 2"));
+    CHECK(!contains(text, "nb: same site 3"));
+    CHECK(contains(text, "nb: an error"));
+    CHECK(text.find("nb: same site 0") < text.find("nb: same site 2"));
+    CHECK(text.find("nb: same site 2") < text.find("nb: an error"));
+    CHECK_EQ(log_count(LogLevel::Info), 4u);   // the "on" line and three of the ten
+    CHECK_EQ(log_count(LogLevel::Error), 1u);
+    {
+        Capture c;
+        SinkGuard sg(&c);
+        logf(LogLevel::Warn, "nb", "to the sink");
+        CHECK_EQ(count_containing(c.lines, "nb: to the sink"), 1);
+    }
+    _putenv_s("NXRT_LOG_REPEAT_LIMIT", "0");
+    log_init(o);   // same settings, no repeat limit
+    constexpr int kThreads = 4, kLines = 2000;
+    std::vector<std::thread> ts;
+    for (int t = 0; t < kThreads; t++)
+        ts.emplace_back([t] {
+            for (int i = 0; i < kLines; i++) logf(LogLevel::Info, "nbt", "thread %d line %d", t, i);
+        });
+    for (auto& th : ts) th.join();
+    log_flush();
+    text = read_file(p);
+    CHECK(contains(text, "nbt: thread 3 line 1999"));
+    int lines = 0;
+    for (size_t at = text.find("nbt: thread "); at != std::string::npos; at = text.find("nbt: thread ", at + 1)) lines++;
+    CHECK_EQ(lines, kThreads * kLines);
+    CHECK_EQ(log_count(LogLevel::Info), static_cast<uint64_t>(kThreads * kLines + 1));
+    log_shutdown();
+    _putenv_s("NXRT_LOG_NONBLOCK", "");
+    remove_log_files(p);
+}
+
+// [log] nonblock without [log] async: ignored (the writer thread is what takes the file off the logging thread).
+NXTEST(log_nonblock_needs_async) {
+    std::string p = temp_path("nonblock_sync");
+    REQUIRE(!p.empty());
+    remove_log_files(p);
+    clear_env();
+    config_clear();
+    _putenv_s("NXRT_LOG_NONBLOCK", "1");
+    _putenv_s("NXRT_LOG_ASYNC", "0");
+    LogOptions o;
+    o.path = p.c_str();
+    o.to_stderr = false;
+    o.keep_previous = false;
+    log_init(o);
+    logf(LogLevel::Info, "nbs", "plain");
+    log_flush();
+    std::string text = read_file(p);
+    CHECK(contains(text, "nbs: plain"));
+    CHECK(!contains(text, "nonblock on"));
+    log_shutdown();
+    _putenv_s("NXRT_LOG_NONBLOCK", "");
+    _putenv_s("NXRT_LOG_ASYNC", "");
+    remove_log_files(p);
+}
+
 NXTEST(log_prev_rotation_on_second_init) {
     std::string p = temp_path("rotate");
     REQUIRE(!p.empty());
