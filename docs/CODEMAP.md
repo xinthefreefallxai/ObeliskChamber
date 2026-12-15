@@ -226,6 +226,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## runtime/src/core/interp
 
+- `eden_layout.h` (32) Eden's back-to-back module layout for the guest interpreter's PC-relative targets ([mods] eden_layout): the runtime's copy of recomp/nxrecomp/program.py Env.pcrel and game-build...
 - `interp.cpp` (145) Guest interpreter: the run loop, instruction groups, branches and system instructions (interp.h).
 - `interp.h` (90) Guest interpreter: runs AArch64 code that Set up did not lift ([mods] interp_fallback).
 - `interp_fp.cpp` (169) Guest interpreter group "fp" (interp.h): scalar floating point, FP <-> integer and FP <-> fixed point (bit 30 = 0, bits 28..24 = 11110 or 11111).
