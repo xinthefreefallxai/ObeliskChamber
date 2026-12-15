@@ -387,16 +387,14 @@ class PchtxtBytes(unittest.TestCase):
 
 
 class PlainRanges(unittest.TestCase):
-    def test_merged_word_aligned_ranges_of_applied_mods(self):
+    def test_merged_word_aligned_ranges_of_what_was_written(self):
         d = tempfile.mkdtemp()
         p = os.path.join(d, 'mod_patched.txt')
-        patches = [('a', 'a/exefs/x.ips', [(0x101, b'\x01\x02'), (0x104, b'\x00' * 4)]),
-                   ('b', 'b/exefs/x.ips', [(0x200, b'\x00' * 8)]),
-                   ('off', 'off/exefs/x.ips', [(0x300, b'\x00' * 4)])]
-        self.assertEqual(fb.write_plain_ranges(p, patches, ['a', 'b']), p)
+        written = [(0x101, 2), (0x104, 4), (0x200, 8), (0x300, 0)]
+        self.assertEqual(fb.write_plain_ranges(p, written), p)
         lines = [l for l in open(p).read().splitlines() if not l.startswith('#')]
         self.assertEqual(lines, ['100 108', '200 208'])
-        self.assertIsNone(fb.write_plain_ranges(p, patches, []))
+        self.assertIsNone(fb.write_plain_ranges(p, []))
         self.assertFalse(os.path.exists(p))
         shutil.rmtree(d)
 
@@ -448,6 +446,34 @@ class EmulatorPatchRules(Base):
         self.assertEqual(segs[0][1][0x14], 0x66)          # the pchtxt record before it still applies
         self.assertTrue(any('whole file is not applied' in x for x in self.notes))
 
+    def test_only_written_records_count_as_mod_bytes(self):
+        # the dropped IPS file (0x10) and the skipped pchtxt record (0x5000) were never written, so they are not mod bytes for the
+        # lifter (--plain): only the pchtxt record at 0x14 is
+        written = []
+        self.apply([('m', 'm/exefs/x.ips', [(0x10, b'\x77'), (0x5000, b'\x00')]),
+                    ('m', 'm/exefs/y.pchtxt', [(0x14, b'\x66'), (0x5000, b'\x00\x00\x00\x00')])], rules='emulator', written=written)
+        self.assertEqual(written, [(0x14, 1)])
+        d = tempfile.mkdtemp()
+        p = fb.write_plain_ranges(os.path.join(d, 'r.txt'), written)
+        self.assertEqual([l for l in open(p).read().splitlines() if not l.startswith('#')], ['14 18'])
+        shutil.rmtree(d)
+        # a mod left out writes nothing either
+        written = []
+        self.apply([('m', 'm/exefs/x.ips', [(0x10, b'\x77'), (0x5000, b'\x00')])], rules='recomp', written=written)
+        self.assertEqual(written, [])
+
+    def test_rle_and_plain_records_stamp_apart(self):
+        plain = [('m', 'm/exefs/x.ips', [(0x3FFF, b'\xAA\xAA')])]
+        rle = [('m', 'm/exefs/x.ips', [(0x3FFF, fb.RleBytes(b'\xAA\xAA'))])]
+        self.assertNotEqual(fb.exefs_patch_stamp(plain, {}, 'emulator'), fb.exefs_patch_stamp(rle, {}, 'emulator'))
+
+
+    def test_title_ending_in_hex_is_written_with_a_note(self):
+        # Eden's IPSwitchCompiler reads every line in a block as a patch (strtoul of the line, the last group as the value)
+        n = []
+        out = self.parse('@nsobid-%s\n@enabled\n00001000 1F2003D5\nAdd Money 50\nAdd 60 FPS\n' % BID, n)
+        self.assertEqual(out, [(0x1000, bytes.fromhex('1F2003D5')), (0xADD, b'\x50')])
+        self.assertEqual(len([x for x in n if 'looks like a title' in x and 'Add Money 50' in x]), 1, n)
 
     def test_other_version_is_never_refused(self):
         n = []
@@ -467,8 +493,8 @@ class EmulatorPatchRules(Base):
         applied, left, _ = self.apply([('m', 'm/exefs/x.ips', [(0x10, b'\x77'), (0x5000, b'\x00')])], rules='recomp')
         self.assertEqual((applied, list(left)), ([], ['m']))
 
-    def apply(self, patches, mod_sites=(), rules='recomp'):
-        applied, left = fb.apply_exefs_patches(self.main, patches, mod_sites, rules)
+    def apply(self, patches, mod_sites=(), rules='recomp', written=None):
+        applied, left = fb.apply_exefs_patches(self.main, patches, mod_sites, rules, None, written=written)
         with open(self.main, 'rb') as f:
             return applied, left, read_nso(f.read())
 

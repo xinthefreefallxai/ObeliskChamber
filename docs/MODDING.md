@@ -157,6 +157,8 @@ Patches go in `exefs/`, as for an emulator.
   - `@flag offset_shift` is a C number: `0x100` is hex, `100` is decimal, `0100` octal. Write the `0x`.
   - A value written in spaced groups (`1F 20 03 D5`) writes only its last group, as on Eden. Write bytes without spaces.
   - Lines before the first `@enabled` / `@disabled` are not applied.
+  - Inside a block every line is a patch, so a title there whose first word and last group read as hex (`Add Money 50`) writes
+    bytes (here `50` at `0xADD`), as on Eden. Put titles above the block's `@enabled` or after `//`.
   - A lone `/` or a `#` starts a comment; in strings `\n`, `\t` and the like are control codes and any other escaped character is
     itself.
 

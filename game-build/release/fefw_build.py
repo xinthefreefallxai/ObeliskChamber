@@ -850,6 +850,12 @@ def parse_pchtxt(text, where, build_id, rules='recomp', notes=None):
             continue
         if emulator and val[:1] not in '"\'' and len(val.split()) > 1:
             joined += 1
+            if len(m.group(1)) != 8 and line[:2].lower() != '0x':
+                # a title inside a block whose first word reads as hex and whose last group too ("Add Money 50"): Eden's
+                # IPSwitchCompiler takes every line in a block as a patch, so it writes this; so does Set up, with a note
+                note('%s:%d: "%s" looks like a title, but inside a block it is read as a patch, as on Eden: it writes %s at 0x%x. '
+                     'If it is a title, put // before it (or move it above the block\'s @enabled)'
+                     % (where, ln, line, b.hex().upper(), int(m.group(1), 16) + shift))
         out.append((int(m.group(1), 16) + shift, b))
     if bid is None:
         raise Fail('%s has no @nsobid line, so it cannot be matched to the game version' % where)
@@ -981,10 +987,11 @@ def exefs_patch_stamp(patches, left_out=None, rules=None, bss=True, layout=True)
             h.update(('patch_rules %s\0%s\0' % (name, rules.get(name, 'recomp'))).encode())
     elif rules:
         h.update(('patch_rules %s\0' % rules).encode())
-    for name, where, mem in patches:
+    h.update(b'record kinds\0')          # each record says whether it is an IPS RLE record: the emulator rules cut one past the image
+    for name, where, mem in patches:     # and drop the file for a plain one, so the same bytes in the other kind build differently
         h.update(('%s\0' % where).encode())
         for off, b in mem:
-            h.update(off.to_bytes(8, 'little') + len(b).to_bytes(4, 'little') + b)
+            h.update((b'R' if isinstance(b, RleBytes) else b'P') + off.to_bytes(8, 'little') + len(b).to_bytes(4, 'little') + b)
     for name in sorted(left_out or {}):
         h.update(('left out %s\0%s\0' % (name, left_out[name])).encode())
     return h.hexdigest()
@@ -1158,15 +1165,16 @@ def address_target(text, ts, pc):
     return None
 
 
-def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=None, bss=False, module=0):
+def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=None, bss=False, module=0, written=None):
     """Write the patches into the plain main NSO (uncompressed segments) and fix its header. Mod by mod: a mod with a patch that
     cannot be applied (outside main, on a main.sites site or one a mod adds, or in padding another mod already wrote) is left out whole
     with a note, and the rest apply. A patch in the padding after text or rodata (a code cave, segment_limit) grows that segment: the
     bytes go in after it, the later segments move up in the file, and the sizes and hashes in the header follow, so the lifter lifts
     the cave's code. `rules`: emulator / recomp for every mod, or {mod name: rules} (collect_exefs_patches rules_by_mod; a mod not in it
     is read recomp). `bss`: [mods] bss_patches, a record in .bss is applied for a mod read with the emulator rules (the data segment grows
-    over it). `module`: the index in MODULES of the NSO patched (its main.sites sites are checked). -> ([mod names applied], {mod name:
-    why it was left out})."""
+    over it). `module`: the index in MODULES of the NSO patched (its main.sites sites are checked). `written` (a list, when given) gets
+    the (memory offset, length) of each record as it was written: only applied mods, after records past the image were cut or
+    dropped (write_plain_ranges). -> ([mod names applied], {mod name: why it was left out})."""
     mname = MODULES[module][0]
     if not patches:
         return [], {}
@@ -1246,6 +1254,8 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
             body[seg][off - mo:off - mo + len(b)] = b
             if seg == 2 and off + len(b) > segs[2][1] + segs[2][2]:
                 bss_writers[where] = bss_writers.get(where, 0) + off + len(b) - max(off, segs[2][1] + segs[2][2])
+            if written is not None and b:
+                written.append((off, len(b)))
             if seg == 0 and off + len(b) > segs[0][1] + segs[0][2]:
                 lo, hi = caves.get(name, (off + len(b), 0))
                 caves[name] = (min(lo, max(off, segs[0][1] + segs[0][2])), max(hi, off + len(b)))
@@ -1797,22 +1807,23 @@ def apply_mod_patches(exefs, plain, build, patches, left_out, rules_by_mod, modu
                 grow_image(os.path.join(plain, next(m[1] for m in MODULES if m[0] == mname)), end)
         notes_now = list(notes)
         keep = [p for p in patches if p[0] not in drop]
-        applied, refused = apply_exefs_patches(os.path.join(plain, 'main'), keep, mod_sites, rules_by_mod, notes_now, bss)
+        written = []
+        applied, refused = apply_exefs_patches(os.path.join(plain, 'main'), keep, mod_sites, rules_by_mod, notes_now, bss, 0, written)
         now = dict(refused)                  # this pass's refusals (a mod refused only because of another may pass next time)
-        plain_ranges = {'main': write_plain_ranges(os.path.join(build, 'mod_patched.txt'), keep, applied)}
+        plain_ranges = {'main': write_plain_ranges(os.path.join(build, 'mod_patched.txt'), written)}
         mod_applied = set()
         for mname, (mp, _, mrules) in modules.items():
             k = next(i for i, m in enumerate(MODULES) if m[0] == mname)
             mpath = os.path.join(plain, MODULES[k][1])
             mkeep = [p for p in mp if p[0] not in drop and p[0] not in now]
-            mapplied = []
+            mapplied, mwritten = [], []
             if mkeep:
                 unpack_nso(mpath)
-                mapplied, mrefused = apply_exefs_patches(mpath, mkeep, (), mrules, notes_now, bss, k)
+                mapplied, mrefused = apply_exefs_patches(mpath, mkeep, (), mrules, notes_now, bss, k, mwritten)
                 for n, why in mrefused.items():
                     now.setdefault(n, 'its %s patches: %s' % (mname, why))
             mod_applied.update(mapplied)
-            plain_ranges[mname] = write_plain_ranges(os.path.join(build, 'mod_patched_%s.txt' % mname), mkeep, mapplied, mname)
+            plain_ranges[mname] = write_plain_ranges(os.path.join(build, 'mod_patched_%s.txt' % mname), mwritten, mname)
         # another pass only when a refused mod's bytes went in somewhere, or it grew a module's image; only those mods stay out for it
         grown_by = {g for g, _ in (grows or {}).values()}
         again = {n: why for n, why in now.items() if n in applied or n in mod_applied or n in grown_by}
@@ -2061,12 +2072,14 @@ def grow_image(path, end):
         os.replace(tmp, path)
 
 
-def write_plain_ranges(path, patches, applied, module='main'):
+def write_plain_ranges(path, written, module='main'):
     """The bytes the applied mods patched in main, as merged word-aligned `lo hi` memory offsets (hex), for the lifter's --plain: the
     functions holding them are lifted without the flags and tregs optimizations (recomp/nxrecomp/program.py Env.plain), because
     hand-written mod code need not keep the AAPCS64 those assume (a stub reached by BL that takes x9..x11 or returns in w16, a loop
-    split over two stubs with its flags live across the B). -> the path, or None when no mod patched main (the file is removed)."""
-    rs = sorted((off & ~3, (off + len(b) + 3) & ~3) for name, _, mem in patches if name in applied for off, b in mem if b)
+    split over two stubs with its flags live across the B). `written`: [(memory offset, length)] as apply_exefs_patches wrote them,
+    so a record that was not written (its IPS file dropped, past the image, its mod left out) is not counted. `module`: the NSO's
+    name, for the file's header. -> the path, or None when no mod patched it (the file is removed)."""
+    rs = sorted((off & ~3, (off + n + 3) & ~3) for off, n in written if n)
     merged = []
     for lo, hi in rs:
         if merged and lo <= merged[-1][1]:
