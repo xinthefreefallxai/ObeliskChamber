@@ -309,17 +309,81 @@ class IniTests(unittest.TestCase):
 
 class InstallTests(unittest.TestCase):
     def test_ini_paths_are_absolute(self):
+        A = os.path.abspath   # on Windows '/play/game' becomes '<drive>:\\play\\game'
         i = S.Install('/play/game', '/dump/exefs', '/play/game/nup_dump/updates/131072/romfs', '/elsewhere/dlc')
-        self.assertEqual(i.ini_path(i.exefs), '/play/game/exefs')
-        self.assertEqual(i.ini_path(i.romfs), '/play/game/nup_dump/updates/131072/romfs')
-        self.assertEqual(i.ini_path(i.dlc), '/elsewhere/dlc')
-        self.assertEqual(dict(((s, k), v) for s, k, v in i.owned())[('nvn', 'shader_cache')], '/play/game/shader_cache/spirv')
-        self.assertEqual(dict(((s, k), v) for s, k, v in i.owned())[('nvn', 'bc7_cache')], '/play/game/shader_cache/bc7')
-        self.assertEqual(dict(((s, k), v) for s, k, v in i.owned())[('fs', 'mods')], '/play/game/mods')
+        self.assertEqual(i.ini_path(i.exefs), A('/play/game/exefs'))
+        self.assertEqual(i.ini_path(i.romfs), A('/play/game/nup_dump/updates/131072/romfs'))
+        self.assertEqual(i.ini_path(i.dlc), A('/elsewhere/dlc'))
+        owned = dict(((s, k), v) for s, k, v in i.owned())
+        self.assertEqual(owned[('nvn', 'shader_cache')], A(os.path.join('/play/game', 'shader_cache', 'spirv')))
+        self.assertEqual(owned[('nvn', 'bc7_cache')], A(os.path.join('/play/game', 'shader_cache', 'bc7')))
+        self.assertEqual(owned[('fs', 'mods')], A(os.path.join('/play/game', 'mods')))
 
     def test_no_addons_leave_the_aoc_dir_empty(self):
         i = S.Install('/play/game', '/dump/exefs', '/dump/romfs', None)
         self.assertEqual(dict(((s, k), v) for s, k, v in i.owned())[('aoc', 'dir')], '')
+
+
+class ShaderStampTests(unittest.TestCase):
+    """The shader stamp and the lighting marker: replaced inputs and a failed lighting edit are not 'current'."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.inst = S.Install(os.path.join(self.tmp, 'game'), os.path.join(self.tmp, 'dump', 'exefs'),
+                              os.path.join(self.tmp, 'dump', 'romfs'), None)
+        os.makedirs(self.inst.romfs)
+        os.makedirs(self.inst.exefs)
+        os.makedirs(self.inst.spirv)
+        self.put(os.path.join(self.inst.romfs, 'shader', 'a.bfsha'), b'A' * 10)
+        self.put(os.path.join(self.inst.romfs, 'text', 'b.msbt'), b'B' * 10)
+        self.put(os.path.join(self.inst.exefs, 'main'), b'NSO0' + b'\0' * 0x50)
+        self.put(os.path.join(self.inst.spirv, 'results.tsv'), b'hash\n')
+        S.write_json(self.inst.stamp, {'complete': True, 'translator_version': S.SHADER_TRANSLATOR_VERSION,
+                                       'romfs': self.inst.ini_path(self.inst.romfs), 'crashed': 0, 'intel_shaders': False,
+                                       'inputs': S.shader_inputs_id(self.inst)})
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def put(path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as f:
+            f.write(data)
+
+    def test_a_replaced_shader_file_at_the_same_path_is_not_current(self):
+        self.assertTrue(S.shaders_current(self.inst))
+        self.put(os.path.join(self.inst.romfs, 'shader', 'a.bfsha'), b'A' * 11)
+        self.assertFalse(S.shaders_current(self.inst))
+
+    def test_other_romfs_files_do_not_matter(self):
+        self.put(os.path.join(self.inst.romfs, 'text', 'b.msbt'), b'B' * 11)
+        self.assertTrue(S.shaders_current(self.inst))
+
+    def test_a_failed_lighting_edit_writes_no_marker_and_leaves_no_module(self):
+        inst = self.inst
+        tool = os.path.join(self.tmp, 'lighting_edit.py')
+        self.put(tool, b'')
+
+        class Runner:
+            calls = 0
+
+            def run(self, cmd, cwd=None):
+                Runner.calls += 1
+                ShaderStampTests.put(os.path.join(inst.edited, 'half.spv'), b'x')   # a tool that dies half way
+                return 1, 'compiler failed'
+
+        old_tool, old_which, old_progress = S.lighting_tool, S.shutil.which, S.progress
+        S.lighting_tool, S.shutil.which, S.progress = (lambda: tool), (lambda *a, **k: '/bin/true'), (lambda *a: None)
+        try:
+            S.lighting_step(inst, Runner(), True)
+            self.assertFalse(os.path.exists(os.path.join(inst.edited, 'setup.json')))
+            self.assertEqual(S.edited_modules(inst), [])
+            self.assertFalse(S.lighting_current(inst, True))
+            S.lighting_step(inst, Runner(), True)   # the next setup tries again
+            self.assertEqual(Runner.calls, 2)
+        finally:
+            S.lighting_tool, S.shutil.which, S.progress = old_tool, old_which, old_progress
 
 
 class VersionTests(unittest.TestCase):

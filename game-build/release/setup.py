@@ -584,11 +584,34 @@ def lighting_tool():
     return os.path.join(TOOLS, 'shaders', 'lighting_edit.py')
 
 
+# The romfs files extract_corpus.py reads shaders from (tools/shaders/ampere/extract_corpus.py BNSH_FILES, each optionally .zst).
+SHADER_INPUT_EXTS = ('.bfsha', '.ptcl', '.arc', '.sarc', '.bnsh')
+
+
+def shader_inputs_id(inst):
+    """What the translated shaders were made from: the main NSO's build id and stamp, and a hash of every shader-bearing romfs file's
+    path, size and modification time. A dump replaced at the same path changes it, so the shaders are translated again."""
+    import hashlib
+    h = hashlib.sha256()
+    main = os.path.join(inst.exefs, 'main')
+    h.update(('%s|%s\n' % (build_id(main) or '', file_stamp(main))).encode())
+    rows = []
+    for r, _, fs in os.walk(inst.romfs):
+        for f in fs:
+            low = f.lower()
+            if (low[:-4] if low.endswith('.zst') else low).endswith(SHADER_INPUT_EXTS):
+                p = os.path.join(r, f)
+                rows.append('%s|%s' % (os.path.relpath(p, inst.romfs).replace(os.sep, '/'), file_stamp(p)))
+    for row in sorted(rows):
+        h.update(row.encode('utf-8', 'surrogateescape') + b'\n')
+    return h.hexdigest()[:16]
+
+
 def shaders_current(inst):
     v = read_json(inst.stamp)
     return (isinstance(v, dict) and os.path.isfile(os.path.join(inst.spirv, 'results.tsv')) and v.get('complete') is True and
             v.get('translator_version') == SHADER_TRANSLATOR_VERSION and v.get('romfs') == inst.ini_path(inst.romfs) and
-            bool(v.get('intel_shaders', False)) == intel_shaders(inst))
+            bool(v.get('intel_shaders', False)) == intel_shaders(inst) and v.get('inputs') == shader_inputs_id(inst))
 
 
 def lighting_marker(inst):
@@ -734,7 +757,7 @@ def step_shaders(inst, runner, jobs, lighting):
             progress('shaders', 0, 0, '%d shaders crashed the translator and were left out; the game draws without them (status "crash" in %s)'
                      % (crashed, os.path.join(inst.spirv, 'results.tsv')))
         write_json(inst.stamp, {'complete': True, 'translator_version': SHADER_TRANSLATOR_VERSION, 'romfs': inst.ini_path(inst.romfs),
-                                'crashed': crashed, 'intel_shaders': intel})
+                                'crashed': crashed, 'intel_shaders': intel, 'inputs': shader_inputs_id(inst)})
         # the corpus is only the extractor's output for the translator: several GB the game never reads
         shutil.rmtree(inst.corpus, ignore_errors=True)
     lighting_step(inst, runner, lighting)
@@ -762,8 +785,12 @@ def lighting_step(inst, runner, want):
         return
     rc, err = runner.run([python_exe(), '-I', lighting_tool(), '--spirv', inst.spirv, '--out', inst.edited], cwd=inst.dir)
     if rc != 0:
+        # no marker: the next setup tries again; and no half-written edit is left for the game to load
+        for f in edited_modules(inst):
+            os.remove(f)
         progress('shaders', 0, 0, 'Decompiled lighting shader: the tool did not finish (%s). The game uses the translated shader.'
                  % ((err or 'exit %d' % rc).splitlines() or [''])[0])
+        return
     os.makedirs(inst.edited, exist_ok=True)
     write_json(os.path.join(inst.edited, 'setup.json'), lighting_marker(inst))
 
