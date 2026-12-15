@@ -2,6 +2,8 @@
 """setup.py: the .nup unpacker against nup.rs's behaviour, the dump scan (dump.rs) and the ini editor (ini.rs).
 Run: tools/.venv/bin/python -m unittest game-build/release/tests/test_setup.py   (needs the zstandard module for the codec 1 files)
 """
+import contextlib
+import io
 import os
 import shutil
 import struct
@@ -394,6 +396,67 @@ class ShaderStampTests(unittest.TestCase):
             self.assertEqual(Runner.calls, 2)
         finally:
             S.lighting_tool, S.shutil.which, S.progress = old_tool, old_which, old_progress
+
+    def test_a_same_size_file_replaced_within_one_second_is_not_current(self):
+        f = os.path.join(self.inst.romfs, 'shader', 'a.bfsha')
+        st = os.stat(f)
+        self.put(f, b'C' * 10)
+        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))   # same size, same whole second
+        self.assertFalse(S.shaders_current(self.inst))
+
+    def test_a_dump_replaced_after_a_stopped_translation_is_extracted_again(self):
+        inst = self.inst
+        os.remove(inst.stamp)
+        # a run that stopped in the translation left the corpus of the old dump, with its marker
+        self.put(os.path.join(inst.corpus, 'unique.tsv'), b'old')
+        S.write_json(os.path.join(inst.corpus, 'setup-corpus.json'), S.corpus_marker(inst, S.shader_inputs_id(inst)))
+        self.put(os.path.join(inst.romfs, 'shader', 'a.bfsha'), b'N' * 12)   # the player replaces the dump at the same path
+        calls = []
+
+        class Runner:
+            def run(self, cmd, cwd=None):
+                calls.append(cmd)
+                if '--batch' in cmd:
+                    ShaderStampTests.put(os.path.join(inst.spirv, 'results.tsv'), b'hash\n')
+                else:
+                    ShaderStampTests.put(os.path.join(inst.corpus, 'unique.tsv'), b'new')
+                return 0, None
+
+        harness = os.path.join(self.tmp, 'harness')
+        self.put(harness, b'')
+        old = S.harness, S.progress
+        S.harness, S.progress = (lambda: harness), (lambda *a: None)
+        try:
+            S.step_shaders(inst, Runner(), 1, False)
+        finally:
+            S.harness, S.progress = old
+        self.assertTrue(any(S.extractor() in c for c in calls), calls)   # not 'Reusing the shaders found earlier'
+        self.assertTrue(S.shaders_current(inst))
+
+    def test_the_lighting_tool_reports_a_compiler_failure_as_retryable(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'tools', 'shaders', 'lighting_edit.py')
+        if not os.path.isfile(path):
+            self.skipTest('a staged release has no tools sources here')
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('lighting_edit_under_test', path)
+        L = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(L)
+
+        def edit_one(*a, **k):
+            raise L.ToolFail('glslang could not compile the edited shader: 1 error')
+
+        out = os.path.join(self.tmp, 'edited')
+        old_argv = sys.argv
+        L.edit_one, L.find_tool = edit_one, (lambda given, names: '/bin/true')
+        sys.argv = ['lighting_edit.py', '--spirv', self.inst.spirv, '--out', out]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as o:
+                rc = L.main()
+        finally:
+            sys.argv = old_argv
+        self.assertEqual(rc, L.EXIT_RETRY)
+        self.assertIn('@error ', o.getvalue())
+        self.assertEqual([f for f in os.listdir(out) if f.endswith('.spv')], [])
 
 
 class VersionTests(unittest.TestCase):

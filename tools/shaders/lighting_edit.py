@@ -67,6 +67,14 @@ class Skip(Exception):
     """The shader is not the shape this edit was written for; it is left alone."""
 
 
+class ToolFail(Exception):
+    """A tool the edit needs (spirv-cross, glslang, the verifier) failed or did not run. Unlike Skip this is not a property of the shader,
+    so the run ends with EXIT_RETRY: Set up writes no marker and tries again next time (the game uses the translated shader meanwhile)."""
+
+
+EXIT_RETRY = 3
+
+
 def _need(cond, what):
     if not cond:
         raise Skip(what)
@@ -397,8 +405,11 @@ def find_tool(given, names):
 
 
 def run(cmd):
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace',
-                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=600,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ToolFail(f"{os.path.basename(cmd[0])} did not run ({e})")
     return r.returncode, r.stdout.strip()
 
 
@@ -420,12 +431,12 @@ def make_module(path, data, edits, cross, glslang, tmp, keep=None, h=''):
     if not os.path.isfile(frag):
         rc, out = run([cross, path, '--version', '450', '--vulkan-semantics', '--output', frag])
         if rc != 0 or not os.path.isfile(frag):
-            raise Skip(f"spirv-cross could not decompile it: {out.splitlines()[-1] if out else rc}")
+            raise ToolFail(f"spirv-cross could not decompile it: {out.splitlines()[-1] if out else rc}")
     text, notes = edit_text(open(frag, encoding='utf-8').read(), edits)
     open(edited, 'w', encoding='utf-8', newline='\n').write(text)
     rc, out = run([glslang, '-V', '--target-env', 'vulkan1.1', '-S', 'frag', edited, '-o', spv])
     if rc != 0 or not os.path.isfile(spv):
-        raise Skip(f"glslang could not compile the edited shader: {out.splitlines()[-1] if out else rc}")
+        raise ToolFail(f"glslang could not compile the edited shader: {out.splitlines()[-1] if out else rc}")
     new = open(spv, 'rb').read()
     check_same_interface(data, new)
     if keep:
@@ -500,6 +511,8 @@ def edit_one(h, spirv_dir, out_dir, cross, glslang, allow_untested, keep, edits=
                 return why + f"; the edit does not fit it ({e}). The game uses the translated shader as before."
             print(f"lighting shader edit: {h}: checking the edit on your translated shader with the shader verifier (up to 5 minutes)", flush=True)
             status, detail = verify_exact(verify, spirv_dir, h, new, tmp)
+            if status == 'error':
+                raise ToolFail(f"the shader verifier did not give a result ({detail})")
             if status != 'pass':
                 return why + f"; the shader verifier did not pass the exact edits ({status}: {detail}). The game uses the translated shader as before."
             # only the module the verifier checked is written: edits it can't check (sun_shadows, fake_loops) wait for a review
@@ -629,13 +642,19 @@ def main():
     verify = find_tool(a.verify, ('nxrt_shader_verify',))
     if a.keep:
         os.makedirs(a.keep, exist_ok=True)
-    done, left = {}, {}
+    done, left, failed = {}, {}, {}
     for h in TARGETS:
         # an edit from an earlier Set up goes first: if this run stops part way (launcher closed during the check), no stale edit stays
         stale = os.path.join(a.out, h + '.spv')
         if os.path.isfile(stale):
             os.remove(stale)
-        r = edit_one(h, a.spirv, a.out, cross, glslang, a.allow_untested, a.keep, edits, verify)
+        try:
+            r = edit_one(h, a.spirv, a.out, cross, glslang, a.allow_untested, a.keep, edits, verify)
+        except ToolFail as e:
+            print(f"lighting shader edit: {h}: not edited this time: {e}. Set up tries again next time; the game uses the translated "
+                  "shader meanwhile.")
+            failed[h] = str(e)
+            continue
         if isinstance(r, tuple):
             print("lighting shader edit: " + r[0])
             done[h] = {"input_sha256": r[1], "output_sha256": r[2], "edits": r[4]}
@@ -647,7 +666,10 @@ def main():
                 left[h] = r
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, 'edit.json'), 'w', encoding='utf-8') as f:
-        json.dump({"tool_version": TOOL_VERSION, "shaders": done, "left_alone": left}, f, indent=1)
+        json.dump({"tool_version": TOOL_VERSION, "shaders": done, "left_alone": left, "failed": failed}, f, indent=1)
+    if failed:
+        print("@error The lighting edit tool failed on " + ', '.join(failed) + " (" + next(iter(failed.values())) + ")", flush=True)
+        return EXIT_RETRY
     return 0
 
 

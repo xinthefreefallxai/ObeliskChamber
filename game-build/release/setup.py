@@ -559,12 +559,12 @@ def build_current(inst, cpu):
 
 
 def file_stamp(path):
-    """Size and modification time of a file ('' when missing): enough to tell that it was replaced."""
+    """Size and modification time (nanoseconds) of a file ('' when missing): enough to tell that it was replaced, also within one second."""
     try:
         st = os.stat(path)
     except OSError:
         return ''
-    return '%d:%d' % (st.st_size, int(st.st_mtime))
+    return '%d:%d' % (st.st_size, st.st_mtime_ns)
 
 
 def intel_shaders(inst):
@@ -716,9 +716,11 @@ def step_build(inst, runner, jobs, cpu):
         raise Fail(err or 'Recompiling the game code failed (exit %d). The full log is %s.' % (rc, inst.log))
 
 
-def corpus_marker(inst):
+def corpus_marker(inst, inputs):
+    """Which dump and extractor made the corpus. inputs is shader_inputs_id(inst), taken once per run before extracting, so a dump
+    replaced at the same path after a run stopped in the translation is extracted again, and the stamp names what was extracted."""
     return {'translator_version': SHADER_TRANSLATOR_VERSION, 'romfs': inst.ini_path(inst.romfs), 'exefs': inst.ini_path(inst.exefs),
-            'main': file_stamp(os.path.join(inst.exefs, 'main')), 'extractor': file_stamp(extractor())}
+            'inputs': inputs, 'extractor': file_stamp(extractor())}
 
 
 def crashed_shaders(inst):
@@ -738,7 +740,8 @@ def step_shaders(inst, runner, jobs, lighting):
         except OSError:
             pass
         marker = os.path.join(inst.corpus, 'setup-corpus.json')
-        want = corpus_marker(inst)
+        inputs = shader_inputs_id(inst)
+        want = corpus_marker(inst, inputs)
         # The corpus is deleted once the shaders are translated, so one that is still there is from a run that stopped in the
         # translation. Its marker (written only after the extractor finished) says which dump and extractor made it.
         if read_json(marker) == want and os.path.isfile(os.path.join(inst.corpus, 'unique.tsv')):
@@ -778,7 +781,7 @@ def step_shaders(inst, runner, jobs, lighting):
             progress('shaders', 0, 0, '%d shaders crashed the translator and were left out; the game draws without them (status "crash" in %s)'
                      % (crashed, os.path.join(inst.spirv, 'results.tsv')))
         write_json(inst.stamp, {'complete': True, 'translator_version': SHADER_TRANSLATOR_VERSION, 'romfs': inst.ini_path(inst.romfs),
-                                'crashed': crashed, 'intel_shaders': intel, 'inputs': shader_inputs_id(inst)})
+                                'crashed': crashed, 'intel_shaders': intel, 'inputs': inputs})
         # the corpus is only the extractor's output for the translator: several GB the game never reads
         shutil.rmtree(inst.corpus, ignore_errors=True)
     lighting_step(inst, runner, lighting)
