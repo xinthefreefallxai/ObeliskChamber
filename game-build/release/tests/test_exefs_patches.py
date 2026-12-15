@@ -494,6 +494,11 @@ class EmulatorPatchRules(Base):
         with self.assertRaises(fb.Fail):
             fb.parse_pchtxt('@nsobid-%s\n@enabled\n10000000000000100 AA\n' % BID, 'm/exefs/p.pchtxt', BID, 'recomp')
 
+    def test_offset_shift_past_64_bits_is_clamped_as_strtoll(self):
+        out = self.parse('@nsobid-%s\n@flag offset_shift 0x8000000000000000\n@enabled\n00000200 AA\n' % BID)
+        self.assertEqual(out, [(0x1FF, b'\xAA')])               # LLONG_MAX + 0x200, as a u32
+        self.assertEqual(fb.c_strtoll('-0x9000000000000000'), -(1 << 63))
+
     def test_title_ending_in_hex_is_written_with_a_note(self):
         # Eden's IPSwitchCompiler reads every line in a block as a patch (strtoul of the line, the last group as the value)
         n = []
