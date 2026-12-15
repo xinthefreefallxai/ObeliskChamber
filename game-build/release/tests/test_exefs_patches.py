@@ -146,6 +146,10 @@ class Segments(Base):
         text = b''.join(w.to_bytes(4, 'little') for w in words)
         self.assertEqual(fb.address_targets(text, 0, 0), [0x1010, 0x1040, 0x1080])
         self.assertEqual(fb.address_targets(text, 0, 4), [])
+        # ldr x9, [x9] (the usual ADRP + LDR) or a ret ends it too
+        for stop in (0xF9400129, 0xD65F03C0):
+            t2 = text[:8] + stop.to_bytes(4, 'little') + text[8:]
+            self.assertEqual(fb.address_targets(t2, 0, 0), [0x1010], hex(stop))
 
     def test_cave_reached_by_a_tail_branch(self):
         cave = TEXT[1]

@@ -91,7 +91,7 @@ def main():
                BASE + two: NOP, BASE + other: NOP}
     got2b = program.mod_code_refs(FakeEnv(words2b, [], plain, {}))
     assert got2b == [BASE + two, BASE + other], [hex(a) for a in got2b]
-    for stop in (add_imm(9, 9, 0x10), 0x94000000 | 0x100):             # add x9, x9, #0x10 / bl
+    for stop in (add_imm(9, 9, 0x10), 0x94000000 | 0x100, 0xF9400129, 0xD61F0200, 0xD65F03C0):   # add x9, x9 / bl / ldr x9, [x9] / br x16 / ret
         words2c = dict(words2b)
         words2c[BASE + stub + 8], words2c[BASE + stub + 12] = stop, add_imm(1, 9, other & 0xFFF)
         got2c = program.mod_code_refs(FakeEnv(words2c, [], plain, {}))

@@ -1146,8 +1146,8 @@ def clip_patches_to_image_end(files, img_end, mname='main'):
 
 def address_targets(text, ts, pc):
     """The addresses an ADR at pc makes, or an ADRP at pc with each ADD (64-bit, immediate, unshifted) of the same register within the
-    next 8 instructions, up to where the register stops holding the page (another ADRP of it, an ADD writing it, a branch, call or
-    return), as recomp/nxrecomp/program.py adrp_add_targets reads them; text is the text segment's bytes from memory offset ts.
+    next 8 instructions, up to where the register may stop holding the page (any other instruction whose Rd / Rt field is it, a
+    branch, call or return), as recomp/nxrecomp/program.py adrp_add_targets reads them; text is the text segment's bytes from memory offset ts.
     [] for anything else."""
     w = int.from_bytes(text[pc - ts:pc - ts + 4], 'little')
     if w & 0x1F000000 != 0x10000000:
@@ -1166,7 +1166,7 @@ def address_targets(text, ts, pc):
             out.append(page + ((x >> 10) & 0xFFF))
             if x & 31 == rd:
                 break
-        elif (x & 0x9F000000 == 0x90000000 and x & 31 == rd) or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000:
+        elif x & 31 == rd or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000:
             break
     return out
 

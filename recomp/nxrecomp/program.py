@@ -630,9 +630,10 @@ ADRP_ADD_WINDOW = 8                  # instructions after an ADRP searched for t
 
 def adrp_add_targets(word, a, rd, hi):
     """The page offsets of the ADDs (64-bit, immediate, unshifted) that read rd after the ADRP at a, up to address hi: a mod may make
-    several addresses from one page (`adrp x9, p; add x0, x9, #f; add x1, x9, #g`). Stops where rd stops holding the page: another
-    ADRP of rd, an ADD that writes rd, or a branch, call or return (a call may clobber it). Set up's address_targets
-    (game-build/release/fefw_build.py) reads them the same way."""
+    several addresses from one page (`adrp x9, p; add x0, x9, #f; add x1, x9, #g`). Stops where rd may stop holding the page: any
+    other instruction whose Rd / Rt field is rd (another ADRP, an ADD that writes rd, `ldr x9, [x9, #lo]`, a MOV; conservatively a
+    store of rd too), or a branch, call or return (a call may clobber it). Set up reads them the same way
+    (game-build/release/fefw_build.py address_targets)."""
     out = []
     b = a + 4
     while b < hi:
@@ -641,8 +642,7 @@ def adrp_add_targets(word, a, rd, hi):
             out.append((x >> 10) & 0xFFF)
             if x & 31 == rd:
                 break
-        elif (x & 0x9F000000 == 0x90000000 and x & 31 == rd) or x & 0x7C000000 == 0x14000000 \
-                or x & 0xFF9FFC1F == 0xD61F0000:            # B / BL, or BR / BLR / RET
+        elif x & 31 == rd or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000:   # writes rd; B / BL; BR / BLR / RET
             break
         b += 4
     return out
@@ -724,8 +724,6 @@ def mod_code_refs(env):
                     page = (a & ~0xFFF) + (imm << 12)
                     for b in adrp_add_targets(env.word, a, rd, min(env.text_hi, a + 4 * (ADRP_ADD_WINDOW + 1))):
                         take_code(page + b)
-                        # other instructions are not checked for writing rd: a wrong pairing can only add an entry in mod-patched
-                        # bytes where code can start (take_code), which discovery splits like any other found entry
             a += 4
     return sorted(out)
 
