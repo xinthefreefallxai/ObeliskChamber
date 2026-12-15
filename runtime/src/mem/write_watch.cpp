@@ -353,8 +353,8 @@ void release_ahead(Region* r, uint64_t page, uint64_t want) {
 
 // [diag] ww_stats (env NXRT_DIAG_WW_STATS=1): faults per region and per 64 KiB block, the 10 busiest blocks logged every 10 s.
 // The key is read when the fault handler is installed (install_handler_locked), not in it: on Linux the handler runs in a signal handler.
-// The counting and logging below still take a lock and allocate in the handler, as before: on Linux that is not signal-safe, so the switch
-// is for diagnosis only there.
+// The counting and logging below take a lock and allocate in the handler, as before: fine in a Windows vectored handler, not in a POSIX
+// signal handler, so install_handler_locked keeps the switch off outside Windows.
 std::atomic<bool> g_ww_stats{false};
 std::mutex g_fs_lock;
 std::map<std::pair<uint64_t, uint64_t>, uint64_t> g_fs_blocks;   // (region base, 64 KiB block address) -> faults
@@ -587,7 +587,14 @@ Gauges g_gauges;
 // Installs the fault handler once (g_mu held); false when it could not be. Reads the handler's settings first, outside it.
 bool install_handler_locked() {
     if (g_veh) return true;
-    g_ww_stats.store(config_get_bool("diag", "ww_stats", false), std::memory_order_relaxed);
+    bool stats = config_get_bool("diag", "ww_stats", false);
+#ifndef _WIN32
+    // fault_stat locks, allocates and logs: not safe in a POSIX signal handler (a thread interrupted while holding the allocator's or the
+    // log's lock would deadlock). Windows only until it counts into preallocated lock-free slots.
+    if (stats) NXLOG_W("ww", "[diag] ww_stats is not available on this platform (the fault handler is a signal handler): off");
+    stats = false;
+#endif
+    g_ww_stats.store(stats, std::memory_order_relaxed);
     g_veh = os::fault_add_handler(20, on_fault);
     return g_veh != nullptr;
 }
