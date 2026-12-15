@@ -53,6 +53,8 @@ The defaults handle mods made for Eden, yuzu, fefw-recomp and EmblemWeave the wa
 | `[fs] dlc_mods` | `true` | Mods in a folder named after a DLC's ID change that DLC's files, as on Eden | `false` if a mod breaks a DLC and you want to rule this out |
 | `[fs] romfs_ext` | `true` | Mods' `romfslite/` folders and `romfs_ext/` file removals and patches are used, as on Eden | `false` to rule them out while hunting a problem |
 | `[fs] dll_mods` | `true` | Code mods (`*.dll` in a mod's `exefs/`) are loaded | `false` to rule out code mods while hunting a crash |
+| `[fs] sd_card` | `true` | The game sees an SD card: the `sdmc` folder next to the game (`[fs] sd_card_dir`), as on Eden. Mods that save their own files there (saved looks, presets) keep them | `false` for no SD card, as before |
+| `[fs] sd_card_dir` | `sdmc` | The folder used as the SD card | Another folder, for example to share one with Eden |
 | `[fefw] mod_menu` | `true` | **DLC / Mods** on the title screen | `false` for the game's own DLC entry |
 | `[gfx] mods_key` | `F8` | Shows the Mods window, where code mods put their panels | Another mod uses F8 |
 | `[memory] unmapped_access` | `zero` | A mod that reads memory nothing is mapped at reads zeros, as on the emulators, instead of crashing | Leave it |
