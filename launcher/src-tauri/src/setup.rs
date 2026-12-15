@@ -628,16 +628,25 @@ fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
     } else {
         let mut c = Command::new(p.python());
         c.arg("-I").arg(p.lighting_tool()).arg("--spirv").arg(p.spirv()).arg("--out").arg(p.edited());
-        let _ = fs::remove_file(lighting_stamp(p)); // no marker while the tool runs
-        let _ = fs::remove_file(p.edited().join("edit.json")); // and no "failed" list from an earlier run
+        // no marker while the tool runs, and no "failed" list from an earlier run; a pause puts the old marker back, so a finished
+        // install paused during Check again still plays
+        let before = fs::read(lighting_stamp(p)).ok();
+        let _ = fs::remove_file(lighting_stamp(p));
+        let _ = fs::remove_file(p.edited().join("edit.json"));
         match r.run("shaders", "Editing the lighting shader", c, cwd) {
             Ok(true) => {}
-            Ok(false) => return Ok(false),
+            Ok(false) => {
+                if let Some(b) = before {
+                    let _ = fs::write(lighting_stamp(p), b);
+                }
+                return Ok(false);
+            }
             Err(e) => {
                 let first = e.lines().next().unwrap_or("").to_string();
                 if lighting_tool_failed(p) {
-                    // a tool did not run, crashed or refused a shader the edit was measured on: retried at the next Set up
-                    r.log(vec![format!("Lighting shader edit: a tool it needs failed ({first}). The game uses the translated shader; the next Set up tries again.")]);
+                    // a tool is missing, did not run, crashed or refused a shader the edit was measured on: retried by the next Set up run
+                    // (Check again on the Setup page, or the next release's --prepare); Play is not held back meanwhile
+                    r.log(vec![format!("Lighting shader edit: a tool it needs failed ({first}). The game uses the translated shader; Set up tries again next time it runs.")]);
                     let _ = fs::create_dir_all(p.edited());
                     fs::write(lighting_stamp(p), lighting_retry_marker(p).to_string()).map_err(|e| e.to_string())?;
                     return Ok(true);
@@ -649,6 +658,11 @@ fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
     let _ = fs::create_dir_all(p.edited());
     fs::write(lighting_stamp(p), lighting_marker(p).to_string()).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// A lighting run is waiting for a retry (its tools failed last time): --prepare runs Set up again for it.
+pub fn lighting_retry_pending(p: &Paths) -> bool {
+    p.lighting_edit && lighting_have(p) == lighting_retry_marker(p)
 }
 
 /// The tool's edit.json lists shaders it could not edit because a tool failed (lighting_edit.py's ToolFail, exit EXIT_RETRY).
@@ -1431,10 +1445,12 @@ mod tests {
         assert!(!lighting_ok(&p)); // no marker
         fs::write(lighting_stamp(&p), lighting_retry_marker(&p).to_string()).unwrap();
         assert!(lighting_ok(&p)); // Set up counts as finished: the game uses the translated shader
+        assert!(lighting_retry_pending(&p)); // --prepare runs Set up again for it
         assert_ne!(lighting_have(&p), lighting_marker(&p)); // lighting_step's own check: it runs the tool again
         fs::write(lighting_stamp(&p), lighting_marker(&p).to_string()).unwrap();
         assert!(lighting_ok(&p));
         assert_eq!(lighting_have(&p), lighting_marker(&p));
+        assert!(!lighting_retry_pending(&p));
         let _ = fs::remove_dir_all(&root);
     }
 }

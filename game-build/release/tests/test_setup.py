@@ -4,9 +4,11 @@ Run: tools/.venv/bin/python -m unittest game-build/release/tests/test_setup.py  
 """
 import contextlib
 import io
+import json
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -460,6 +462,30 @@ class ShaderStampTests(unittest.TestCase):
 
         # the real edit_one: a failing spirv-cross on a shader the edit is meant for is a tool failure; on a shader it was not
         # measured on, the edit is taken not to fit and the shader is left alone (not retried every run)
+        # tools that are not there (quarantined, deleted): retried, with the contract the launcher reads (exit 3 + edit.json "failed")
+        L.find_tool = lambda given, names: None
+        stale = os.path.join(out, next(iter(L.TARGETS)) + '.spv')
+        self.put(stale, b'old edit')
+        sys.argv = ['lighting_edit.py', '--spirv', self.inst.spirv, '--out', out]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = L.main()
+        finally:
+            sys.argv = old_argv
+        self.assertEqual(rc, L.EXIT_RETRY)
+        self.assertTrue(json.load(open(os.path.join(out, 'edit.json')))['failed'])
+        self.assertFalse(os.path.exists(stale))
+
+        # a crash code from the tool (NTSTATUS on Windows, unsigned as Python reports it) is a tool failure, not a refusal
+        old_run = L.subprocess.run
+        L.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a[0], 0xC0000005, stdout='')
+        try:
+            with self.assertRaises(L.ToolFail) as cm:
+                L.run(['spirv-cross'])
+            self.assertNotIsInstance(cm.exception, L.ToolReject)
+        finally:
+            L.subprocess.run = old_run
+
         if os.name == 'nt':
             return   # the stand-in tools below are POSIX executables (/bin/false, a shell script)
         h = next(iter(L.TARGETS))

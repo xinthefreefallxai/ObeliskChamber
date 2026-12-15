@@ -160,8 +160,9 @@ pub fn run(args: &[String]) -> i32 {
         Err(e) => return fail(&e),
     };
 
-    // A new release runs this step again: when the game in the folder is already built for it, there is nothing to do but the paths.
-    if setup::complete(&p) {
+    // A new release runs this step again: when the game in the folder is already built for it, there is nothing to do but the paths
+    // (unless the lighting edit's tools failed last time: then Set up runs, and only that step has work).
+    if setup::complete(&p) && !setup::lighting_retry_pending(&p) {
         if let Err(e) = play_paths(&p) {
             return fail(&e);
         }

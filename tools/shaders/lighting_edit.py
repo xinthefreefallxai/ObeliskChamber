@@ -68,8 +68,9 @@ class Skip(Exception):
 
 
 class ToolFail(Exception):
-    """A tool the edit needs (spirv-cross, glslang, the verifier) failed or did not run. Unlike Skip this is not a property of the shader,
-    so the run ends with EXIT_RETRY: Set up writes no marker and tries again next time (the game uses the translated shader meanwhile)."""
+    """A tool the edit needs (spirv-cross, glslang, the verifier) is missing, failed or did not run. Unlike Skip this is not a property of
+    the shader, so the run ends with EXIT_RETRY and the shaders listed under "failed" in edit.json: setup.py then writes no marker, the
+    launcher a retry marker, and the next Set up run tries again (the game uses the translated shader meanwhile)."""
 
 
 class ToolReject(ToolFail):
@@ -640,9 +641,18 @@ def main():
     cross = find_tool(a.cross, ('spirv-cross',))
     glslang = find_tool(a.glslang, ('glslang', 'glslangValidator'))
     if not cross or not glslang:
-        print("lighting shader edit: " + ' and '.join(n for n, t in (('spirv-cross', cross), ('glslang', glslang)) if not t)
-              + " not found (tools/shaders/bin, the Vulkan SDK's Bin folder, or PATH). Nothing was changed.")
-        return 1
+        why = (' and '.join(n for n, t in (('spirv-cross', cross), ('glslang', glslang)) if not t)
+               + " not found (tools/shaders/bin, the Vulkan SDK's Bin folder, or PATH)")
+        print("lighting shader edit: " + why + ". Nothing was changed.")
+        # a package ships both, so a missing one was most likely quarantined or deleted: retried, like a tool that did not run
+        os.makedirs(a.out, exist_ok=True)
+        for h in TARGETS:   # and no edit from an earlier run stays for shaders that may have changed since
+            if os.path.isfile(os.path.join(a.out, h + '.spv')):
+                os.remove(os.path.join(a.out, h + '.spv'))
+        with open(os.path.join(a.out, 'edit.json'), 'w', encoding='utf-8') as f:
+            json.dump({"tool_version": TOOL_VERSION, "shaders": {}, "left_alone": {}, "failed": {h: why for h in TARGETS}}, f, indent=1)
+        print("@error The lighting edit tool could not run: " + why, flush=True)
+        return EXIT_RETRY
     edits = None
     if a.edits:
         edits = tuple(e.strip() for e in a.edits.split(',') if e.strip())
