@@ -152,6 +152,19 @@ int main() {
         check("Eden layout: bl to the next module", c.x[0], 9);
         check("Eden layout: adr", c.x[1], B + 0x610);
         check("Eden layout: ldr literal", c.x[2], 0x12345678);
+        // b.eq, cbz and tbz out of module A: each lands at its mapped target (B+0x640 adds 5, B+0x540 would add 50)
+        put(0x640, {addi(5), RETI});
+        put(0x540, {addi(50), RETI});
+        auto cond = [](uint64_t from, uint64_t to, uint32_t base) { return base | ((uint32_t)(((to - from) >> 2) & 0x7ffff) << 5); };
+        auto tbz = [](uint64_t from, uint64_t to) { return 0x36000000u | ((uint32_t)(((to - from) >> 2) & 0x3fff) << 5) | 3; };   // tbz w3, #0
+        put(0x440, {0xeb1f001f /* cmp x0, xzr */, cond(0x444, 0x540, 0x54000000u) /* b.eq */, RETI});
+        put(0x460, {cond(0x460, 0x540, 0xb4000000u) | 0 /* cbz x0 */, RETI});
+        put(0x480, {tbz(0x480, 0x540), RETI});
+        nxi::g_pcrel = test_pcrel;
+        check("Eden layout: b.eq", go(0x440, 0), 5);
+        check("Eden layout: cbz", go(0x460, 0), 5);
+        check("Eden layout: tbz", go(0x480, 0), 5);
+        nxi::g_pcrel = nullptr;
     }
     {   // 10: br x30 handed over as a jump: nothing runs
         c = Ctx{}; c.x[30] = B + 0x2c0;

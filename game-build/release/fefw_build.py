@@ -1649,7 +1649,7 @@ def layered_picks(game, rules_by_mod):
     patch main by IPS / pchtxt only) are skipped."""
     picks = {}
     lower = {n.lower(): n for n in LAYERED_FILES}  # the first mod by name (code-point order, the UTF-8 byte order Eden sorts by) wins
-    for name, d in sorted(find_mod_dirs(os.path.join(game, 'mods')), key=lambda t: t[0]):   # name bytes, as Eden, whatever exefs_order
+    for name, d in sorted(find_mod_dirs(os.path.join(game, 'mods')), key=lambda t: mod_sort_key(t[0])):   # name bytes, as Eden, whatever exefs_order
         ex = os.path.join(d, 'exefs')
         if not os.path.isdir(ex) or not mod_exefs_on(d):
             continue

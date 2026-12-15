@@ -137,7 +137,8 @@ Patches go in `exefs/`, as for an emulator.
   bytes it changes as patches of that mod, checked like any patch. A file of another build, or a code file the game doesn't have
   (`subsdk3`..`subsdk9`, as exlaunch plugins use), leaves the mod out with a note; so does a file that can't be read. A longer
   segment counts as the file's own bytes, and other patches may write over it. A file whose data and `.bss` end past the game's
-  makes that file's image longer, as on Eden (Set up gives it more `.bss` first).
+  makes that file's image longer, and one with a smaller `.bss` makes it shorter, as on Eden (Set up sizes the `.bss` first); with
+  `[mods] eden_layout` the code files after it then sit where Eden would put them.
   `main.npdm` is not read. Mods read with `patch_rules = recomp` don't use whole files. With `[mods] module_patches = false`
   a mod that ships a whole `sdk`, `subsdk*` or `rtld` is left out. `[mods] layered_exefs = false` ignores whole files.
 - **Code that spans files, as on an emulator:** Eden loads the code files back to back (rtld, main, subsdk0..2, sdk), so a mod

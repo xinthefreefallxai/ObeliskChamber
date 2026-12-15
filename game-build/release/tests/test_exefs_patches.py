@@ -944,6 +944,13 @@ class LayeredExeFS(unittest.TestCase):
         finally:
             fb.say = say
 
+    def test_whole_file_pick_sorts_by_the_mods_own_name(self):
+        # Eden's LayeredExeFS sorts load/<id>/<name> by name: contents/<id>/Alpha is "Alpha" and beats a top-level Beta
+        self.put('Beta', 'main', self.changed_main(0x150, 0xCC))
+        self.put(os.path.join('contents', '%016X' % fb.PROGRAM_ID, 'Alpha'), 'main', self.changed_main(0x140, 0xBB))
+        picks = fb.layered_picks(self.game, {})
+        self.assertEqual(picks['main'][0], 'contents/%016X/Alpha' % fb.PROGRAM_ID)
+
     def test_runs_split_at_an_unchanged_word(self):
         nso = bytearray(make_nso())
         nso[0x100 + 0x10] = 0x01

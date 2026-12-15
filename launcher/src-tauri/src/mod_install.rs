@@ -398,6 +398,28 @@ fn dlc_dir_of(rel: &str) -> Option<String> {
         .map(|s| s.to_ascii_uppercase())
 }
 
+/// The mod folders directly in `dir` by their plain name (no `-`/`_` off prefix, no NN- order prefix, lower case) -> folder name.
+fn installed_in(dir: &Path) -> Vec<(String, String)> {
+    fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.'))
+                .map(|n| (crate::mods::strip_order_prefix(n.trim_start_matches(['-', '_'])).to_ascii_lowercase(), n))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// mods/<data id>/ for a DLC's mods: an existing folder of that ID in any case (the game reads either), else the upper-case name.
+fn dlc_folder(mods_dir: &Path, id: &str) -> PathBuf {
+    fs::read_dir(mods_dir)
+        .ok()
+        .and_then(|rd| rd.flatten().find(|e| e.path().is_dir() && e.file_name().to_string_lossy().eq_ignore_ascii_case(id)).map(|e| e.path()))
+        .unwrap_or_else(|| mods_dir.join(id))
+}
+
 /// A mod's folder: it holds romfs/, romfslite/, romfs_ext/ or exefs/ (any case; Eden reads all four), or unpacking left one out of it for a clash in case (so that install
 /// names the clash instead of the mod not being listed). `key` is the folder's path in the source, folded (see Clashes).
 fn is_mod(d: &Path, key: &str, clashes: &Clashes) -> bool {
@@ -487,6 +509,18 @@ fn suggest(dir: &Path, rel: &str, stem: &str) -> String {
 /// folders of sessions that are not open any more and half-copied new mods are removed; a mod that was being replaced
 /// (`.oc-install-old-<pid>-<n>-<name>`) gets its name back if no folder took it, else is removed.
 fn clean_stale(mods_dir: &Path) {
+    clean_stale_in(mods_dir);
+    // a DLC's mods are installed in mods/<data id>/ (install), with their staging folders there
+    let Ok(rd) = fs::read_dir(mods_dir) else { return };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.len() == 16 && u64::from_str_radix(&n, 16).is_ok_and(crate::setup::is_dlc_id) && e.path().is_dir() {
+            clean_stale_in(&e.path());
+        }
+    }
+}
+
+fn clean_stale_in(mods_dir: &Path) {
     let open: Vec<PathBuf> = with_sessions(|s| s.values().filter_map(|x| x.staging.clone()).collect());
     let Ok(rd) = fs::read_dir(mods_dir) else { return };
     for e in rd.flatten() {
@@ -564,22 +598,13 @@ fn inspect_with(mods_dir: &Path, source: &Path, remote: Option<Remote>) -> Resul
     }
     // installed top-level folders by their plain name (no `-`/`_` off prefix, no NN- order prefix): installing a mod of that name
     // again replaces that folder, under its own name, so its place in the order and its on / off stay
-    let installed: Vec<(String, String)> = fs::read_dir(mods_dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.path().is_dir())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| !n.starts_with('.'))
-                .map(|n| (crate::mods::strip_order_prefix(n.trim_start_matches(['-', '_'])).to_ascii_lowercase(), n))
-                .collect()
-        })
-        .unwrap_or_default();
+    let installed = installed_in(mods_dir);
     let mut candidates = Vec::new();
     for (rel, dir, inside) in found {
         let plain = suggest(&dir, &rel, &stem);
         let same = match dlc_dir_of(&rel) {
-            // a DLC's mod goes in mods/<data id>/: the same name there is the same mod
-            Some(d) => mods_dir.join(d).join(&plain).is_dir().then(|| plain.clone()),
+            // a DLC's mod goes in mods/<data id>/: the same plain name there (off or numbered too) is the same mod
+            Some(d) => installed_in(&dlc_folder(mods_dir, &d)).into_iter().find(|(p, _)| *p == plain.to_ascii_lowercase()).map(|(_, n)| n),
             None => installed.iter().find(|(p, _)| *p == plain.to_ascii_lowercase()).map(|(_, n)| n.clone()),
         };
         let name = same.clone().unwrap_or(plain);
@@ -1005,7 +1030,7 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
         // a DLC's mod: in mods/<data id>/ (the game lays it over that DLC's files; a DLC mod's exefs/ is not used)
         let dir = match dlc {
             Some(d) => {
-                let dir = mods_dir.join(d);
+                let dir = dlc_folder(mods_dir, d);
                 fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
                 dir
             }
@@ -1151,9 +1176,18 @@ mod tests {
         assert!(!r.needs_setup);
         assert!(mods.join(dlc.to_ascii_uppercase()).join("Outfit/romfs/Data/a.bin").is_file());
         assert!(!mods.join("Outfit").exists(), "not at the top of mods/");
-        // installing it again finds it there
+        // installing it again finds it there, also when switched off by name
         let pv = inspect(&mods, &src).unwrap();
         assert!(pv.candidates[0].exists);
+        let up = mods.join(dlc.to_ascii_uppercase());
+        fs::rename(up.join("Outfit"), up.join("-Outfit")).unwrap();
+        let pv = inspect(&mods, &src).unwrap();
+        assert!(pv.candidates[0].exists);
+        assert_eq!(pv.candidates[0].name, "-Outfit");
+        // a launcher that closed half way left a replaced copy in the DLC folder: it gets its name back
+        fs::rename(up.join("-Outfit"), up.join(format!("{STAGE_PREFIX}old-1-2-Outfit"))).unwrap();
+        let _ = inspect(&mods, &src).unwrap();
+        assert!(up.join("Outfit").is_dir());
         let _ = fs::remove_dir_all(&g);
     }
 
