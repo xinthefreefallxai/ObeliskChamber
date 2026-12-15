@@ -123,9 +123,14 @@ When a change takes effect:
 
 Patches go in `exefs/`, as for an emulator.
 
-- **Only patches for `main` are used.** An `.ips` or `.ips32` file counts when its file name, up to the first dot, is main's
-  build ID (`DB93B0125F4850601D61C3EDDE012F8EB2ECFE77.ips`, optionally followed by zeros up to 64 digits; `<id>.v2.ips` counts
-  too). A `.pchtxt` counts when its last `@nsobid-` line matches. Patches for `sdk`, `subsdk*` or other game versions are skipped.
+- **Patches are matched by build ID, as on Eden.** An `.ips` or `.ips32` file counts when its file name, up to the first dot,
+  is the build ID of one of the game's code files: `main` (`DB93B0125F4850601D61C3EDDE012F8EB2ECFE77.ips`, optionally followed
+  by zeros up to 64 digits; `<id>.v2.ips` counts too), `sdk`, `subsdk0`..`subsdk2` or `rtld`. A `.pchtxt` counts when its last
+  `@nsobid-` line matches one of them. Patches for other game versions are skipped. Everything below applies to each file, with
+  that file's own offsets; code caves and `.bss` values work in every file. Mods read with `patch_rules = recomp` (below) patch
+  `main` only, as fefw-recomp and EmblemWeave do. Some `sdk` functions are replaced by Obelisk Chamber's own code (graphics,
+  DLSS, some locks), so a patch there is built in but has no effect. `[mods] module_patches = false` uses `main`'s patches only,
+  as before.
 - **Offsets:** IPS offsets count from the start of the NSO file, so the code starts at `0x100`. pchtxt addresses are read the
   same way: a pchtxt written in memory offsets needs `@flag offset_shift 0x100`.
 - **pchtxt syntax** (IPSwitch), read as Eden reads it: `@nsobid-<id>`, `@flag offset_shift`, `@enabled` / `@disabled` blocks,
@@ -170,11 +175,12 @@ written as Eden would.
 
 A mod is **left out whole**, with a note in Set up's output and the game's log, when one of its patches:
 - touches an instruction Obelisk Chamber hooks (any site in `recomp/games/fefw/main.sites`, or one another mod adds),
-- writes inside main but outside its code, read-only data, data or cave padding (for example into its zeroed memory),
+- writes inside a code file but outside its code, read-only data, data or cave padding (for example into its zeroed memory),
 - writes cave padding another mod already wrote,
 - or can't be read or parsed.
 
-The other mods still apply. The game's log says at each start which mods' patches are in the build.
+A mod with patches for several files (`main` and `sdk`, say) is left out of all of them when one is left out. The other mods
+still apply. The game's log says at each start which mods' patches are in the build.
 
 Functions your patch touches are translated in a simpler way that doesn't assume the usual calling convention, so hand-written
 patch code behaves as on an emulator.
@@ -427,6 +433,7 @@ These go in `ObeliskChamber.ini`. The defaults suit almost every mod.
 | `[fs] romfs_ext` | `true` | Read mods' `romfslite/` and `romfs_ext/` folders as Eden does (see [3](#3-data-mods-romfs)). `false`: leave them out |
 | `[fs] mod_status` | `true` | Write `ObeliskChamber_mods.json` for the launcher's Mods page |
 | `[mods] bss_patches` | `true` | Patches that write main's `.bss` give it initial values, as on Eden (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
+| `[mods] module_patches` | `true` | Patches for `sdk`, `subsdk0`..`subsdk2` and `rtld` (by their build IDs) are applied as for `main`, as on Eden (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
 | `[mods] patch_rules` | `emulator` | How code patches are read: as Eden (see [4](#4-code-patches-ips-and-pchtxt)). `recomp`: as fefw-recomp and EmblemWeave. A mod's own `mod.ini` line `patch_rules = ...` wins for that mod. Read by Set up |
 | `[mods] exefs_order` | `ignore_case` | Being tested. Order of code patches: by name ignoring case. `case_sensitive`: by name bytes, as Eden. Read by Set up |
 | `[fefw] mod_menu` | `true` | The title screen's **DLC / Mods** menu |

@@ -5,6 +5,7 @@ after text, mods left out instead of failing Set up, and the pchtxt rules. No ga
     python -I game-build/release/tests/test_exefs_patches.py
 """
 import hashlib
+import io
 import importlib.util
 import os
 import shutil
@@ -13,6 +14,7 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
 spec = importlib.util.spec_from_file_location('fefw_build', os.path.join(HERE, '..', 'fefw_build.py'))
 fb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fb)
@@ -72,7 +74,7 @@ class Base(unittest.TestCase):
         self.notes = []
         self._say, self._sites = fb.say, fb.site_addresses
         fb.say = lambda kind, *parts: self.notes.append(' '.join(str(p) for p in parts))
-        fb.site_addresses = lambda: {}
+        fb.site_addresses = lambda *a: {}
 
     def tearDown(self):
         fb.say, fb.site_addresses = self._say, self._sites
@@ -185,7 +187,7 @@ class Segments(Base):
         self.assertEqual(segs[0][1][0x10], 0x11)
 
     def test_site_clash_leaves_the_mod_out(self):
-        fb.site_addresses = lambda: {0x40: 'patch'}
+        fb.site_addresses = lambda *a: {0x40: 'patch'}
         applied, left, _ = self.apply([('m', 'm/exefs/x.ips', [(0x41, b'\x00')]), ('n', 'n/exefs/y.ips', [(0x80, b'\x00')])])
         self.assertEqual(applied, ['n'])
         self.assertIn('main.sites', left['m'])
@@ -659,7 +661,7 @@ class BssPatches(Base):
         self.assertEqual(bss, 0x30C0 - 0x30A2)                # same end of data + bss
         self.assertTrue(any('grows by' in n and '.bss' in n for n in self.notes))
         notes = []
-        self.setUp()
+        self.tearDown(); self.setUp()
         fb.apply_exefs_patches(self.main, [('m', 'm/exefs/p.pchtxt', [(0x307E, b'\x01\x02\x03\x04')])], (), 'emulator', notes, True)
         self.assertEqual(notes, ['m/exefs/p.pchtxt writes 2 byte(s) of .bss: they start with its values, as on Eden'])
 
@@ -672,7 +674,7 @@ class BssPatches(Base):
 
     def test_off_or_recomp_rules_leave_the_mod_out(self):
         for rules, bss in (('emulator', False), ('recomp', True)):
-            self.setUp()
+            self.tearDown(); self.setUp()
             applied, left, segs, size = self.run_apply([('m', 'm/exefs/p.pchtxt', [(0x30A0, b'\x01')])], rules, bss)
             self.assertEqual(list(left), ['m'], (rules, bss))
             self.assertEqual((len(segs[2][1]), size), (0x80, 0x40))
@@ -681,6 +683,163 @@ class BssPatches(Base):
         p = [('m', 'm/exefs/p.pchtxt', [(0x30A0, b'\x01')])]
         self.assertEqual(fb.exefs_patch_stamp(p, {}, 'emulator'), fb.exefs_patch_stamp(p, {}, 'emulator', True))
         self.assertNotEqual(fb.exefs_patch_stamp(p, {}, 'emulator'), fb.exefs_patch_stamp(p, {}, 'emulator', False))
+
+
+class ModulePatches(unittest.TestCase):
+    """[mods] module_patches: patches for sdk / subsdk / rtld are found by those NSOs' build IDs, as Eden applies them per module."""
+    def setUp(self):
+        self.game = tempfile.mkdtemp()
+        self.exefs = os.path.join(self.game, 'exefs')
+        os.makedirs(self.exefs)
+        self.sdk_bid = 'cd' * 20
+        nso = bytearray(make_nso())
+        nso[0x40:0x60] = bytes.fromhex(self.sdk_bid) + bytes(12)
+        with open(os.path.join(self.exefs, 'sdk'), 'wb') as f:
+            f.write(nso)
+
+    def tearDown(self):
+        shutil.rmtree(self.game, ignore_errors=True)
+
+    def mod(self, name, fname, data):
+        d = os.path.join(self.game, 'mods', name, 'exefs')
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, fname), 'wb') as f:
+            f.write(data)
+
+    def test_sdk_patch_found_by_its_build_id_and_main_unaffected(self):
+        self.mod('a', self.sdk_bid + '.ips', b'PATCH\x00\x01\x10\x00\x01\xAAEOF')
+        self.mod('a', BID + '.ips', b'PATCH\x00\x01\x20\x00\x01\xBBEOF')
+        self.assertEqual(fb.module_build_id(os.path.join(self.exefs, 'sdk')), self.sdk_bid + '00' * 12)
+        got = fb.collect_module_patches(self.game, self.exefs)
+        self.assertEqual(list(got), ['sdk'])
+        found, left, rules = got['sdk']
+        self.assertEqual((found, left, rules), ([('a', 'a/exefs/%s.ips' % self.sdk_bid, [(0x10, b'\xAA')])], {}, {'a': 'emulator'}))
+        main_found, _, _ = fb.collect_exefs_patches(self.game, BID)
+        self.assertEqual(main_found, [('a', 'a/exefs/%s.ips' % BID, [(0x20, b'\xBB')])])
+
+    def test_plain_module_is_left_as_it_is(self):
+        path = os.path.join(self.exefs, 'sdk')
+        with open(path, 'rb') as f:
+            before = f.read()
+        fb.unpack_nso(path)
+        with open(path, 'rb') as f:
+            self.assertEqual(f.read(), before)
+
+    @unittest.skipUnless(importlib.util.find_spec('lz4'), 'needs the lz4 package (bundled with the release)')
+    def test_compressed_module_is_unpacked_before_patching(self):
+        import lz4.block
+        path = os.path.join(self.exefs, 'sdk')
+        with open(path, 'rb') as f:
+            plain = f.read()
+        hdr, body, fo = bytearray(plain[:0x100]), b'', 0x100
+        for i in range(3):
+            sfo, _, sz = (int.from_bytes(plain[0x10 + 0x10 * i + k:0x14 + 0x10 * i + k], 'little') for k in (0, 4, 8))
+            z = lz4.block.compress(plain[sfo:sfo + sz], store_size=False)
+            hdr[0x10 + 0x10 * i:0x14 + 0x10 * i] = fo.to_bytes(4, 'little')
+            hdr[0x60 + 4 * i:0x64 + 4 * i] = len(z).to_bytes(4, 'little')
+            body += z
+            fo += len(z)
+        hdr[12:16] = (7 | 0x38).to_bytes(4, 'little')      # text, rodata and data compressed, hashes present
+        with open(path, 'wb') as f:
+            f.write(bytes(hdr) + body)
+        old_path = list(sys.path)
+        sys.path.insert(0, os.path.join(ROOT, 'tools', 'nso'))
+        try:
+            fb.unpack_nso(path)
+        finally:
+            sys.path[:] = old_path
+        with open(path, 'rb') as f:
+            data = f.read()
+        self.assertEqual(int.from_bytes(data[12:16], 'little') & 7, 0)
+        self.assertEqual([seg for _, seg in read_nso(data)], [seg for _, seg in read_nso(plain)])
+
+    def test_recomp_rules_keep_patches_to_main(self):
+        self.mod('a', self.sdk_bid + '.ips', b'PATCH\x00\x01\x10\x00\x01\xAAEOF')
+        with open(os.path.join(self.game, 'mods', 'a', 'mod.ini'), 'w') as f:
+            f.write('patch_rules = recomp\n')
+        self.assertEqual(fb.collect_module_patches(self.game, self.exefs), {})
+
+    def test_mod_left_out_of_main_is_left_out_of_sdk(self):
+        dump = os.path.join(self.game, 'dump')
+        os.makedirs(dump)
+        shutil.copyfile(os.path.join(self.exefs, 'sdk'), os.path.join(dump, 'sdk'))
+        with open(os.path.join(dump, 'main'), 'wb') as f:
+            f.write(make_nso())
+        plain, build = os.path.join(self.game, 'plain'), os.path.join(self.game, 'build')
+        os.makedirs(build)
+        sdk_patch = [('a', 'a/exefs/s.ips', [(0x110, b'\xAA')])]
+        main_patch = [('a', 'a/exefs/m.ips', [(0x140, b'\xBB')])]
+        sites, say = fb.site_addresses, fb.say
+        fb.site_addresses = lambda module=0: {0x140: 'patch'} if module == 0 else {}
+        fb.say = lambda *a: None
+        try:
+            notes = []
+            applied, left, ranges = fb.apply_mod_patches(dump, plain, build, main_patch, {}, {'a': 'emulator'},
+                                                         {'sdk': (sdk_patch, {}, {'a': 'emulator'})}, (), notes, False)
+        finally:
+            fb.site_addresses, fb.say = sites, say
+        self.assertEqual(applied, [])
+        self.assertIn('a', left)
+        with open(os.path.join(plain, 'sdk'), 'rb') as f, open(os.path.join(dump, 'sdk'), 'rb') as g:
+            self.assertEqual(f.read(), g.read())             # written again without the mod
+        self.assertEqual(ranges.get('sdk'), None)
+
+    def test_mod_refused_in_sdk_is_taken_out_of_main_again(self):
+        dump = os.path.join(self.game, 'dump')
+        os.makedirs(dump)
+        shutil.copyfile(os.path.join(self.exefs, 'sdk'), os.path.join(dump, 'sdk'))
+        with open(os.path.join(dump, 'main'), 'wb') as f:
+            f.write(make_nso())
+        plain, build = os.path.join(self.game, 'plain'), os.path.join(self.game, 'build')
+        os.makedirs(build)
+        sites, say = fb.site_addresses, fb.say
+        fb.site_addresses = lambda module=0: {0x110: 'patch'} if module == 1 else {}
+        fb.say = lambda *a: None
+        try:
+            applied, left, ranges = fb.apply_mod_patches(
+                dump, plain, build, [('a', 'a/exefs/m.ips', [(0x140, b'\xBB')]), ('b', 'b/exefs/m.ips', [(0x150, b'\xCC')])],
+                {}, {'a': 'emulator', 'b': 'emulator'}, {'sdk': ([('a', 'a/exefs/s.ips', [(0x110, b'\xAA')])], {}, {'a': 'emulator'})},
+                (), [], False)
+        finally:
+            fb.site_addresses, fb.say = sites, say
+        self.assertEqual((applied, list(left)), (['b'], ['a']))
+        with open(os.path.join(plain, 'main'), 'rb') as f:
+            text = read_nso(f.read())[0][1]
+        self.assertEqual((text[0x140], text[0x150]), (0x11, 0xCC))   # a's main byte written again from the dump, b kept
+
+    def test_mod_with_main_and_sdk_patches_applies_both(self):
+        dump = os.path.join(self.game, 'dump')
+        os.makedirs(dump)
+        shutil.copyfile(os.path.join(self.exefs, 'sdk'), os.path.join(dump, 'sdk'))
+        with open(os.path.join(dump, 'main'), 'wb') as f:
+            f.write(make_nso())
+        plain, build = os.path.join(self.game, 'plain'), os.path.join(self.game, 'build')
+        os.makedirs(build)
+        sites, say = fb.site_addresses, fb.say
+        fb.site_addresses = lambda module=0: {}
+        fb.say = lambda *a: None
+        try:
+            applied, left, ranges = fb.apply_mod_patches(
+                dump, plain, build, [('a', 'a/exefs/m.ips', [(0x140, b'\xBB')])], {}, {'a': 'emulator'},
+                {'sdk': ([('a', 'a/exefs/s.ips', [(0x110, b'\xAA')])], {}, {'a': 'emulator'})}, (), [], False)
+        finally:
+            fb.site_addresses, fb.say = sites, say
+        self.assertEqual((applied, left), (['a'], {}))
+        with open(os.path.join(plain, 'sdk'), 'rb') as f:
+            self.assertEqual(read_nso(f.read())[0][1][0x110], 0xAA)
+        with open(os.path.join(plain, 'main'), 'rb') as f:
+            self.assertEqual(read_nso(f.read())[0][1][0x140], 0xBB)
+        self.assertTrue(ranges['sdk'].endswith('mod_patched_sdk.txt'))
+
+    def test_sites_are_per_module(self):
+        lines = 'patch 7100000010\ninline 7500000020\nnoinline 7500000030\n'
+        import builtins; orig = builtins.open
+        try:
+            fb.open = lambda p, *a, **k: io.StringIO(lines) if str(p).endswith('main.sites') else orig(p, *a, **k)
+            self.assertEqual(fb.site_addresses(), {0x10: 'patch'})
+            self.assertEqual(fb.site_addresses(1), {0x20: 'inline'})
+        finally:
+            del fb.open
 
 if __name__ == '__main__':
     unittest.main(verbosity=1)
