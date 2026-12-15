@@ -481,12 +481,13 @@ class EmulatorPatchRules(Base):
         self.assertNotEqual(fb.exefs_patch_stamp(plain, {}, 'emulator'), fb.exefs_patch_stamp(rle, {}, 'emulator'))
 
 
-    def test_address_past_32_bits_is_skipped_with_a_note(self):
+    def test_long_or_wrapping_address_is_read_as_eden_on_windows(self):
+        # Eden: strtoul (32-bit unsigned long on Windows: saturates) + offset_shift, kept as a u32 (wraps)
         n = []
-        out = self.parse('@nsobid-%s\n@enabled\n10000000000000100 AA\n00001000 BB\n' % BID, n)
-        self.assertEqual(out, [(0x1000, b'\xBB')])
-        self.assertTrue([x for x in n if 'not a 32-bit offset' in x], n)
-        self.assertTrue(fb.exefs_patch_stamp([('m', 'm/exefs/p.pchtxt', out)], {}, 'emulator'))
+        out = self.parse('@nsobid-%s\n@flag offset_shift 0x100\n@enabled\n10000000000000100 AA\nFFFFFF80 BB\n00001000 CC\n' % BID, n)
+        self.assertEqual(out, [(0xFF, b'\xAA'), (0x80, b'\xBB'), (0x1100, b'\xCC')])
+        self.assertEqual(len([x for x in n if 'as on Eden (32-bit offsets)' in x]), 2, n)
+        self.assertTrue(fb.exefs_patch_stamp([('m', 'm/exefs/p.pchtxt', out)], {}, 'emulator'))   # no OverflowError
         with self.assertRaises(fb.Fail):
             fb.parse_pchtxt('@nsobid-%s\n@enabled\n10000000000000100 AA\n' % BID, 'm/exefs/p.pchtxt', BID, 'recomp')
 

@@ -848,6 +848,17 @@ def parse_pchtxt(text, where, build_id, rules='recomp', notes=None):
             continue
         if not enabled:
             continue
+        raw_addr = int(m.group(1), 16) + shift
+        if emulator:
+            # Eden: strtoul (32-bit on Windows, so a longer address saturates to 0xFFFFFFFF) plus the shift, kept as a u32 record
+            # offset (ips_layer.cpp IPSwitchCompiler::Parse), so the sum wraps; an offset past the image is then skipped as usual
+            addr = (min(int(m.group(1), 16), 0xFFFFFFFF) + shift) & 0xFFFFFFFF
+            if addr != raw_addr:
+                note('line %d: the address %s%+d is read as 0x%x, as on Eden (32-bit offsets)' % (ln, m.group(1), shift, addr))
+        elif not 0 <= raw_addr < 1 << 32:
+            raise Fail('%s: line %d: the address 0x%x is not a 32-bit offset' % (where, ln, raw_addr))
+        else:
+            addr = raw_addr
         if emulator and val[:1] not in '"\'' and len(val.split()) > 1:
             joined += 1
             if len(m.group(1)) != 8 and line[:2].lower() != '0x' and not all(
@@ -857,17 +868,7 @@ def parse_pchtxt(text, where, build_id, rules='recomp', notes=None):
                 # (a short address with spaced hex bytes, "4A10 00 00 80 52", is a patch line and gets none)
                 note('line %d: "%s" looks like a title, but inside a block it is read as a patch, as on Eden: it writes %s at 0x%x. '
                      'If it is a title, put // before it (or move it above the block\'s @enabled)'
-                     % (ln, line, b.hex().upper(), int(m.group(1), 16) + shift))
-        addr = int(m.group(1), 16) + shift
-        if not 0 <= addr < 1 << 32:
-            # Eden keeps a record's offset as 32 bits (records keyed by u32; strtoul saturates), so such an address is never inside
-            # the module: skipped there, refused under the recomp rules (it can't be in main either)
-            msg = 'line %d: the address 0x%x is not a 32-bit offset' % (ln, addr) if addr >= 0 else \
-                'line %d: the address is below 0 (offset_shift %d)' % (ln, shift)
-            if not emulator:
-                raise Fail('%s: %s' % (where, msg))
-            note('%s and is skipped, as on Eden' % msg)
-            continue
+                     % (ln, line, b.hex().upper(), addr))
         out.append((addr, b))
     if bid is None:
         raise Fail('%s has no @nsobid line, so it cannot be matched to the game version' % where)
@@ -1912,15 +1913,25 @@ def map_cross_file_target(layout, base, pc, target):
 
 
 def may_write_reg(x, r):
-    """Whether instruction word x may change register r, or ends the run of code after an ADRP of it (conservative: when unsure,
-    yes). Yes for: any instruction whose Rd / Rt field (bits 0-4) is r; any load or store that names r in another register field
-    (Rt2 of LDP / STP, the base register, which writeback changes, or Rs of an exclusive or atomic); B / BL, BR / BLR / RET (a call
-    may clobber it). The ADRP + ADD readers (address_targets and pcrel_targets here, recomp/nxrecomp/program.py adrp_add_targets)
-    share this rule."""
-    if x & 31 == r or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000:
+    """Whether instruction word x may change register r, or ends the run of code after an ADRP of it (when unsure, yes): any
+    instruction whose Rd / Rt field (bits 0-4) is r; B / BL, BR / BLR / RET (a call may clobber it); SVC (results in x0..x7); a
+    load or store pair whose Rt2 is r, or whose base r is written back (pre / post index); a single-register or SIMD structure load
+    or store whose base r is written back; an exclusive, ordered or compare-and-swap access naming r as Rs, Rt2 or (CASP) Rs + 1.
+    A plain load or store off r (`ldr w0, [x8, :lo12:g]` between the ADRP and the ADD) does not change it. The ADRP + ADD readers
+    (recomp/nxrecomp/program.py adrp_add_targets, game-build/release/fefw_build.py address_targets and pcrel_targets) share it."""
+    if x & 31 == r or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000 or x & 0xFFE0001F == 0xD4000001:
         return True
-    if x & 0x0A000000 == 0x08000000:     # loads and stores
-        return r in ((x >> 5) & 31, (x >> 10) & 31, (x >> 16) & 31)
+    if x & 0x0A000000 != 0x08000000:     # not a load or store
+        return False
+    rn, rt2, rs = (x >> 5) & 31, (x >> 10) & 31, (x >> 16) & 31
+    if x & 0x3F000000 == 0x08000000:     # exclusives, LDAR / STLR, CAS, CASP
+        return r in (rs, rt2, (rs + 1) & 31)
+    if x & 0x3A000000 == 0x28000000:     # LDP / STP (bit 23: written back)
+        return r == rt2 or (r == rn and bool(x & 0x00800000))
+    if x & 0x3B200000 == 0x38000000:     # single register, 9-bit offset: bits 11-10 01 post, 11 pre index
+        return r == rn and bool(x & 0x400)
+    if x & 0xBE000000 == 0x0C000000:     # SIMD LD1..LD4 / ST1..ST4 (bit 23: post index)
+        return r == rn and bool(x & 0x00800000)
     return False
 
 
