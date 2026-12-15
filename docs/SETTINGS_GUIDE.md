@@ -58,6 +58,7 @@ The defaults handle mods made for Eden, yuzu, fefw-recomp and EmblemWeave the wa
 | `[memory] unmapped_access` | `zero` | A mod that reads memory nothing is mapped at reads zeros, as on the emulators, instead of crashing | Leave it |
 | `[mods] bss_patches` | `true` | A code patch may give main's zeroed memory (`.bss`) starting values, as on Eden | `false` if such a mod misbehaves and you want to rule this out (then run Set up) |
 | `[mods] module_patches` | `true` | Code patches made for the game's system code files (`sdk`, `subsdk`, `rtld`) are used, as on Eden, not only patches for the game's main code | `false` if such a mod misbehaves and you want to rule this out (then run Set up) |
+| `[mods] layered_exefs` | `true` | A mod may ship whole game code files (`main`, `sdk`, ...) instead of patches, as on Eden; they're used when they match your game's version | `false` if such a mod misbehaves and you want to rule this out (then run Set up) |
 | `[mods] patch_rules` | `emulator` | Code patches made for emulators (`.pchtxt`, `.ips`) patch the same bytes as on Eden | A patch made for fefw-recomp or EmblemWeave works there but not here: add `patch_rules = recomp` to that mod's `mod.ini` (or set `recomp` here for every mod), then run Set up |
 
 Being tested (off by default, for mods that behave differently here than on Eden): `[fs] mod_name_case = exact`,

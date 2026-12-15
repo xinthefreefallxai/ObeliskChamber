@@ -841,6 +841,225 @@ class ModulePatches(unittest.TestCase):
         finally:
             del fb.open
 
+class LayeredExeFS(unittest.TestCase):
+    """[mods] layered_exefs: whole exefs files in mods, the first mod in order winning (Eden's LayeredExeFS), used when they are the
+    same build as the game's file (their changed bytes become patch records)."""
+    def setUp(self):
+        self.game = tempfile.mkdtemp()
+        self.dump = os.path.join(self.game, 'dump')
+        os.makedirs(self.dump)
+        with open(os.path.join(self.dump, 'main'), 'wb') as f:
+            f.write(make_nso())
+
+    def tearDown(self):
+        shutil.rmtree(self.game, ignore_errors=True)
+
+    def put(self, mod, fname, data, ini=None):
+        d = os.path.join(self.game, 'mods', mod, 'exefs')
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, fname), 'wb') as f:
+            f.write(data)
+        if ini:
+            with open(os.path.join(self.game, 'mods', mod, 'mod.ini'), 'w') as f:
+                f.write(ini)
+
+    def collect(self):
+        rules = {}
+        fb.collect_exefs_patches(self.game, BID, None, rules)
+        notes = []
+        out, left, stamp = fb.collect_layered(self.game, self.dump, rules, notes)
+        return out, left, stamp, notes
+
+    def changed_main(self, at=0x140, val=0xBB):
+        nso = bytearray(make_nso())
+        nso[0x100 + at] = val
+        return bytes(nso)
+
+    def test_same_build_file_becomes_records_first_mod_wins(self):
+        self.put('a', 'MAIN', self.changed_main(0x140, 0xBB))       # names matched case-insensitively
+        self.put('b', 'main', self.changed_main(0x150, 0xCC))
+        out, left, stamp, notes = self.collect()
+        self.assertEqual((out, left), ({'main': [('a', 'a/exefs/MAIN', [(0x140, b'\xBB')])]}, {}))
+        self.assertEqual([m for m, _, _ in stamp], ['a'])
+        self.assertTrue(any('replaces main' in n for n in notes))
+
+    def test_runs_join_over_small_gaps_and_longer_segments_become_caves(self):
+        nso = bytearray(make_nso())
+        nso[0x100 + 0x10] = 0x01
+        nso[0x100 + 0x14] = 0x02                                     # 3 unchanged bytes between: one run
+        nso[0x100 + 0x40] = 0x03                                     # far away: its own run
+        recs, why = fb.layered_records(make_nso(), bytes(nso))
+        self.assertIsNone(why)
+        self.assertEqual(recs, [(0x10, b'\x01\x11\x11\x11\x02'), (0x40, b'\x03')])
+        dump = make_nso()
+        segs = fb.nso_segments(dump)
+        longer = bytearray(dump)
+        longer[0x18:0x1C] = (TEXT[1] + 4).to_bytes(4, 'little')      # text 4 bytes longer: a cave
+        longer = bytes(longer[:0x100 + TEXT[1]]) + b'\xAA' * 4 + bytes(longer[0x100 + TEXT[1]:])
+        for i in (1, 2):                                             # later segments move up in the file
+            fo = int.from_bytes(longer[0x10 + 0x10 * i:0x14 + 0x10 * i], 'little') + 4
+            longer = longer[:0x10 + 0x10 * i] + fo.to_bytes(4, 'little') + longer[0x14 + 0x10 * i:]
+        recs, why = fb.layered_records(dump, longer)
+        self.assertEqual((recs, why), ([(segs[0][1] + TEXT[1], b'\xAA' * 4)], None))
+        shorter = bytearray(dump)
+        shorter[0x18:0x1C] = (TEXT[1] - 4).to_bytes(4, 'little')
+        recs, why = fb.layered_records(dump, bytes(shorter))
+        self.assertIsNone(recs)
+        self.assertIn('shorter', why)
+
+    def test_other_build_new_module_and_npdm(self):
+        other = bytearray(self.changed_main())
+        other[0x40] ^= 0xFF
+        self.put('a', 'main', bytes(other))
+        self.put('b', 'subsdk9', b'NSO0' + bytes(0x200))
+        self.put('c', 'main.npdm', b'META')
+        out, left, stamp, notes = self.collect()
+        self.assertEqual(out, {})
+        self.assertIn('another build', left['a'])
+        self.assertIn('subsdk9', left['b'])
+        self.assertNotIn('c', left)
+        self.assertTrue(any('main.npdm' in n for n in notes))
+        self.assertEqual(sorted(m for m, _, _ in stamp), ['a', 'b'])                 # main.npdm is never read: not stamped
+
+    def test_recomp_rules_and_switched_off_mods_skip_whole_files(self):
+        self.put('a', 'main', self.changed_main(), 'patch_rules = recomp\n')
+        self.put('b', 'main', self.changed_main(), 'exefs = off\n')
+        out, left, stamp, _ = self.collect()
+        self.assertEqual((out, left, stamp), ({}, {}, []))
+
+    def test_whole_file_is_the_base_and_earlier_mods_patches_go_on_top(self):
+        self.put('b', 'main', self.changed_main(0x140, 0xBB))
+        out, _, _, _ = self.collect()
+        main = os.path.join(self.game, 'plain_main')
+        shutil.copyfile(os.path.join(self.dump, 'main'), main)
+        sites, say = fb.site_addresses, fb.say
+        fb.site_addresses = lambda module=0: {}
+        fb.say = lambda *a: None
+        try:
+            applied, left = fb.apply_exefs_patches(main, out['main'] + [('a', 'a/exefs/x.ips', [(0x140, b'\xAA')])],
+                                                   (), {'a': 'emulator', 'b': 'emulator'})
+        finally:
+            fb.site_addresses, fb.say = sites, say
+        self.assertEqual((sorted(applied), left), (['a', 'b'], {}))
+        with open(main, 'rb') as f:
+            self.assertEqual(read_nso(f.read())[0][1][0x140], 0xAA)
+
+    def test_patches_go_on_top_of_a_whole_files_cave(self):
+        main = os.path.join(self.game, 'plain_main')
+        shutil.copyfile(os.path.join(self.dump, 'main'), main)
+        cave = TEXT[1]
+        lay = [('b', 'b/exefs/main', [(cave, b'\x1F\x20\x03\xD5')])]
+        ips = [('a', 'a/exefs/x.ips', [(cave, b'\xAA')]), ('b', 'b/exefs/y.ips', [(cave + 1, b'\xBB')])]
+        sites, say = fb.site_addresses, fb.say
+        fb.site_addresses = lambda module=0: {}
+        fb.say = lambda *a: None
+        try:
+            applied, left = fb.apply_exefs_patches(main, lay + ips, (), {'a': 'emulator', 'b': 'emulator'})
+        finally:
+            fb.site_addresses, fb.say = sites, say
+        self.assertEqual((sorted(applied), left), (['a', 'b'], {}))
+
+    def test_module_switch_changes_the_stamp_of_a_whole_sdk(self):
+        self.put('a', 'sdk', self.changed_main())
+        picks = fb.layered_picks(self.game, {'a': 'emulator'})
+        self.assertNotEqual(fb.layered_stamp(picks, True), fb.layered_stamp(picks, False))
+
+    def test_refusal_in_one_group_takes_the_whole_file_out_again(self):
+        plain, build = os.path.join(self.game, 'plain'), os.path.join(self.game, 'build')
+        os.makedirs(build)
+        lay = [('b', 'b/exefs/main', [(0x140, b'\xBB')])]
+        ips = [('a', 'a/exefs/x.ips', [(0x150, b'\xAA')]), ('b', 'b/exefs/y.ips', [(0x160, b'\xCC')])]
+        sites, say = fb.site_addresses, fb.say
+        fb.site_addresses = lambda module=0: {0x160: 'patch'}
+        fb.say = lambda *a: None
+        try:
+            applied, left, _ = fb.apply_mod_patches(self.dump, plain, build, lay + ips, {}, {'a': 'emulator', 'b': 'emulator'}, {}, (), [],
+                                                    False)
+        finally:
+            fb.site_addresses, fb.say = sites, say
+        self.assertEqual((applied, list(left)), (['a'], ['b']))
+        with open(os.path.join(plain, 'main'), 'rb') as f:
+            text = read_nso(f.read())[0][1]
+        self.assertEqual((text[0x140], text[0x150]), (0x11, 0xAA))
+
+    def test_smaller_bss_gives_the_module_the_whole_files_end(self):
+        # the game's main has a big .bss (image end 0x7000); the mod's same-build main has a small one (0x4000): Eden loads the mod's
+        # file with its own size, so the patched NSO ends at 0x4000 too and later modules move up in Eden's layout
+        big = bytearray(make_nso())
+        big[0x3C:0x40] = (0x40 + 0x3000).to_bytes(4, 'little')
+        with open(os.path.join(self.dump, 'main'), 'wb') as f:
+            f.write(big)
+        self.put('a', 'main', make_nso())
+        rules, ends, notes = {}, {}, []
+        fb.collect_exefs_patches(self.game, BID, None, rules)
+        out, left, _ = fb.collect_layered(self.game, self.dump, rules, notes, image_ends=ends)
+        self.assertEqual((out, left), ({}, {}))                      # no changed bytes
+        self.assertEqual(ends, {'main': ('a', 0x4000)})
+        self.assertTrue(any('smaller .bss' in n for n in notes))
+        self.assertFalse(any('is the same as' in n for n in notes))   # it changes the module's size
+        plain, build = os.path.join(self.game, 'plain'), os.path.join(self.game, 'build')
+        os.makedirs(build)
+        say = fb.say
+        fb.say = lambda *a: None
+        try:
+            applied, _, _ = fb.apply_mod_patches(self.dump, plain, build, [], {}, rules, {}, (), [], False, ends)
+            self.assertEqual(applied, ['a'])
+            with open(os.path.join(plain, 'main'), 'rb') as f:
+                data = f.read()
+            self.assertEqual(fb.nso_image_end(data, fb.nso_segments(data)), 0x4000)
+            # a mod left out (here: by name) keeps the game's size
+            fb.apply_mod_patches(self.dump, plain, build, [], {'a': 'left out'}, rules, {}, (), [], False, ends)
+            with open(os.path.join(plain, 'main'), 'rb') as f:
+                data = f.read()
+            self.assertEqual(fb.nso_image_end(data, fb.nso_segments(data)), 0x7000)
+        finally:
+            fb.say = say
+
+    def test_whole_file_pick_sorts_by_the_mods_own_name(self):
+        # Eden's LayeredExeFS sorts load/<id>/<name> by name: contents/<id>/Alpha is "Alpha" and beats a top-level Beta
+        self.put('Beta', 'main', self.changed_main(0x150, 0xCC))
+        self.put(os.path.join('contents', '%016X' % fb.PROGRAM_ID, 'Alpha'), 'main', self.changed_main(0x140, 0xBB))
+        picks = fb.layered_picks(self.game, {})
+        self.assertEqual(picks['main'][0], 'contents/%016X/Alpha' % fb.PROGRAM_ID)
+
+    def test_runs_split_at_an_unchanged_word(self):
+        nso = bytearray(make_nso())
+        nso[0x100 + 0x10] = 0x01
+        nso[0x100 + 0x18] = 0x02                                     # word 0x14 unchanged between: two runs
+        recs, _ = fb.layered_records(make_nso(), bytes(nso))
+        self.assertEqual(recs, [(0x10, b'\x01'), (0x18, b'\x02')])
+
+    def test_bigger_image_and_module_switch_off_leave_the_mod_out(self):
+        big = bytearray(make_nso())
+        big[0x3C:0x40] = (0x40 + 0x2000).to_bytes(4, 'little')
+        recs, why = fb.layered_records(make_nso(), bytes(big))
+        self.assertIsNone(recs)
+        self.assertIn('past the end', why)
+        sdk = os.path.join(self.dump, 'sdk')
+        shutil.copyfile(os.path.join(self.dump, 'main'), sdk)
+        self.put('a', 'sdk', self.changed_main())
+        rules = {}
+        fb.collect_exefs_patches(self.game, BID, None, rules)
+        out, left, _ = fb.collect_layered(self.game, self.dump, rules, [], modules_on=False)
+        self.assertEqual(out, {})
+        self.assertIn('module_patches', left['a'])
+        self.put('c', 'main.npdm', b'META')
+        self.assertNotIn('c', [m for m, _, _ in fb.layered_stamp(fb.layered_picks(self.game, {'c': 'emulator', 'a': 'emulator'}))])
+
+    def test_broken_compressed_file_leaves_the_mod_out(self):
+        bad = bytearray(make_nso())
+        bad[12:16] = (1).to_bytes(4, 'little')                       # text "compressed", but it isn't lz4
+        self.put('a', 'main', bytes(bad))
+        old = list(sys.path)
+        sys.path.insert(0, os.path.join(ROOT, 'tools', 'nso'))
+        try:
+            out, left, _, _ = self.collect()
+        finally:
+            sys.path[:] = old
+        self.assertEqual(out, {})
+        self.assertIn('cannot be read', left['a'])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)
 

@@ -350,6 +350,8 @@ def check(game, variant):
                 found = found + mp
                 left_out = dict(left_out, **{'%s (%s)' % (n, mname): why for n, why in mleft.items()})
                 rules_by_mod.update(mrules)
+        if layered_exefs(game):          # as main(): the whole files themselves are stamped
+            found = found + layered_stamp(layered_picks(game, rules_by_mod), module_patches(game))
         patch_stamp = exefs_patch_stamp(found, left_out, rules_by_mod, bss_patches(game))
         sites_stamp = mod_sites_stamp(collect_mod_sites(game, bid))
     except Fail as e:
@@ -1273,7 +1275,9 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
                     break
                 seg_end = segs[seg][1] + segs[seg][2]
                 if seg < 2:                  # .bss writes are ordinary bytes (the later mod wins), as on Eden; caves are not shared
-                    other = next((cave_owner[a] for a in range(max(off, seg_end), end) if cave_owner.get(a, where) != where), None)
+                    # a whole file's longer segment is that file's own bytes, as on Eden: patches (its mod's or others') go on top
+                    other = next((cave_owner[a] for a in range(max(off, seg_end), end)
+                                  if cave_owner.get(a, where) != where and not is_whole_file(cave_owner[a])), None)
                     if other:
                         problem = '%s and %s both write the padding after %s\'s %s at 0x%x' % (other, where, mname, ('text', 'rodata')[seg], max(off, seg_end))
                         break
@@ -1305,7 +1309,8 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
                 caves[name] = (min(lo, max(off, segs[0][1] + segs[0][2])), max(hi, off + len(b)))
             records += 1
         cave_owner.update(mine)
-        applied.append(name)
+        if name not in applied:          # a mod with a whole file has two groups: its records, later its own patches
+            applied.append(name)
     if not applied:
         return applied, left_out
     order = sorted(range(3), key=lambda i: segs[i][0])
@@ -1674,7 +1679,164 @@ class Runner:
         return rc, '\n'.join(tail)
 
 
-def apply_mod_patches(exefs, plain, build, patches, left_out, rules_by_mod, modules, mod_sites, notes, bss):
+# ---- LayeredExeFS (mods/<name>/exefs/main, sdk, ...: whole files) ----------------------------------------------------------------
+# Eden lays the mods' exefs/ folders over the game's ExeFS before it loads any NSO (file_sys/patch_manager.cpp PatchExeFSMods:
+# mod folders sorted by name, LayeredVfsDirectory, the first layer holding a file name wins; read in Eglantine, rules only), and
+# patches each loaded NSO after that by its own build ID. The game code here is built ahead of time for the dump's own NSOs (main.sites,
+# the native routines and the runtime's overrides name their addresses), so a whole file is used when it is the same build as the
+# game's file: Set up writes the bytes it changes as patch records of that mod, checked like any patch (sites, caves, .bss). A file
+# of another build, or a code file the game doesn't have (subsdk3..9: exlaunch-style plugins), leaves the mod out with a note.
+LAYERED_FILES = EXEFS_FILES + ['subsdk%d' % i for i in range(3, 10)]
+
+
+def is_whole_file(where):
+    """Whether a patch's file ('mod/exefs/<name>') is a whole exefs file (collect_layered), not an IPS / pchtxt."""
+    return os.path.basename(where).lower() in {n.lower() for n in LAYERED_FILES}
+
+
+def layered_exefs(game):
+    """[mods] layered_exefs (off switch, default on): whole exefs files in the mods are used as described above. Off: they are ignored,
+    as before."""
+    return game_setting(game, 'mods', 'layered_exefs', 'true').lower() not in ('0', 'false', 'off', 'no')
+
+
+def layered_picks(game, rules_by_mod):
+    """The whole exefs files the installed mods supply: {file name: (mod name, full path)}, the first mod by name holding a file of that
+    name winning, as Eden's first layer (names matched case-insensitively, top of exefs/
+    only). Mods off in the game's mod menu (mod.ini exefs = off) and mods read with the recomp rules (fefw-recomp and EmblemWeave
+    patch main by IPS / pchtxt only) are skipped."""
+    picks = {}
+    lower = {n.lower(): n for n in LAYERED_FILES}  # the first mod by name (code-point order, the UTF-8 byte order Eden sorts by) wins
+    for name, d in sorted(find_mod_dirs(os.path.join(game, 'mods')), key=lambda t: mod_sort_key(t[0])):   # name bytes, as Eden, whatever exefs_order
+        ex = os.path.join(d, 'exefs')
+        if not os.path.isdir(ex) or not mod_exefs_on(d):
+            continue
+        if rules_by_mod.get(name, mod_patch_rules(d, patch_rules(game))[0]) != 'emulator':
+            continue
+        try:
+            entries = sorted(os.listdir(ex))
+        except OSError:
+            continue
+        for f in entries:
+            n = lower.get(f.lower())
+            if n and n not in picks and os.path.isfile(os.path.join(ex, f)):
+                picks[n] = (name, os.path.join(ex, f))
+    return picks
+
+
+def layered_stamp(picks, modules_on=True):
+    """Stamp entries for the picked files (patch-shaped, for exefs_patch_stamp): their mod, name and sha256, so a changed or
+    removed file builds again. check() has no dump to compare against, so the file itself is stamped, not the bytes it changes.
+    `modules_on` ([mods] module_patches) is in each entry for a module other than main: off, such a file leaves its mod out."""
+    return [(mod, '%s/exefs/%s (whole file%s)' % (mod, n, '' if modules_on or n == 'main' else ', module_patches off'),
+             [(0, bytes.fromhex(sha256(path)))]) for n, (mod, path) in sorted(picks.items())
+            if n != 'main.npdm']        # never read: changing it needs no build
+
+
+def read_plain_nso(path):
+    """An NSO's bytes with plain segments (nso_unpack when compressed), or None when it is not an NSO."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    if len(data) < 0x100 or data[:4] != b'NSO0':
+        return None
+    if int.from_bytes(data[12:16], 'little') & 7:
+        sys.path.insert(0, HERE)
+        from nso_unpack import unpack
+        data, _ = unpack(data)
+    return data
+
+
+def layered_records(dump, mine):
+    """The patch records (memory offsets) that turn the plain NSO `dump` into the plain NSO `mine` of the same build: changed bytes
+    in text, rodata and data, and bytes past a segment's end when `mine`'s segment is longer (a cave, or .bss initial values). ->
+    (records, None) or (None, why) when the layout differs (another memory offset, a shorter segment)."""
+    a, b = nso_segments(dump), nso_segments(mine)
+    recs = []
+    for i, ((afo, amo, asz), (bfo, bmo, bsz)) in enumerate(zip(a, b)):
+        seg = ('text', 'rodata', 'data')[i]
+        if amo != bmo:
+            return None, 'its %s starts at 0x%x, the game\'s at 0x%x' % (seg, bmo, amo)
+        if bsz < asz:
+            return None, 'its %s is shorter than the game\'s (0x%x bytes, not 0x%x)' % (seg, bsz, asz)
+        old, new = dump[afo:afo + asz], mine[bfo:bfo + bsz]
+        diff = []                        # changed byte indexes, found a page at a time (main's text is tens of MB)
+        for c in range(0, asz, PAGE):
+            if old[c:c + PAGE] != new[c:c + PAGE]:
+                diff.extend(x for x in range(c, min(c + PAGE, asz)) if old[x] != new[x])
+        lo = None
+        for x in diff:                   # runs of changed bytes, joined only within a word or the next one (an unchanged whole word
+            if lo is None:               # between two runs splits them, so a main.sites site there is never touched)
+                lo = hi = x
+            elif (x >> 2) > (hi >> 2) + 1:
+                recs.append((amo + lo, bytes(new[lo:hi + 1])))
+                lo = hi = x
+            else:
+                hi = x
+        if lo is not None:
+            recs.append((amo + lo, bytes(new[lo:hi + 1])))
+        if bsz > asz:
+            recs.append((amo + asz, bytes(new[asz:bsz])))
+    if nso_image_end(mine, b) > nso_image_end(dump, a):
+        return None, 'its data and .bss reach 0x%x, past the end of the game\'s (0x%x)' % (nso_image_end(mine, b), nso_image_end(dump, a))
+    return recs, None
+
+
+def collect_layered(game, dump_exefs, rules_by_mod, notes=None, modules_on=True, image_ends=None):
+    """The mods' whole exefs files ([mods] layered_exefs) against the dump's files in `dump_exefs`: ({module name: [(mod name, file,
+    records)]}, {mod name: why it is left out}, stamp entries). main.npdm is noted, not used: the runtime takes those values from its
+    own [process] keys. `modules_on`: [mods] module_patches; off, a whole file other than main leaves its mod out. `image_ends`: a dict
+    that gets {module name: (mod name, image end)} for a whole file whose data and .bss end before the game's (a smaller .bss): Eden
+    loads that file with its own size, which moves every later module in its layout, so apply_mod_patches gives the patched NSO the
+    same end (set_image_end)."""
+    picks = layered_picks(game, rules_by_mod)
+    out, left = {}, {}
+    for n, (mod, path) in sorted(picks.items()):
+        where = '%s/exefs/%s' % (mod, os.path.basename(path))
+        if n == 'main.npdm':
+            if notes is not None:
+                notes.append('%s is not read: Obelisk Chamber takes the values main.npdm sets from its own [process] settings' % where)
+            continue
+        if n != 'main' and n in [m[1] for m in MODULES] and not modules_on:
+            left.setdefault(mod, '%s is used only with [mods] module_patches on (it is off)' % where)
+            continue
+        if n not in [m[1] for m in MODULES]:
+            left.setdefault(mod, '%s adds a code file the game doesn\'t have (%s); Obelisk Chamber builds only the game\'s own code '
+                            'files' % (where, n))
+            continue
+        try:
+            mine, dump = read_plain_nso(path), read_plain_nso(os.path.join(dump_exefs, n))
+        except Exception as e:           # OSError, a bad header, or the lz4 / zbic decoder's own errors
+            left.setdefault(mod, '%s cannot be read (%s)' % (where, e))
+            continue
+        if mine is None or dump is None:
+            left.setdefault(mod, '%s is not an NSO' % where)
+            continue
+        if mine[0x40:0x60] != dump[0x40:0x60]:
+            left.setdefault(mod, '%s is another build of %s (build ID %s, the game\'s is %s); Obelisk Chamber is built for the game\'s own '
+                            'code, so it can only use a file of the same build' % (where, n, mine[0x40:0x54].hex().upper(),
+                                                                                    dump[0x40:0x54].hex().upper()))
+            continue
+        recs, why = layered_records(dump, mine)
+        if recs is None:
+            left.setdefault(mod, '%s: %s' % (where, why))
+            continue
+        name = next(m[0] for m in MODULES if m[1] == n)
+        mine_end, dump_end = nso_image_end(mine, nso_segments(mine)), nso_image_end(dump, nso_segments(dump))
+        if mine_end < dump_end:
+            if image_ends is not None:
+                image_ends[name] = (mod, mine_end)
+            if notes is not None:
+                notes.append('%s has a smaller .bss than the game\'s %s: the module ends at 0x%x, not 0x%x, as on Eden' % (where, n, mine_end, dump_end))
+        if recs:
+            out.setdefault(name, []).append((mod, where, recs))
+            if notes is not None:
+                notes.append('%s replaces %s (same build): its %d changed range(s) are applied as patches' % (where, n, len(recs)))
+        elif notes is not None and mine_end == dump_end:      # only its .bss differs: the note above says what it changes
+            notes.append('%s is the same as the game\'s %s' % (where, n))
+    return out, left, layered_stamp(picks, modules_on)
+
+
+def apply_mod_patches(exefs, plain, build, patches, left_out, rules_by_mod, modules, mod_sites, notes, bss, image_ends=None):
     """Writes the dump's NSOs (`exefs`) to `plain` and applies the mods' patches: main's (`patches`, `left_out`, `rules_by_mod` from
     collect_exefs_patches, `mod_sites`) and the other modules' (`modules`, collect_module_patches). A mod is applied whole or not at
     all across its modules, as for one module (a patch of a mod that goes wrong could leave the game in a state its author never
@@ -1690,6 +1852,9 @@ def apply_mod_patches(exefs, plain, build, patches, left_out, rules_by_mod, modu
                 progress('verify', 0, 1, 'Note: %s left out: %s' % (n, drop[n]))
     while True:
         write_exefs(exefs, plain)
+        for mname, (mod, end) in sorted((image_ends or {}).items()):   # a whole file with a smaller .bss: the module ends where it
+            if mod not in drop:                                          # does, before patching (a .bss record past it is outside)
+                set_image_end(os.path.join(plain, next(m[1] for m in MODULES if m[0] == mname)), end)
         notes_now = list(notes)
         keep = [p for p in patches if p[0] not in drop]
         written = []
@@ -1720,7 +1885,26 @@ def apply_mod_patches(exefs, plain, build, patches, left_out, rules_by_mod, modu
                      'the notes above about it no longer apply' % (n, again[n]))
     notes[:] = notes_now
     applied = [n for n in applied if n not in drop] + sorted(n for n in mod_applied if n not in drop and n not in applied)
+    # a whole file that changes only the module's size (its .bss) is applied too: the module now ends where the file does
+    applied += sorted({m for m, _ in (image_ends or {}).values() if m not in drop and m not in applied})
     return applied, drop, plain_ranges
+
+
+def set_image_end(path, end):
+    """Shrinks a plain NSO's .bss (header 0x3C) so its image ends at `end` (nso_image_end), as a whole exefs file with a smaller
+    .bss does on Eden. Done before the patches are applied, so .bss records are clipped at the new end; never below data's end
+    (layered_records refuses a shorter data segment)."""
+    with open(path, 'rb') as f:
+        data = bytearray(f.read())
+    segs = nso_segments(data)
+    data_end = segs[2][1] + segs[2][2]
+    if nso_image_end(data, segs) <= end:
+        return
+    data[0x3C:0x40] = max(0, end - data_end).to_bytes(4, 'little')
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as f:
+        f.write(data)
+    os.replace(tmp, path)
 
 
 def write_plain_ranges(path, written, module='main'):
@@ -2124,8 +2308,27 @@ def main():
             stamp_patches += mp
             stamp_left.update({'%s (%s)' % (n, mname): why for n, why in mleft.items()})
             stamp_rules.update(mrules)
+        image_ends = {}                  # whole files with a smaller .bss (collect_layered)
+        if layered_exefs(game):          # whole exefs files ([mods] layered_exefs): their changed bytes become patch records
+            seen = len(patch_notes)
+            lmods, lleft, lstamp = collect_layered(game, a.exefs, rules_by_mod, patch_notes, module_patches(game), image_ends)
+            for n in patch_notes[seen:]:
+                progress('verify', 0, 1, 'Note: %s' % n)
+            stamp_patches += lstamp
+            used_whole = {m for recs in lmods.values() for m, _, _ in recs} | {m for m, _ in image_ends.values()}
+            unused = [n for n in unused if n not in used_whole]
+            for n in sorted(lleft):
+                if n not in left_out:
+                    left_out[n] = lleft[n]
+                    progress('verify', 0, 1, 'Note: %s left out: %s' % (n, lleft[n]))
+            # as on Eden, the whole file is the base and every mod's IPS / pchtxt goes on top: its records come first
+            patches = lmods.get('main', []) + patches
+            for mname, recs in lmods.items():
+                if mname != 'main':
+                    mp, mleft, mrules = modules.get(mname, ([], {}, {}))
+                    modules[mname] = (recs + mp, mleft, dict(mrules, **{m: 'emulator' for m, _, _ in recs}))
         applied, left_out_all, plain_ranges = apply_mod_patches(a.exefs, plain, build, patches, left_out, rules_by_mod, modules,
-                                                                mod_sites, patch_notes, bss_patches(game))
+                                                                mod_sites, patch_notes, bss_patches(game), image_ends)
         unused = [n for n in unused if n not in applied and n not in left_out_all]
         sites = write_sites(os.path.join(plain, 'main'), mod_sites, build)
         stamp = {'format': FORMAT, 'main_build_id': want['main_build_id'], 'sha256': want['sha256'],

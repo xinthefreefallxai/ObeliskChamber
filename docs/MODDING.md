@@ -131,6 +131,14 @@ Patches go in `exefs/`, as for an emulator.
   `main` only, as fefw-recomp and EmblemWeave do. Some `sdk` functions are replaced by Obelisk Chamber's own code (graphics,
   DLSS, some locks), so a patch there is built in but has no effect. `[mods] module_patches = false` uses `main`'s patches only,
   as before.
+- **Whole files** (`exefs/main`, `exefs/sdk`, `exefs/subsdk0`..`subsdk2`, `exefs/rtld`, as on Eden's LayeredExeFS): when two
+  mods ship the same file, the first mod by name wins (as Eden sorts them), and IPS / pchtxt patches apply on top. Obelisk Chamber is built for
+  the game's own code, so a whole file is used only when it is the same build as the game's (same build ID): Set up applies the
+  bytes it changes as patches of that mod, checked like any patch. A file of another build, or a code file the game doesn't have
+  (`subsdk3`..`subsdk9`, as exlaunch plugins use), leaves the mod out with a note; so does a file that can't be read or whose
+  data and `.bss` end past the game's. A longer segment counts as the file's own bytes, and other patches may write over it.
+  `main.npdm` is not read. Mods read with `patch_rules = recomp` don't use whole files. With `[mods] module_patches = false`
+  a mod that ships a whole `sdk`, `subsdk*` or `rtld` is left out. `[mods] layered_exefs = false` ignores whole files.
 - **Offsets:** IPS offsets count from the start of the NSO file, so the code starts at `0x100`. pchtxt addresses are read the
   same way: a pchtxt written in memory offsets needs `@flag offset_shift 0x100`.
 - **pchtxt syntax** (IPSwitch), read as Eden reads it: `@nsobid-<id>`, `@flag offset_shift`, `@enabled` / `@disabled` blocks,
@@ -434,6 +442,7 @@ These go in `ObeliskChamber.ini`. The defaults suit almost every mod.
 | `[fs] mod_status` | `true` | Write `ObeliskChamber_mods.json` for the launcher's Mods page |
 | `[mods] bss_patches` | `true` | Patches that write main's `.bss` give it initial values, as on Eden (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
 | `[mods] module_patches` | `true` | Patches for `sdk`, `subsdk0`..`subsdk2` and `rtld` (by their build IDs) are applied as for `main`, as on Eden (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
+| `[mods] layered_exefs` | `true` | Whole `main` / `sdk` / `subsdk*` / `rtld` files in a mod's `exefs/` are used when they are the same build as the game's (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
 | `[mods] patch_rules` | `emulator` | How code patches are read: as Eden (see [4](#4-code-patches-ips-and-pchtxt)). `recomp`: as fefw-recomp and EmblemWeave. A mod's own `mod.ini` line `patch_rules = ...` wins for that mod. Read by Set up |
 | `[mods] exefs_order` | `ignore_case` | Being tested. Order of code patches: by name ignoring case. `case_sensitive`: by name bytes, as Eden. Read by Set up |
 | `[fefw] mod_menu` | `true` | The title screen's **DLC / Mods** menu |
