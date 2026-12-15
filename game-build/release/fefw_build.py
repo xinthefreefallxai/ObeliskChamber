@@ -850,12 +850,14 @@ def parse_pchtxt(text, where, build_id, rules='recomp', notes=None):
             continue
         if emulator and val[:1] not in '"\'' and len(val.split()) > 1:
             joined += 1
-            if len(m.group(1)) != 8 and line[:2].lower() != '0x':
+            if len(m.group(1)) != 8 and line[:2].lower() != '0x' and not all(
+                    all(c in '0123456789abcdefABCDEF' for c in g) for g in val.split()):
                 # a title inside a block whose first word reads as hex and whose last group too ("Add Money 50"): Eden's
                 # IPSwitchCompiler takes every line in a block as a patch, so it writes this; so does Set up, with a note
-                note('%s:%d: "%s" looks like a title, but inside a block it is read as a patch, as on Eden: it writes %s at 0x%x. '
+                # (a short address with spaced hex bytes, "4A10 00 00 80 52", is a patch line and gets none)
+                note('line %d: "%s" looks like a title, but inside a block it is read as a patch, as on Eden: it writes %s at 0x%x. '
                      'If it is a title, put // before it (or move it above the block\'s @enabled)'
-                     % (where, ln, line, b.hex().upper(), int(m.group(1), 16) + shift))
+                     % (ln, line, b.hex().upper(), int(m.group(1), 16) + shift))
         out.append((int(m.group(1), 16) + shift, b))
     if bid is None:
         raise Fail('%s has no @nsobid line, so it cannot be matched to the game version' % where)
@@ -1901,8 +1903,9 @@ def map_cross_file_target(layout, base, pc, target):
 
 def pcrel_targets(w, pc, next_words=()):
     """The PC-relative targets an instruction word at pc makes: [('branch', target)] for B, BL, B.cond, CBZ / CBNZ, TBZ / TBNZ;
-    [('addr', target)] for ADR, and for ADRP when an ADD (64-bit, immediate) of the same register follows within `next_words`
-    (the next instructions, as words), as recomp/nxrecomp/program.py mod_code_refs reads it."""
+    [('addr', target)] for ADR, and for ADRP for each ADD (64-bit, immediate) of the same register within `next_words` (the next
+    instructions, as words) up to where the register may stop holding the page (any other instruction whose Rd / Rt field is it, a
+    branch, call or return), as recomp/nxrecomp/program.py adrp_add_targets reads it."""
     if w & 0x7C000000 == 0x14000000:                                   # B / BL
         return [('branch', pc + sext(w & 0x3FFFFFF, 26) * 4)]
     if w & 0xFF000010 == 0x54000000:                                   # B.cond
@@ -1916,11 +1919,15 @@ def pcrel_targets(w, pc, next_words=()):
         if not w & 0x80000000:
             return [('addr', pc + imm)]
         rd, page = w & 31, (pc & ~0xFFF) + (imm << 12)
+        out = []
         for x in next_words:
             if x & 0xFFC00000 == 0x91000000 and (x >> 5) & 31 == rd:
-                return [('addr', page + ((x >> 10) & 0xFFF))]
-            if x & 31 == rd:              # anything else that may write the register (conservative: a store of it stops too)
-                break
+                out.append(('addr', page + ((x >> 10) & 0xFFF)))
+                if x & 31 == rd:
+                    break
+            elif x & 31 == rd or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000:
+                break                     # may write the register (conservative: a store of it stops too); B / BL; BR / BLR / RET
+        return out
     return []
 
 

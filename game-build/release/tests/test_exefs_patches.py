@@ -483,6 +483,10 @@ class EmulatorPatchRules(Base):
         out = self.parse('@nsobid-%s\n@enabled\n00001000 1F2003D5\nAdd Money 50\nAdd 60 FPS\n' % BID, n)
         self.assertEqual(out, [(0x1000, bytes.fromhex('1F2003D5')), (0xADD, b'\x50')])
         self.assertEqual(len([x for x in n if 'looks like a title' in x and 'Add Money 50' in x]), 1, n)
+        self.assertFalse([x for x in n if 'm/exefs/p.pchtxt: m/exefs' in x], n)       # the file is named once
+        n = []
+        self.parse('@nsobid-%s\n@enabled\n4A10 00 00 80 52\n' % BID, n)       # a short address with spaced bytes is a patch line
+        self.assertFalse([x for x in n if 'looks like a title' in x], n)
 
     def test_other_version_is_never_refused(self):
         n = []
@@ -1227,6 +1231,10 @@ class CrossFileJumps(unittest.TestCase):
 
     def test_adrp_pairing_stops_at_another_write(self):
         self.assertEqual(fb.pcrel_targets(0x90000001, 0x1000, [0xD2800021, 0x91004021]), [])    # mov x1, #1 between: no pair
+        # adrp x9, +1 page; add x0, x9, #0x10; add x1, x9, #0x40: both addresses; a ret ends the run
+        adds = [0x91000000 | (0x10 << 10) | (9 << 5), 0x91000001 | (0x40 << 10) | (9 << 5)]
+        self.assertEqual(fb.pcrel_targets(0x90000009 | (1 << 29), 0x1000, adds), [('addr', 0x2010), ('addr', 0x2040)])
+        self.assertEqual(fb.pcrel_targets(0x90000009 | (1 << 29), 0x1000, [adds[0], 0xD65F03C0, adds[1]]), [('addr', 0x2010)])
 
     def test_own_text_branches_and_data_tables_add_nothing(self):
         layout = fb.emulator_file_layout(self.plain)
