@@ -22,7 +22,7 @@ def load_plain(path):
 
 
 def load_layout(path):
-    """--layout: Eden's module layout, one `name base eden_offset size` line per module (hex; # comments). See program.Env.layout."""
+    """--layout: Eden's module layout, one `name base emulator_offset size` line per module (hex; # comments). See program.Env.layout."""
     out = []
     with open(path, encoding='utf-8') as f:
         for line in f:

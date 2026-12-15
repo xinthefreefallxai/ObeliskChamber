@@ -16,12 +16,12 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## game-build/release
 
-- `fefw_build.py` (2532) First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
+- `fefw_build.py` (2533) First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
 - `object_cache_test.py` (84) Ported from fefw-recomp #208 (metrist38).
 
 ## game-build/release/tests
 
-- `test_exefs_patches.py` (1205) Tests of Set up's exefs patch handling (fefw_build.py) on a synthetic NSO: patches inside a segment, code caves in the padding after text, mods left out instead of failing Set u...
+- `test_exefs_patches.py` (1210) Tests of Set up's exefs patch handling (fefw_build.py) on a synthetic NSO: patches inside a segment, code caves in the padding after text, mods left out instead of failing Set u...
 
 ## game-build/scripts
 
@@ -64,7 +64,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `main.rs` (1401) Launcher for the fefw recomp (ObeliskChamber.exe).
 - `mod_browse.rs` (872) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
 - `mod_install.rs` (1681) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
-- `mods.rs` (994) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
+- `mods.rs` (995) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
 - `nup.rs` (267) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
 - `pipelines.rs` (403) The pipeline build before play (S1). `ObeliskChamber.exe --build-pipelines` builds every pipeline the player's own earlier sessions recorded (pipeline_keys.bin in the run folder...
 - `play.rs` (487) Starts ObeliskChamber.exe in the run folder, watches it, and reports how it ended.
@@ -226,7 +226,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## runtime/src/core/interp
 
-- `eden_layout.h` (32) Eden's back-to-back module layout for the guest interpreter's PC-relative targets ([mods] eden_layout): the runtime's copy of recomp/nxrecomp/program.py Env.pcrel and game-build...
+- `cross_file_jumps.h` (32) Eden's back-to-back module layout for the guest interpreter's PC-relative targets ([mods] cross_file_jumps): the runtime's copy of recomp/nxrecomp/program.py Env.pcrel and game-...
 - `interp.cpp` (145) Guest interpreter: the run loop, instruction groups, branches and system instructions (interp.h).
 - `interp.h` (90) Guest interpreter: runs AArch64 code that Set up did not lift ([mods] interp_fallback).
 - `interp_fp.cpp` (169) Guest interpreter group "fp" (interp.h): scalar floating point, FP <-> integer and FP <-> fixed point (bit 30 = 0, bits 28..24 = 11110 or 11111).

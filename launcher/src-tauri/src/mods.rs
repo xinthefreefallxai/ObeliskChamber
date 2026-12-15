@@ -85,7 +85,8 @@ pub struct Snapshot {
     pub priority: String,
     pub exact_case: bool,
     pub dll_mods: bool,
-    /// `[mods] exefs_order` as Set up reads it: `eden` (name bytes) or `lower` (name ignoring case, the default).
+    /// `[mods] exefs_order` as Set up reads it: `case_sensitive` (name bytes) or `ignore_case` (name ignoring case, the default); the
+    /// values from before, `eden` and `lower`, read as those two.
     pub exefs_order: String,
     /// Folders left over from a reorder that did not finish, given their names back when the page was read.
     pub recovered: u32,
@@ -506,7 +507,7 @@ pub fn list(game_dir: &Path) -> Snapshot {
         _ => "first",
     };
     let exact_case = game_setting(game_dir, "fs", "mod_name_case").map(|s| s.eq_ignore_ascii_case("exact")).unwrap_or(false);
-    let exefs_order = if game_setting(game_dir, "mods", "exefs_order").is_some_and(|s| s.eq_ignore_ascii_case("eden")) { "eden" } else { "lower" };
+    let exefs_order = if game_setting(game_dir, "mods", "exefs_order").is_some_and(|s| s.eq_ignore_ascii_case("case_sensitive") || s.eq_ignore_ascii_case("eden")) { "case_sensitive" } else { "ignore_case" };
     let dll_mods = game_setting(game_dir, "fs", "dll_mods").map(|s| !matches!(s.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")).unwrap_or(true);
     let mut mods = Vec::new();
     let mut romfs_of: Vec<Vec<String>> = Vec::new();

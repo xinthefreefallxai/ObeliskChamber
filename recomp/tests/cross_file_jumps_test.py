@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Eden's module layout for mod code (program.Env.layout / pcrel, add_entries): a PC-relative target that leaves a module from
 mod-patched bytes is mapped to this build's module bases; code a mod wrote in .data becomes a code range. Run:
-python recomp/tests/eden_layout_test.py"""
+python recomp/tests/cross_file_jumps_test.py"""
 import os
 import struct
 import sys
@@ -36,9 +36,9 @@ def env_for(words, plain=True, layout=True):
 
 def main():
     pc = MAIN + 0x100
-    eden_sdk_entry = (0x4000 + MAIN_SIZE + 0x40) - (0x4000 + 0x100) + pc   # what the BL reaches on Eden, seen from our main base
-    env = env_for({0x100: bl(pc, eden_sdk_entry)})
-    assert env.pcrel(pc, eden_sdk_entry) == SDK + 0x40
+    emulator_sdk_entry = (0x4000 + MAIN_SIZE + 0x40) - (0x4000 + 0x100) + pc   # what the BL reaches on Eden, seen from our main base
+    env = env_for({0x100: bl(pc, emulator_sdk_entry)})
+    assert env.pcrel(pc, emulator_sdk_entry) == SDK + 0x40
     out = Lifter(pc, pc + 4, env).lift(env.word(pc), pc)
     assert 'call_indirect(c, 0x%xULL)' % (SDK + 0x40) in out, out
     # into rtld, below main on Eden
@@ -48,8 +48,8 @@ def main():
     far = MAIN + 0x4000 + MAIN_SIZE + SDK_SIZE + 0x100000
     assert env.pcrel(pc, far) == far
     # the game's own code (not mod-patched) and no layout: unchanged
-    assert env_for({}, plain=False).pcrel(pc, eden_sdk_entry) == eden_sdk_entry
-    assert env_for({}, layout=False).pcrel(pc, eden_sdk_entry) == eden_sdk_entry
+    assert env_for({}, plain=False).pcrel(pc, emulator_sdk_entry) == emulator_sdk_entry
+    assert env_for({}, layout=False).pcrel(pc, emulator_sdk_entry) == emulator_sdk_entry
     # ADRP: the page is mapped, so ADRP + ADD lands at the same offset in sdk
     adrp_target_page = (pc & ~0xFFF) + 0x10000                            # main page 0x4000 on Eden + 0x10000 = sdk page 0x14000
     imm = (adrp_target_page - (pc & ~0xFFF)) >> 12
@@ -74,8 +74,8 @@ def main():
     finally:
         program.open_image = orig
     assert w.layout == LAYOUT and w.code_extra == env3.code_extra and w.is_code(MAIN + 0xC080)
-    assert w.pcrel(pc, eden_sdk_entry) == SDK + 0x40
-    print('eden_layout_test: ok')
+    assert w.pcrel(pc, emulator_sdk_entry) == SDK + 0x40
+    print('cross_file_jumps_test: ok')
 
 
 if __name__ == '__main__':

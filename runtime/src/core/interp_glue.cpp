@@ -6,7 +6,7 @@
 // table, code it placed in .data or after a module's text), as an emulator would run them. A target outside every module (address
 // 0, a heap pointer) still traps as before; a garbage target inside a module (a freed object's vtable slot) now runs until the
 // interpreter meets something it cannot run, and the crash report then names both the bad call and the interpreted guest pc. Each address the interpreter is entered at is logged once, so a mod's log shows which of its code was not lifted.
-#include "interp/eden_layout.h"
+#include "interp/cross_file_jumps.h"
 #include "interp/interp.h"
 
 #include <mutex>
@@ -60,26 +60,26 @@ void entered(uint64_t addr) {
 
 const nxi::Host kHost = {known, dispatch_call, readable, fail, entered};
 
-// [mods] eden_layout (default on, read as Set up reads it): Eden loads the modules back to back in load order, each at the previous
+// [mods] cross_file_jumps (default on, read as Set up reads it): Eden loads the modules back to back in load order, each at the previous
 // one's end (its image size: data + .bss, page-aligned, the span module.cpp maps), and a mod written for Eden may reach from one
 // module into the next by a PC-relative offset. The lifter maps such targets onto our module bases (recomp/nxrecomp/program.py
 // Env.pcrel, from the layout Set up writes for the same patched NSOs); the interpreter maps them the same way, so mod code computes
 // the same addresses whether it runs lifted or interpreted. Unmodded code never reaches outside its own module, so mapping every
 // out-of-module target, as here, changes nothing for it.
-std::vector<nxi::EdenSpan> g_layout;      // modules() in load order, written once before the first interpreted instruction
+std::vector<nxi::CodeFileSpan> g_layout;      // modules() in load order, written once before the first interpreted instruction
 
-uint64_t eden_pcrel(uint64_t pc, uint64_t target) { return nxi::eden_map(g_layout.data(), g_layout.size(), pc, target); }
+uint64_t map_cross_file_pcrel(uint64_t pc, uint64_t target) { return nxi::map_cross_file_target(g_layout.data(), g_layout.size(), pc, target); }
 
 void setup_layout() {
-    if (!config_get_bool("mods", "eden_layout", true)) return;
+    if (!config_get_bool("mods", "cross_file_jumps", true)) return;
     uint64_t off = 0;
     for (const Module* m : modules()) {
         g_layout.push_back({m->base(), off, m->size()});
         off += m->size();
     }
     if (g_layout.size() < 2) return;
-    nxi::g_pcrel = eden_pcrel;
-    NXLOG_I("interp", "PC-relative targets that leave their module follow Eden's module layout ([mods] eden_layout), %zu modules",
+    nxi::g_pcrel = map_cross_file_pcrel;
+    NXLOG_I("interp", "PC-relative targets that leave their module follow Eden's module layout ([mods] cross_file_jumps), %zu modules",
             g_layout.size());
 }
 

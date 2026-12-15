@@ -138,7 +138,7 @@ Patches go in `exefs/`, as for an emulator.
   (`subsdk3`..`subsdk9`, as exlaunch plugins use), leaves the mod out with a note; so does a file that can't be read. A longer
   segment counts as the file's own bytes, and other patches may write over it. A file whose data and `.bss` end past the game's
   makes that file's image longer, and one with a smaller `.bss` makes it shorter, as on Eden (Set up sizes the `.bss` first); with
-  `[mods] eden_layout` the code files after it then sit where Eden would put them.
+  `[mods] cross_file_jumps` the code files after it then sit where Eden would put them.
   `main.npdm` is not read. Mods read with `patch_rules = recomp` don't use whole files. With `[mods] module_patches = false`
   a mod that ships a whole `sdk`, `subsdk*` or `rtld` is left out. `[mods] layered_exefs = false` ignores whole files.
 - **Code that spans files, as on an emulator:** Eden loads the code files back to back (rtld, main, subsdk0..2, sdk), so a mod
@@ -149,7 +149,7 @@ Patches go in `exefs/`, as for an emulator.
   through a register (`BR` / `BLR` to an address the mod computes, a table of routines, a stored pointer) is not translated; when
   the game gets there it runs it in an interpreter, slower but as an emulator would (`[mods] interp_fallback`). Absolute pointers stored in data are not moved (they
   would not survive Eden's own address choice either). The layout is Eden's on PC; mods tuned on Android Eden with NCE, or with
-  program arguments set, may assume other distances. `[mods] eden_layout = false` turns this off.
+  program arguments set, may assume other distances. `[mods] cross_file_jumps = false` turns this off.
 - **Offsets:** IPS offsets count from the start of the NSO file, so the code starts at `0x100`. pchtxt addresses are read the
   same way: a pchtxt written in memory offsets needs `@flag offset_shift 0x100`.
 - **pchtxt syntax** (IPSwitch), read as Eden reads it: `@nsobid-<id>`, `@flag offset_shift`, `@enabled` / `@disabled` blocks,
@@ -167,7 +167,7 @@ Patches go in `exefs/`, as for an emulator.
   ```ini
   patch_rules = recomp
   ```
-  `eden` reads the mod as Eden even when the player set `[mods] patch_rules = recomp` for every mod. Nothing in a pchtxt or IPS file says which reader it was made for, so the line is the mod's way to say
+  `patch_rules = emulator` reads the mod as the emulators do even when the player set `[mods] patch_rules = recomp` for every mod. Nothing in a pchtxt or IPS file says which reader it was made for, so the line is the mod's way to say
   it. When Set up reads a mod the Eden way and finds lines Eden reads differently, its note suggests this line. Ship it in your
   mod's folder; emulators ignore `mod.ini`. Patches are built into the game by Set up, so after adding or changing the line run
   **Set up** again (the launcher asks for it, as for any changed patch).
@@ -453,10 +453,10 @@ These go in `ObeliskChamber.ini`. The defaults suit almost every mod.
 | `[mods] bss_patches` | `true` | Patches that write main's `.bss` give it initial values, as on Eden (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
 | `[mods] module_patches` | `true` | Patches for `sdk`, `subsdk0`..`subsdk2` and `rtld` (by their build IDs) are applied as for `main`, as on Eden (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
 | `[mods] layered_exefs` | `true` | Whole `main` / `sdk` / `subsdk*` / `rtld` files in a mod's `exefs/` are used when they are the same build as the game's (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
-| `[mods] eden_layout` | `true` | Jumps in mod code from one code file into another are read as Eden lays the files out, and mod code in a file's data is translated (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
+| `[mods] cross_file_jumps` | `true` | Jumps in mod code from one code file into another are read as Eden lays the files out, and mod code in a file's data is translated (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
 | `[mods] interp_fallback` | `true` | Mod code that Set up did not translate (reached by a computed jump, a table of routines, a return address a mod builds itself) runs in an interpreter instead of stopping the game; the log names each such address once (`[interp]`) |
-| `[mods] patch_rules` | `eden` | How code patches are read: as Eden (see [4](#4-code-patches-ips-and-pchtxt)). `recomp`: as fefw-recomp and EmblemWeave. A mod's own `mod.ini` line `patch_rules = ...` wins for that mod. Read by Set up |
-| `[mods] exefs_order` | `lower` | Being tested. Order of code patches: by name ignoring case. `eden`: by name bytes, as Eden. Read by Set up |
+| `[mods] patch_rules` | `emulator` | How code patches are read: as Eden (see [4](#4-code-patches-ips-and-pchtxt)). `recomp`: as fefw-recomp and EmblemWeave. A mod's own `mod.ini` line `patch_rules = ...` wins for that mod. Read by Set up |
+| `[mods] exefs_order` | `ignore_case` | Being tested. Order of code patches: by name ignoring case. `case_sensitive`: by name bytes, as Eden. Read by Set up |
 | `[fefw] mod_menu` | `true` | The title screen's **DLC / Mods** menu |
 | `[gfx] mods_key` | `F8` | Key for the Mods window. Until a mod adds a panel, the key goes to the game and to mods that poll it |
 | `[memory] unmapped_access` | `zero` | Reads of unmapped low memory return 0 and writes are dropped, as on the emulators. `crash` crashes as on the console |

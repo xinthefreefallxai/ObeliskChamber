@@ -34,7 +34,7 @@ struct RomfsEdits {
 // Eglantine 42c222fd; GPL-3.0-or-later, rules only, no code): an empty file, a bad magic, a record offset past the end of the file, a
 // plain record that does not fit, a cut-off record or a missing end marker reject the whole patch; an RLE record is cut at the end of
 // the file. Never grows the file. False with *why set (data unchanged) when rejected.
-bool apply_ips_eden(const std::vector<uint8_t>& ips, std::vector<uint8_t>& data, std::string* why);
+bool apply_ips_all_or_nothing(const std::vector<uint8_t>& ips, std::vector<uint8_t>& data, std::string* why);
 
 // The romfs_ext/ folders of the mods (Eden's ExtLayeredFS, file_sys/patch_manager.cpp and fsmitm_romfsbuild.cpp): a file
 // romfs_ext/<path>.stub takes the game's (or a mod's) file or folder <path> out of the RomFS, and romfs_ext/<path>.ips patches the file

@@ -34,7 +34,7 @@ struct Step {
 extern thread_local uint64_t t_pc;
 
 // PC-relative targets (B, BL, B.cond, CBZ / CBNZ, TBZ / TBNZ, ADR, ADRP page, LDR literal) of the instruction at pc, mapped the way
-// the lifter maps them ([mods] eden_layout, recomp/nxrecomp/program.py Env.pcrel): a target that leaves pc's module lands where it
+// the lifter maps them ([mods] cross_file_jumps, recomp/nxrecomp/program.py Env.pcrel): a target that leaves pc's module lands where it
 // would in Eden's back-to-back module layout. Set once by the host before the first run() (null: targets stay as they are).
 extern uint64_t (*g_pcrel)(uint64_t pc, uint64_t target);
 inline uint64_t pcrel(uint64_t pc, uint64_t target) { return g_pcrel ? g_pcrel(pc, target) : target; }

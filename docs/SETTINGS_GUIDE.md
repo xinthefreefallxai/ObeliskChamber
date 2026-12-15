@@ -61,12 +61,12 @@ The defaults handle mods made for Eden, yuzu, fefw-recomp and EmblemWeave the wa
 | `[mods] bss_patches` | `true` | A code patch may give main's zeroed memory (`.bss`) starting values, as on Eden | `false` if such a mod misbehaves and you want to rule this out (then run Set up) |
 | `[mods] module_patches` | `true` | Code patches made for the game's system code files (`sdk`, `subsdk`, `rtld`) are used, as on Eden, not only patches for the game's main code | `false` if such a mod misbehaves and you want to rule this out (then run Set up) |
 | `[mods] layered_exefs` | `true` | A mod may ship whole game code files (`main`, `sdk`, ...) instead of patches, as on Eden; they're used when they match your game's version | `false` if such a mod misbehaves and you want to rule this out (then run Set up) |
-| `[mods] eden_layout` | `true` | Code mods made for emulators that jump between the game's code files work as they do on Eden | `false` if such a mod misbehaves and you want to rule this out (then run Set up) |
+| `[mods] cross_file_jumps` | `true` | Code mods made for emulators that jump between the game's code files work as they do on Eden | `false` if such a mod misbehaves and you want to rule this out (then run Set up) |
 | `[mods] interp_fallback` | `true` | Mod code the game wasn't built for in advance still runs (slower), instead of the game stopping with "not a known function" | `false` only to see where a mod reaches such code (the game then stops there) |
-| `[mods] patch_rules` | `eden` | Code patches made for emulators (`.pchtxt`, `.ips`) patch the same bytes as on Eden | A patch made for fefw-recomp or EmblemWeave works there but not here: add `patch_rules = recomp` to that mod's `mod.ini` (or set `recomp` here for every mod), then run Set up |
+| `[mods] patch_rules` | `emulator` | Code patches made for emulators (`.pchtxt`, `.ips`) patch the same bytes as on Eden | A patch made for fefw-recomp or EmblemWeave works there but not here: add `patch_rules = recomp` to that mod's `mod.ini` (or set `recomp` here for every mod), then run Set up |
 
 Being tested (off by default, for mods that behave differently here than on Eden): `[fs] mod_name_case = exact`,
-`[mods] exefs_order = eden` and `[memory] unmapped_eden = true`. CONFIG.md explains each one.
+`[mods] exefs_order = case_sensitive` and `[memory] unmapped_eden = true`. CONFIG.md explains each one.
 
 ## Graphics presets
 

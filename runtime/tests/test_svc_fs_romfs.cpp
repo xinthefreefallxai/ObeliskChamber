@@ -916,8 +916,8 @@ NXTEST(romfs_overlay_file_replaces_folder) {
 
 // romfs_ext .ips, as Eden's PatchIPS: plain and RLE records, IPS32; an offset past the end, a plain record past the end, a cut-off
 // record or no end marker reject the patch and leave the data as it was; an RLE record is cut at the end; nothing grows the file.
-NXTEST(romfs_ext_ips_follows_eden) {
-    using nxrt::services::fs::apply_ips_eden;
+NXTEST(romfs_ext_ips_matches_emulators) {
+    using nxrt::services::fs::apply_ips_all_or_nothing;
     auto bytes = [](std::initializer_list<int> v) {
         std::vector<uint8_t> o;
         for (int b : v) o.push_back(static_cast<uint8_t>(b));
@@ -932,24 +932,24 @@ NXTEST(romfs_ext_ips_follows_eden) {
     std::string why;
     std::vector<uint8_t> d(8, 0);
     // plain record at 1 (2 bytes), RLE at 6 count 5 byte 0xEE (cut to 2)
-    REQUIRE(apply_ips_eden(ips("PATCH", bytes({0, 0, 1, 0, 2, 0xAA, 0xBB, 0, 0, 6, 0, 0, 0, 5, 0xEE}), "EOF"), d, &why));
+    REQUIRE(apply_ips_all_or_nothing(ips("PATCH", bytes({0, 0, 1, 0, 2, 0xAA, 0xBB, 0, 0, 6, 0, 0, 0, 5, 0xEE}), "EOF"), d, &why));
     CHECK(d == bytes({0, 0xAA, 0xBB, 0, 0, 0, 0xEE, 0xEE}));
     // IPS32
-    REQUIRE(apply_ips_eden(ips("IPS32", bytes({0, 0, 0, 7, 0, 1, 0x11}), "EEOF"), d, &why));
+    REQUIRE(apply_ips_all_or_nothing(ips("IPS32", bytes({0, 0, 0, 7, 0, 1, 0x11}), "EEOF"), d, &why));
     CHECK_EQ(d[7], 0x11);
     // offset == size: an RLE record there writes nothing and is accepted, a plain one is rejected
-    REQUIRE(apply_ips_eden(ips("PATCH", bytes({0, 0, 8, 0, 0, 0, 4, 0x55}), "EOF"), d, &why));
+    REQUIRE(apply_ips_all_or_nothing(ips("PATCH", bytes({0, 0, 8, 0, 0, 0, 4, 0x55}), "EOF"), d, &why));
     CHECK_EQ(d.size(), size_t{8});
     const std::vector<uint8_t> before = d;
-    CHECK(!apply_ips_eden(ips("PATCH", bytes({0, 0, 8, 0, 1, 0x22}), "EOF"), d, &why));
-    CHECK(!apply_ips_eden(ips("PATCH", bytes({0, 0, 9, 0, 1, 0x22}), "EOF"), d, &why));       // offset past the end
-    CHECK(!apply_ips_eden(ips("PATCH", bytes({0, 0, 7, 0, 2, 0x22, 0x33}), "EOF"), d, &why)); // plain record past the end
-    CHECK(!apply_ips_eden(ips("PATCH", bytes({0, 0, 1, 0, 1, 0x22}), ""), d, &why));          // no end marker
-    CHECK(!apply_ips_eden(ips("PATCH", bytes({0, 0, 1, 0, 4, 0x22}), ""), d, &why));          // cut-off record
-    CHECK(!apply_ips_eden(bytes({'N', 'O', 'P', 'E', '!'}), d, &why));
+    CHECK(!apply_ips_all_or_nothing(ips("PATCH", bytes({0, 0, 8, 0, 1, 0x22}), "EOF"), d, &why));
+    CHECK(!apply_ips_all_or_nothing(ips("PATCH", bytes({0, 0, 9, 0, 1, 0x22}), "EOF"), d, &why));       // offset past the end
+    CHECK(!apply_ips_all_or_nothing(ips("PATCH", bytes({0, 0, 7, 0, 2, 0x22, 0x33}), "EOF"), d, &why)); // plain record past the end
+    CHECK(!apply_ips_all_or_nothing(ips("PATCH", bytes({0, 0, 1, 0, 1, 0x22}), ""), d, &why));          // no end marker
+    CHECK(!apply_ips_all_or_nothing(ips("PATCH", bytes({0, 0, 1, 0, 4, 0x22}), ""), d, &why));          // cut-off record
+    CHECK(!apply_ips_all_or_nothing(bytes({'N', 'O', 'P', 'E', '!'}), d, &why));
     CHECK(d == before);
     std::vector<uint8_t> empty;
-    CHECK(!apply_ips_eden(ips("PATCH", {}, "EOF"), empty, &why));                            // Eden rejects an empty file
+    CHECK(!apply_ips_all_or_nothing(ips("PATCH", {}, "EOF"), empty, &why));                            // Eden rejects an empty file
 }
 
 // romfs_ext stubs take a game file, a mod's file or a whole folder out (names ignoring case by default), and an .ips patches the file

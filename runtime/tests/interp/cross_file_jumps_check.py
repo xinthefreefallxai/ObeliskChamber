@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """One rule, three copies: Eden's module layout for PC-relative targets that leave their module. Set up builds the layout from the
-patched NSOs (game-build/release/fefw_build.py eden_layout) and maps addresses with eden_map; the lifter maps them in lifted code
-(recomp/nxrecomp/program.py Env.pcrel); the guest interpreter maps them at run time (runtime/src/core/interp/eden_layout.h
-eden_map, built here as eden_layout_check). This feeds the same layouts and addresses to all three and checks they agree: forward
+patched NSOs (game-build/release/fefw_build.py emulator_file_layout) and maps addresses with map_cross_file_target; the lifter maps them in lifted code
+(recomp/nxrecomp/program.py Env.pcrel); the guest interpreter maps them at run time (runtime/src/core/interp/cross_file_jumps.h
+map_cross_file_target, built here as cross_file_jumps_check). This feeds the same layouts and addresses to all three and checks they agree: forward
 and backward branches into every other module, ADRP pages next to module boundaries, a module whose .bss a whole file made smaller,
 targets in pc's own module, and targets outside the whole layout. Run (Linux / WSL, clang++ or g++):
-python3 runtime/tests/interp/eden_layout_check.py"""
+python3 runtime/tests/interp/cross_file_jumps_check.py"""
 import os
 import shutil
 import subprocess
@@ -51,13 +51,13 @@ def layouts(tmp):
     for name, (t, r, d, b) in SIZES.items():
         with open(files[name], 'wb') as f:
             f.write(nso(t, r, d, b))
-    out = [('as dumped', fb.eden_layout(plain))]
+    out = [('as dumped', fb.emulator_file_layout(plain))]
     for name in ('main', 'sdk'):                    # the module now ends 0x2000 / 0x10000 earlier (fb.grow_image resizes both ways)
         with open(files[name], 'rb') as f:
             data = f.read()
         end = fb.nso_image_end(data, fb.nso_segments(data))
         fb.grow_image(files[name], end - (0x2000 if name == 'main' else 0x10000))
-    out.append(('smaller .bss in main and sdk', fb.eden_layout(plain)))
+    out.append(('smaller .bss in main and sdk', fb.emulator_file_layout(plain)))
     return out
 
 
@@ -94,14 +94,14 @@ def lifter_pcrel(layout, pc, target):
 
 def setup_map(layout, pc, target):
     m = next((m for m in layout if m[1] <= pc < m[1] + m[3]), None)
-    return fb.eden_map(layout, m[1] if m else 0, pc, target)[1]
+    return fb.map_cross_file_target(layout, m[1] if m else 0, pc, target)[1]
 
 
 def main():
     tmp = tempfile.mkdtemp()
     try:
-        exe = os.path.join(tmp, 'eden_layout_check')
-        subprocess.check_call([os.environ.get('CXX', 'clang++'), '-std=c++20', '-O1', '-Wall', os.path.join(HERE, 'eden_layout_check.cpp'),
+        exe = os.path.join(tmp, 'cross_file_jumps_check')
+        subprocess.check_call([os.environ.get('CXX', 'clang++'), '-std=c++20', '-O1', '-Wall', os.path.join(HERE, 'cross_file_jumps_check.cpp'),
                                '-o', exe])
         bad = total = 0
         for name, layout in layouts(tmp):
@@ -122,7 +122,7 @@ def main():
                 print('runtime answered %d of %d' % (len(got), len(qs)))
                 bad += 1
             print('%s: %d queries, %d mapped to another module' % (name, len(qs), mapped))
-        print('eden_layout_check: %s (%d queries)' % ('ok' if not bad else '%d differ' % bad, total))
+        print('cross_file_jumps_check: %s (%d queries)' % ('ok' if not bad else '%d differ' % bad, total))
         return 1 if bad else 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

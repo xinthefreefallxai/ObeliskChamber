@@ -1091,7 +1091,7 @@ bool RomfsImage::file_extent(const std::string& path, uint64_t* offset, uint64_t
     return true;
 }
 
-bool apply_ips_eden(const std::vector<uint8_t>& ips, std::vector<uint8_t>& data, std::string* why) {
+bool apply_ips_all_or_nothing(const std::vector<uint8_t>& ips, std::vector<uint8_t>& data, std::string* why) {
     auto fail = [&](const char* w) {
         if (why) *why = w;
         return false;
@@ -1189,7 +1189,7 @@ bool RomfsExt::patch(const std::string& path, std::vector<uint8_t>& data) const 
     const bool opened = f.is_open();
     const std::vector<uint8_t> ips((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     std::string why = opened && !f.bad() ? "not an IPS or IPS32 file" : "cannot be read";
-    if (!opened || f.bad() || ips.empty() || !apply_ips_eden(ips, data, &why)) {
+    if (!opened || f.bad() || ips.empty() || !apply_ips_all_or_nothing(ips, data, &why)) {
         NXLOG_W("mods", "%s: romfs_ext%s.ips not applied (%s): %s served as it is, as on Eden", it->second.mod.c_str(), path.c_str(),
                 why.c_str(), path.c_str());
         return false;

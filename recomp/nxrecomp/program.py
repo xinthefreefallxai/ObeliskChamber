@@ -148,7 +148,7 @@ class Env:
         # (a stub reached by BL that takes its input in x9..x11 or returns its result in w16; a loop whose `subs` and `b.ne` are in two
         # stubs joined by a B). Without them every register and the flags meet the context at each call and return, as on an emulator.
         self.plain = []
-        # --layout (Set up, [mods] eden_layout): how Eden lays the modules out, back to back in load order (rtld, main, subsdk0..9, sdk;
+        # --layout (Set up, [mods] cross_file_jumps): how Eden lays the modules out, back to back in load order (rtld, main, subsdk0..9, sdk;
         # loader/deconstructed_rom_directory.cpp, each at the previous one's end, page-aligned data + bss: loader/nso.cpp LoadModule).
         # [(name, our base, Eden offset, image size)]. Mods written for an emulator may branch, or form an ADR / ADRP address, from one
         # module into the next by a PC-relative offset that only holds in that layout; here each module sits at its own far base, so
@@ -400,7 +400,7 @@ _LOOP_SIDE = re.compile(r'\b(?:wr(?:8|16|32|64|128)|f_[0-9a-f]+|call_indirect|ho
 
 
 def add_entries(env, entries, log=print):
-    """--entries (Set up, [mods] eden_layout): function entries found in mod code, as absolute (entry, end) pairs; end 0 = none known.
+    """--entries (Set up, [mods] cross_file_jumps): function entries found in mod code, as absolute (entry, end) pairs; end 0 = none known.
     An entry in .text is returned, for lift_module to treat as a branch target discovery found (its end is the next known entry). An
     entry outside .text (code a mod wrote in .data) needs its end: [entry, end) becomes a code range of this module (Env.code_extra)
     and a listed function. Entries outside the image are dropped. -> [text entries not yet listed]."""

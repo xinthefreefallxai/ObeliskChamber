@@ -43,7 +43,7 @@ static void call(Ctx* c, uint64_t a) {
 }
 
 // 13: a made-up Eden layout: "module A" is [B+0x400, B+0x500); in Eden's layout the next module starts right after it, here that module
-// sits at B+0x600 (the mapping recomp/nxrecomp/program.py Env.pcrel and interp_glue.cpp eden_pcrel make)
+// sits at B+0x600 (the mapping recomp/nxrecomp/program.py Env.pcrel and interp_glue.cpp map_cross_file_pcrel make)
 static uint64_t test_pcrel(uint64_t pc, uint64_t t) {
     const uint64_t B = (uint64_t)g_mem;
     if (pc - (B + 0x400) < 0x100 && t - (B + 0x500) < 0x100) return t + 0x100;
