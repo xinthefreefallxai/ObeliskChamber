@@ -143,7 +143,8 @@ bool read_romfs_file(const std::string& path, std::vector<uint8_t>& out, uint64_
 struct ModInfo {
     std::string name;    // path below the mods folder, '/'-separated
     std::string dir;     // the mod's host folder (UTF-8)
-    bool has_romfs = false, has_exefs = false;
+    bool has_romfs = false, has_exefs = false;   // has_romfs: romfs/, romfslite/ or romfs_ext/ (the data part, switched as one)
+    bool has_romfslite = false, has_romfs_ext = false;
     bool romfs_on = true, exefs_on = true;
     bool exefs_patches = false;   // exefs/ or a folder in it holds .ips / .ips32 / .pchtxt patches (applied by Set up, not at start)
 };

@@ -66,6 +66,8 @@ std::vector<AddOnContent> installed_aoc();
 struct RomfsMod {
     std::string name;    // path below the mods folder, '/'-separated
     std::string romfs;   // host folder, empty when the mod has only exefs/
+    std::string romfslite;   // host folder of romfslite/ (a second data layer under romfs/, Atmosphere 1.9.5 and Eden), empty when none
+    std::string romfs_ext;   // host folder of romfs_ext/ (<path>.stub removes a file, <path>.ips patches one, as on Eden), empty when none
     bool has_exefs = false;
     std::string exefs;   // host folder of exefs/, empty when there is none
 };

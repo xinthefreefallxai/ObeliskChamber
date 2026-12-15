@@ -362,7 +362,7 @@ fn mods_exefs_stamp(p: &Paths) -> u64 {
             if let Ok(m) = fs::metadata(dp.join("mod.ini")) {
                 files.push((dp.join("mod.ini"), m.len(), m.modified().ok()));
             }
-            if dp.join("exefs").is_dir() || dp.join("romfs").is_dir() {
+            if ["romfs", "romfslite", "romfs_ext", "exefs"].iter().any(|k| dp.join(k).is_dir()) {
                 for f in fs::read_dir(dp.join("exefs")).into_iter().flatten().flatten() {
                     if let Ok(m) = f.metadata() {
                         files.push((f.path(), m.len(), m.modified().ok()));

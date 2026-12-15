@@ -38,6 +38,9 @@ const MAX_FILES: usize = 100_000;
 const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB unpacked
 const MAX_NAME: usize = 100;
 const STAGE_PREFIX: &str = ".oc-install-";
+/// The folders that make a folder a mod, as on Eden (file_sys/patch_manager.cpp): data layers romfs/ and romfslite/, romfs_ext/ (.stub
+/// removes a file, .ips patches one) and exefs/.
+const MOD_PARTS: &[&str] = &["romfs", "romfslite", "romfs_ext", "exefs"];
 const MAX_DEPTH: usize = 5;
 /// What a mod may hold besides romfs/ and exefs/ (a local folder is not bound by the unpack limits above, and it is copied).
 const EXTRA_MAX_FILES: u64 = 20_000;
@@ -385,12 +388,11 @@ fn child_ci(dir: &Path, want: &str) -> Option<PathBuf> {
     })
 }
 
-/// A mod's folder: it holds romfs/ or exefs/ (any case), or unpacking left one out of it for a clash in case (so that install
+/// A mod's folder: it holds romfs/, romfslite/, romfs_ext/ or exefs/ (any case; Eden reads all four), or unpacking left one out of it for a clash in case (so that install
 /// names the clash instead of the mod not being listed). `key` is the folder's path in the source, folded (see Clashes).
 fn is_mod(d: &Path, key: &str, clashes: &Clashes) -> bool {
-    child_ci(d, "romfs").is_some()
-        || child_ci(d, "exefs").is_some()
-        || clashes.get(key).is_some_and(|left| left.iter().any(|n| matches!(fold(n).as_str(), "ROMFS" | "EXEFS")))
+    MOD_PARTS.iter().any(|p| child_ci(d, p).is_some())
+        || clashes.get(key).is_some_and(|left| left.iter().any(|n| matches!(fold(n).as_str(), "ROMFS" | "ROMFSLITE" | "ROMFS_EXT" | "EXEFS")))
 }
 
 /// The mods inside a source (rel, folder, the index of the mod it is inside): folders holding romfs/ or exefs/ (is_mod), up to 5
@@ -416,7 +418,7 @@ fn find_mods(root: &Path, clashes: &Clashes) -> Vec<(String, PathBuf, Option<usi
             if n.starts_with('.') || n == "__MACOSX" {
                 continue;
             }
-            if here && (n.eq_ignore_ascii_case("romfs") || n.eq_ignore_ascii_case("exefs")) {
+            if here && MOD_PARTS.iter().any(|p| n.eq_ignore_ascii_case(p)) {
                 continue;
             }
             // inside a mod, only what its install copies (not Windows-hidden folders either)
@@ -570,7 +572,7 @@ fn inspect_with(mods_dir: &Path, source: &Path, remote: Option<Remote>) -> Resul
         let p = plan(&dir, &fold(&rel), &clashes);
         candidates.push(Candidate {
             exists: same.is_some(),
-            has_romfs: child_ci(&dir, "romfs").is_some(),
+            has_romfs: ["romfs", "romfslite", "romfs_ext"].iter().any(|p| child_ci(&dir, p).is_some()),
             has_exefs: child_ci(&dir, "exefs").is_some(),
             patches: p.patches,
             dlls: p.dlls,
@@ -745,7 +747,7 @@ impl Plan {
                 let lower = name.to_string_lossy().to_lowercase();
                 // at the top, the parts and the files the launcher or the player reads are kept whatever their Windows attribute
                 let read_by_name = part == Part::Top
-                    && (lower == "romfs" || lower == "exefs" || META_FILES.contains(&lower.as_str()) || README_FILES.contains(&lower.as_str()));
+                    && (MOD_PARTS.contains(&lower.as_str()) || META_FILES.contains(&lower.as_str()) || README_FILES.contains(&lower.as_str()));
                 if (filtered && is_hidden(&e, read_by_name)) || (part == Part::Top && TEMP_FILES.contains(&lower.as_str())) {
                     continue;
                 }
@@ -790,11 +792,12 @@ impl Plan {
             }
             let k = first.lower.as_str();
             let (to, sub_part) = match part {
-                Part::Top if k == "romfs" || k == "exefs" => {
+                Part::Top if MOD_PARTS.contains(&k) => {
                     if !first.dir {
                         continue; // a file named romfs: not a part, left out as before
                     }
-                    (PathBuf::from(k), if k == "romfs" { Part::Romfs } else { Part::Exefs })
+                    // romfslite/ and romfs_ext/ are data parts like romfs/: copied whole, outside the extras budget
+                    (PathBuf::from(k), if k == "exefs" { Part::Exefs } else { Part::Romfs })
                 }
                 Part::Top if META_FILES.contains(&k) => {
                     if first.dir {
@@ -811,7 +814,7 @@ impl Plan {
                 let dirs: Vec<PathBuf> = group.iter().map(|x| x.path.clone()).collect();
                 let sub_key = if key.is_empty() { first.key.clone() } else { format!("{key}/{}", first.key) };
                 self.dirs.push(to.clone());
-                let variant = sub_part == Part::Extra && dirs.iter().any(|d| child_ci(d, "romfs").is_some() || child_ci(d, "exefs").is_some());
+                let variant = sub_part == Part::Extra && dirs.iter().any(|d| MOD_PARTS.iter().any(|p| child_ci(d, p).is_some()));
                 self.in_variant += variant as u32;
                 self.walk(&dirs, &to, &sub_key, sub_part, clashes);
                 self.in_variant -= variant as u32;
@@ -856,7 +859,7 @@ impl Plan {
         }
         if self.extra_files > max_files || self.extra_bytes > max_bytes {
             return Err(format!(
-                "it holds {} files / {} MB besides romfs and exefs (the limit is {max_files} files / {} MB): not installed. Put it into mods/ by hand if it should be.",
+                "it holds {} files / {} MB besides romfs, romfslite, romfs_ext and exefs (the limit is {max_files} files / {} MB): not installed. Put it into mods/ by hand if it should be.",
                 self.extra_files,
                 self.extra_bytes / 1_000_000,
                 max_bytes / 1_000_000
@@ -1104,6 +1107,21 @@ mod tests {
         let mut v: Vec<String> = fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn romfslite_and_romfs_ext_install_as_data_parts() {
+        let g = tmp("lite");
+        let mods = g.join("mods");
+        let src = g.join("src");
+        fs::create_dir_all(src.join("RomfsLite/Data")).unwrap();
+        fs::write(src.join("RomfsLite/Data/.hidden.bin"), b"1").unwrap();
+        fs::create_dir_all(src.join("romfs_ext/Data")).unwrap();
+        fs::write(src.join("romfs_ext/Data/a.bin.stub"), b"").unwrap();
+        install_folder(&mods, &src, "L").unwrap();
+        assert_eq!(names_in(&mods.join("L")), vec!["romfs_ext", "romfslite"]);
+        assert!(mods.join("L/romfslite/Data/.hidden.bin").is_file(), "a data part keeps every file, as romfs/ does");
+        let _ = fs::remove_dir_all(&g);
     }
 
     #[test]

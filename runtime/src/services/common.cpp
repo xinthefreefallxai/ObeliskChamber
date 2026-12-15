@@ -425,12 +425,18 @@ bool exefs_patch_file(const std::filesystem::path& p) {
 void find_mods(const std::filesystem::path& dir, const std::string& name, int depth, std::vector<ModInfo>& out) {
     namespace stdfs = std::filesystem;
     std::error_code ec;
-    const bool romfs = stdfs::is_directory(dir / "romfs", ec), exefs = stdfs::is_directory(dir / "exefs", ec);
+    // romfslite/ and romfs_ext/ make a mod too, as on Eden (file_sys/patch_manager.cpp lists them as LayeredFS / ExtLayeredFS)
+    // [fs] romfs_ext = false: the two folders are not read and do not make a mod, as before
+    static const bool ext_on = config_get_bool("fs", "romfs_ext", true);
+    const bool lite = ext_on && stdfs::is_directory(dir / "romfslite", ec), ext = ext_on && stdfs::is_directory(dir / "romfs_ext", ec);
+    const bool romfs = stdfs::is_directory(dir / "romfs", ec) || lite || ext, exefs = stdfs::is_directory(dir / "exefs", ec);
     if (depth > 0 && (romfs || exefs)) {
         ModInfo m;
         m.name = name;
         m.dir = u8str(dir);
         m.has_romfs = romfs;
+        m.has_romfslite = lite;
+        m.has_romfs_ext = ext;
         m.has_exefs = exefs;
         if (exefs) m.exefs_patches = exefs_patch_files(u8str(dir / "exefs"));
         read_mod_state(dir, &m.romfs_on, &m.exefs_on);
@@ -539,7 +545,18 @@ std::vector<RomfsMod> installed_mods() {
         if (m.has_exefs && !m.exefs_on) NXLOG_I("mods", "%s: exefs is off (mod.ini)", m.name.c_str());
         if (!romfs && !exefs) continue;
         const std::filesystem::path dir = std::filesystem::u8path(m.dir);
-        out.push_back({m.name, romfs ? u8str(dir / "romfs") : std::string(), exefs, exefs ? u8str(dir / "exefs") : std::string()});
+        std::error_code ec;
+        RomfsMod r;
+        r.name = m.name;
+        r.romfs = romfs && std::filesystem::is_directory(dir / "romfs", ec) ? u8str(dir / "romfs") : std::string();
+        r.has_exefs = exefs;
+        r.exefs = exefs ? u8str(dir / "exefs") : std::string();
+        // [fs] romfs_ext (off switch, default on): the romfslite/ and romfs_ext/ folders, as Eden reads them; off leaves them out as before
+        if (romfs) {   // has_romfslite / has_romfs_ext are false under [fs] romfs_ext = false (find_mods)
+            if (m.has_romfslite) r.romfslite = u8str(dir / "romfslite");
+            if (m.has_romfs_ext) r.romfs_ext = u8str(dir / "romfs_ext");
+        }
+        out.push_back(std::move(r));
     }
     return out;
 }

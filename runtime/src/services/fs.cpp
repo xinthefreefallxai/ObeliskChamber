@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <algorithm>
+#include <cctype>
 #include <cwctype>
 #include <cstdio>
 #include <cstring>
@@ -532,13 +533,12 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
     const std::string dir = romfs_dir();
     std::vector<std::string> overlays;
     const auto record = exefs_record();
-    std::vector<std::pair<std::string, std::string>> romfs_mods;   // (name, host folder)
+    std::vector<RomfsMod> romfs_mods;   // mods with romfs/, romfslite/ or romfs_ext/
     for (const RomfsMod& m : installed_mods()) {
         if (m.has_exefs && has_exefs_patches(m)) log_exefs_patches(m, record);
-        if (!m.romfs.empty()) {
-            NXLOG_I("mods", "%s: RomFS from %s", m.name.c_str(), m.romfs.c_str());
-            romfs_mods.emplace_back(m.name, m.romfs);
-        }
+        if (!m.romfs.empty()) NXLOG_I("mods", "%s: RomFS from %s", m.name.c_str(), m.romfs.c_str());
+        if (!m.romfslite.empty()) NXLOG_I("mods", "%s: romfslite from %s (under its romfs/, as on Eden)", m.name.c_str(), m.romfslite.c_str());
+        if (!m.romfs.empty() || !m.romfslite.empty() || !m.romfs_ext.empty()) romfs_mods.push_back(m);
     }
     // [fs] mod_priority: which mod's file is used when two mods have the same path. first (default): as Eden and the yuzu family
     // (file_sys/patch_manager.cpp: mod folders sorted by name bytes, the first layer that has the file wins), so a pack tested
@@ -547,17 +547,45 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
     const std::string prio = config_get_str("fs", "mod_priority", "first");
     if (prio != "last") {
         if (prio != "first") NXLOG_W("mods", "[fs] mod_priority = %s: not first or last, first is used", prio.c_str());
-        std::sort(romfs_mods.begin(), romfs_mods.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+        std::sort(romfs_mods.begin(), romfs_mods.end(), [](const RomfsMod& x, const RomfsMod& y) { return x.name > y.name; });
     }
     if (romfs_mods.size() > 1)
         NXLOG_I("mods", "RomFS mods: where two have the same file, the %s ([fs] mod_priority = %s)",
                 prio == "last" ? "one sorted last (ignoring case) wins" : "one sorted first (by name bytes) wins, as on Eden",
                 prio == "last" ? "last" : "first");
-    for (const auto& m : romfs_mods) overlays.push_back(m.second);
-    // code mods' file edits (nxrt/mod_api.h edit_file): applied to the tree with the RomFS mods laid over it
+    // Within one mod, romfs/ wins over romfslite/ (Eden lays romfs, then romfslite, first layer wins: file_sys/patch_manager.cpp
+    // ApplyLayeredFS); the later overlay replaces, so romfslite goes first. romfs_ext/ is added in the same order, so of two .ips for
+    // one file the one of the mod whose files win is used, as Eden's layered romfs_ext folder does.
+    std::string case_mode = config_get_str("fs", "mod_name_case", "ignore");
+    for (char& c : case_mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    auto ext = std::make_shared<fs::RomfsExt>(case_mode == "exact");
+    for (const RomfsMod& m : romfs_mods) {
+        if (!m.romfslite.empty()) overlays.push_back(m.romfslite);
+        if (!m.romfs.empty()) overlays.push_back(m.romfs);
+        if (!m.romfs_ext.empty()) {
+            const auto n = ext->add(m.romfs_ext, m.name);
+            NXLOG_I("mods", "%s: romfs_ext from %s: %zu stub(s) removing files or folders, %zu .ips patch(es) of files", m.name.c_str(),
+                    m.romfs_ext.c_str(), n.first, n.second);
+        }
+    }
+    // romfs_ext stubs and .ips patches (Eden's ExtLayeredFS), then code mods' file edits (nxrt/mod_api.h edit_file), applied to the
+    // tree with the RomFS mods laid over it; a code mod's edit sees the file as the .ips left it
     fs::RomfsEdits edits;
-    edits.wants = &modapi::file_edit_wanted;
-    edits.edit = &modapi::file_edit_run;
+    if (!ext->empty()) {
+        edits.removed = [ext](const std::string& path, bool is_dir) { return ext->removed(path, is_dir); };
+        edits.wants = [ext](const std::string& path) {
+            const bool mod_api = modapi::file_edit_wanted(path);   // always asked: it closes the code mods' edit registration
+            return ext->has_ips(path) || mod_api;
+        };
+        edits.edit = [ext](const std::string& path, std::vector<uint8_t>& data) {
+            const bool patched = ext->patch(path, data);
+            const bool edited = modapi::file_edit_run(path, data);
+            return patched || edited;
+        };
+    } else {
+        edits.wants = &modapi::file_edit_wanted;
+        edits.edit = &modapi::file_edit_run;
+    }
     if (!img->build(dir, &err, overlays, &edits)) {
         NXLOG_E("fs", "RomFS folder '%s' cannot be served: %s (set [fs] romfs)", dir.c_str(), err.c_str());
         st().rom_failed = true;
@@ -567,11 +595,13 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
     const fs::RomfsImage::Stats s = img->stats();
     NXLOG_I("fs", "RomFS image from %s: %u files, %u directories, %llu bytes of data, image size %llu", dir.c_str(), s.files, s.dirs,
             static_cast<unsigned long long>(s.data_bytes), static_cast<unsigned long long>(img->size()));
-    if (!overlays.empty()) NXLOG_I("mods", "%zu RomFS mod(s), %u files from mods", overlays.size(), s.overlay_files);
-    if (s.edited_files) NXLOG_I("mods", "%u file(s) edited by code mods", s.edited_files);
+    if (!overlays.empty()) NXLOG_I("mods", "%zu RomFS mod(s), %u files from mods", romfs_mods.size(), s.overlay_files);
+    if (s.edited_files) NXLOG_I("mods", "%u file(s) edited by mods (romfs_ext .ips, code mods)", s.edited_files);
     // [fs] romfs_files: the file count of the complete RomFS of the supported version (the game sets it). A dump well short of it (the
     // base game's RomFS beside the update's code, a copy that stopped part way) boots and then crashes on a file that is not there (#64).
-    if (const int64_t want = config_get_int("fs", "romfs_files", 0); want > 0 && s.files < want * 95 / 100) {
+    // files a mod's romfs_ext stubs removed count as there: the check is about the dump, not what mods take out
+    if (s.removed_files) NXLOG_I("mods", "%u file(s) removed by romfs_ext stubs", s.removed_files);
+    if (const int64_t want = config_get_int("fs", "romfs_files", 0); want > 0 && s.files + s.removed_files < want * 95 / 100) {
         char hint[768];
         std::snprintf(hint, sizeof hint,
                       "the game's files are incomplete: the RomFS folder %s has %u files, the complete RomFS of this version has %lld. "
@@ -968,6 +998,10 @@ void start_romfs_prescan() {
         if (m.has_romfs && m.romfs_on) {
             const std::u8string u = (std::filesystem::u8path(m.dir) / "romfs").u8string();
             folders.emplace_back(reinterpret_cast<const char*>(u.data()), u.size());
+            if (m.has_romfslite) {
+                const std::u8string l = (std::filesystem::u8path(m.dir) / "romfslite").u8string();
+                folders.emplace_back(reinterpret_cast<const char*>(l.data()), l.size());
+            }
         }
     fs::romfs_prescan(folders);
 }

@@ -53,11 +53,13 @@ Mods go in the `mods` folder next to the launcher, in the layout emulators use:
 mods/
   My Mod/
     romfs/        data files, laid over the game's
+    romfslite/    more data files, under this mod's romfs/ (Atmosphere and Eden read it too)
+    romfs_ext/    <path>.stub removes a game file or folder, <path>.ips patches a game file (as on Eden)
     exefs/        code patches (.ips, .ips32, .pchtxt), hook sites (.sites), code mods (.dll)
     mod.ini       optional: which parts are on, and how its code patches are read
 ```
 
-- Any folder up to four levels below `mods/` that holds `romfs/` or `exefs/` is a mod. So `mods/<name>/`,
+- Any folder up to four levels below `mods/` that holds `romfs/`, `romfslite/`, `romfs_ext/` or `exefs/` is a mod. So `mods/<name>/`,
   `mods/contents/<title id>/<name>/` and pack folders such as `mods/My Pack/<name>/` all work. A mod's own subfolders are not
   searched for more mods.
 - A folder named after another game's 16-digit title ID is skipped.
@@ -100,6 +102,15 @@ When a change takes effect:
 - Two mods that change the same file are not merged: one file wins (see [Load order](#load-order)). If your mod adds rows to a
   shared table, consider a DLL with `edit_file` instead ([5.4](#54-the-api-by-version)): several mods can edit the same file in
   turn, each seeing the previous result.
+- `romfslite/` is a second data folder, laid under the same mod's `romfs/`: where both have a file, `romfs/` wins.
+- `romfs_ext/` changes files instead of replacing them, as on Eden. `romfs_ext/Data/x.bin.stub` (any content) takes
+  `Data/x.bin` out of the game's files, and `romfs_ext/Data.stub` takes the whole `Data` folder out, also files other mods add
+  there. `romfs_ext/Data/x.bin.ips` patches `Data/x.bin` as the data mods left it, with an IPS or IPS32 patch whose offsets count
+  from the start of that file. As on Eden, a patch with a record past the end of the file, a cut-off record or no end marker is
+  not applied at all (the game log says why), an RLE record is cut at the end of the file, and nothing makes a file longer.
+  A stub from any mod counts; where two mods have an `.ips` for the same file, the mod that would win a clash (see
+  [Load order](#load-order)) is used. A code mod's `edit_file` sees the file after the `.ips`. Files over 256 MiB are not
+  patched. `[fs] romfs_ext = false` leaves both folders out.
 - Reads of low memory that nothing is mapped at return 0 and writes there are dropped, as on the emulators. Some emulator mods
   rely on this without knowing it (for example a table that keeps a stale offset).
 
@@ -403,6 +414,7 @@ These go in `ObeliskChamber.ini`. The defaults suit almost every mod.
 | `[fs] mod_priority` | `first` | Which data mod wins a clash: the one sorting first by name bytes, as on Eden. `last`: the one sorting last ignoring case |
 | `[fs] mod_name_case` | `ignore` | Being tested. `exact` matches file names exactly, as Eden does (a wrongly cased folder then becomes a separate folder the game never opens) |
 | `[fs] dll_mods` | `true` | Load code mods |
+| `[fs] romfs_ext` | `true` | Read mods' `romfslite/` and `romfs_ext/` folders as Eden does (see [3](#3-data-mods-romfs)). `false`: leave them out |
 | `[fs] mod_status` | `true` | Write `ObeliskChamber_mods.json` for the launcher's Mods page |
 | `[mods] patch_rules` | `emulator` | How code patches are read: as Eden (see [4](#4-code-patches-ips-and-pchtxt)). `recomp`: as fefw-recomp and EmblemWeave. A mod's own `mod.ini` line `patch_rules = ...` wins for that mod. Read by Set up |
 | `[mods] exefs_order` | `ignore_case` | Being tested. Order of code patches: by name ignoring case. `case_sensitive`: by name bytes, as Eden. Read by Set up |
