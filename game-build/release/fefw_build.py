@@ -1156,8 +1156,8 @@ def clip_patches_to_image_end(files, img_end, mname='main'):
 
 def address_targets(text, ts, pc):
     """The addresses an ADR at pc makes, or an ADRP at pc with each ADD (64-bit, immediate, unshifted) of the same register within the
-    next 8 instructions, up to where the register may stop holding the page (any other instruction whose Rd / Rt field is it, a
-    branch, call or return), as recomp/nxrecomp/program.py adrp_add_targets reads them; text is the text segment's bytes from memory offset ts.
+    next 8 instructions, up to where the register may stop holding the page (may_write_reg), as recomp/nxrecomp/program.py
+    adrp_add_targets reads them; text is the text segment's bytes from memory offset ts.
     [] for anything else."""
     w = int.from_bytes(text[pc - ts:pc - ts + 4], 'little')
     if w & 0x1F000000 != 0x10000000:
@@ -1176,7 +1176,7 @@ def address_targets(text, ts, pc):
             out.append(page + ((x >> 10) & 0xFFF))
             if x & 31 == rd:
                 break
-        elif x & 31 == rd or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000:
+        elif may_write_reg(x, rd):
             break
     return out
 
@@ -1915,7 +1915,8 @@ def may_write_reg(x, r):
     """Whether instruction word x may change register r, or ends the run of code after an ADRP of it (conservative: when unsure,
     yes). Yes for: any instruction whose Rd / Rt field (bits 0-4) is r; any load or store that names r in another register field
     (Rt2 of LDP / STP, the base register, which writeback changes, or Rs of an exclusive or atomic); B / BL, BR / BLR / RET (a call
-    may clobber it). The ADRP + ADD readers (pcrel_targets here, recomp/nxrecomp/program.py adrp_add_targets) share this rule."""
+    may clobber it). The ADRP + ADD readers (address_targets and pcrel_targets here, recomp/nxrecomp/program.py adrp_add_targets)
+    share this rule."""
     if x & 31 == r or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000:
         return True
     if x & 0x0A000000 == 0x08000000:     # loads and stores

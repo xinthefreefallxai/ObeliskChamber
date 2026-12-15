@@ -628,12 +628,23 @@ def lift_function(env, entry):
 ADRP_ADD_WINDOW = 8                  # instructions after an ADRP searched for the ADD that completes the address
 
 
+def may_write_reg(x, r):
+    """Whether instruction word x may change register r, or ends the run of code after an ADRP of it (conservative: when unsure,
+    yes). Yes for: any instruction whose Rd / Rt field (bits 0-4) is r; any load or store that names r in another register field
+    (Rt2 of LDP / STP, the base register, which writeback changes, or Rs of an exclusive or atomic); B / BL, BR / BLR / RET (a call
+    may clobber it). The ADRP + ADD readers (adrp_add_targets here, Set up's address_targets
+    and pcrel_targets in game-build/release/fefw_build.py) share this rule."""
+    if x & 31 == r or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000:
+        return True
+    if x & 0x0A000000 == 0x08000000:     # loads and stores
+        return r in ((x >> 5) & 31, (x >> 10) & 31, (x >> 16) & 31)
+    return False
+
+
 def adrp_add_targets(word, a, rd, hi):
     """The page offsets of the ADDs (64-bit, immediate, unshifted) that read rd after the ADRP at a, up to address hi: a mod may make
-    several addresses from one page (`adrp x9, p; add x0, x9, #f; add x1, x9, #g`). Stops where rd may stop holding the page: any
-    other instruction whose Rd / Rt field is rd (another ADRP, an ADD that writes rd, `ldr x9, [x9, #lo]`, a MOV; conservatively a
-    store of rd too), or a branch, call or return (a call may clobber it). Set up reads them the same way
-    (game-build/release/fefw_build.py address_targets)."""
+    several addresses from one page (`adrp x9, p; add x0, x9, #f; add x1, x9, #g`). Stops where rd may stop holding the page
+    (may_write_reg: `ldr x9, [x9, #lo]`, `ldp x0, x9, [sp]`, a writeback of x9, a MOV, a branch, call or return)."""
     out = []
     b = a + 4
     while b < hi:
@@ -642,7 +653,7 @@ def adrp_add_targets(word, a, rd, hi):
             out.append((x >> 10) & 0xFFF)
             if x & 31 == rd:
                 break
-        elif x & 31 == rd or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000:   # writes rd; B / BL; BR / BLR / RET
+        elif may_write_reg(x, rd):
             break
         b += 4
     return out

@@ -147,7 +147,7 @@ class Segments(Base):
         self.assertEqual(fb.address_targets(text, 0, 0), [0x1010, 0x1040, 0x1080])
         self.assertEqual(fb.address_targets(text, 0, 4), [])
         # ldr x9, [x9] (the usual ADRP + LDR) or a ret ends it too
-        for stop in (0xF9400129, 0xD65F03C0):
+        for stop in (0xF9400129, 0xD65F03C0, 0xA94027E0, 0xF8408D20):     # ... ldp x0, x9, [sp] / ldr x0, [x9, #8]!
             t2 = text[:8] + stop.to_bytes(4, 'little') + text[8:]
             self.assertEqual(fb.address_targets(t2, 0, 0), [0x1010], hex(stop))
 
