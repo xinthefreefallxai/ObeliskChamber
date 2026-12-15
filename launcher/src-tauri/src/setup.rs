@@ -624,35 +624,34 @@ fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
         return Ok(true);
     }
     if !p.lighting_tool().is_file() {
-        r.log(vec![format!("Lighting shader edit: {} is missing, nothing was changed.", crate::dump::fwd(&p.lighting_tool()))]);
-    } else {
-        let mut c = Command::new(p.python());
-        c.arg("-I").arg(p.lighting_tool()).arg("--spirv").arg(p.spirv()).arg("--out").arg(p.edited());
-        // no marker while the tool runs, and no "failed" list from an earlier run; a pause puts the old marker back, so a finished
-        // install paused during Check again still plays
-        let before = fs::read(lighting_stamp(p)).ok();
-        let _ = fs::remove_file(lighting_stamp(p));
-        let _ = fs::remove_file(p.edited().join("edit.json"));
-        match r.run("shaders", "Editing the lighting shader", c, cwd) {
-            Ok(true) => {}
-            Ok(false) => {
-                if let Some(b) = before {
-                    let _ = fs::write(lighting_stamp(p), b);
-                }
-                return Ok(false);
+        r.log(vec![format!(
+            "Lighting shader edit: {} is missing, nothing was changed. The game uses the translated shader; Set up tries again next time it runs.",
+            crate::dump::fwd(&p.lighting_tool())
+        )]);
+        return write_lighting_retry(p);
+    }
+    let mut c = Command::new(p.python());
+    c.arg("-I").arg(p.lighting_tool()).arg("--spirv").arg(p.spirv()).arg("--out").arg(p.edited());
+    // no marker while the tool runs, and no "failed" list from an earlier run; a pause puts the old marker back, so a finished
+    // install paused during Check again still plays
+    let before = fs::read(lighting_stamp(p)).ok();
+    let _ = fs::remove_file(lighting_stamp(p));
+    let _ = fs::remove_file(p.edited().join("edit.json"));
+    match r.run("shaders", "Editing the lighting shader", c, cwd) {
+        Ok(true) => {}
+        Ok(false) => {
+            if let Some(b) = before {
+                let _ = fs::write(lighting_stamp(p), b);
             }
-            Err(e) => {
-                let first = e.lines().next().unwrap_or("").to_string();
-                if lighting_tool_failed(p) {
-                    // a tool is missing, did not run, crashed or refused a shader the edit was measured on: retried by the next Set up run
-                    // (Check again on the Setup page, or the next release's --prepare); Play is not held back meanwhile
-                    r.log(vec![format!("Lighting shader edit: a tool it needs failed ({first}). The game uses the translated shader; Set up tries again next time it runs.")]);
-                    let _ = fs::create_dir_all(p.edited());
-                    fs::write(lighting_stamp(p), lighting_retry_marker(p).to_string()).map_err(|e| e.to_string())?;
-                    return Ok(true);
-                }
-                r.log(vec![format!("Lighting shader edit: the tool did not finish ({first}). The game uses the translated shader.")]);
-            }
+            return Ok(false);
+        }
+        Err(e) => {
+            // any run that did not succeed (a tool missing, crashed or refusing a measured shader, or Python itself failing to start
+            // or crashing before it wrote edit.json) is retried by the next Set up run (Check again, or the next release's
+            // --prepare); Play is not held back meanwhile
+            let first = e.lines().next().unwrap_or("").to_string();
+            r.log(vec![format!("Lighting shader edit: the tool did not finish ({first}). The game uses the translated shader; Set up tries again next time it runs.")]);
+            return write_lighting_retry(p);
         }
     }
     let _ = fs::create_dir_all(p.edited());
@@ -660,15 +659,15 @@ fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+fn write_lighting_retry(p: &Paths) -> Result<bool, String> {
+    let _ = fs::create_dir_all(p.edited());
+    fs::write(lighting_stamp(p), lighting_retry_marker(p).to_string()).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 /// A lighting run is waiting for a retry (its tools failed last time): --prepare runs Set up again for it.
 pub fn lighting_retry_pending(p: &Paths) -> bool {
     p.lighting_edit && lighting_have(p) == lighting_retry_marker(p)
-}
-
-/// The tool's edit.json lists shaders it could not edit because a tool failed (lighting_edit.py's ToolFail, exit EXIT_RETRY).
-fn lighting_tool_failed(p: &Paths) -> bool {
-    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(p.edited().join("edit.json")).unwrap_or_default()).unwrap_or_default();
-    v["failed"].as_object().is_some_and(|m| !m.is_empty())
 }
 
 /// What is done already, step by step (the page's checklist).
@@ -1422,7 +1421,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A lighting run whose tools failed (edit.json "failed") leaves a retry marker: Play is not held back, but the step runs again.
+    /// A lighting run that did not succeed leaves a retry marker: Play is not held back, but the step runs again.
     #[test]
     fn lighting_retry_marker_counts_for_play_not_for_the_step() {
         let root = std::env::temp_dir().join(format!("fefw-lighting-test-{}", std::process::id()));
@@ -1437,11 +1436,6 @@ mod tests {
             lighting_edit: true,
         };
         fs::create_dir_all(p.edited()).unwrap();
-        assert!(!lighting_tool_failed(&p)); // no edit.json
-        fs::write(p.edited().join("edit.json"), r#"{"tool_version": 4, "shaders": {}, "left_alone": {}, "failed": {}}"#).unwrap();
-        assert!(!lighting_tool_failed(&p));
-        fs::write(p.edited().join("edit.json"), r#"{"tool_version": 4, "shaders": {}, "left_alone": {}, "failed": {"6385c299": "glslang did not run"}}"#).unwrap();
-        assert!(lighting_tool_failed(&p));
         assert!(!lighting_ok(&p)); // no marker
         fs::write(lighting_stamp(&p), lighting_retry_marker(&p).to_string()).unwrap();
         assert!(lighting_ok(&p)); // Set up counts as finished: the game uses the translated shader
