@@ -821,7 +821,8 @@ def lighting_step(inst, runner, want):
         # no marker: the next setup tries again; and no half-written edit is left for the game to load
         for f in edited_modules(inst):
             os.remove(f)
-        progress('shaders', 0, 0, 'Decompiled lighting shader: the tool did not finish (%s). The game uses the translated shader.'
+        progress('shaders', 0, 0, 'Decompiled lighting shader: the tool did not finish (%s). The game uses the translated shader; '
+                 'the next setup tries again.'
                  % ((err or 'exit %d' % rc).splitlines() or [''])[0])
         return
     os.makedirs(inst.edited, exist_ok=True)

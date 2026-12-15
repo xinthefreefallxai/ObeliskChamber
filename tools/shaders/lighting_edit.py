@@ -507,7 +507,9 @@ def edit_one(h, spirv_dir, out_dir, cross, glslang, allow_untested, keep, edits=
                 return why + "; none of these edits can be checked by the verifier. The game uses the translated shader as before."
             try:
                 new, notes = make_module(path, data, exact, cross, glslang, tmp, keep, h)
-            except Skip as e:
+            except (Skip, ToolFail) as e:
+                # on a shader the edit was not measured on, spirv-cross or glslang failing most likely means the edit does not fit it
+                # (it would fail the same way every run), so it is left alone rather than retried
                 return why + f"; the edit does not fit it ({e}). The game uses the translated shader as before."
             print(f"lighting shader edit: {h}: checking the edit on your translated shader with the shader verifier (up to 5 minutes)", flush=True)
             status, detail = verify_exact(verify, spirv_dir, h, new, tmp)
@@ -651,8 +653,7 @@ def main():
         try:
             r = edit_one(h, a.spirv, a.out, cross, glslang, a.allow_untested, a.keep, edits, verify)
         except ToolFail as e:
-            print(f"lighting shader edit: {h}: not edited this time: {e}. Set up tries again next time; the game uses the translated "
-                  "shader meanwhile.")
+            print(f"lighting shader edit: {h}: not edited: {e}. The game uses the translated shader.")
             failed[h] = str(e)
             continue
         if isinstance(r, tuple):

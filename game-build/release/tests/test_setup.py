@@ -458,6 +458,19 @@ class ShaderStampTests(unittest.TestCase):
         self.assertIn('@error ', o.getvalue())
         self.assertEqual([f for f in os.listdir(out) if f.endswith('.spv')], [])
 
+        # the real edit_one: a failing spirv-cross on a shader the edit is meant for is a tool failure; on a shader it was not
+        # measured on, the edit is taken not to fit and the shader is left alone (not retried every run)
+        h = next(iter(L.TARGETS))
+        self.put(os.path.join(self.inst.spirv, h + '.spv'), struct.pack('<5I', 0x07230203, 0x10000, 0, 8, 0))
+        L2 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(L2)
+        with self.assertRaises(L2.ToolFail):
+            L2.edit_one(h, self.inst.spirv, out, '/bin/false', '/bin/false', True, None)
+        L2.verify_exact = lambda *a: ('pass', '')
+        r = L2.edit_one(h, self.inst.spirv, out, '/bin/false', '/bin/false', False, None, verify='/bin/true')
+        self.assertIsInstance(r, str)
+        self.assertIn('left alone', r)
+
 
 class VersionTests(unittest.TestCase):
     def test_shader_translator_version_matches_fefw_build_and_launcher(self):
