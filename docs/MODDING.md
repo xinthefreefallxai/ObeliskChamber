@@ -149,6 +149,10 @@ Patches go in `exefs/`, as for an emulator.
   it. When Set up reads a mod the Eden way and finds lines Eden reads differently, its note suggests this line. Ship it in your
   mod's folder; emulators ignore `mod.ini`. Patches are built into the game by Set up, so after adding or changing the line run
   **Set up** again (the launcher asks for it, as for any changed patch).
+- **Initial values in `.bss`:** a patch may write into main's `.bss`, the zeroed memory after the data segment (up to the end
+  of the image, rounded to 4 KiB). As on Eden, those bytes then start with the patch's values instead of zero. Set up builds them
+  into the data segment. Mods read with `patch_rules = recomp` can't do this (the mod is left out, as before);
+  `[mods] bss_patches = false` turns it off for every mod.
 - **Code caves:** a patch may write into the padding after main's code or read-only data, up to the next 4 KiB page. Set up grows
   the segment so the new code is compiled in. Two mods can't use the same padding.
 - **Finding your code:** new code in main's code segment (a cave after it, or the zero padding between the game's functions) is
@@ -422,6 +426,7 @@ These go in `ObeliskChamber.ini`. The defaults suit almost every mod.
 | `[fs] dlc_mods` | `true` | Lay mods in a DLC's data ID folder over that DLC's files, as Eden does (see [3](#3-data-mods-romfs)). `false`: DLC files as dumped |
 | `[fs] romfs_ext` | `true` | Read mods' `romfslite/` and `romfs_ext/` folders as Eden does (see [3](#3-data-mods-romfs)). `false`: leave them out |
 | `[fs] mod_status` | `true` | Write `ObeliskChamber_mods.json` for the launcher's Mods page |
+| `[mods] bss_patches` | `true` | Patches that write main's `.bss` give it initial values, as on Eden (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
 | `[mods] patch_rules` | `emulator` | How code patches are read: as Eden (see [4](#4-code-patches-ips-and-pchtxt)). `recomp`: as fefw-recomp and EmblemWeave. A mod's own `mod.ini` line `patch_rules = ...` wins for that mod. Read by Set up |
 | `[mods] exefs_order` | `ignore_case` | Being tested. Order of code patches: by name ignoring case. `case_sensitive`: by name bytes, as Eden. Read by Set up |
 | `[fefw] mod_menu` | `true` | The title screen's **DLC / Mods** menu |

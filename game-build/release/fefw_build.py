@@ -345,7 +345,7 @@ def check(game, variant):
         bid = json.load(open(os.path.join(HERE, 'dump_hashes.json'), encoding='utf-8'))['main_build_id']
         rules_by_mod = {}
         found, left_out, _ = collect_exefs_patches(game, bid, None, rules_by_mod)
-        patch_stamp = exefs_patch_stamp(found, left_out, rules_by_mod)
+        patch_stamp = exefs_patch_stamp(found, left_out, rules_by_mod, bss_patches(game))
         sites_stamp = mod_sites_stamp(collect_mod_sites(game, bid))
     except Fail as e:
         return False, str(e)
@@ -546,6 +546,13 @@ def exefs_order(game):
     still mean ignore_case and case_sensitive."""
     v = game_setting(game, 'mods', 'exefs_order', 'ignore_case').lower()
     return 'case_sensitive' if v in ('case_sensitive', 'eden') else 'ignore_case'
+
+
+def bss_patches(game):
+    """[mods] bss_patches (off switch, default on): under the emulator patch rules a patch record in main's .bss (after data, up to the end
+    of the image) gives those bytes an initial value, as on Eden (loader/nso.cpp LoadModule patches the image with bss included):
+    Set up grows the data segment over them and shrinks .bss by as much. Off: such a record leaves the mod out, as before."""
+    return game_setting(game, 'mods', 'bss_patches', 'true').lower() not in ('0', 'false', 'off', 'no')
 
 
 def patch_rules(game):
@@ -949,13 +956,15 @@ def collect_exefs_patches(game, build_id, notes=None, rules_by_mod=None):
     return found, left_out, unused
 
 
-def exefs_patch_stamp(patches, left_out=None, rules=None):
+def exefs_patch_stamp(patches, left_out=None, rules=None, bss=True):
     """One hash over what the patches write, in order (a changed disabled block or comment does not build again), the mods left
     out with the reason, so fixing or removing one builds again, and the rules (one name, or {mod name: rules}), so changing
     [mods] patch_rules or a mod's mod.ini patch_rules builds again."""
     if not patches and not left_out:
         return None
     h = hashlib.sha256()
+    if not bss:
+        h.update(b'bss_patches off\0')   # [mods] bss_patches: whether .bss records are applied or leave their mod out
     if isinstance(rules, dict):          # what apply_exefs_patches drops or cuts depends on each mod's rules
         for name in sorted({n for n, _, _ in patches} | set(left_out or {})):
             h.update(('patch_rules %s\0%s\0' % (name, rules.get(name, 'recomp'))).encode())
@@ -993,13 +1002,32 @@ def nso_segments(data):
     return [tuple(int.from_bytes(data[0x10 + 0x10 * i + k:0x14 + 0x10 * i + k], 'little') for k in (0, 4, 8)) for i in range(3)]
 
 
-def segment_limit(segs, i):
+def split_at_segments(mem, segs):
+    """Patch records cut where a segment starts: Eden patches the module as one image, so a record may run from one segment (or the
+    padding after it) into the next; here each segment is written on its own. Order kept, each piece in place of its record."""
+    starts = sorted(mo for _, mo, _ in segs)
+    out = []
+    for off, b in mem:
+        if not b:
+            out.append((off, b))
+            continue
+        cuts = [mo for mo in starts if off < mo < off + len(b)]
+        at = off
+        for c in cuts + [off + len(b)]:
+            if c > at:
+                out.append((at, b[at - off:c - off]))
+            at = c
+    return out
+
+
+def segment_limit(segs, i, data_limit=None):
     """Where segment i may be patched up to. Text and rodata: their end-of-page padding too, up to the next page boundary and never
     into the next segment (a "code cave": that padding is mapped with the segment on the console and in emulators). Data: its end,
-    since what follows it is the zeroed .bss."""
+    since what follows it is the zeroed .bss, or `data_limit` when given (the end of the image: a write into .bss gives it an
+    initial value, as on Eden, which patches the whole image, bss included, before loading it)."""
     _, mo, sz = segs[i]
     if i >= 2:
-        return mo + sz
+        return data_limit if data_limit is not None else mo + sz
     return min((mo + sz + PAGE - 1) & ~(PAGE - 1), segs[i + 1][1])
 
 
@@ -1116,14 +1144,15 @@ def address_targets(text, ts, pc):
     return out
 
 
-def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=None, written=None):
+def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=None, bss=False, written=None):
     """Write the patches into the plain main NSO (uncompressed segments) and fix its header. Mod by mod: a mod with a patch that
     cannot be applied (outside main, on a main.sites site or one a mod adds, or in padding another mod already wrote) is left out whole
     with a note, and the rest apply. A patch in the padding after text or rodata (a code cave, segment_limit) grows that segment: the
     bytes go in after it, the later segments move up in the file, and the sizes and hashes in the header follow, so the lifter lifts
     the cave's code. `rules`: emulator / recomp for every mod, or {mod name: rules} (collect_exefs_patches rules_by_mod; a mod not in it
-    is read recomp). `written` (a list, when given) gets the (memory offset, length) of each record as it was written: only applied
-    mods, after records past the image were cut or dropped (write_plain_ranges). -> ([mod names applied], {mod name: why it was left
+    is read recomp). `bss`: [mods] bss_patches, a record in .bss is applied for a mod read with the emulator rules (the data segment grows
+    over it). `written` (a list, when given) gets the (memory offset, length) of each record as it was written: only applied mods,
+    after records past the image were cut or dropped (write_plain_ranges). -> ([mod names applied], {mod name: why it was left
     out})."""
     if not patches:
         return [], {}
@@ -1146,6 +1175,7 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
             by_mod.append((name, []))
         by_mod[-1][1].append((where, mem))
     applied, left_out, records = [], {}, 0
+    bss_writers = {}                     # file -> bytes it writes in .bss (for the notes)
     img_end = nso_image_end(data, segs)
     for name, files in by_mod:
         mod_rules = rules.get(name, 'recomp') if isinstance(rules, dict) else rules
@@ -1159,13 +1189,14 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
                 left_out[name] = 'none of its patch records is inside main (%s)' % '; '.join(clip_notes)
                 continue
         plan, problem, mine = [], None, {}
+        data_limit = img_end if bss and mod_rules == 'emulator' else None
         for where, mem in files:
-            for off, b in mem:
+            for off, b in split_at_segments(mem, segs):
                 end = off + len(b)
-                seg = next((i for i, (_, mo, _) in enumerate(segs) if mo <= off and end <= segment_limit(segs, i)), None)
+                seg = next((i for i, (_, mo, _) in enumerate(segs) if mo <= off and end <= segment_limit(segs, i, data_limit)), None)
                 if seg is None:
                     problem = ("%s: 0x%x..0x%x is outside main's text, rodata and data (and the padding after text or rodata, up to "
-                               "the next page)" % (where, off, end))
+                               "the next page%s)" % (where, off, end, '' if data_limit is None else ', and .bss'))
                     break
                 a = next((a for a in range(off & ~3, end, 4) if a in sites), None)
                 if a is not None:
@@ -1173,12 +1204,13 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
                                'Remove the patch or ask for the site to be moved.' % (where, a, sites[a]))
                     break
                 seg_end = segs[seg][1] + segs[seg][2]
-                other = next((cave_owner[a] for a in range(max(off, seg_end), end) if cave_owner.get(a, where) != where), None)
-                if other:
-                    problem = '%s and %s both write the padding after main\'s %s at 0x%x' % (other, where, ('text', 'rodata')[seg], max(off, seg_end))
-                    break
-                for a in range(max(off, seg_end), end):
-                    mine[a] = where
+                if seg < 2:                  # .bss writes are ordinary bytes (the later mod wins), as on Eden; caves are not shared
+                    other = next((cave_owner[a] for a in range(max(off, seg_end), end) if cave_owner.get(a, where) != where), None)
+                    if other:
+                        problem = '%s and %s both write the padding after main\'s %s at 0x%x' % (other, where, ('text', 'rodata')[seg], max(off, seg_end))
+                        break
+                    for a in range(max(off, seg_end), end):
+                        mine[a] = where
                 plan.append((seg, off, b, where))
             if problem:
                 break
@@ -1196,6 +1228,8 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
             if off + len(b) - mo > len(body[seg]):
                 body[seg].extend(bytes(off + len(b) - mo - len(body[seg])))
             body[seg][off - mo:off - mo + len(b)] = b
+            if seg == 2 and off + len(b) > segs[2][1] + segs[2][2]:
+                bss_writers[where] = bss_writers.get(where, 0) + off + len(b) - max(off, segs[2][1] + segs[2][2])
             if written is not None and b:
                 written.append((off, len(b)))
             if seg == 0 and off + len(b) > segs[0][1] + segs[0][2]:
@@ -1220,6 +1254,17 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
         out[0x60 + 4 * i:0x64 + 4 * i] = len(body[i]).to_bytes(4, 'little')
         out[0xA0 + 0x20 * i:0xC0 + 0x20 * i] = hashlib.sha256(body[i]).digest()
     out += data[prev:]
+    if len(body[2]) > segs[2][2]:        # .bss writes: data grew over the start of .bss, which shrinks by as much (same image end)
+        old_bss = int.from_bytes(data[0x3C:0x40], 'little')
+        new_bss = max(0, segs[2][1] + segs[2][2] + old_bss - (segs[2][1] + len(body[2])))
+        out[0x3C:0x40] = new_bss.to_bytes(4, 'little')
+        progress('verify', 0, 1, "Main's data grows by %d bytes over .bss for patches that give .bss initial values (0x%x..0x%x)"
+                 % (len(body[2]) - segs[2][2], segs[2][1] + segs[2][2], segs[2][1] + len(body[2])))
+        for where in sorted(bss_writers):   # also in the game log (exefs_mods.txt notes), as Eden would have it
+            n = '%s writes %d byte(s) of .bss: they start with its values, as on Eden' % (where, bss_writers[where])
+            progress('verify', 0, 1, 'Note: %s' % n)
+            if notes is not None:
+                notes.append(n)
     for i, name in ((0, 'text'), (1, 'rodata')):
         if len(body[i]) > segs[i][2]:
             progress('verify', 0, 1, "Main's %s grows by %d bytes for a code cave (0x%x..0x%x)"
@@ -1954,12 +1999,13 @@ def main():
             progress('verify', 0, 1, 'Note: %s left out: %s' % (name, left_out[name]))
         mod_sites = collect_mod_sites(game, want['main_build_id'])
         written = []
-        applied, refused = apply_exefs_patches(os.path.join(plain, 'main'), patches, mod_sites, rules_by_mod, patch_notes, written)
+        applied, refused = apply_exefs_patches(os.path.join(plain, 'main'), patches, mod_sites, rules_by_mod, patch_notes, bss_patches(game),
+                                               written)
         left_out_all = dict(left_out, **refused)
         plain_ranges = write_plain_ranges(os.path.join(build, 'mod_patched.txt'), written)
         sites = write_sites(os.path.join(plain, 'main'), mod_sites, build)
         stamp = {'format': FORMAT, 'main_build_id': want['main_build_id'], 'sha256': want['sha256'],
-                 'tools': tool_stamp(variant, exefs_patch_stamp(patches, left_out, rules_by_mod), mod_sites_stamp(mod_sites))}
+                 'tools': tool_stamp(variant, exefs_patch_stamp(patches, left_out, rules_by_mod, bss_patches(game)), mod_sites_stamp(mod_sites))}
         state_p = os.path.join(build, 'state.json')
         # another dump or another release (or no readable state): start over. Removing lift/ drops the modules' .lifted
         # markers too, so a changed lifter or main.sites lifts everything again, not only recompiles
