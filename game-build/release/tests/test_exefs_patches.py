@@ -138,6 +138,15 @@ class Segments(Base):
                                                    (cave, bytes.fromhex('c0035fd6'))])])
         self.assertFalse([n for n in self.notes if 'no B or BL' in n], self.notes)
 
+    def test_address_targets_reads_every_add_of_one_adrp(self):
+        # adrp x9, page 1; add x0, x9, #0x10; add x1, x9, #0x40; add x9, x9, #0x80 (x9 no longer the page); add x2, x9, #0x20
+        adrp = 0x90000009 | (1 << 29)
+        words = [adrp, 0x91000000 | (0x10 << 10) | (9 << 5), 0x91000001 | (0x40 << 10) | (9 << 5),
+                 0x91000129 | (0x80 << 10), 0x91000002 | (0x20 << 10) | (9 << 5)]
+        text = b''.join(w.to_bytes(4, 'little') for w in words)
+        self.assertEqual(fb.address_targets(text, 0, 0), [0x1010, 0x1040, 0x1080])
+        self.assertEqual(fb.address_targets(text, 0, 4), [])
+
     def test_cave_reached_by_a_tail_branch(self):
         cave = TEXT[1]
         self.apply([('cave', 'cave/exefs/c.ips', [(0x80, b(0x80, cave)), (cave, bytes(8))])])

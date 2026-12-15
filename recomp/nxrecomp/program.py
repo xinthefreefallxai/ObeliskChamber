@@ -628,6 +628,26 @@ def lift_function(env, entry):
 ADRP_ADD_WINDOW = 8                  # instructions after an ADRP searched for the ADD that completes the address
 
 
+def adrp_add_targets(word, a, rd, hi):
+    """The page offsets of the ADDs (64-bit, immediate, unshifted) that read rd after the ADRP at a, up to address hi: a mod may make
+    several addresses from one page (`adrp x9, p; add x0, x9, #f; add x1, x9, #g`). Stops where rd stops holding the page: another
+    ADRP of rd, an ADD that writes rd, or a branch, call or return (a call may clobber it). Set up's address_targets
+    (game-build/release/fefw_build.py) reads them the same way."""
+    out = []
+    b = a + 4
+    while b < hi:
+        x = word(b)
+        if x & 0xFFC00000 == 0x91000000 and (x >> 5) & 31 == rd:
+            out.append((x >> 10) & 0xFFF)
+            if x & 31 == rd:
+                break
+        elif (x & 0x9F000000 == 0x90000000 and x & 31 == rd) or x & 0x7C000000 == 0x14000000 \
+                or x & 0xFF9FFC1F == 0xD61F0000:            # B / BL, or BR / BLR / RET
+            break
+        b += 4
+    return out
+
+
 def mod_code_refs(env):
     """Entries into code that mods patched in (env.plain) that funcs.analyse does not list. Mostly code reached without a branch: the
     game or the mod takes the code's address and calls it later through a register. Taken:
@@ -700,18 +720,10 @@ def mod_code_refs(env):
                 rd = w & 31
                 if not w & 0x80000000:                          # ADR
                     take_code(a + imm)
-                else:                                           # ADRP: find the ADD (64-bit, immediate, unshifted) of rd
+                else:                                           # ADRP: every ADD (64-bit, immediate, unshifted) of rd after it
                     page = (a & ~0xFFF) + (imm << 12)
-                    for k in range(1, ADRP_ADD_WINDOW + 1):
-                        b = a + 4 * k
-                        if b >= env.text_hi:
-                            break
-                        x = env.word(b)
-                        if x & 0xFFC00000 == 0x91000000 and (x >> 5) & 31 == rd:
-                            take_code(page + ((x >> 10) & 0xFFF))
-                            break
-                        if x & 0x9F000000 == 0x90000000 and x & 31 == rd:
-                            break                               # another ADRP of rd: that one starts its own pair
+                    for b in adrp_add_targets(env.word, a, rd, min(env.text_hi, a + 4 * (ADRP_ADD_WINDOW + 1))):
+                        take_code(page + b)
                         # other instructions are not checked for writing rd: a wrong pairing can only add an entry in mod-patched
                         # bytes where code can start (take_code), which discovery splits like any other found entry
             a += 4

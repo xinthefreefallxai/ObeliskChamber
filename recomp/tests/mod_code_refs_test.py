@@ -82,6 +82,20 @@ def main():
               BASE + stub + 8: add_imm(3, 3, adrp_code & 0xFFF)}
     got2 = program.mod_code_refs(FakeEnv(words2, [], plain, ends))
     assert BASE + adrp_code not in got2, [hex(a) for a in got2]
+    # one ADRP, several ADDs of its register: every address is taken (adrp x9, p; add x0, x9, #f; add x1, x9, #g), up to where x9
+    # stops holding the page (an ADD that writes x9, or a BL)
+    two, other = 0x1100, 0x1140
+    words2b = {BASE + stub: adrp(BASE + stub, BASE + two, 9),
+               BASE + stub + 4: add_imm(0, 9, two & 0xFFF),
+               BASE + stub + 8: add_imm(1, 9, other & 0xFFF),
+               BASE + two: NOP, BASE + other: NOP}
+    got2b = program.mod_code_refs(FakeEnv(words2b, [], plain, {}))
+    assert got2b == [BASE + two, BASE + other], [hex(a) for a in got2b]
+    for stop in (add_imm(9, 9, 0x10), 0x94000000 | 0x100):             # add x9, x9, #0x10 / bl
+        words2c = dict(words2b)
+        words2c[BASE + stub + 8], words2c[BASE + stub + 12] = stop, add_imm(1, 9, other & 0xFFF)
+        got2c = program.mod_code_refs(FakeEnv(words2c, [], plain, {}))
+        assert BASE + other not in got2c, ([hex(a) for a in got2c], hex(stop))
     # an ADR into the middle of mod data (the word before is patched and falls through) is not code; after a RET it is
     table = 0x1100
     words3 = {BASE + stub: adr(BASE + stub, BASE + table + 8, 4), BASE + stub + 4: adr(BASE + stub + 4, BASE + table + 16, 5),

@@ -1142,27 +1142,31 @@ def clip_patches_to_image_end(files, img_end, mname='main'):
     return out, notes
 
 
-def address_target(text, ts, pc):
-    """The address an ADR at pc makes, or an ADRP at pc with an ADD (64-bit, immediate, unshifted) of the same register within the next
-    8 instructions (as recomp/nxrecomp/program.py mod_code_refs reads them); text is the text segment's bytes from memory offset ts.
-    None for anything else."""
+def address_targets(text, ts, pc):
+    """The addresses an ADR at pc makes, or an ADRP at pc with each ADD (64-bit, immediate, unshifted) of the same register within the
+    next 8 instructions, up to where the register stops holding the page (another ADRP of it, an ADD writing it, a branch, call or
+    return), as recomp/nxrecomp/program.py adrp_add_targets reads them; text is the text segment's bytes from memory offset ts.
+    [] for anything else."""
     w = int.from_bytes(text[pc - ts:pc - ts + 4], 'little')
     if w & 0x1F000000 != 0x10000000:
-        return None
+        return []
     imm = sext(((w >> 29) & 3) | (((w >> 5) & 0x7FFFF) << 2), 21)
     if not w & 0x80000000:
-        return pc + imm
+        return [pc + imm]
     rd, page = w & 31, (pc & ~0xFFF) + (imm << 12)
+    out = []
     for k in range(1, 9):
         q = pc + 4 * k - ts
         if q + 4 > len(text):
-            return None
+            break
         x = int.from_bytes(text[q:q + 4], 'little')
         if x & 0xFFC00000 == 0x91000000 and (x >> 5) & 31 == rd:
-            return page + ((x >> 10) & 0xFFF)
-        if x & 0x9F000000 == 0x90000000 and x & 31 == rd:
-            return None
-    return None
+            out.append(page + ((x >> 10) & 0xFFF))
+            if x & 31 == rd:
+                break
+        elif (x & 0x9F000000 == 0x90000000 and x & 31 == rd) or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000:
+            break
+    return out
 
 
 def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=None, bss=False, module=0, written=None):
@@ -1312,8 +1316,7 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
                     k = branch_target(w, a)
                     if k and lo <= k[1] < hi:
                         kinds.add(k[0])
-                    t = address_target(body[0], ts, a)
-                    if t is not None and lo <= t < hi:
+                    if any(lo <= t < hi for t in address_targets(body[0], ts, a)):
                         kinds.add('addr')
                 de = ds + segs[2][2]           # the dump's data only: a value written in .bss is no relocated pointer
                 for a in range(max(off & ~7, ds), min(off + len(b), de), 8):     # a pointer the mod wrote in data
