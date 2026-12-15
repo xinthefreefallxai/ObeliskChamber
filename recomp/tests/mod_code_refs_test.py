@@ -98,6 +98,14 @@ def main():
         words2c[BASE + stub + 8], words2c[BASE + stub + 12] = stop, add_imm(1, 9, other & 0xFFF)
         got2c = program.mod_code_refs(FakeEnv(words2c, [], plain, {}))
         assert BASE + other not in got2c, ([hex(a) for a in got2c], hex(stop))
+    # a plain load off x9 (adrp x9, g; ldr w2, [x9, #0x10]; add x1, x9, #g) leaves x9 the page: the ADD is still taken
+    words2d = dict(words2b)
+    words2d[BASE + stub + 8], words2d[BASE + stub + 12] = 0xB9401122, add_imm(1, 9, other & 0xFFF)
+    got2d = program.mod_code_refs(FakeEnv(words2d, [], plain, {}))
+    assert BASE + other in got2d, [hex(a) for a in got2d]
+    # CASP x8, x9 (writes x9 as Rs + 1) and SVC (x0..x7) end it
+    assert program.may_write_reg(0x48287C40, 9) and program.may_write_reg(0xD4000001, 0)
+    assert not program.may_write_reg(0xB9401122, 9) and not program.may_write_reg(0xF9000120, 9)   # ldr w2 / str x0, [x9]
     # an ADR into the middle of mod data (the word before is patched and falls through) is not code; after a RET it is
     table = 0x1100
     words3 = {BASE + stub: adr(BASE + stub, BASE + table + 8, 4), BASE + stub + 4: adr(BASE + stub + 4, BASE + table + 16, 5),

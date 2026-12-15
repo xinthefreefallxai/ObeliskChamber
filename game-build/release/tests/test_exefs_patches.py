@@ -150,6 +150,9 @@ class Segments(Base):
         for stop in (0xF9400129, 0xD65F03C0, 0xA94027E0, 0xF8408D20):     # ... ldp x0, x9, [sp] / ldr x0, [x9, #8]!
             t2 = text[:8] + stop.to_bytes(4, 'little') + text[8:]
             self.assertEqual(fb.address_targets(t2, 0, 0), [0x1010], hex(stop))
+        t3 = text[:8] + (0xB9401122).to_bytes(4, 'little') + text[8:]       # ldr w2, [x9, #0x10]: x9 still the page
+        self.assertEqual(fb.address_targets(t3, 0, 0), [0x1010, 0x1040, 0x1080])
+        self.assertTrue(fb.may_write_reg(0x48287C40, 9) and fb.may_write_reg(0xD4000001, 0))   # casp x8, x9 / svc
 
     def test_cave_reached_by_a_tail_branch(self):
         cave = TEXT[1]

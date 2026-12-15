@@ -629,15 +629,25 @@ ADRP_ADD_WINDOW = 8                  # instructions after an ADRP searched for t
 
 
 def may_write_reg(x, r):
-    """Whether instruction word x may change register r, or ends the run of code after an ADRP of it (conservative: when unsure,
-    yes). Yes for: any instruction whose Rd / Rt field (bits 0-4) is r; any load or store that names r in another register field
-    (Rt2 of LDP / STP, the base register, which writeback changes, or Rs of an exclusive or atomic); B / BL, BR / BLR / RET (a call
-    may clobber it). The ADRP + ADD readers (adrp_add_targets here, Set up's address_targets
-    and pcrel_targets in game-build/release/fefw_build.py) share this rule."""
-    if x & 31 == r or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000:
+    """Whether instruction word x may change register r, or ends the run of code after an ADRP of it (when unsure, yes): any
+    instruction whose Rd / Rt field (bits 0-4) is r; B / BL, BR / BLR / RET (a call may clobber it); SVC (results in x0..x7); a
+    load or store pair whose Rt2 is r, or whose base r is written back (pre / post index); a single-register or SIMD structure load
+    or store whose base r is written back; an exclusive, ordered or compare-and-swap access naming r as Rs, Rt2 or (CASP) Rs + 1.
+    A plain load or store off r (`ldr w0, [x8, :lo12:g]` between the ADRP and the ADD) does not change it. The ADRP + ADD readers
+    (recomp/nxrecomp/program.py adrp_add_targets, game-build/release/fefw_build.py address_targets and pcrel_targets) share it."""
+    if x & 31 == r or x & 0x7C000000 == 0x14000000 or x & 0xFF9FFC1F == 0xD61F0000 or x & 0xFFE0001F == 0xD4000001:
         return True
-    if x & 0x0A000000 == 0x08000000:     # loads and stores
-        return r in ((x >> 5) & 31, (x >> 10) & 31, (x >> 16) & 31)
+    if x & 0x0A000000 != 0x08000000:     # not a load or store
+        return False
+    rn, rt2, rs = (x >> 5) & 31, (x >> 10) & 31, (x >> 16) & 31
+    if x & 0x3F000000 == 0x08000000:     # exclusives, LDAR / STLR, CAS, CASP
+        return r in (rs, rt2, (rs + 1) & 31)
+    if x & 0x3A000000 == 0x28000000:     # LDP / STP (bit 23: written back)
+        return r == rt2 or (r == rn and bool(x & 0x00800000))
+    if x & 0x3B200000 == 0x38000000:     # single register, 9-bit offset: bits 11-10 01 post, 11 pre index
+        return r == rn and bool(x & 0x400)
+    if x & 0xBE000000 == 0x0C000000:     # SIMD LD1..LD4 / ST1..ST4 (bit 23: post index)
+        return r == rn and bool(x & 0x00800000)
     return False
 
 
