@@ -26,6 +26,7 @@ Exit codes: 0 done, 1 error, 2 cancelled (Ctrl-C or fefw_build.py cancelled).
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import struct
@@ -584,23 +585,43 @@ def lighting_tool():
     return os.path.join(TOOLS, 'shaders', 'lighting_edit.py')
 
 
-# The romfs files extract_corpus.py reads shaders from (tools/shaders/ampere/extract_corpus.py BNSH_FILES, each optionally .zst).
+# The romfs files extract_corpus.py reads shaders from: its BNSH_FILES (each optionally .zst), read from the extractor itself so the two
+# cannot drift, and the KTGL motor_asset_re/*.fdata|*.file.
 SHADER_INPUT_EXTS = ('.bfsha', '.ptcl', '.arc', '.sarc', '.bnsh')
 
 
+def shader_input_exts():
+    try:
+        m = re.search(r"^BNSH_FILES\s*=\s*\(([^)]*)\)", open(extractor(), encoding='utf-8').read(), re.M)
+        exts = tuple(re.findall(r"'([^']+)'", m.group(1))) if m else ()
+        return exts or SHADER_INPUT_EXTS
+    except OSError:
+        return SHADER_INPUT_EXTS
+
+
 def shader_inputs_id(inst):
-    """What the translated shaders were made from: the main NSO's build id and stamp, and a hash of every shader-bearing romfs file's
-    path, size and modification time. A dump replaced at the same path changes it, so the shaders are translated again."""
+    """What the translated shaders were made from: the dump's ExeFS (main's build id; the other NSOs, which hold kernels the extractor
+    reads, by size and time) and every shader-bearing romfs file's path, size and modification time. A dump replaced at the same path
+    changes it, so the shaders are translated again. The install's own exefs/main is not used: every rebuild writes it anew."""
     import hashlib
     h = hashlib.sha256()
-    main = os.path.join(inst.exefs, 'main')
-    h.update(('%s|%s\n' % (build_id(main) or '', file_stamp(main))).encode())
+    src = inst.dump_exefs if inst.dump_exefs and os.path.isdir(inst.dump_exefs) else inst.exefs
+    h.update(('main %s\n' % (build_id(os.path.join(src, 'main')) or '')).encode())
+    try:
+        names = sorted(os.listdir(src))
+    except OSError:
+        names = []
+    for f in names:
+        if f != 'main' and not f.endswith('.npdm') and os.path.isfile(os.path.join(src, f)):
+            h.update(('exefs %s|%s\n' % (f, file_stamp(os.path.join(src, f)))).encode())
+    exts = shader_input_exts()
+    ktgl = os.path.join(inst.romfs, 'motor_asset_re')
     rows = []
     for r, _, fs in os.walk(inst.romfs):
         for f in fs:
             low = f.lower()
-            if (low[:-4] if low.endswith('.zst') else low).endswith(SHADER_INPUT_EXTS):
-                p = os.path.join(r, f)
+            p = os.path.join(r, f)
+            if (low[:-4] if low.endswith('.zst') else low).endswith(exts) or (low.endswith(('.fdata', '.file')) and p.startswith(ktgl)):
                 rows.append('%s|%s' % (os.path.relpath(p, inst.romfs).replace(os.sep, '/'), file_stamp(p)))
     for row in sorted(rows):
         h.update(row.encode('utf-8', 'surrogateescape') + b'\n')
@@ -783,7 +804,16 @@ def lighting_step(inst, runner, want):
         progress('shaders', 0, 0, 'Decompiled lighting shader: skipped. It needs tools/shaders/lighting_edit.py and spirv-cross and glslang '
                  '(not in this package; put them in tools/shaders/bin or on PATH). The game uses the translated shader.')
         return
-    rc, err = runner.run([python_exe(), '-I', lighting_tool(), '--spirv', inst.spirv, '--out', inst.edited], cwd=inst.dir)
+    try:
+        os.remove(os.path.join(inst.edited, 'setup.json'))   # no marker while the tool runs: a setup stopped half way is not current
+    except OSError:
+        pass
+    try:
+        rc, err = runner.run([python_exe(), '-I', lighting_tool(), '--spirv', inst.spirv, '--out', inst.edited], cwd=inst.dir)
+    except BaseException:
+        for f in edited_modules(inst):   # stopped (Ctrl-C, cancel): leave no half-written edit for the game to load
+            os.remove(f)
+        raise
     if rc != 0:
         # no marker: the next setup tries again; and no half-written edit is left for the game to load
         for f in edited_modules(inst):

@@ -337,6 +337,8 @@ class ShaderStampTests(unittest.TestCase):
         self.put(os.path.join(self.inst.romfs, 'shader', 'a.bfsha'), b'A' * 10)
         self.put(os.path.join(self.inst.romfs, 'text', 'b.msbt'), b'B' * 10)
         self.put(os.path.join(self.inst.exefs, 'main'), b'NSO0' + b'\0' * 0x50)
+        self.put(os.path.join(self.inst.dump_exefs, 'main'), b'NSO0' + b'\0' * 0x50)
+        self.put(os.path.join(self.inst.dump_exefs, 'sdk'), b'S' * 10)
         self.put(os.path.join(self.inst.spirv, 'results.tsv'), b'hash\n')
         S.write_json(self.inst.stamp, {'complete': True, 'translator_version': S.SHADER_TRANSLATOR_VERSION,
                                        'romfs': self.inst.ini_path(self.inst.romfs), 'crashed': 0, 'intel_shaders': False,
@@ -354,6 +356,14 @@ class ShaderStampTests(unittest.TestCase):
     def test_a_replaced_shader_file_at_the_same_path_is_not_current(self):
         self.assertTrue(S.shaders_current(self.inst))
         self.put(os.path.join(self.inst.romfs, 'shader', 'a.bfsha'), b'A' * 11)
+        self.assertFalse(S.shaders_current(self.inst))
+
+    def test_a_rebuild_of_the_installs_main_keeps_the_shaders(self):
+        self.put(os.path.join(self.inst.exefs, 'main'), b'NSO0' + b'\0' * 0x60)   # fefw_build.py writes exefs/main on every build
+        self.assertTrue(S.shaders_current(self.inst))
+
+    def test_a_changed_sdk_nso_or_ktgl_asset_is_not_current(self):
+        self.put(os.path.join(self.inst.dump_exefs, 'sdk'), b'S' * 11)
         self.assertFalse(S.shaders_current(self.inst))
 
     def test_other_romfs_files_do_not_matter(self):

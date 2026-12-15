@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nxrt::os virtual memory: fixed reservations in the guest range, commit / protect / query / decommit / release, and shared sections.
+#include <algorithm>
 #include <cstring>
 
 #include "nxrt/os/vm.h"
@@ -69,27 +70,32 @@ NXTEST(reserve_commit_protect_query_release) {
 
 NXTEST(section_two_views_share_bytes) {
     const size_t ps = page_size();
-    Section* s = section_create(8 * ps);
+    // a view's offset must sit on the allocation granularity (64 KiB on Windows), so the second-half view needs halves of that size
+    const size_t n = std::max<size_t>(8 * ps, 2 * alloc_granularity());
+    const size_t h = n / 2;
+    Section* s = section_create(n);
     REQUIRE(s != nullptr);
-    char* a = static_cast<char*>(section_map(s, 0, 8 * ps, kBase + 0x1000'0000ull, Prot::RW));
-    char* b = static_cast<char*>(section_map(s, 0, 8 * ps, kBase + 0x2000'0000ull, Prot::RW));
+    char* a = static_cast<char*>(section_map(s, 0, n, kBase + 0x1000'0000ull, Prot::RW));
+    char* b = static_cast<char*>(section_map(s, 0, n, kBase + 0x2000'0000ull, Prot::RW));
     REQUIRE(a == reinterpret_cast<char*>(kBase + 0x1000'0000ull));
     REQUIRE(b == reinterpret_cast<char*>(kBase + 0x2000'0000ull));
-    REQUIRE(vm_commit(a, 8 * ps, Prot::RW));   // Windows: a SEC_RESERVE section's pages are used once committed (memory.cpp's heap does this)
+    REQUIRE(vm_commit(a, n, Prot::RW));   // Windows: a SEC_RESERVE section's pages are used once committed (memory.cpp's heap does this)
     std::strcpy(a + ps, "shared bytes");
     CHECK(std::strcmp(b + ps, "shared bytes") == 0);
     b[3 * ps] = 42;
     CHECK_EQ(a[3 * ps], char(42));
     // a view of the second half starts at its own offset
-    char* c = static_cast<char*>(section_map(s, 4 * ps, 4 * ps, 0, Prot::R));
+    char* c = static_cast<char*>(section_map(s, h, h, 0, Prot::R));
     REQUIRE(c != nullptr);
-    CHECK_EQ(c[0], char(0));   // byte 4*ps of the section: untouched
+    CHECK_EQ(c[0], char(0));   // byte h of the section: untouched
+    a[h + ps] = 7;
+    CHECK_EQ(c[ps], char(7));  // and sees writes through the first view
     CHECK(section_map(s, 0, ps, kBase + 0x1000'0000ull, Prot::RW) == nullptr);   // the address is taken
     section_close(s);   // views stay valid
     CHECK(std::strcmp(a + ps, "shared bytes") == 0);
-    CHECK(section_unmap(a, 8 * ps));
-    CHECK(section_unmap(b, 8 * ps));
-    CHECK(section_unmap(c, 4 * ps));
+    CHECK(section_unmap(a, n));
+    CHECK(section_unmap(b, n));
+    CHECK(section_unmap(c, h));
 }
 
 // A section view mapped over the caller's own reservation, then handed back as a reservation; two views see the same bytes.
