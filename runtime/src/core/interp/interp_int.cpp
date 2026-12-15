@@ -69,7 +69,7 @@ bool dp_imm(Ctx* c, uint32_t w, uint64_t pc) {
     switch (bits(w, 25, 23)) {
     case 0: case 1: {                                                    // ADR / ADRP
         const int64_t imm = sext((bits(w, 23, 5) << 2) | bits(w, 30, 29), 21);
-        setx(c, rd, sf ? (pc & ~0xfffull) + (uint64_t)(imm << 12) : pc + (uint64_t)imm);
+        setx(c, rd, pcrel(pc, sf ? (pc & ~0xfffull) + (uint64_t)(imm << 12) : pc + (uint64_t)imm));   // Eden layout, as the lifter
         return true;
     }
     case 2: {                                                            // ADD / SUB (S) immediate

@@ -9,7 +9,7 @@ namespace nxi {
 
 bool exec_branch_sys(Ctx* c, uint32_t w, uint64_t pc, Step& s) {
     if (bits(w, 30, 26) == 5) {                                  // B / BL
-        s.target = pc + (uint64_t)(sext(bits(w, 25, 0), 26) * 4);
+        s.target = pcrel(pc, pc + (uint64_t)(sext(bits(w, 25, 0), 26) * 4));
         if (bits(w, 31, 31)) {
             c->x[30] = pc + 4;
             s.flow = Flow::Call;
@@ -22,7 +22,7 @@ bool exec_branch_sys(Ctx* c, uint32_t w, uint64_t pc, Step& s) {
         if (bits(w, 4, 4)) return false;
         if (cond(c, (int)bits(w, 3, 0))) {
             s.flow = Flow::Jump;
-            s.target = pc + (uint64_t)(sext(bits(w, 23, 5), 19) * 4);
+            s.target = pcrel(pc, pc + (uint64_t)(sext(bits(w, 23, 5), 19) * 4));
         }
         return true;
     }
@@ -30,7 +30,7 @@ bool exec_branch_sys(Ctx* c, uint32_t w, uint64_t pc, Step& s) {
         const uint64_t v = bits(w, 31, 31) ? xr(c, bits(w, 4, 0)) : wr(c, bits(w, 4, 0));
         if ((v != 0) == (bits(w, 24, 24) != 0)) {
             s.flow = Flow::Jump;
-            s.target = pc + (uint64_t)(sext(bits(w, 23, 5), 19) * 4);
+            s.target = pcrel(pc, pc + (uint64_t)(sext(bits(w, 23, 5), 19) * 4));
         }
         return true;
     }
@@ -38,7 +38,7 @@ bool exec_branch_sys(Ctx* c, uint32_t w, uint64_t pc, Step& s) {
         const unsigned bit = (bits(w, 31, 31) << 5) | bits(w, 23, 19);
         if (((xr(c, bits(w, 4, 0)) >> bit) & 1) == bits(w, 24, 24)) {
             s.flow = Flow::Jump;
-            s.target = pc + (uint64_t)(sext(bits(w, 18, 5), 14) * 4);
+            s.target = pcrel(pc, pc + (uint64_t)(sext(bits(w, 18, 5), 14) * 4));
         }
         return true;
     }
@@ -96,6 +96,7 @@ bool step(Ctx* c, uint32_t w, uint64_t pc, Step& s) {
 }
 
 thread_local uint64_t t_pc = 0;
+uint64_t (*g_pcrel)(uint64_t pc, uint64_t target) = nullptr;
 
 void run(Ctx* c, uint64_t addr, const Host& h) {
     const uint64_t ret_to = c->x[30];

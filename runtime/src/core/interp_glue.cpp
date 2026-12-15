@@ -10,6 +10,7 @@
 
 #include <mutex>
 #include <unordered_set>
+#include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
@@ -23,7 +24,9 @@ bool known(uint64_t addr) { return fn_lookup(addr) != nullptr || hle_is_thunk(ad
 
 // The image span of the module this thread last ran guest code in: module_at takes the module lock and scans the list, too slow to
 // ask for every instruction. Modules are not unloaded while the game runs.
-thread_local uint64_t t_lo = 1, t_hi = 0;
+// Empty until the first module_at: lo == hi makes the span test false for every address. pc is 4-aligned (run() checks) and module
+// spans are page multiples, so pc inside the span means the whole 4-byte fetch is.
+thread_local uint64_t t_lo = 0, t_hi = 0;
 bool readable(uint64_t addr) {
     if (addr - t_lo < t_hi - t_lo) return true;
     const Module* m = module_at(addr);
@@ -56,11 +59,48 @@ void entered(uint64_t addr) {
 
 const nxi::Host kHost = {known, dispatch_call, readable, fail, entered};
 
+// [mods] eden_layout (default on, read as Set up reads it): Eden loads the modules back to back in load order, each at the previous
+// one's end (its image size: data + .bss, page-aligned, the span module.cpp maps), and a mod written for Eden may reach from one
+// module into the next by a PC-relative offset. The lifter maps such targets onto our module bases (recomp/nxrecomp/program.py
+// Env.pcrel, from the layout Set up writes for the same patched NSOs); the interpreter maps them the same way, so mod code computes
+// the same addresses whether it runs lifted or interpreted. Unmodded code never reaches outside its own module, so mapping every
+// out-of-module target, as here, changes nothing for it.
+struct Span {
+    uint64_t base, eden, size;
+};
+std::vector<Span> g_layout;               // modules() in load order, written once before the first interpreted instruction
+
+uint64_t eden_pcrel(uint64_t pc, uint64_t target) {
+    const Span* me = nullptr;
+    for (const Span& s : g_layout)
+        if (pc - s.base < s.size) me = &s;
+    if (!me || target - me->base < me->size) return target;
+    const uint64_t t = me->eden + (target - me->base);   // the target as an offset in Eden's layout (wraps as unsigned, like the lifter's ints)
+    for (const Span& s : g_layout)
+        if (t - s.eden < s.size) return s.base + (t - s.eden);
+    return target;
+}
+
+void setup_layout() {
+    if (!config_get_bool("mods", "eden_layout", true)) return;
+    uint64_t off = 0;
+    for (const Module* m : modules()) {
+        g_layout.push_back({m->base(), off, m->size()});
+        off += m->size();
+    }
+    if (g_layout.size() < 2) return;
+    nxi::g_pcrel = eden_pcrel;
+    NXLOG_I("interp", "PC-relative targets that leave their module follow Eden's module layout ([mods] eden_layout), %zu modules",
+            g_layout.size());
+}
+
 }  // namespace
 
 bool interp_fallback(::Ctx* c, uint64_t addr) {
     static const bool on = config_get_bool("mods", "interp_fallback", true);
     if (!on || !readable(addr)) return false;
+    static std::once_flag layout_once;        // modules are all loaded and linked before guest code runs
+    std::call_once(layout_once, setup_layout);
     c->fn = addr;                             // crash reports name the entry of the guest code running (lifted or interpreted)
     nxi::run(c, addr, kHost);
     return true;

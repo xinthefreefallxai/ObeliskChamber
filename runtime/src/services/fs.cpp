@@ -586,10 +586,17 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
     // there gets the same files. last: the mod sorted last (ignoring case) wins, as before. Overlays are laid over each other in
     // order with the later replacing, so for first they are laid in reverse byte order.
     const std::string prio = config_get_str("fs", "mod_priority", "first");
-    if (prio != "last") {
-        if (prio != "first") NXLOG_W("mods", "[fs] mod_priority = %s: not first or last, first is used", prio.c_str());
-        std::sort(romfs_mods.begin(), romfs_mods.end(), [](const RomfsMod& x, const RomfsMod& y) { return x.name > y.name; });
-    }
+    if (prio != "last" && prio != "first") NXLOG_W("mods", "[fs] mod_priority = %s: not first or last, first is used", prio.c_str());
+    // sorted by the name inside the title folder (mods/contents/<id>/X and mods/<id>/X sort as X, as Eden's load/<id>/X), then the
+    // whole path, the same key as the DLC mods below and Set up (fefw_build.py mod_sort_key)
+    std::stable_sort(romfs_mods.begin(), romfs_mods.end(), [&](const RomfsMod& x, const RomfsMod& y) {
+        const std::string nx = mod_name_in_title(x.name), ny = mod_name_in_title(y.name);
+        if (prio == "last") {
+            const int c = _stricmp(nx.c_str(), ny.c_str());
+            return c != 0 ? c < 0 : _stricmp(x.name.c_str(), y.name.c_str()) < 0;
+        }
+        return nx != ny ? nx > ny : x.name > y.name;
+    });
     if (romfs_mods.size() > 1)
         NXLOG_I("mods", "RomFS mods: where two have the same file, the %s ([fs] mod_priority = %s)",
                 prio == "last" ? "one sorted last (ignoring case) wins" : "one sorted first (by name bytes) wins, as on Eden",
@@ -668,7 +675,11 @@ std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
             const std::string prio = config_get_str("fs", "mod_priority", "first");
             std::stable_sort(mods.begin(), mods.end(), [&](const RomfsMod& x, const RomfsMod& y) {
                 const std::string nx = mod_name_in_title(x.name), ny = mod_name_in_title(y.name);
-                return prio == "last" ? _stricmp(nx.c_str(), ny.c_str()) < 0 : nx > ny;
+                if (prio == "last") {
+                    const int c = _stricmp(nx.c_str(), ny.c_str());
+                    return c != 0 ? c < 0 : _stricmp(x.name.c_str(), y.name.c_str()) < 0;
+                }
+                return nx != ny ? nx > ny : x.name > y.name;
             });
             for (const RomfsMod& m : mods)
                 NXLOG_I("mods", "Add-on content %016llX: %s laid over it", static_cast<unsigned long long>(id), m.name.c_str());

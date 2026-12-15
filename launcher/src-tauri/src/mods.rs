@@ -565,10 +565,17 @@ pub fn list(game_dir: &Path) -> Snapshot {
     }
     // The game's order: by name bytes (first wins) or ignoring case (last wins), src/services/fs.cpp.
     let mut order: Vec<usize> = (0..mods.len()).collect();
+    // Sorted by the name inside the title folder (contents/<id>/X and <id>/X sort as X, as Eden's load/<id>/X), then the whole path.
     if priority == "first" {
-        order.sort_by(|&a, &b| mods[a].folder.as_bytes().cmp(mods[b].folder.as_bytes()));
+        order.sort_by(|&a, &b| {
+            let (fa, fb) = (&mods[a].folder, &mods[b].folder);
+            (name_in_title(fa).as_bytes(), fa.as_bytes()).cmp(&(name_in_title(fb).as_bytes(), fb.as_bytes()))
+        });
     } else {
-        order.sort_by(|&a, &b| mods[b].folder.to_ascii_lowercase().cmp(&mods[a].folder.to_ascii_lowercase()));
+        order.sort_by(|&a, &b| {
+            let (fa, fb) = (mods[a].folder.to_ascii_lowercase(), mods[b].folder.to_ascii_lowercase());
+            (name_in_title(&fb), fb.as_str()).cmp(&(name_in_title(&fa), fa.as_str()))
+        });
     }
     // first owner of each path in that order wins
     let mut owner: HashMap<String, (usize, String)> = HashMap::new();
@@ -712,6 +719,21 @@ pub fn dir_of(game_dir: &Path, folder: &str) -> Result<PathBuf, String> {
     resolve(game_dir, folder)
 }
 
+/// The name a mod has inside its title folder, as the game's mod_name_in_title (src/services/fs.cpp): "contents/<id>/X" and
+/// "<id>/X" give "X", other names stay.
+fn name_in_title(name: &str) -> &str {
+    let mut from = 0;
+    let mut at = 0;
+    for seg in name.split('/') {
+        let end = at + seg.len();
+        if seg.len() == 16 && seg.bytes().all(|c| c.is_ascii_hexdigit()) {
+            from = end + 1;
+        }
+        at = end + 1;
+    }
+    if from >= name.len() { name } else { &name[from..] }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,6 +802,15 @@ mod tests {
         assert!(bytes.windows(6).any(|w| w == b"; \x83\x82\x83h"));
         assert!(bytes.windows(20).any(|w| w == b"patch_rules = recomp"));
         assert_eq!(read_state(&g), (false, true));
+    }
+
+    #[test]
+    fn name_in_title_drops_the_title_folders() {
+        assert_eq!(name_in_title("contents/0100A6301214E000/Alpha"), "Alpha");
+        assert_eq!(name_in_title("0100A6301214E000/Alpha"), "Alpha");
+        assert_eq!(name_in_title("Zebra"), "Zebra");
+        assert_eq!(name_in_title("My Pack/x"), "My Pack/x");
+        assert_eq!(name_in_title("0100A6301214E000"), "0100A6301214E000");
     }
 
     #[test]

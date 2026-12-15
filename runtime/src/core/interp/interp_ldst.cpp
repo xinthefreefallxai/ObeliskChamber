@@ -345,7 +345,7 @@ bool literal(Ctx* c, uint32_t w, uint64_t pc) {
         return true;
     }
     if (bits(w, 25, 24)) return false;
-    const uint64_t a = pc + (uint64_t)(sext(bits(w, 23, 5), 19) * 4);
+    const uint64_t a = pcrel(pc, pc + (uint64_t)(sext(bits(w, 23, 5), 19) * 4));   // LDR literal: Eden layout, as the lifter
     if (v) {
         if (opc == 3) return false;
         c->v[rt] = rdv(a, 4 << opc);

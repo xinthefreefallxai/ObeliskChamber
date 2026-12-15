@@ -485,8 +485,22 @@ def find_mod_dirs(root, include_off=False):
     if os.path.isdir(root):
         walk(root, '', 0)
     if exefs_order(os.path.dirname(os.path.abspath(root))) == 'eden':
-        return sorted(out, key=lambda t: t[0])     # name bytes (str order is code-point order, the UTF-8 byte order), as on Eden
-    return sorted(out, key=lambda t: t[0].lower())
+        return sorted(out, key=lambda t: mod_sort_key(t[0]))     # name bytes (str order is code-point order, the UTF-8 byte order), as on Eden
+    return sorted(out, key=lambda t: mod_sort_key(t[0].lower()))
+
+
+def mod_name_in_title(name):
+    """The name a mod has inside its title folder, as the runtime's mod_name_in_title (services/fs.cpp): contents/<id>/X and <id>/X
+    give X, other names stay. Eden sorts a title's mod folders by that name (load/<title id>/<name>)."""
+    parts = name.split('/')
+    last = max((i for i, p in enumerate(parts) if len(p) == 16 and all(c in '0123456789abcdefABCDEF' for c in p)), default=-1)
+    rest = '/'.join(parts[last + 1:])
+    return rest if rest else name
+
+
+def mod_sort_key(name):
+    """Mods sort by their name inside the title folder, then by the whole path (runtime services/fs.cpp, the same key)."""
+    return (mod_name_in_title(name), name)
 
 
 def game_setting(game, section, key, default):
@@ -1037,6 +1051,24 @@ def nso_segments(data):
     return [tuple(int.from_bytes(data[0x10 + 0x10 * i + k:0x14 + 0x10 * i + k], 'little') for k in (0, 4, 8)) for i in range(3)]
 
 
+def split_at_segments(mem, segs):
+    """Patch records cut where a segment starts: Eden patches the module as one image, so a record may run from one segment (or the
+    padding after it) into the next; here each segment is written on its own. Order kept, each piece in place of its record."""
+    starts = sorted(mo for _, mo, _ in segs)
+    out = []
+    for off, b in mem:
+        if not b:
+            out.append((off, b))
+            continue
+        cuts = [mo for mo in starts if off < mo < off + len(b)]
+        at = off
+        for c in cuts + [off + len(b)]:
+            if c > at:
+                out.append((at, b[at - off:c - off]))
+            at = c
+    return out
+
+
 def segment_limit(segs, i, data_limit=None):
     """Where segment i may be patched up to. Text and rodata: their end-of-page padding too, up to the next page boundary and never
     into the next segment (a "code cave": that padding is mapped with the segment on the console and in emulators). Data: its end,
@@ -1172,7 +1204,7 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
         plan, problem, mine = [], None, {}
         data_limit = img_end if bss and mod_rules == 'eden' else None
         for where, mem in files:
-            for off, b in mem:
+            for off, b in split_at_segments(mem, segs):
                 end = off + len(b)
                 seg = next((i for i, (_, mo, _) in enumerate(segs) if mo <= off and end <= segment_limit(segs, i, data_limit)), None)
                 if seg is None:
@@ -1691,7 +1723,7 @@ def layered_records(dump, mine):
 
 def collect_layered(game, dump_exefs, rules_by_mod, notes=None, modules_on=True):
     """The mods' whole exefs files ([mods] layered_exefs) against the dump's files in `dump_exefs`: ({module name: [(mod name, file,
-    records)]}, {mod name: why it is left out}, stamp entries, {module name: (mod name, image end)} for files with a bigger image). main.npdm is noted, not used: the runtime takes those values from its
+    records)]}, {mod name: why it is left out}, stamp entries, {module name: (mod name, image end)} for files whose image (data + .bss) ends elsewhere than the game's: bigger or smaller, as Eden loads it). main.npdm is noted, not used: the runtime takes those values from its
     own [process] keys. `modules_on`: [mods] module_patches; off, a whole file other than main leaves its mod out."""
     picks = layered_picks(game, rules_by_mod)
     out, left, grows = {}, {}, {}
@@ -1726,13 +1758,13 @@ def collect_layered(game, dump_exefs, rules_by_mod, notes=None, modules_on=True)
             left.setdefault(mod, '%s: %s' % (where, why))
             continue
         name = next(m[0] for m in MODULES if m[1] == n)
-        if nso_image_end(mine, nso_segments(mine)) > nso_image_end(dump, nso_segments(dump)):
-            # a bigger image (data + .bss), as Eden would load it: apply_mod_patches gives the module that much more .bss first,
-            # so the file's longer data goes in as .bss initial values
-            grows[name] = (mod, nso_image_end(mine, nso_segments(mine)))
+        mine_end, dump_end = nso_image_end(mine, nso_segments(mine)), nso_image_end(dump, nso_segments(dump))
+        if mine_end != dump_end:
+            # an image (data + .bss) of another length, as Eden would load it: apply_mod_patches gives the module that .bss first (a
+            # bigger one: the file's longer data goes in as .bss initial values; a smaller one: later modules move up in Eden's layout)
+            grows[name] = (mod, mine_end)
             if notes is not None:
-                notes.append('%s makes %s\'s image 0x%x bytes long (the game\'s is 0x%x)' % (
-                    where, n, grows[name][1], nso_image_end(dump, nso_segments(dump))))
+                notes.append('%s makes %s\'s image 0x%x bytes long (the game\'s is 0x%x)' % (where, n, mine_end, dump_end))
         if recs:
             out.setdefault(name, []).append((mod, where, recs))
             if notes is not None:
@@ -1748,7 +1780,7 @@ def apply_mod_patches(exefs, plain, build, patches, left_out, rules_by_mod, modu
     all across its modules, as for one module (a patch of a mod that goes wrong could leave the game in a state its author never
     tried): when a mod is left out of one module and its bytes went into another, the NSOs are written again without it. `notes`
     gets the notes of the last pass. `grows`: {module name: (mod name, image end)} (collect_layered): while that mod is in, the
-    module's .bss is made long enough first. -> ([mod names applied], {mod name: why it was left out}, {module name: patched ranges file})."""
+    module's .bss is made to end there first (longer or shorter). -> ([mod names applied], {mod name: why it was left out}, {module name: patched ranges file})."""
     # a mod is applied whole or not at all, across all its modules: a mod left out of one module (when its patches are read, or
     # when they are written) is left out of every module, and the NSOs are written again without it
     drop = dict(left_out)
@@ -2012,13 +2044,14 @@ def write_mod_entries(path, entries, module):
 
 
 def grow_image(path, end):
-    """Gives the NSO at `path` a longer .bss (header 0x3C) so its image (data + .bss, page-aligned) reaches `end`."""
+    """Gives the NSO at `path` the .bss (header 0x3C) that makes its image (data + .bss, page-aligned) end at `end`: longer, or shorter
+    for a whole file with a smaller .bss (never below data's end), as Eden loads that file."""
     with open(path, 'rb') as f:
         data = bytearray(f.read())
     segs = nso_segments(data)
     data_end = segs[2][1] + segs[2][2]
-    if nso_image_end(data, segs) < end:
-        data[0x3C:0x40] = (end - data_end).to_bytes(4, 'little')
+    if nso_image_end(data, segs) != end:
+        data[0x3C:0x40] = max(0, end - data_end).to_bytes(4, 'little')
         tmp = path + '.tmp'
         with open(tmp, 'wb') as f:
             f.write(data)

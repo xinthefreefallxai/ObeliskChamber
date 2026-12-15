@@ -90,7 +90,7 @@ When a change takes effect:
 | Removing a `.sites` mod or site, or switching the mod off | Next start (sites left in the build do nothing without a hook) |
 
 ### Load order
-- **Data files:** when two mods have the same file, the mod whose folder path sorts first by name bytes wins, as on Eden. Upper
+- **Data files:** when two mods have the same file, the mod whose name sorts first by name bytes wins, as on Eden (a mod in a title ID folder, `mods/contents/<title id>/X`, sorts by its own name `X`, as in Eden's `load/<title id>/X`). Upper
   case comes before lower case (`A` before `a`). Players can control the order with prefixes such as `01-`, `02-`. The
   launcher's Mods page shows clashes and can reorder mods for the player, which renames the folders to `NN-name`.
 - **Code patches:** applied in name order ignoring case, and where two mods write the same bytes the later one wins.

@@ -42,6 +42,14 @@ static void call(Ctx* c, uint64_t a) {
     nxi::run(c, a, g_host);               // not lifted: dispatch_call hands it to the interpreter again
 }
 
+// 13: a made-up Eden layout: "module A" is [B+0x400, B+0x500); in Eden's layout the next module starts right after it, here that module
+// sits at B+0x600 (the mapping recomp/nxrecomp/program.py Env.pcrel and interp_glue.cpp eden_pcrel make)
+static uint64_t test_pcrel(uint64_t pc, uint64_t t) {
+    const uint64_t B = (uint64_t)g_mem;
+    if (pc - (B + 0x400) < 0x100 && t - (B + 0x500) < 0x100) return t + 0x100;
+    return t;
+}
+
 static void put(uint64_t off, std::initializer_list<uint32_t> words) {
     for (uint32_t w : words) { std::memcpy(g_mem + off, &w, 4); off += 4; }
 }
@@ -130,6 +138,20 @@ int main() {
         std::memcpy(g_mem + 0xf00, frame, 16);
         nxi::run(&c, B + 0x380, g_host);
         check("entered mid-function: unlifted leaf after the epilogue runs", c.x[0], 50);
+    }
+    {   // 13: PC-relative targets that leave the module follow the Eden layout: bl, adr and ldr (literal) from module A
+        put(0x400, {0xaa1e03e9 /* mov x9, x30 */, b_(B + 0x404, B + 0x500, true), 0xaa0903fe /* mov x30, x9 */,
+                    adr(1, 0x510 - 0x40c), 0x18000000u | ((uint32_t)((0x520 - 0x410) >> 2) << 5) | 2 /* ldr w2, =[0x520] */, RETI});
+        put(0x600, {addi(9), RETI});
+        put(0x620, {0x12345678});
+        put(0x500, {addi(77), RETI});     // where the unmapped targets would land
+        put(0x520, {0x0bad0bad});
+        nxi::g_pcrel = test_pcrel;
+        go(0x400, 0);
+        nxi::g_pcrel = nullptr;
+        check("Eden layout: bl to the next module", c.x[0], 9);
+        check("Eden layout: adr", c.x[1], B + 0x610);
+        check("Eden layout: ldr literal", c.x[2], 0x12345678);
     }
     {   // 10: br x30 handed over as a jump: nothing runs
         c = Ctx{}; c.x[30] = B + 0x2c0;
