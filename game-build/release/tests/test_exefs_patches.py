@@ -153,6 +153,10 @@ class Segments(Base):
         t3 = text[:8] + (0xB9401122).to_bytes(4, 'little') + text[8:]       # ldr w2, [x9, #0x10]: x9 still the page
         self.assertEqual(fb.address_targets(t3, 0, 0), [0x1010, 0x1040, 0x1080])
         self.assertTrue(fb.may_write_reg(0x48287C40, 9) and fb.may_write_reg(0xD4000001, 0))   # casp x8, x9 / svc
+        # the same words as recomp/tests/mod_code_refs_test.py, so the lifter's copy and this one stay alike
+        for w, want in ((0xA90027E0, False), (0xF90007E9, False), (0xB9401122, False), (0xF9000120, False), (0xF94007E9, True),
+                        (0xA94027E0, True), (0xC85F7C49, True), (0xC8097C40, True), (0xAA0003E9, True), (0xF8408D20, True)):
+            self.assertEqual(fb.may_write_reg(w, 9), want, hex(w))
 
     def test_cave_reached_by_a_tail_branch(self):
         cave = TEXT[1]
