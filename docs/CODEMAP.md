@@ -11,7 +11,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `fefw_fma.c` (247) fma and fmaf for the compatible build of fefw.exe (processors without FMA3: tools/build/fefw_build.py, variant "compat").
 - `fefw_hle.cpp` (2035) Native routines that the lifted game code calls in place of a lifted guest function (GameConfig.inline_replace bodies;
 - `fefw_hle_build.h` (58) The addresses of main that fefw_hle.cpp uses, and the build ID itself (fefw_stub.cpp), for each supported build of main (recomp/games/fefw/config.py BUILDS).
-- `fefw_main.cpp` (1040) ObeliskChamber.exe: Fire Emblem: Fortune's Weave (Switch 2, 04007EF01F8AE000, update 131072 or 1.2.0) as a native Windows process.
+- `fefw_main.cpp` (1046) ObeliskChamber.exe: Fire Emblem: Fortune's Weave (Switch 2, 04007EF01F8AE000, update 131072 or 1.2.0) as a native Windows process.
 - `fefw_rt_api.h` (38) The one call between fefw.exe (linked on the player's PC: the lifted game libraries + fefw_stub.cpp) and fefw_rt.dll (the runtime, shipped prebuilt with no game code).
 - `fefw_stub.cpp` (44) fefw.exe of the release package: built on the player's PC (tools/build/fefw_build.py, bundled Zig) from this file and the six libraries lifted out of their own dump.
 
@@ -64,13 +64,13 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `ini.rs` (281) A careful line editor for the runtime's ini files (ObeliskChamber.ini, controls.ini).
 - `layout.rs` (216) Each supported update of the game keeps its own saves, save backups and mods: the newest update (1.2.0) uses the plain folders (`save`, `save-backups`, `mods`), an older one the...
 - `locale.rs` (112) Language packs: plain data files next to the launcher, `<launcher folder>/locales/<code>.json`.
-- `main.rs` (1452) Launcher for the fefw recomp (ObeliskChamber.exe).
+- `main.rs` (1454) Launcher for the fefw recomp (ObeliskChamber.exe).
 - `mod_browse.rs` (872) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
 - `mod_install.rs` (1681) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
 - `mods.rs` (1001) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
 - `nup.rs` (267) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
 - `pipelines.rs` (403) The pipeline build before play (S1). `ObeliskChamber.exe --build-pipelines` builds every pipeline the player's own earlier sessions recorded (pipeline_keys.bin in the run folder...
-- `play.rs` (487) Starts ObeliskChamber.exe in the run folder, watches it, and reports how it ended.
+- `play.rs` (492) Starts ObeliskChamber.exe in the run folder, watches it, and reports how it ended.
 - `prepare.rs` (366) `ObeliskChamber-launcher.exe --prepare --game <dump folder or .nup>`: Set up without a window, for RecompLauncher (recomplauncher.json at the top of the release;
 - `saves.rs` (658) Save backups: copies of the game's save folder in `save-backups/` of the run folder, made by the launcher before Play when something changed (the first Play, a new launcher vers...
 - `settings.rs` (406) Reads and edits the runtime's ini files in the run folder: ObeliskChamber.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the play-mode file the game writes on its fir...
@@ -195,7 +195,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `runtime.h` (32) One-call bring-up of the runtime skeleton: config, log, symbols, crash handler, memory map, SVC table, watchdog, memory guard.
 - `scene.h` (79) The graphics shell's test scene and the frame loop that drives it (S4b).
 - `services.h` (174) Horizon system services at IPC level (S3c): what the recompiled SDK's own service client code (nn::fs, nn::oe, nn::account, nn::time, nn::hid, nn::audio, nn::vi, ...) gets back ...
-- `services_api.h` (101) Cross-service and host-facing entry points of the service library (S3c): what one service asks of another, and what the PC layers (window focus, settings UI) call to change cons...
+- `services_api.h` (119) Cross-service and host-facing entry points of the service library (S3c): what one service asks of another, and what the PC layers (window focus, settings UI) call to change cons...
 - `svc.h` (62) SVC dispatch table. Calling convention of every handler (Switchbrew "SVC" page, AArch64 column): inputs in x0..x7, the result code in w0 (x0 upper half zero) and further outputs...
 - `symbols.h` (35) Host-code symbolisation from the MSVC-format linker map (link.exe /MAP) that sits next to the exe.
 - `sync.h` (49) Guest-address-keyed synchronisation objects (the smo "side table" model, used where nn::os is answered by the host instead of by recompiled SDK code): the guest's MutexType / Co...
@@ -526,7 +526,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `audio_wav.cpp` (292) 16-bit PCM WAV writer (WavWriter) and the tee sink behind [audio] wav_dump (include/nxrt/audio_sink.h).
 - `audio_xaudio2.cpp` (612) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
 - `common.cpp` (615) Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
-- `fs.cpp` (1181) fsp-srv (S3c): the file system service of the application.
+- `fs.cpp` (1193) fsp-srv (S3c): the file system service of the application.
 - `fs_romfs.cpp` (1201) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
 - `fs_romfs.h` (111) A RomFS image synthesised from a host folder: the byte-addressed storage nn::fs::MountRom reads (fsp-srv OpenDataStorageByCurrentProcess returns it as an IStorage;
 - `fs_volume.cpp` (857) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
@@ -537,7 +537,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `logfault.cpp` (474) Log and fatal services (S3c): lm (ILogService / ILogger), fatal:u (fatal service) and fatal:p (private fatal service).
 - `misc.cpp` (999) Small Horizon services of the title's Service Access Control list (S3c): csrng, ldr:ro, mm:u, hwopus, aoc:u, caps:u, caps:su, mii:u, irs, nfc:user, nfc:mf:u, nfp:user, ectx:aw, ...
 - `mod_interfaces.cpp` (106) Named interface tables for NxModApi version 6: contract in nxrt/mod_interfaces.h, rules in docs/MOD_INTERFACES.md.
-- `mods_dll.cpp` (873) Code mods as DLLs (nxrt/mod_api.h): every *.dll in the exefs/ folder of an installed mod (installed_mods(), common.cpp) is loaded when play mode starts;
+- `mods_dll.cpp` (1095) Code mods as DLLs (nxrt/mod_api.h): every *.dll in the exefs/ folder of an installed mod (installed_mods(), common.cpp) is loaded when play mode starts;
 - `network.cpp` (1312) Offline network services (S3c): nifm, bsd, bsdcfg, ssl, nim:eca, friend, prepo, pctl, bcat, ldn, nsd, sfdnsres, ntc, ngct, ngc, notif.
 - `pl.cpp` (324) nn::pl:u and pl:s (S3c): the six shared system fonts in the 0x1100000-byte shared memory.
 - `power.cpp` (255) Power services (S3c): apm (IManager), apm:am (IManager, 8.0+), apm:p (IManagerPrivileged, 1.0-7.0.1), apm:sys (ISystemManager), psm (IPsmServer) with its IPsmSession, and the ap...
@@ -807,8 +807,9 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## tools/modmerge/src
 
 - `code.rs` (574) Code conflicts between installed mods: patches that write the same bytes, hook sites two mods add, a patch over another mod's site, and (given the game's function list) two mods...
+- `folder.rs` (613) A whole mods folder: every RomFS file two or more mods replace, merged where it is a data table, and the result written as one more mod (`00-Merged` by default) that wins over t...
 - `lib.rs` (21) obelisk-modmerge: merges mods that change the same game files.
-- `main.rs` (475) obelisk-modmerge command line. obelisk-modmerge info <table.bin>...
+- `main.rs` (524) obelisk-modmerge command line. obelisk-modmerge info <table.bin>...
 - `merge3.rs` (459) Three-way comparison of one row list: the dump's copy (vanilla) and two mods' copies.
 - `model.rs` (373) A table as a graph of objects, for comparing and merging without knowing each table's record layout.
 - `rows.rs` (634) Row lists inside a table, and a line-by-line diff of two copies of one.

@@ -12,6 +12,7 @@ mod layout;
 mod locale;
 mod mod_browse;
 mod mod_install;
+mod mod_merge;
 mod mods;
 mod nup;
 mod pipelines;
@@ -656,6 +657,7 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
     }
     settings::ensure_play_paths(&p.game_dir, &p)?;
     play::set_auto_backup(!cfg.no_save_backups);
+    mod_merge::set_job(Some(mod_merge::job_for(&p)));
     if cfg.build_pipelines {
         let driver = pipelines::driver_fingerprint();
         let why = pipelines::reasons(&p.game_dir, &p.exe(), &cfg.pipelines_driver, driver.as_deref(), cfg.pipelines_cold_log);

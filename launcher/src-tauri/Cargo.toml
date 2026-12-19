@@ -20,6 +20,8 @@ sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "util"] }
 tauri-plugin-single-instance = "2"
+# the merged mod (mod_merge.rs): our own merger, no dependencies of its own
+obelisk-modmerge = { path = "../../tools/modmerge" }
 
 # free disk space before Set up (diskspace.rs), and the job object of --play (prepare.rs); both are already in the dependency tree through Tauri
 [target.'cfg(windows)'.dependencies]
