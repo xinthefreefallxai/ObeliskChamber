@@ -296,4 +296,59 @@ mod tests {
         assert_eq!(p.conflicts, vec![Conflict::SameField(1, vec![16])]);
         assert_eq!(p.agreed, 1);
     }
+
+    /// Rows of 32 bytes: id, pointer to a sub-record whose first field points at the group string, a value, zero.
+    fn grouped_table(rows: &[(u64, &str, u64)]) -> crate::table::Table {
+        use crate::table::{Label, Table};
+        let n = rows.len() as u64;
+        let data_len = n * 32 + n * 16 + 16;
+        let n_ptr = 2 * n + 1;
+        let pool = data_len + n_ptr * 8 + 8;
+        let mut names = b"ROOT\0".to_vec();
+        let (mut data, mut subs, mut pointers) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, (id, group, val)) in rows.iter().enumerate() {
+            data.extend_from_slice(&id.to_le_bytes());
+            pointers.push(data.len() as u64);
+            data.extend_from_slice(&(n * 32 + i as u64 * 16).to_le_bytes());
+            data.extend_from_slice(&val.to_le_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
+            pointers.push(n * 32 + i as u64 * 16);
+            subs.extend_from_slice(&(pool + names.len() as u64).to_le_bytes());
+            subs.extend_from_slice(&id.to_le_bytes());
+            names.extend_from_slice(group.as_bytes());
+            names.push(0);
+        }
+        data.extend_from_slice(&subs);
+        data.extend_from_slice(&n.to_le_bytes());
+        pointers.push(data.len() as u64);
+        data.extend_from_slice(&0u64.to_le_bytes());
+        let labels = vec![Label { at: (data_len - 16) as u32, name: "ROOT".into() }];
+        let mut offs = std::collections::HashMap::new();
+        offs.insert("ROOT", 0u64);
+        let t = Table::with_names([0; 16], data, pointers, labels, names, &offs);
+        Table::read(&t.write()).unwrap()
+    }
+
+    #[test]
+    fn rows_added_inside_another_class_block_move_past_its_end() {
+        let v = [(1, "JID_Knight", 1), (2, "JID_Knight", 2), (3, "JID_KnightDismount", 3), (4, "JID_Mage", 4), (5, "JID_Mage", 5)];
+        let base = grouped_table(&v);
+        // A adds its class after the first Knight row (its author's choice); B adds another class at the same place
+        let a = grouped_table(&[v[0], (10, "JID_Pegasus", 10), (11, "JID_Pegasus", 11), v[1], v[2], v[3], v[4]]);
+        let b = grouped_table(&[v[0], (20, "JID_Wyvern", 20), v[1], v[2], v[3], v[4]]);
+        // C adds a row to the Knight block itself: stays where its author put it
+        let c = grouped_table(&[v[0], (30, "JID_Knight", 30), v[1], v[2], v[3], v[4]]);
+        let (v0, va, vb, vc) = (View::new(&base), View::new(&a), View::new(&b), View::new(&c));
+        let l = |v: &View| v.row_list_at(0, 4).unwrap();
+        assert_eq!(group_key(&v0, 0, 32).as_deref(), Some("JID_Knight"));
+        let p = plan(&v0, &l(&v0), &va, &l(&va), &vb, &l(&vb));
+        assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+        // B's row lands after the whole Knight block (dismount row included), not between A's rows and the Knight rows
+        assert_eq!(p.rows, vec![Source::Vanilla(0), Source::A(1), Source::A(2), Source::Vanilla(1), Source::Vanilla(2), Source::B(1), Source::Vanilla(3), Source::Vanilla(4)]);
+        assert_eq!(p.moved, vec![(Some(0), Some(2), "JID_Knight".to_string())]);
+        let p = plan(&v0, &l(&v0), &va, &l(&va), &vc, &l(&vc));
+        assert!(p.moved.is_empty());
+        assert_eq!(&p.rows[..4], &[Source::Vanilla(0), Source::A(1), Source::A(2), Source::B(1)]);
+    }
+
 }
