@@ -795,6 +795,7 @@ int fefw_run(int argc, char** argv) {
     const char* ini = nullptr;
     const char* logp = nullptr;
     std::vector<std::pair<std::string, std::string>> boot_opts;   // [boot] keys from the command line, applied after nxrt::init() loads the ini
+    const char* capture_to = nullptr;                              // --capture-edits
     for (int i = 1; i < argc; i++) {
         auto arg = [&](const char* n) { return !std::strcmp(argv[i], n) && i + 1 < argc; };
         if (arg("--exefs")) exefs_arg = argv[++i];
@@ -811,12 +812,16 @@ int fefw_run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--force")) boot_opts.emplace_back("build_pipelines_force", "1");
         else if (arg("--threads")) boot_opts.emplace_back("build_pipelines_threads", argv[++i]);
         else if (arg("--status")) boot_opts.emplace_back("build_pipelines_status", argv[++i]);
+        // the mod merger (tools/modmerge): runs each code mod's file edits alone on the game's own files, saves them in the folder
+        // and ends once the RomFS is set up (services_api.h capture_finish), headless
+        else if (arg("--capture-edits")) { capture_to = argv[++i]; boot_opts.emplace_back("gfx", "headless"); }
         else { std::fprintf(stderr, "fefw: unknown argument %s\n", argv[i]); return 2; }
     }
     // --build-pipelines logs to its own file (--log, else pipeline_build.log), so ObeliskChamber.log keeps the last play session: the
     // ini's [log] path would win over --log, the environment wins over both
     for (const auto& kv : boot_opts)
         if (kv.first == "build_pipelines" && !std::getenv("NXRT_LOG")) _putenv_s("NXRT_LOG", logp ? logp : "pipeline_build.log");
+    if (capture_to && !std::getenv("NXRT_LOG")) _putenv_s("NXRT_LOG", logp ? logp : "capture_edits.log");
     if (!ini && !std::getenv("NXRT_INI")) adopt_old_ini(nxrt::game::info().game_ini);
     if (!ini && !std::getenv("NXRT_INI") && file_exists(nxrt::game::info().game_ini)) ini = nxrt::game::info().game_ini;
 
@@ -828,6 +833,7 @@ int fefw_run(int argc, char** argv) {
     opt.app_build = FEFW_BUILD_ID;   // the log's first line and the crash reports name the build
     if (!nxrt::init(opt)) die("runtime start-up failed (address-space layout)");
     for (const auto& kv : boot_opts) nxrt::config_set("boot", kv.first.c_str(), kv.second.c_str());
+    if (capture_to) nxrt::config_set("mods", "capture_edits_to", capture_to);
     const std::string exefs = fs_path("exefs", exefs_arg, FEFW_EXEFS_DEFAULT);
     const std::string main_nso = fs_path("main", main_arg, FEFW_MAIN_DEFAULT);
     const std::string romfs = fs_path("romfs", romfs_arg, FEFW_ROMFS_DEFAULT);

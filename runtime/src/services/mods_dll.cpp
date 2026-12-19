@@ -59,7 +59,35 @@ struct Mod {
     bool declined = false;       // nxmod_early returned nonzero: nxmod_init is not called
     size_t status = 0;           // its entry in State::status
     uint32_t bad_hooks = 0;      // hooks it added at a site this build was not lifted with (check_hook)
+    std::string folder;          // mod folder below [fs] mods, as installed_mods() names it
+    std::string dll_file;        // the DLL's file name
+    std::filesystem::path dll_path;
+    mutable std::string fingerprint;   // dll_fingerprint(), read once
 };
+
+// A DLL's fingerprint for merged edits: FNV-1a 64 over its bytes, 16 lower-case hex digits ("" when it can't be read). tools/modmerge
+// (folder.rs dll_fingerprint) computes the same.
+std::string dll_fingerprint(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return {};
+    uint64_t h = 0xcbf29ce484222325ull;
+    char buf[1 << 16];
+    while (f) {
+        f.read(buf, sizeof buf);
+        for (std::streamsize i = 0; i < f.gcount(); ++i) {
+            h ^= static_cast<unsigned char>(buf[i]);
+            h *= 0x100000001b3ull;
+        }
+    }
+    char out[17];
+    std::snprintf(out, sizeof out, "%016llx", static_cast<unsigned long long>(h));
+    return out;
+}
+
+const std::string& fingerprint_of(const Mod& m) {
+    if (m.fingerprint.empty()) m.fingerprint = dll_fingerprint(m.dll_path);
+    return m.fingerprint;
+}
 
 // What became of one code mod DLL, for <exe>_mods.json (write_status): the launcher's Mods page shows it after play.
 struct DllStatus {
@@ -681,6 +709,9 @@ void load_one(const std::string& mod, const std::filesystem::path& mod_dir, cons
     m->api.get_interface = &nxrt::nxmod::get_interface;   // version 6 (nxrt/mod_interfaces.h)
     m->init = init;
     m->dir = u8(mod_dir);
+    m->folder = mod;
+    m->dll_file = u8(file.filename());
+    m->dll_path = ec ? file : full;
     m->status = rec;
     set_state("loaded");
     {
@@ -775,6 +806,130 @@ bool add_runtime_edit(const char* owner, bool (*match)(const std::string& key), 
     return true;
 }
 
+namespace {
+
+// ---- merged DLL edits (services_api.h: capturing_edits, capture_finish, dll_edits.tsv) ----
+struct Absorbed {
+    std::string folder, dll, key, fingerprint, by;   // by: the merged mod's folder
+};
+struct Captured {
+    std::string folder, dll, fingerprint, key;
+};
+struct MergeState {
+    std::mutex mu;
+    bool loaded = false;
+    std::vector<Absorbed> absorbed;
+    std::set<std::string> warned;   // "folder/dll" told to merge again
+    std::vector<Captured> captured;
+};
+MergeState& ms() {
+    static MergeState s;
+    return s;
+}
+
+std::string capture_dir() { return config_get_str("mods", "capture_edits_to", ""); }
+
+std::vector<std::string> split_tabs(const std::string& line) {
+    std::vector<std::string> out;
+    size_t at = 0;
+    while (true) {
+        const size_t t = line.find('\t', at);
+        out.push_back(line.substr(at, t == std::string::npos ? std::string::npos : t - at));
+        if (t == std::string::npos) return out;
+        at = t + 1;
+    }
+}
+
+// The dll_edits.tsv files of the installed mods whose RomFS is used (a merged mod switched off holds nothing the game reads).
+void load_absorbed() {
+    std::lock_guard<std::mutex> lk(ms().mu);
+    if (ms().loaded) return;
+    ms().loaded = true;
+    if (!capture_dir().empty()) return;
+    for (const RomfsMod& m : installed_mods()) {
+        if (m.romfs.empty()) continue;
+        std::ifstream f(std::filesystem::u8path(m.romfs).parent_path() / "dll_edits.tsv", std::ios::binary);
+        std::string line;
+        while (f && std::getline(f, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty() || line[0] == '#') continue;
+            const auto c = split_tabs(line);
+            if (c.size() < 4) continue;
+            ms().absorbed.push_back({c[0], c[1], edit_key(c[2].c_str()), c[3], m.name});
+            NXLOG_I(kTag, "%s: holds %s's edit of %s (merged)", m.name.c_str(), c[1].c_str(), c[2].c_str());
+        }
+    }
+}
+
+// True when the merged mods already hold this DLL's edit of `key`: the edit is skipped. A DLL changed since the merge is skipped too,
+// with a notice once, so the merged rows are never added a second time.
+bool absorbed(const Mod& m, const std::string& key) {
+    load_absorbed();
+    std::lock_guard<std::mutex> lk(ms().mu);
+    for (const Absorbed& a : ms().absorbed) {
+        if (a.key != key || _stricmp(a.folder.c_str(), m.folder.c_str()) != 0 || _stricmp(a.dll.c_str(), m.dll_file.c_str()) != 0) continue;
+        if (fingerprint_of(m) != a.fingerprint && ms().warned.insert(m.folder + "/" + m.dll_file).second) {
+            NXLOG_W(kTag, "%s: changed since %s was merged: its edits from then are used; merge your mods again", m.name.c_str(), a.by.c_str());
+            std::lock_guard<std::mutex> lk2(st().mu);
+            st().notices.push_back(m.folder + " changed since your mods were merged: merge them again");
+        }
+        return true;
+    }
+    return false;
+}
+
+bool write_bytes(const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    return static_cast<bool>(f);
+}
+
+// Capture run: each code mod's edit alone on the game's own bytes, saved as that mod's copy of the file.
+void capture_one(const Editor& e, const std::string& image_path, const std::string& key, const std::vector<uint8_t>& original) {
+    FileCall call;
+    call.pub.path = e.path.c_str();
+    call.pub.data = original.data();
+    call.pub.size = original.size();
+    call.pub.replace = &file_replace;
+    e.fn(&call.pub, e.user);
+    if (!call.replaced) return;
+    std::string rel = image_path;
+    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+    const std::filesystem::path out = std::filesystem::u8path(capture_dir()) / std::filesystem::u8path(e.owner->folder) / "romfs" / std::filesystem::u8path(rel);
+    if (!write_bytes(out, call.next)) {
+        NXLOG_E(kTag, "%s: its edit of %s could not be saved to %s", e.owner->name.c_str(), image_path.c_str(), u8(out).c_str());
+        return;
+    }
+    NXLOG_I(kTag, "%s: edit of %s captured (%zu -> %zu bytes)", e.owner->name.c_str(), image_path.c_str(), original.size(), call.next.size());
+    std::lock_guard<std::mutex> lk(ms().mu);
+    ms().captured.push_back({e.owner->folder, e.owner->dll_file, fingerprint_of(*e.owner), key});
+}
+
+}  // namespace
+
+bool capturing_edits() { return !capture_dir().empty(); }
+
+void capture_finish() {
+    if (!capturing_edits()) return;
+    std::string text = "# Code mods' file edits, each run alone on the game's own file, in the order the game runs them (tools/modmerge)\n"
+                       "# order\tmod folder\tDLL\tDLL fingerprint\timage path\n";
+    {
+        std::lock_guard<std::mutex> lk(ms().mu);
+        for (size_t i = 0; i < ms().captured.size(); ++i) {
+            const Captured& c = ms().captured[i];
+            text += std::to_string(i) + "\t" + c.folder + "\t" + c.dll + "\t" + c.fingerprint + "\t" + c.key + "\n";
+        }
+    }
+    const std::filesystem::path list = std::filesystem::u8path(capture_dir()) / "dll_edits.tsv";
+    const bool ok = write_bytes(list, std::vector<uint8_t>(text.begin(), text.end()));
+    NXLOG_I(kTag, "captured %zu code mod file edit(s) into %s%s; ending this run", ms().captured.size(), capture_dir().c_str(), ok ? "" : " (the list could not be written)");
+    log_flush();
+    ExitProcess(ok ? 0 : 1);
+}
+
 bool file_edit_run(const std::string& image_path, std::vector<uint8_t>& data) {
     const std::string key = edit_key(image_path.c_str());
     std::vector<Editor> run;
@@ -784,8 +939,18 @@ bool file_edit_run(const std::string& image_path, std::vector<uint8_t>& data) {
         for (const Editor& e : st().editors)
             if (editor_matches(e, key)) run.push_back(e);
     }
+    if (capturing_edits()) {   // the code mods' edits, each alone; the runtime's own edits are not part of a mod
+        const std::vector<uint8_t> original = data;
+        for (const Editor& e : run)
+            if (e.owner) capture_one(e, image_path, key, original);
+        return false;
+    }
     bool changed = false;
     for (const Editor& e : run) {   // each editor sees what the one before it left
+        if (e.owner && absorbed(*e.owner, key)) {
+            NXLOG_I(kTag, "%s: edit of %s skipped: a merged mod already holds it", e.owner->name.c_str(), image_path.c_str());
+            continue;
+        }
         FileCall call;
         call.pub.path = e.match ? image_path.c_str() : e.path.c_str();
         call.pub.data = data.data();

@@ -400,11 +400,12 @@ fn code_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--all a|b|both] [--pick <row>=a|b|both]...`
+/// `merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...`
 fn merge_folder_cmd(args: &[String]) -> ExitCode {
     use obelisk_modmerge::folder::{merge_folder, Outcome};
     let (dump, mods) = (&args[0], &args[1]);
-    let (mut out, mut first_wins, mut write, mut all) = ("00-Merged".to_string(), true, true, None);
+    let (mut out, mut first_wins, mut write, mut all) = (None::<String>, true, true, None);
+    let mut dll_dir: Option<String> = None;
     let mut picks: Vec<(String, Pick)> = Vec::new();
     let mut i = 2;
     while i < args.len() {
@@ -412,19 +413,22 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
         let step = match (k, v) {
             ("--last-wins", _) => { first_wins = false; 1 }
             ("--dry-run", _) => { write = false; 1 }
-            ("--out", Some(v)) => { out = v.clone(); 2 }
+            ("--out", Some(v)) => { out = Some(v.clone()); 2 }
+            ("--dll-edits", Some(v)) => { dll_dir = Some(v.clone()); 2 }
             ("--all", Some(v)) => match parse_pick(v) { Some(p) => { all = Some(p); 2 } None => 0 },
             ("--pick", Some(v)) => match v.rsplit_once('=').and_then(|(r, w)| Some((r.to_string(), parse_pick(w)?))) { Some(p) => { picks.push(p); 2 } None => 0 },
             _ => 0,
         };
         if step == 0 {
-            eprintln!("usage: obelisk-modmerge merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--all a|b|both] [--pick <row>=a|b|both]...");
+            eprintln!("usage: obelisk-modmerge merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...");
             return ExitCode::from(2);
         }
         i += step;
     }
+    // the merged mod must win every file it holds: first by name bytes, or last ignoring case with [fs] mod_priority = last
+    let out = out.unwrap_or_else(|| if first_wins { "00-Merged".into() } else { "zz-Merged".into() });
     let choose = |_: &str, row: &str, x: usize| picks.iter().rev().find(|(r, _)| *r == x.to_string() || r == row).map(|(_, w)| *w).or(all);
-    let rep = match merge_folder(Path::new(dump), Path::new(mods), &out, first_wins, write, &choose) {
+    let rep = match merge_folder(Path::new(dump), Path::new(mods), &out, first_wins, write, dll_dir.as_deref().map(Path::new), &choose) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
@@ -468,7 +472,7 @@ fn main() -> ExitCode {
         Some("code") if args.len() >= 2 => code_cmd(&args[1..]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--all a|b|both] [--pick <row>=a|b|both]...");
+            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...");
             ExitCode::from(2)
         }
     }

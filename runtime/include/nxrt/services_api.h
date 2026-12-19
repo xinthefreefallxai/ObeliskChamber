@@ -87,6 +87,16 @@ int sites_missing(const std::string& mod_dir);
 // What the overlay shows on screen at start about code mods (installed mods whose sites are missing): lines, "" for nothing.
 std::string notice();
 bool file_edit_run(const std::string& image_path, std::vector<uint8_t>& data);
+// Merged DLL edits (tools/modmerge, folder.rs):
+// - [mods] capture_edits_to = <folder> (a merger run, normally from --capture-edits): RomFS mods are not laid; each code mod's edit_file
+//   runs alone on the game's own file, and what it writes is saved as <folder>/<mod folder>/romfs/<image path>, with
+//   <folder>/dll_edits.tsv listing them in the order the edits run (order, mod folder, DLL file, DLL fingerprint, image path). The
+//   process then ends (capture_finish).
+// - A mod folder made by the merger may hold dll_edits.tsv (mod folder, DLL file, image path, DLL fingerprint): those DLL edits are
+//   already in its merged copy of the file, so the DLL's edit of that file is skipped. A DLL whose fingerprint differs (updated since
+//   the merge) is skipped all the same, with a notice to merge again, so its rows are never added twice.
+bool capturing_edits();
+void capture_finish();   // after the RomFS image is built: writes the list and ends the process when capturing; else nothing
 // A file edit of the runtime or the game module itself (not a mod), with the same NxModFile interface: match gets the image path in lower
 // case ("/graphics/settings/x.set") and says whether fn edits it. Runs before the code mods' edits of the same file. Register before the
 // RomFS image is built (play mode install); false when it is too late.

@@ -581,6 +581,11 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
         if (!m.romfslite.empty()) NXLOG_I("mods", "%s: romfslite from %s (under its romfs/, as on Eden)", m.name.c_str(), m.romfslite.c_str());
         if (!m.romfs.empty() || !m.romfslite.empty() || !m.romfs_ext.empty()) romfs_mods.push_back(m);
     }
+    // a merger capture run ([mods] capture_edits_to): the code mods' edits must see the game's own files, so no RomFS mod is laid
+    if (modapi::capturing_edits() && !romfs_mods.empty()) {
+        NXLOG_I("mods", "capturing code mods' file edits: %zu RomFS mod(s) not laid for this run", romfs_mods.size());
+        romfs_mods.clear();
+    }
     // [fs] mod_priority: which mod's file is used when two mods have the same path. first (default): as Eden and the yuzu family
     // (file_sys/patch_manager.cpp: mod folders sorted by name bytes, the first layer that has the file wins), so a pack tested
     // there gets the same files. last: the mod sorted last (ignoring case) wins, as before. Overlays are laid over each other in
@@ -633,6 +638,7 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
         return nullptr;
     }
     boot_mark("RomFS ready (with its mods)");
+    modapi::capture_finish();
     const fs::RomfsImage::Stats s = img->stats();
     NXLOG_I("fs", "RomFS image from %s: %u files, %u directories, %llu bytes of data, image size %llu", dir.c_str(), s.files, s.dirs,
             static_cast<unsigned long long>(s.data_bytes), static_cast<unsigned long long>(img->size()));
