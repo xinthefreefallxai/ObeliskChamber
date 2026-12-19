@@ -602,6 +602,11 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
         }
         return nx != ny ? nx > ny : x.name > y.name;
     });
+    {   // laid in this order, the later replacing: a merged mod's DLL edits count only where its copy wins
+        std::vector<std::pair<std::string, std::string>> order;
+        for (const RomfsMod& m : romfs_mods) order.emplace_back(m.name, m.romfs);
+        modapi::set_romfs_order(order);
+    }
     if (romfs_mods.size() > 1)
         NXLOG_I("mods", "RomFS mods: where two have the same file, the %s ([fs] mod_priority = %s)",
                 prio == "last" ? "one sorted last (ignoring case) wins" : "one sorted first (by name bytes) wins, as on Eden",
@@ -635,10 +640,11 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
     if (!img->build(dir, &err, overlays, &edits)) {
         NXLOG_E("fs", "RomFS folder '%s' cannot be served: %s (set [fs] romfs)", dir.c_str(), err.c_str());
         st().rom_failed = true;
+        modapi::capture_finish(false);   // a capture run ends here too, with a failure code, instead of waiting headless
         return nullptr;
     }
     boot_mark("RomFS ready (with its mods)");
-    modapi::capture_finish();
+    modapi::capture_finish(true);
     const fs::RomfsImage::Stats s = img->stats();
     NXLOG_I("fs", "RomFS image from %s: %u files, %u directories, %llu bytes of data, image size %llu", dir.c_str(), s.files, s.dirs,
             static_cast<unsigned long long>(s.data_bytes), static_cast<unsigned long long>(img->size()));

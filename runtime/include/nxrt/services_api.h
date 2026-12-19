@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <utility>
 
 struct Ctx;          // the lifted code's register state (nxrecomp/ctx.h)
 struct NxModList;    // nxrt/mod_api.h
@@ -89,14 +90,21 @@ std::string notice();
 bool file_edit_run(const std::string& image_path, std::vector<uint8_t>& data);
 // Merged DLL edits (tools/modmerge, folder.rs):
 // - [mods] capture_edits_to = <folder> (a merger run, normally from --capture-edits): RomFS mods are not laid; each code mod's edit_file
-//   runs alone on the game's own file, and what it writes is saved as <folder>/<mod folder>/romfs/<image path>, with
+//   runs alone on the game's own file, and what it writes is saved as <folder>/<mod folder>/<DLL file>/romfs/<image path>, with
 //   <folder>/dll_edits.tsv listing them in the order the edits run (order, mod folder, DLL file, DLL fingerprint, image path). The
 //   process then ends (capture_finish).
 // - A mod folder made by the merger may hold dll_edits.tsv (mod folder, DLL file, image path, DLL fingerprint): those DLL edits are
 //   already in its merged copy of the file, so the DLL's edit of that file is skipped. A DLL whose fingerprint differs (updated since
 //   the merge) is skipped all the same, with a notice to merge again, so its rows are never added twice.
+//   The copy of a DLL's edit is <folder>/<mod folder>/<DLL file>/romfs/<image path> (two DLLs of one mod each get their own).
+//   A row counts only while its merged mod is the one whose copy of the file the game uses (set_romfs_order); a row whose DLL is not
+//   loaded any more is reported (log and notice) once the edits close, since the merged file still holds that DLL's rows.
 bool capturing_edits();
-void capture_finish();   // after the RomFS image is built: writes the list and ends the process when capturing; else nothing
+// After the RomFS image is built (ok) or failed to build: when capturing, writes the list and ends the process; else nothing.
+void capture_finish(bool ok);
+// The RomFS mods in the order they are laid (the later replacing the earlier, so the last that has a file wins it). fs.cpp, before the
+// image is built: (mod name, its romfs/ host folder, empty when it has none).
+void set_romfs_order(const std::vector<std::pair<std::string, std::string>>& mods);
 // A file edit of the runtime or the game module itself (not a mod), with the same NxModFile interface: match gets the image path in lower
 // case ("/graphics/settings/x.set") and says whether fn edits it. Runs before the code mods' edits of the same file. Register before the
 // RomFS image is built (play mode install); false when it is too late.

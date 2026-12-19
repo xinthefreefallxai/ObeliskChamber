@@ -33,6 +33,13 @@ pub struct DllEdit {
     pub key: String,
 }
 
+impl DllEdit {
+    /// This edit's copy of the file in the capture folder, if it is there.
+    pub fn copy(&self, capture: &Path) -> Option<PathBuf> {
+        find_ci(&capture.join(&self.folder).join(&self.dll).join("romfs"), self.key.trim_start_matches('/'))
+    }
+}
+
 /// Reads a capture run's list.
 pub fn read_dll_edits(dir: &Path) -> Result<Vec<DllEdit>, String> {
     let p = dir.join(DLL_EDITS);
@@ -180,12 +187,21 @@ pub fn merge_folder(
     // code mods' edits from a capture run: each is one more copy of its file, ahead of the data mods (the game runs them on top), the
     // last edit first (each edit sees the one before it)
     let dlls = match dll_edits {
-        Some(d) => read_dll_edits(d)?,
+        Some(d) => {
+            // a capture folder inside the mods folder would be laid by the game as a mod too, and its rows added twice
+            if let (Ok(c), Ok(m)) = (d.canonicalize(), mods_root.canonicalize()) {
+                if c.starts_with(&m) {
+                    return Err(format!("{} is inside the mods folder: capture code mods' edits somewhere else", d.display()));
+                }
+            }
+            // each row needs its copy (<folder>/<mod folder>/<DLL>/romfs/<path>)
+            read_dll_edits(d)?.into_iter().filter(|e| e.copy(d).is_some()).collect()
+        }
         None => Vec::new(),
     };
     for e in &dlls {
         let rel = e.key.trim_start_matches('/');
-        if find_ci(&dll_edits.unwrap().join(&e.folder).join("romfs"), rel).is_some() {
+        {
             let lower = rel.to_ascii_lowercase();
             if !by_path.contains_key(&lower) {
                 // spell the path as the game does when the dump has it
@@ -202,7 +218,7 @@ pub fn merge_folder(
             continue;
         }
         let mut names: Vec<String> = file_dlls.iter().map(|e| format!("{} (DLL)", e.folder)).collect();
-        let mut copies: Vec<PathBuf> = file_dlls.iter().map(|e| find_ci(&dll_edits.unwrap().join(&e.folder).join("romfs"), e.key.trim_start_matches('/')).unwrap()).collect();
+        let mut copies: Vec<PathBuf> = file_dlls.iter().map(|e| e.copy(dll_edits.unwrap()).unwrap()).collect();
         names.extend(idx.iter().map(|&i| mods[i].0.clone()));
         copies.extend(idx.iter().map(|&i| find_ci(&mods[i].1.join("romfs"), &path).unwrap()));
         // not merged: the winning data mod's file (or the game's), with every DLL edit run on top at start as before
@@ -317,8 +333,8 @@ mod tests {
         put(dump.join("GameData/T.bin"), row_table(&v).write());
         // a data mod adds N1 after A and sets D to 2; two DLLs (run in this order) add rows, the second also sets D to 5
         put(mods.join("Data mod/romfs/GameData/T.bin"), row_table(&[v[0], (9, "N1", 5), v[1], v[2], (4, "D", 2), v[4]]).write());
-        put(cap.join("Pegasus/romfs/gamedata/t.bin"), row_table(&[v[0], v[1], v[2], (8, "P1", 6), v[3], v[4]]).write());
-        put(cap.join("Classes/romfs/gamedata/t.bin"), row_table(&[v[0], v[1], v[2], (4, "D", 5), (7, "K1", 1), v[4]]).write());
+        put(cap.join("Pegasus/Pegasus.dll/romfs/gamedata/t.bin"), row_table(&[v[0], v[1], v[2], (8, "P1", 6), v[3], v[4]]).write());
+        put(cap.join("Classes/Classes.dll/romfs/gamedata/t.bin"), row_table(&[v[0], v[1], v[2], (4, "D", 5), (7, "K1", 1), v[4]]).write());
         put(cap.join(DLL_EDITS), b"# list\n0\tPegasus\tPegasus.dll\t0011223344556677\t/gamedata/t.bin\n1\tClasses\tClasses.dll\t8899aabbccddeeff\t/gamedata/t.bin\n".to_vec());
         let rep = merge_folder(&dump, &mods, "00-Merged", true, true, Some(&cap), &|_, _, _| None).unwrap();
         assert_eq!(rep.files.len(), 1);
@@ -334,6 +350,8 @@ mod tests {
         let names: Vec<String> = (0..l.count).map(|i| vm.row_name(l.row_at(i), l.stride)).collect();
         assert_eq!(names, vec!["A", "N1", "B", "C", "P1", "D", "K1", "E"]);
         let list = fs::read_to_string(mods.join("00-Merged").join(DLL_EDITS)).unwrap();
+        // a capture folder inside the mods folder is refused
+        assert!(merge_folder(&dump, &mods, "00-Merged", true, false, Some(&mods), &|_, _, _| None).is_err());
         assert!(list.contains("Classes\tClasses.dll\t/gamedata/t.bin\t8899aabbccddeeff"));
         assert!(list.contains("Pegasus\tPegasus.dll\t/gamedata/t.bin\t0011223344556677"));
         let _ = fs::remove_dir_all(&dir);
