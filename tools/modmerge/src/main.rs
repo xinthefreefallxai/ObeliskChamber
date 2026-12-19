@@ -347,8 +347,9 @@ fn relayout_one(inp: &str, out: &str) -> ExitCode {
 
 /// `code <mods folder> [--main <build id>] [--functions <file>]`: code conflicts between the installed mods.
 fn code_cmd(args: &[String]) -> ExitCode {
-    use obelisk_modmerge::code::{norm_build, read_function_starts, report, scan};
+    use obelisk_modmerge::code::{kind_words, norm_build, parse_sites, read_function_starts, report, scan};
     let mut main_build = None;
+    let mut ours: Vec<(u64, String)> = Vec::new();
     let mut funcs = std::collections::BTreeSet::new();
     let mut i = 1;
     while i < args.len() {
@@ -361,8 +362,20 @@ fn code_cmd(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            ("--our-sites", Some(f)) => match std::fs::read_to_string(f) {
+                Ok(t) => {
+                    let (b, recs) = parse_sites(&t);
+                    // our list names its build in its folder, not in an @nsobid line: take it as given for the build asked for
+                    let _ = b;
+                    ours = recs.into_iter().map(|(_, _, a, note)| (a, note)).collect();
+                }
+                Err(e) => {
+                    eprintln!("{f}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
             _ => {
-                eprintln!("usage: obelisk-modmerge code <mods folder> [--main <build id>] [--functions <file>]");
+                eprintln!("usage: obelisk-modmerge code <mods folder> [--main <build id>] [--functions <file>] [--our-sites <main.sites>]");
                 return ExitCode::from(2);
             }
         }
@@ -374,7 +387,33 @@ fn code_cmd(args: &[String]) -> ExitCode {
     for p in &s.problems {
         println!("  note: {p}");
     }
-    let r = report(&s, main_build.as_deref(), &funcs);
+    let r = report(&s, main_build.as_deref(), &funcs, &ours);
+    println!("mods with code: {}", r.code_mods.len());
+    for m in &r.code_mods {
+        let mut has = Vec::new();
+        if !m.dlls.is_empty() {
+            has.push(format!("DLL {}", m.dlls.join(", ")));
+        }
+        if m.patch_files > 0 {
+            has.push(format!("{} patch file(s)", m.patch_files));
+        }
+        has.push(format!("{} hook site(s) of its own", m.hooks.len()));
+        println!("  {}: {}", m.name, has.join("; "));
+        if !m.dlls.is_empty() {
+            println!("    table edits: {}", if m.tables_live { "kept out of the merged mod (merge_tables = off): the game runs them at each start" } else { "put into the merged mod when it makes any (capture run)" });
+            if m.hooks.is_empty() {
+                println!("    hooks: none of its own; a DLL may still hook Obelisk Chamber's sites, which only shows while the game runs");
+            }
+        }
+        for h in &m.hooks {
+            let f = h.function.map(|f| format!(" in f_{f:x}")).unwrap_or_default();
+            println!("    {} 0x{:x}{f}: {}", h.kind, h.addr, kind_words(&h.kind));
+            println!("      what for: {}", if h.note.is_empty() { "the mod's file does not say" } else { &h.note });
+            if let Some((a, what)) = &h.ours_in_function {
+                println!("      Obelisk Chamber hooks {} too (0x{a:x}): {}", if *a == h.addr { "this instruction" } else { "this function" }, if what.is_empty() { "no comment" } else { what });
+            }
+        }
+    }
     println!("same bytes patched by two mods: {}", r.byte_clashes.len());
     for c in &r.byte_clashes {
         println!("  {} bytes from offset 0x{:x}: {} ({}) then {} ({}) - {} wins", c.bytes, c.at, c.first.0, c.first.1, c.later.0, c.later.1, c.later.0);
@@ -383,6 +422,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
     for x in &r.shared_sites {
         let by: Vec<String> = x.by.iter().map(|(m, k, at)| format!("{m} {k} ({at})")).collect();
         println!("  0x{:x}: {}", x.addr, by.join(", "));
+        println!("    {}", if x.by.iter().all(|(_, k, _)| k == "inline") { "every mod's hook runs, in the order the mods load" } else { "the hooks run in the order the mods load; the first that says it handled the call stops the ones after it" });
     }
     println!("patches over another mod's hook site: {}", r.patches_over_sites.len());
     for x in &r.patches_over_sites {

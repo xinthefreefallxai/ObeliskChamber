@@ -33,11 +33,67 @@ pub struct Site {
     pub kind: String,
     pub build: String,
     pub addr: u64,
+    /// What the mod's author says the site is for: the comment on its line, or the comment lines just above it.
+    pub note: String,
+}
+
+/// What a site of this kind lets a hook do, in plain words.
+pub fn kind_words(kind: &str) -> &'static str {
+    match kind {
+        "inline" => "runs the mod's code before this instruction; the game's code always carries on",
+        "midhook" => "runs the mod's code before this instruction and may end the game's function early",
+        "entryhook" => "runs when the game's function starts and may replace the whole function",
+        _ => "unknown kind",
+    }
+}
+
+/// The lines of a `.sites` file: (build ID, [(line number, kind, address, note)]). A note is the comment on the line, else the
+/// comment lines just above it; sites that follow one another share the comment above the first (as in our own main.sites).
+pub fn parse_sites(text: &str) -> (Option<String>, Vec<(usize, String, u64, String)>) {
+    let (mut build, mut recs) = (None, Vec::new());
+    let (mut above, mut fresh) = (String::new(), true);
+    for (ln, line) in text.lines().enumerate() {
+        let (code, comment) = match line.split_once('#') {
+            Some((c, n)) => (c, n.trim()),
+            None => (line, ""),
+        };
+        let w: Vec<&str> = code.split_whitespace().collect();
+        match w.as_slice() {
+            [] => {
+                if comment.is_empty() {
+                    above.clear();
+                } else {
+                    // a comment after a site starts a new block
+                    if !fresh {
+                        above.clear();
+                    }
+                    if !above.is_empty() {
+                        above.push(' ');
+                    }
+                    above += comment;
+                }
+                fresh = true;
+            }
+            [k, id] if k.eq_ignore_ascii_case("@nsobid") => build = norm_build(id),
+            [kind @ ("inline" | "midhook" | "entryhook"), a] => {
+                if let Ok(addr) = u64::from_str_radix(a.trim_start_matches("0x").trim_start_matches("0X"), 16) {
+                    recs.push((ln + 1, kind.to_string(), addr, if comment.is_empty() { above.clone() } else { comment.to_string() }));
+                }
+                fresh = false;
+            }
+            _ => fresh = false,
+        }
+    }
+    (build, recs)
 }
 
 #[derive(Debug, Default)]
 pub struct Scan {
     pub mods: Vec<String>,
+    /// (mod, DLL file) for every code mod DLL directly in an exefs/.
+    pub dlls: Vec<(String, String)>,
+    /// Mods whose mod.ini says `merge_tables = off` (their table edits stay out of the merged mod).
+    pub tables_live: Vec<String>,
     pub patches: Vec<PatchFile>,
     pub sites: Vec<Site>,
     /// Files that could not be read, with why.
@@ -282,6 +338,9 @@ pub fn scan(mods_root: &Path) -> Scan {
         if !ex.is_dir() {
             continue;
         }
+        if !crate::folder::merge_tables_on(&d) {
+            s.tables_live.push(name.clone());
+        }
         let emulator = !mod_rules_recomp(&d);
         let mut files = Vec::new();
         files_below(&ex, &mut files);
@@ -312,26 +371,13 @@ pub fn scan(mods_root: &Path) -> Scan {
                 }
             } else if lower.ends_with(".sites") && f.parent() == Some(ex.as_path()) {
                 let Ok(t) = fs::read(&f) else { continue };
-                let t = String::from_utf8_lossy(&t);
-                let mut build = None;
-                let mut recs = Vec::new();
-                for (ln, line) in t.lines().enumerate() {
-                    let w: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
-                    match w.as_slice() {
-                        [] => {}
-                        [k, id] if k.eq_ignore_ascii_case("@nsobid") => build = norm_build(id),
-                        [kind @ ("inline" | "midhook" | "entryhook"), a] => {
-                            if let Ok(addr) = u64::from_str_radix(a.trim_start_matches("0x").trim_start_matches("0X"), 16) {
-                                recs.push((format!("{where_}:{}", ln + 1), kind.to_string(), addr));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                let (build, recs) = parse_sites(&String::from_utf8_lossy(&t));
                 match build {
-                    Some(b) => s.sites.extend(recs.into_iter().map(|(at, kind, addr)| Site { mod_name: name.clone(), at, kind, build: b.clone(), addr })),
+                    Some(b) => s.sites.extend(recs.into_iter().map(|(ln, kind, addr, note)| Site { mod_name: name.clone(), at: format!("{where_}:{ln}"), kind, build: b.clone(), addr, note })),
                     None => s.problems.push(format!("{where_}: no @nsobid line")),
                 }
+            } else if lower.ends_with(".dll") && f.parent() == Some(ex.as_path()) {
+                s.dlls.push((name.clone(), fname.clone()));
             }
         }
     }
@@ -378,6 +424,32 @@ pub struct Report {
     pub shared_sites: Vec<SharedSite>,
     pub patches_over_sites: Vec<PatchOverSite>,
     pub shared_functions: Vec<SharedFunction>,
+    /// Every mod with code, in load order, with what its code does as far as its files say.
+    pub code_mods: Vec<CodeMod>,
+}
+
+/// One hook site of a mod, described.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookInfo {
+    pub addr: u64,
+    pub kind: String,
+    /// The game function the site is in, when the function list was given.
+    pub function: Option<u64>,
+    /// The author's comment for the site ("" when the file has none).
+    pub note: String,
+    /// One of Obelisk Chamber's own sites in the same function (address and what it is for), when `ours` was given.
+    pub ours_in_function: Option<(u64, String)>,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CodeMod {
+    pub name: String,
+    pub dlls: Vec<String>,
+    pub patch_files: usize,
+    pub hooks: Vec<HookInfo>,
+    /// `merge_tables = off` in its mod.ini.
+    pub tables_live: bool,
 }
 
 /// Function starts from a list: hex addresses, or any `f_<hex>` names (the lifter's funcs.h), one or more per line.
@@ -396,7 +468,8 @@ pub fn read_function_starts(text: &str) -> BTreeSet<u64> {
     out
 }
 
-pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>) -> Report {
+/// `ours`: Obelisk Chamber's own sites for main's build (address, what it is for), from `parse_sites` on its main.sites.
+pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>, ours: &[(u64, String)]) -> Report {
     let mut r = Report::default();
     let order: BTreeMap<&str, usize> = s.mods.iter().enumerate().map(|(i, m)| (m.as_str(), i)).collect();
     // byte clashes: every pair of records from different mods in one code file
@@ -478,6 +551,23 @@ pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>) -> 
         }
     }
     r.patches_over_sites.dedup();
+    for m in &s.mods {
+        let mut cm = CodeMod {
+            name: m.clone(),
+            dlls: s.dlls.iter().filter(|(n, _)| n == m).map(|(_, f)| f.clone()).collect(),
+            patch_files: s.patches.iter().filter(|p| &p.mod_name == m).count(),
+            tables_live: s.tables_live.contains(m),
+            ..Default::default()
+        };
+        for st in s.sites.iter().filter(|st| &st.mod_name == m && main_ok(&st.build)) {
+            let function = if functions.is_empty() { None } else { func_of(st.addr) };
+            let ours_in_function = ours.iter().find(|(a, _)| *a == st.addr || (function.is_some() && func_of(*a) == function)).cloned();
+            cm.hooks.push(HookInfo { addr: st.addr, kind: st.kind.clone(), function, note: st.note.clone(), ours_in_function, at: st.at.clone() });
+        }
+        if !cm.dlls.is_empty() || cm.patch_files > 0 || !cm.hooks.is_empty() {
+            r.code_mods.push(cm);
+        }
+    }
     if !functions.is_empty() {
         for (&addr, v) in &sites_at {
             if let Some(fs) = func_of(addr) {
@@ -543,7 +633,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let p1 = format!("@nsobid-{BID}\n@enabled\n00001000 1F2003D51F2003D5\n");
         let p2 = format!("@nsobid-{BID}\n@enabled\n00001004 C0035FD6\n00002000 00\n00003112 0000\n");
-        let s1 = format!("@nsobid {BID}\nentryhook 0x7100002000\nmidhook 0x7100003010\n");
+        let s1 = format!("@nsobid {BID}\n# replaces the class check\n# (second line)\nentryhook 0x7100002000\nmidhook 0x7100003010 # skips the level cap\n");
         let s2 = format!("@nsobid {BID}\nentryhook 0x7100002000\n");
         let s3 = format!("@nsobid {BID}\nmidhook 0x7100003020\n");
         mods(&dir, &[
@@ -553,22 +643,36 @@ mod tests {
             ("C mod/exefs/c.sites", s2.as_bytes()),
             ("D mod/exefs/d.sites", s3.as_bytes()),
             ("_off/exefs/x.sites", s2.as_bytes()),
+            ("D mod/exefs/D.dll", b"MZ"),
+            ("D mod/mod.ini", b"merge_tables = off\n"),
         ]);
         let s = scan(&dir);
         assert_eq!(s.mods, vec!["A mod", "B mod", "C mod", "D mod"]);
         assert!(s.problems.is_empty(), "{:?}", s.problems);
         let funcs = read_function_starts("void f_7100000f00(Ctx*);\nvoid f_7100001f00(Ctx*);\nvoid f_7100003000(Ctx*);\nvoid f_7100004000(Ctx*);");
-        let r = report(&s, None, &funcs);
+        let r = report(&s, None, &funcs, &[(0x7100003004, "ours: frame update".to_string())]);
         assert_eq!(r.byte_clashes.len(), 1);
         let c = &r.byte_clashes[0];
         assert_eq!((c.first.0.as_str(), c.later.0.as_str(), c.at, c.bytes), ("A mod", "B mod", 0x1004, 4));
         assert_eq!(r.shared_sites.len(), 1);
         assert_eq!(r.shared_sites[0].addr, 0x7100002000);
         // B's byte at file 0x2000 is guest 0x7100001f00: no site there; file 0x3112 is inside A's midhook at 0x7100003010
-        assert_eq!(r.patches_over_sites, vec![PatchOverSite { addr: 0x7100003010, site: ("A mod".into(), "A mod/exefs/a.sites:3".into()), patch: ("B mod".into(), "B mod/exefs/b.pchtxt".into()) }]);
+        assert_eq!(r.patches_over_sites, vec![PatchOverSite { addr: 0x7100003010, site: ("A mod".into(), "A mod/exefs/a.sites:5".into()), patch: ("B mod".into(), "B mod/exefs/b.pchtxt".into()) }]);
         let starts: Vec<u64> = r.shared_functions.iter().map(|f| f.start).collect();
         // 0x7100000f00: A and B patch it; 0x7100001f00: A and C hook 0x7100002000, B patches; 0x7100003000: A and D hook it
         assert_eq!(starts, vec![0x7100000f00, 0x7100001f00, 0x7100003000]);
+        // each mod's code described: the author's comments, the function, our own site in that function, the tables switch
+        let a = r.code_mods.iter().find(|m| m.name == "A mod").unwrap();
+        assert_eq!((a.patch_files, a.hooks.len(), a.tables_live), (1, 2, false));
+        assert_eq!(a.hooks[0].note, "replaces the class check (second line)");
+        assert_eq!((a.hooks[1].note.as_str(), a.hooks[1].function), ("skips the level cap", Some(0x7100003000)));
+        assert_eq!(a.hooks[1].ours_in_function, Some((0x7100003004, "ours: frame update".to_string())));
+        assert_eq!(a.hooks[0].ours_in_function, None);
+        let d = r.code_mods.iter().find(|m| m.name == "D mod").unwrap();
+        assert_eq!((d.dlls.clone(), d.tables_live, d.hooks[0].note.as_str()), (vec!["D.dll".to_string()], true, ""));
+        // sites that follow one another share the comment above the first; a blank line or a new comment ends it
+        let (_, recs) = parse_sites("# one\ninline 0x7100000010\ninline 0x7100000014\n# two\ninline 0x7100000018\n\ninline 0x710000001c\n");
+        assert_eq!(recs.iter().map(|r| r.3.as_str()).collect::<Vec<_>>(), vec!["one", "one", "two", ""]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

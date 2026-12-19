@@ -92,6 +92,9 @@ pub struct FolderReport {
     pub files: Vec<FileClash>,
     /// Files written into the output mod.
     pub written: Vec<PathBuf>,
+    /// Code mods whose captured table edits were left out because their mod.ini says `merge_tables = off`: the game runs those
+    /// edits itself at each start, on top of the merged file (mod folder, files it edits).
+    pub kept_live: Vec<(String, Vec<String>)>,
 }
 
 /// The game's own RomFS from the dump: the update's folder first when the dump holds only its changed files ([fs] romfs_patch),
@@ -132,6 +135,18 @@ fn part_on(dir: &Path, part: &str) -> bool {
         }
     }
     on
+}
+
+/// A code mod's `merge_tables = off` in its mod.ini: its table edits are never put into the merged mod, the game runs them at each
+/// start as without a merge (for a mod whose edits differ from start to start, or depend on other mods' rows). Its hooks and
+/// patches are still part of the code report. Missing means on.
+pub fn merge_tables_on(dir: &Path) -> bool {
+    part_on(dir, "merge_tables")
+}
+
+/// The folder of the mod a capture list names (the runtime writes the mod folder's own name).
+fn mod_dir_named(mods_root: &Path, folder: &str) -> Option<PathBuf> {
+    find_mods(mods_root).into_iter().find(|(n, d)| n.eq_ignore_ascii_case(folder) || d.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(folder))).map(|(_, d)| d)
 }
 
 fn romfs_on(dir: &Path) -> bool {
@@ -336,7 +351,19 @@ pub fn merge_folder(
                 }
             }
             // each row needs its copy (<folder>/<mod folder>/<DLL>/romfs/<path>)
-            read_dll_edits(d)?.into_iter().filter(|e| e.copy(d).is_some()).collect()
+            let all: Vec<DllEdit> = read_dll_edits(d)?.into_iter().filter(|e| e.copy(d).is_some()).collect();
+            // a mod that says merge_tables = off keeps its edits to itself: the game runs them at each start
+            let mut live: BTreeMap<String, bool> = BTreeMap::new();
+            let (keep, left): (Vec<DllEdit>, Vec<DllEdit>) = all.into_iter().partition(|e| {
+                *live.entry(e.folder.to_ascii_lowercase()).or_insert_with(|| mod_dir_named(mods_root, &e.folder).map_or(true, |m| merge_tables_on(&m)))
+            });
+            for e in left {
+                match rep.kept_live.iter_mut().find(|(m, _)| *m == e.folder) {
+                    Some((_, files)) => files.push(e.key.clone()),
+                    None => rep.kept_live.push((e.folder.clone(), vec![e.key.clone()])),
+                }
+            }
+            keep
         }
         None => Vec::new(),
     };
@@ -478,7 +505,11 @@ pub fn refresh(dump_romfs: &Dump, mods_root: &Path, out_name: &str, first_wins: 
         return Err(format!("{} is inside the mods folder: capture code mods' edits somewhere else", capture_dir.display()));
     }
     let Some(why) = changed_since_merge(dump_romfs, mods_root, out_name) else { return Ok(Refresh::UpToDate) };
-    let code_on = merge_state(dump_romfs, mods_root, out_name, &[]).iter().any(|l| l.starts_with("code\t"));
+    // capture only when a code mod that is on wants its table edits merged (merge_tables is not off in its mod.ini)
+    let code_on = merge_state(dump_romfs, mods_root, out_name, &[])
+        .iter()
+        .filter_map(|l| l.strip_prefix("code\t"))
+        .any(|l| mod_dir_named(mods_root, l.split('\t').next().unwrap_or("")).map_or(true, |d| merge_tables_on(&d)));
     let mut captured = false;
     let mut capture_failed = None;
     if let (true, Some((exe, run_dir))) = (code_on, exe) {
@@ -614,6 +645,14 @@ mod tests {
         assert!(merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, false, Some(&mods), &|_, _, _| None).is_err());
         assert!(list.contains("Classes\tClasses.dll\t/gamedata/t.bin\t8899aabbccddeeff"));
         assert!(list.contains("Pegasus\tPegasus.dll\t/gamedata/t.bin\t0011223344556677"));
+        // a code mod that says merge_tables = off is left out: its rows are not in the merged file and the game is not told to skip it
+        put(mods.join("Classes/exefs/Classes.dll"), b"MZ".to_vec());
+        put(mods.join("Classes/mod.ini"), b"merge_tables = off\n".to_vec());
+        let rep = merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, Some(&cap), &|_, _, _| None).unwrap();
+        assert_eq!(rep.files[0].mods, vec!["Pegasus (DLL)", "Data mod"]);
+        assert_eq!(rep.kept_live, vec![("Classes".to_string(), vec!["/gamedata/t.bin".to_string()])]);
+        let list = fs::read_to_string(mods.join("00-Merged").join(DLL_EDITS)).unwrap();
+        assert!(list.contains("Pegasus") && !list.contains("Classes"));
         let _ = fs::remove_dir_all(&dir);
     }
 
