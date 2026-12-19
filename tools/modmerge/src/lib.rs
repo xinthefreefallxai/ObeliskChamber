@@ -4,7 +4,9 @@
 //! each mod's copy. Nothing from the game is in this crate; its tests build their own small files.
 //!
 //! - `table`: the game's data tables (`romfs/GameData/**/*.bin`): read and write, byte for byte.
+//! - `rows`: row lists found from the pointer layout, and a line-by-line diff of two copies.
 //! - `model`: a table as named objects (records, arrays, strings), for comparing two copies wherever each put things.
 
 pub mod model;
+pub mod rows;
 pub mod table;

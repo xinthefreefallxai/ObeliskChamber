@@ -7,11 +7,15 @@
 //!                                               file reads back to the same objects (nothing is written)
 //!   obelisk-modmerge compare <dump.bin> <mod.bin>...   what each mod's copy changed against the dump's: added, removed and
 //!                                               changed objects
+//!   obelisk-modmerge rows <table.bin>           the row lists found in a table (start, row size, rows, first row names)
+//!   obelisk-modmerge diffrows <dump.bin> <mod.bin>     the mod's changes row by row: inserted rows (and the row they follow),
+//!                                               deleted rows and changed rows
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use obelisk_modmerge::model::{compare, Model};
+use obelisk_modmerge::rows::{diff_lists, View};
 use obelisk_modmerge::table::Table;
 
 fn tables_below(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -151,15 +155,77 @@ fn compare_cmd(base: &str, mods: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+const MIN_ROWS: u64 = 4;
+
+fn rows_cmd(p: &str) -> ExitCode {
+    let t = match read_table(p) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let t0 = std::time::Instant::now();
+    let v = View::new(&t);
+    eprintln!("view: {:?}, {} starts, {} slots", t0.elapsed(), v.starts.len(), v.slots.len());
+    let lists = v.row_lists(MIN_ROWS);
+    eprintln!("row lists: {:?}", t0.elapsed());
+    for l in lists {
+        let names: Vec<String> = (0..l.count.min(4)).map(|i| v.row_name(l.row_at(i), l.stride)).collect();
+        println!("0x{:x}: {} rows of 0x{:x} bytes; {}", l.start, l.count, l.stride, names.join(", "));
+    }
+    ExitCode::SUCCESS
+}
+
+fn diffrows_cmd(base: &str, m: &str) -> ExitCode {
+    let (ta, tb) = match (read_table(base), read_table(m)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (va, vb) = (View::new(&ta), View::new(&tb));
+    let (la, lb) = (va.row_lists(MIN_ROWS), vb.row_lists(MIN_ROWS));
+    // pair the lists in order, by row size
+    let mut j = 0;
+    for a in &la {
+        let Some(k) = lb[j..].iter().position(|b| b.stride == a.stride) else {
+            println!("list 0x{:x} ({} rows of 0x{:x}): not found in the mod", a.start, a.count, a.stride);
+            continue;
+        };
+        let b = &lb[j + k];
+        j += k + 1;
+        let d = diff_lists(&va, a, &vb, b);
+        if d.inserted.is_empty() && d.deleted.is_empty() && d.changed.is_empty() {
+            continue;
+        }
+        println!("list of 0x{:x}-byte rows ({} in the dump, {} in the mod): {} same, {} inserted, {} deleted, {} changed",
+                 a.stride, d.rows_base, d.rows_mod, d.same, d.inserted.len(), d.deleted.len(), d.changed.len());
+        for (_, n, after) in d.inserted.iter().take(30) {
+            println!("  + {n}   (after {})", after.as_deref().unwrap_or("the start"));
+        }
+        for (_, n) in d.deleted.iter().take(15) {
+            println!("  - {n}");
+        }
+        for (_, _, n) in d.changed.iter().take(30) {
+            println!("  ~ {n}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("info") if args.len() > 1 => info(&args[1..]),
         Some("roundtrip") if args.len() == 2 => roundtrip(&args[1]),
         Some("relayout") if args.len() == 2 => relayout(&args[1]),
+        Some("rows") if args.len() == 2 => rows_cmd(&args[1]),
+        Some("diffrows") if args.len() == 3 => diffrows_cmd(&args[1], &args[2]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>...");
+            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin>");
             ExitCode::from(2)
         }
     }
