@@ -196,6 +196,16 @@ pub fn merge_tables(t0: &Table, ta: &Table, tb: &Table, lists: &[ListPlan]) -> T
                 Some((c, v0_ * 0x10000 + (v1 - v0_)))
             })
             .collect();
+        // labels of this list's vanilla rows: free for a mod's version of the row unless the plan keeps the vanilla row itself
+        let list_labels: BTreeSet<String> = (0..l0.count)
+            .map(|x| &m0.objects[i0[&l0.row_at(x)]])
+            .filter(|o| o.labelled)
+            .map(|o| o.name.clone())
+            .collect();
+        let mut used: BTreeSet<String> = lp.plan.rows.iter().filter_map(|s| match *s {
+            Source::Vanilla(x) => Some(&m0.objects[i0[&l0.row_at(x as u64)]]),
+            _ => None,
+        }).filter(|o| o.labelled).map(|o| o.name.clone()).collect();
         let mut rows: Vec<Object> = Vec::new();
         for src in &lp.plan.rows {
             let mut row = match *src {
@@ -215,10 +225,12 @@ pub fn merge_tables(t0: &Table, ta: &Table, tb: &Table, lists: &[ListPlan]) -> T
                 Source::A(y) => mod_row(&ma, &ia, &na, la.row_at(y as u64), "A:", &mut done, &mut tail),
                 Source::B(y) => mod_row(&mb, &ib, &nb, lb.row_at(y as u64), "B:", &mut done, &mut tail),
             };
-            // a mod's row keeps its label only when vanilla has no such label (two labels of one name would be ambiguous)
+            // a mod's row keeps its label unless another row of the merged table already has it (two labels of one name would be
+            // ambiguous): a changed vanilla row keeps vanilla's label, and with both versions kept the first one has it
             if !matches!(src, Source::Vanilla(_)) && row.labelled {
                 let plain = row.name.splitn(2, ':').nth(1).unwrap_or(&row.name).to_string();
-                if vanilla_labels.contains(&plain) {
+                let elsewhere = vanilla_labels.contains(&plain) && !list_labels.contains(&plain);
+                if elsewhere || !used.insert(plain.clone()) {
                     row.labelled = false;
                 } else {
                     row.name = plain;

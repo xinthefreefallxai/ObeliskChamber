@@ -147,6 +147,81 @@ pub struct Plan {
     pub agreed: usize,
     /// Rows both mods added (B's copies left out).
     pub duplicates: usize,
+    /// For each conflict's vanilla row: (A's row, B's row), None where that mod deleted it. `resolve` uses it.
+    pub sides: BTreeMap<usize, (Option<usize>, Option<usize>)>,
+}
+
+/// The player's answer to one conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    /// The first mod's version (or its delete).
+    A,
+    /// The second mod's version (or its delete).
+    B,
+    /// Both versions: B's row becomes a new row below A's, past the end of the group A's row is in (in AssetTable the lower of
+    /// two matching rows wins, so a row dropped inside another class's block would take over part of it). Where one mod deleted
+    /// the row, the changed version is kept.
+    Both,
+}
+
+/// The three copies of one list, for finding a merged row's group.
+pub struct Lists<'a, 'b> {
+    pub v0: &'a View<'b>,
+    pub l0: &'a RowList,
+    pub va: &'a View<'b>,
+    pub la: &'a RowList,
+    pub vb: &'a View<'b>,
+    pub lb: &'a RowList,
+}
+
+impl Lists<'_, '_> {
+    fn group(&self, s: &Source) -> Option<String> {
+        match *s {
+            Source::Vanilla(i) => group_key(self.v0, self.l0.row_at(i as u64), self.l0.stride),
+            Source::A(y) => group_key(self.va, self.la.row_at(y as u64), self.la.stride),
+            Source::B(y) => group_key(self.vb, self.lb.row_at(y as u64), self.lb.stride),
+        }
+    }
+}
+
+impl Plan {
+    /// Applies the player's pick for the conflict on vanilla row `x`. False when `x` has no conflict.
+    pub fn resolve(&mut self, x: usize, pick: Pick, l: &Lists) -> bool {
+        let Some(&(ya, yb)) = self.sides.get(&x) else { return false };
+        // the row plan() placed for this conflict: A's version, or B's where A deleted the row
+        let placed = match ya {
+            Some(y) => Source::A(y),
+            None => Source::B(yb.expect("a conflict has at least one changed side")),
+        };
+        let Some(pos) = self.rows.iter().position(|r| *r == placed) else { return false };
+        let want = |side: Option<usize>, mk: fn(usize) -> Source| side.map(mk);
+        match pick {
+            Pick::A | Pick::B => {
+                let v = if pick == Pick::A { want(ya, Source::A) } else { want(yb, Source::B) };
+                match v {
+                    Some(r) => self.rows[pos] = r,
+                    None => {
+                        self.rows.remove(pos);
+                    }
+                }
+            }
+            Pick::Both => {
+                if let (Some(_), Some(b)) = (ya, yb) {
+                    let g = l.group(&self.rows[pos]);
+                    let mut end = pos;
+                    while end + 1 < self.rows.len() && same_group(&g, &l.group(&self.rows[end + 1])) {
+                        end += 1;
+                    }
+                    self.rows.insert(end + 1, Source::B(b));
+                }
+            }
+        }
+        self.conflicts.retain(|c| match c {
+            Conflict::SameField(r, _) | Conflict::ChangedDeleted(r, _) => *r != x,
+        });
+        self.sides.remove(&x);
+        true
+    }
 }
 
 /// 8-byte fields of a row that differ (a pointer field by what it points to).
@@ -229,18 +304,21 @@ pub fn plan(v0: &View, l0: &RowList, va: &View, la: &RowList, vb: &View, lb: &Ro
                     p.rows.push(Source::Vanilla(x));
                 } else {
                     p.conflicts.push(Conflict::SameField(x, differ));
+                    p.sides.insert(x, (Some(ya), Some(yb)));
                     p.rows.push(Source::A(ya));
                 }
             }
             (Some(&ya), None) => {
                 if db {
                     p.conflicts.push(Conflict::ChangedDeleted(x, 'B'));
+                    p.sides.insert(x, (Some(ya), None));
                 }
                 p.rows.push(Source::A(ya));
             }
             (None, Some(&yb)) => {
                 if da {
                     p.conflicts.push(Conflict::ChangedDeleted(x, 'A'));
+                    p.sides.insert(x, (None, Some(yb)));
                 }
                 p.rows.push(Source::B(yb));
             }
@@ -349,6 +427,33 @@ mod tests {
         let p = plan(&v0, &l(&v0), &va, &l(&va), &vc, &l(&vc));
         assert!(p.moved.is_empty());
         assert_eq!(&p.rows[..4], &[Source::Vanilla(0), Source::A(1), Source::A(2), Source::B(1)]);
+    }
+
+
+    #[test]
+    fn picks_a_b_or_both_and_both_goes_below_the_class_block() {
+        let v = [(1, "JID_Knight", 1), (2, "JID_Knight", 2), (3, "JID_KnightDismount", 3), (4, "JID_Mage", 4), (5, "JID_Mage", 5)];
+        let base = grouped_table(&v);
+        // both change the first Knight row's value two ways
+        let a = grouped_table(&[(1, "JID_Knight", 100), v[1], v[2], v[3], v[4]]);
+        let b = grouped_table(&[(1, "JID_Knight", 200), v[1], v[2], v[3], v[4]]);
+        let (v0, va, vb) = (View::new(&base), View::new(&a), View::new(&b));
+        let (l0, la, lb) = (v0.row_list_at(0, 4).unwrap(), va.row_list_at(0, 4).unwrap(), vb.row_list_at(0, 4).unwrap());
+        let l = Lists { v0: &v0, l0: &l0, va: &va, la: &la, vb: &vb, lb: &lb };
+        let fresh = || plan(&v0, &l0, &va, &la, &vb, &lb);
+        let p = fresh();
+        assert_eq!(p.conflicts, vec![Conflict::SameField(0, vec![16])]);
+        let mut pa = fresh();
+        assert!(pa.resolve(0, Pick::A, &l));
+        assert!(pa.conflicts.is_empty());
+        assert_eq!(pa.rows[0], Source::A(0));
+        let mut pb = fresh();
+        pb.resolve(0, Pick::B, &l);
+        assert_eq!(pb.rows[0], Source::B(0));
+        let mut both = fresh();
+        both.resolve(0, Pick::Both, &l);
+        assert_eq!(both.rows, vec![Source::A(0), Source::Vanilla(1), Source::Vanilla(2), Source::B(0), Source::Vanilla(3), Source::Vanilla(4)]);
+        assert!(!both.resolve(3, Pick::A, &l));
     }
 
 }

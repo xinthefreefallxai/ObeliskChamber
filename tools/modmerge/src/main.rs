@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use obelisk_modmerge::model::{compare, Model};
-use obelisk_modmerge::merge3::{plan, Conflict, Source};
+use obelisk_modmerge::merge3::{plan, Conflict, Lists, Pick, Source};
 use obelisk_modmerge::rows::{diff_lists, RowList, View};
 use obelisk_modmerge::write::{merge_tables, ListPlan};
 use obelisk_modmerge::table::Table;
@@ -251,8 +251,8 @@ fn plan_cmd(base: &str, a: &str, b: &str) -> ExitCode {
         let vname = |x: usize| v0.row_name(l.row_at(x as u64), l.stride);
         for c in &p.conflicts {
             match c {
-                Conflict::SameField(x, f) => println!("  CONFLICT: both changed {} at field(s) {:x?} differently (A kept)", vname(*x), f),
-                Conflict::ChangedDeleted(x, who) => println!("  CONFLICT: {} deleted {}, the other mod changed it (change kept)", who, vname(*x)),
+                Conflict::SameField(x, f) => println!("  CONFLICT: both changed {} at field(s) {:x?} differently (A kept unless picked: row {x})", vname(*x), f),
+                Conflict::ChangedDeleted(x, who) => println!("  CONFLICT: {} deleted {}, the other mod changed it (change kept unless picked: row {x})", who, vname(*x)),
             }
         }
         for (x, _) in &p.field_merges {
@@ -282,7 +282,34 @@ fn paired_lists(v0: &View, va: &View, vb: &View) -> Vec<(RowList, RowList, RowLi
     out
 }
 
-fn merge_cmd(base: &str, a: &str, b: &str, out: &str) -> ExitCode {
+fn parse_pick(t: &str) -> Option<Pick> {
+    match t.to_ascii_lowercase().as_str() {
+        "a" => Some(Pick::A),
+        "b" => Some(Pick::B),
+        "both" => Some(Pick::Both),
+        _ => None,
+    }
+}
+
+/// `merge <dump> <a> <b> <out> [--all a|b|both] [--pick <row>=a|b|both]...`: a row is the vanilla row's number or name as
+/// `plan` prints it; --all answers every conflict no --pick names.
+fn merge_cmd(args: &[String]) -> ExitCode {
+    let (base, a, b, out) = (&args[0], &args[1], &args[2], &args[3]);
+    let mut all: Option<Pick> = None;
+    let mut picks: Vec<(String, Pick)> = Vec::new();
+    let mut i = 4;
+    while i < args.len() {
+        let ok = match (args[i].as_str(), args.get(i + 1)) {
+            ("--all", Some(v)) => parse_pick(v).map(|p| all = Some(p)).is_some(),
+            ("--pick", Some(v)) => v.rsplit_once('=').and_then(|(r, w)| Some(picks.push((r.to_string(), parse_pick(w)?)))).is_some(),
+            _ => false,
+        };
+        if !ok {
+            eprintln!("usage: obelisk-modmerge merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]...");
+            return ExitCode::from(2);
+        }
+        i += 2;
+    }
     let (t0, ta, tb) = match (read_table(base), read_table(a), read_table(b)) {
         (Ok(x), Ok(y), Ok(z)) => (x, y, z),
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
@@ -292,7 +319,22 @@ fn merge_cmd(base: &str, a: &str, b: &str, out: &str) -> ExitCode {
     };
     let (v0, va, vb) = (View::new(&t0), View::new(&ta), View::new(&tb));
     let pairs = paired_lists(&v0, &va, &vb);
-    let plans: Vec<_> = pairs.iter().map(|(l0, la, lb)| plan(&v0, l0, &va, la, &vb, lb)).collect();
+    let mut plans: Vec<_> = pairs.iter().map(|(l0, la, lb)| plan(&v0, l0, &va, la, &vb, lb)).collect();
+    let mut picked = 0;
+    for ((l0, la, lb), p) in pairs.iter().zip(plans.iter_mut()) {
+        let lists = Lists { v0: &v0, l0, va: &va, la, vb: &vb, lb };
+        let rows: Vec<usize> = p.sides.keys().copied().collect();
+        for x in rows {
+            let name = v0.row_name(l0.row_at(x as u64), l0.stride);
+            let pick = picks.iter().rev().find(|(r, _)| *r == x.to_string() || *r == name).map(|(_, w)| *w).or(all);
+            if let Some(w) = pick {
+                if p.resolve(x, w, &lists) {
+                    picked += 1;
+                    println!("  picked {:?} for {name} (row {x})", w);
+                }
+            }
+        }
+    }
     // only lists a mod changed are rewritten
     let lists: Vec<ListPlan> = pairs
         .iter()
@@ -311,7 +353,7 @@ fn merge_cmd(base: &str, a: &str, b: &str, out: &str) -> ExitCode {
         eprintln!("{out}: {e}");
         return ExitCode::FAILURE;
     }
-    println!("{out}: {} bytes, {} lists merged, {conflicts} conflicts (A kept)", bytes.len(), lists.len());
+    println!("{out}: {} bytes, {} lists merged, {picked} conflicts picked, {conflicts} left (A kept)", bytes.len(), lists.len());
     ExitCode::SUCCESS
 }
 
@@ -401,12 +443,12 @@ fn main() -> ExitCode {
         Some("rows") if args.len() == 2 => rows_cmd(&args[1]),
         Some("diffrows") if args.len() == 3 => diffrows_cmd(&args[1], &args[2]),
         Some("plan") if args.len() == 4 => plan_cmd(&args[1], &args[2], &args[3]),
-        Some("merge") if args.len() == 5 => merge_cmd(&args[1], &args[2], &args[3], &args[4]),
+        Some("merge") if args.len() >= 5 => merge_cmd(&args[1..]),
         Some("relayout-one") if args.len() == 3 => relayout_one(&args[1], &args[2]),
         Some("code") if args.len() >= 2 => code_cmd(&args[1..]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>]");
+            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>]");
             ExitCode::from(2)
         }
     }
