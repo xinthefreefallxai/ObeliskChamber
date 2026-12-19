@@ -12,13 +12,17 @@
 //!                                               deleted rows and changed rows
 //!   obelisk-modmerge plan <dump.bin> <a.bin> <b.bin>   both mods against vanilla and each other: conflicts, rows merged field
 //!                                               by field, rows both changed the same way, added rows moved out of a group
+//!   obelisk-modmerge merge <dump.bin> <a.bin> <b.bin> <out.bin>   writes the merged table (A wins conflicts) to out.bin
+//!   obelisk-modmerge relayout-one <in.bin> <out.bin>   writes a table laid out again, unchanged in content (a game test of
+//!                                               the writer on its own)
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use obelisk_modmerge::model::{compare, Model};
 use obelisk_modmerge::merge3::{plan, Conflict, Source};
-use obelisk_modmerge::rows::{diff_lists, View};
+use obelisk_modmerge::rows::{diff_lists, RowList, View};
+use obelisk_modmerge::write::{merge_tables, ListPlan};
 use obelisk_modmerge::table::Table;
 
 fn tables_below(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -262,6 +266,77 @@ fn plan_cmd(base: &str, a: &str, b: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Vanilla's lists paired with A's and B's (in order, by row size).
+fn paired_lists(v0: &View, va: &View, vb: &View) -> Vec<(RowList, RowList, RowList)> {
+    let (l0, la, lb) = (v0.row_lists(MIN_ROWS), va.row_lists(MIN_ROWS), vb.row_lists(MIN_ROWS));
+    let (mut ja, mut jb) = (0, 0);
+    let mut out = Vec::new();
+    for l in l0 {
+        let fa = la[ja..].iter().position(|x| x.stride == l.stride);
+        let fb = lb[jb..].iter().position(|x| x.stride == l.stride);
+        let (Some(ka), Some(kb)) = (fa, fb) else { continue };
+        out.push((l, la[ja + ka].clone(), lb[jb + kb].clone()));
+        ja += ka + 1;
+        jb += kb + 1;
+    }
+    out
+}
+
+fn merge_cmd(base: &str, a: &str, b: &str, out: &str) -> ExitCode {
+    let (t0, ta, tb) = match (read_table(base), read_table(a), read_table(b)) {
+        (Ok(x), Ok(y), Ok(z)) => (x, y, z),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (v0, va, vb) = (View::new(&t0), View::new(&ta), View::new(&tb));
+    let pairs = paired_lists(&v0, &va, &vb);
+    let plans: Vec<_> = pairs.iter().map(|(l0, la, lb)| plan(&v0, l0, &va, la, &vb, lb)).collect();
+    // only lists a mod changed are rewritten
+    let lists: Vec<ListPlan> = pairs
+        .iter()
+        .zip(&plans)
+        .filter(|(_, p)| p.rows.iter().any(|r| !matches!(r, Source::Vanilla(_))) || !p.field_merges.is_empty())
+        .map(|((l0, la, lb), p)| ListPlan { l0: l0.clone(), la: la.clone(), lb: lb.clone(), plan: p })
+        .collect();
+    let conflicts: usize = plans.iter().map(|p| p.conflicts.len()).sum();
+    let merged = merge_tables(&t0, &ta, &tb, &lists);
+    let bytes = merged.write();
+    if let Err(e) = Table::read(&bytes) {
+        eprintln!("the merged table does not read back: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = std::fs::write(out, &bytes) {
+        eprintln!("{out}: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!("{out}: {} bytes, {} lists merged, {conflicts} conflicts (A kept)", bytes.len(), lists.len());
+    ExitCode::SUCCESS
+}
+
+fn relayout_one(inp: &str, out: &str) -> ExitCode {
+    match read_table(inp) {
+        Ok(t) => {
+            let b = Model::from_table(&t).to_table().write();
+            match std::fs::write(out, &b) {
+                Ok(()) => {
+                    println!("{out}: {} bytes ({} before)", b.len(), t.write().len());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{out}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -271,9 +346,11 @@ fn main() -> ExitCode {
         Some("rows") if args.len() == 2 => rows_cmd(&args[1]),
         Some("diffrows") if args.len() == 3 => diffrows_cmd(&args[1], &args[2]),
         Some("plan") if args.len() == 4 => plan_cmd(&args[1], &args[2], &args[3]),
+        Some("merge") if args.len() == 5 => merge_cmd(&args[1], &args[2], &args[3], &args[4]),
+        Some("relayout-one") if args.len() == 3 => relayout_one(&args[1], &args[2]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin>");
+            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> | relayout-one <in.bin> <out.bin>");
             ExitCode::from(2)
         }
     }

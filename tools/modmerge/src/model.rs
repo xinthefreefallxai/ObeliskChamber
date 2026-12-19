@@ -61,6 +61,12 @@ fn pool_start(t: &Table) -> u64 {
 
 impl Model {
     pub fn from_table(t: &Table) -> Model {
+        Model::from_table_split(t, &BTreeSet::new())
+    }
+
+    /// As from_table, with objects also starting at `extra` data offsets (each row of a row list, so rows can be moved and
+    /// copied one by one).
+    pub fn from_table_split(t: &Table, extra: &BTreeSet<u64>) -> Model {
         let pool = pool_start(t);
         let names = t.names_block();
         let string_at = |v: u64| -> Option<String> {
@@ -74,6 +80,7 @@ impl Model {
         // object starts: 0, labels, pointer targets inside the data
         let mut starts: BTreeSet<u64> = BTreeSet::new();
         starts.insert(0);
+        starts.extend(extra.iter().copied().filter(|&o| o < t.data.len() as u64));
         for l in &t.labels {
             if (l.at as u64) < data_len {
                 starts.insert(l.at as u64);

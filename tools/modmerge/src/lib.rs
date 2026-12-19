@@ -6,9 +6,11 @@
 //! - `table`: the game's data tables (`romfs/GameData/**/*.bin`): read and write, byte for byte.
 //! - `rows`: row lists found from the pointer layout, and a line-by-line diff of two copies.
 //! - `merge3`: two mods' changes to one row list set against each other (conflicts, field merges, where added rows go).
+//! - `write`: the merged table (vanilla with both mods' planned rows), laid out again.
 //! - `model`: a table as named objects (records, arrays, strings), for comparing two copies wherever each put things.
 
 pub mod merge3;
 pub mod model;
 pub mod rows;
 pub mod table;
+pub mod write;
