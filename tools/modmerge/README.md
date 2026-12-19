@@ -16,10 +16,14 @@ obelisk-modmerge refresh <game dump romfs> <mods folder>           make the merg
   kept. Where two mods change the same row, the mod that would win anyway keeps it unless you pick (`--pick <row>=a|b|both`;
   `both` keeps the second mod's row as a new line below the first mod's group of rows).
 - Other files (models, textures, sound) cannot be merged: the report says which mod's copy is used.
-- Code mods (DLLs) that edit tables are merged too. `refresh --exe <ObeliskChamber.exe>` starts the game once without a
-  window to record each DLL's edits. A DLL that edits no table has no part in the merge.
-- After changing mods, run `refresh`. If you forget, the game notices that `00-Merged` no longer fits the installed mods,
-  leaves it out for that start and says so on screen.
+- Code mods (DLLs) that edit tables are merged too. `refresh ... --exe <ObeliskChamber.exe>` starts the game once without a
+  window to record each DLL's edits (also the first time after a `merge-folder`). A DLL that edits no table has no part in
+  the merge.
+- With `[fs] mod_priority = last` in the game's settings, add `--last-wins`: the merged mod is then named `zz-Merged`.
+- After changing mods, run `refresh`. If you forget, the game checks at each start: when a mod the merge was made from is
+  gone, switched off or has another copy of a merged file, a mod with files was added, or a DLL whose edits it holds is not
+  loaded or was updated, the merged mod is left out for that start and the game says so on screen. A changed settings file
+  of a code mod is only seen by `refresh`.
 
 ## For mod makers
 
@@ -35,13 +39,16 @@ report, next to each hook, and uses the addresses to find mods that hook the sam
 about = Lets Kai recruit scouts and gives him his own lance
 
 @nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77
-0x7100911ec8 = Adds the scout permission key to the can-recruit check
-0x71008ec6a0 = Raises the support points cap for pairs with Kai
+0x7101234560 = Adds the scout permission key to the can-recruit check
+0x7101234a00 = Raises the support points cap for pairs with Kai
 0x710005d170 = Counts play time each frame
 
 @nsobid BDE67CF40E0FE77113188F3AA9D01DD545C6B536
-0x7100911f28 = Adds the scout permission key to the can-recruit check
+0x7101238880 = Adds the scout permission key to the can-recruit check
 ```
+
+(The first two addresses of each block are placeholders. `0x710005d170` is one of Obelisk Chamber's own places, the
+frame update.)
 
 The format:
 
@@ -49,8 +56,8 @@ The format:
 |---|---|
 | `about = <text>` | One line on what the mod's code does as a whole. |
 | `@nsobid <build ID>` | The lines below are for that game version (the same line as in a `.sites` file). Lines above the first `@nsobid` are for every version. |
-| `<hex address> = <text>` | What your hook at that address does. One line per hook. |
-| `# ...` | A comment. Blank lines are fine. |
+| `0x<hex address> = <text>` | What your hook at that address does. One line per hook. The `0x` is required. |
+| `# ...` | A comment: a whole line that starts with `#`. Blank lines are fine. |
 
 - List every address your DLL hooks: the sites of your own `.sites` file, and also any place you hook that Obelisk Chamber or
   another mod provides. Those hooks are in no other file, so `hooks.txt` is the only way the merger can see them before the
@@ -69,8 +76,9 @@ merge_tables = off
 ```
 
 Use it when the edit depends on something the merger cannot see: the player's save, the date, or rows that a data mod adds.
-You do not need it for random values or for edits that build on another DLL's rows: the merger runs each edit twice and all
-of them together, and leaves such edits to the game by itself.
+You do not need it for random values or for edits that build on another DLL's rows: the capture run calls each edit twice
+and all of them one after the other, and the merger leaves such edits to the game by itself. That also means your
+`edit_file` callback is called up to three times for a file in a capture run, so it must not rely on being called once.
 
 ## How a merge stays correct
 
@@ -78,4 +86,5 @@ of them together, and leaves such edits to the game by itself.
   made against) and the DLL edits it holds (`dll_edits.tsv`).
 - `refresh` makes it again when a mod is added, removed or switched, a merged file changes, or a code mod's DLL or settings
   change.
-- The game checks the same record at every start and does not use a merged mod that no longer fits.
+- The game checks the record at every start (mods, the merged files' copies, the DLLs) and does not use a merged mod that
+  no longer fits.

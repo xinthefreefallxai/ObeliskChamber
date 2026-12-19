@@ -400,7 +400,14 @@ fn code_cmd(args: &[String]) -> ExitCode {
     if ours.is_empty() {
         if let Some(b) = main_build.clone().or_else(|| build_of_mods(&s)) {
             ours = built_in_sites(&b);
+            if main_build.is_none() {
+                main_build = Some(b);
+            }
         }
+    }
+    if ours.is_empty() {
+        println!("  note: Obelisk Chamber's own hook places are not checked: the mods name {}; pass --main <build ID of the game's main>",
+                 if main_build.is_some() { "a game version this tool has no list for" } else { "no game version, or more than one" });
     }
     let r = report(&s, main_build.as_deref(), &funcs, &ours);
     println!("mods with code: {}", r.code_mods.len());
@@ -412,16 +419,21 @@ fn code_cmd(args: &[String]) -> ExitCode {
         if m.patch_files > 0 {
             has.push(format!("{} patch file(s)", m.patch_files));
         }
-        has.push(format!("{} hook site(s) of its own", m.hooks.len()));
+        let own = m.hooks.iter().filter(|h| h.place == "own").count();
+        has.push(format!("{own} hook site(s) of its own"));
+        if m.hooks.len() > own {
+            has.push(format!("{} hook(s) on other places", m.hooks.len() - own));
+        }
         println!("  {}: {}", m.name, has.join("; "));
         if !m.about.is_empty() {
             println!("    about: {}", m.about);
         }
         if !m.dlls.is_empty() {
             // the capture run names a mod by its folder's own name
+            // the capture run names a mod by its path below the mods folder (older lists: its folder's own name)
             let folder = m.name.rsplit(['/', '\\']).next().unwrap_or(&m.name);
             let files: Option<Vec<String>> = edits.as_ref().map(|es| {
-                let mut f: Vec<String> = es.iter().filter(|e| e.folder.eq_ignore_ascii_case(folder)).map(|e| e.key.clone()).collect();
+                let mut f: Vec<String> = es.iter().filter(|e| e.folder.eq_ignore_ascii_case(&m.name) || e.folder.eq_ignore_ascii_case(folder)).map(|e| e.key.clone()).collect();
                 f.sort();
                 f.dedup();
                 f
@@ -435,7 +447,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
             };
             println!("    table edits: {what}");
             if m.hooks.is_empty() {
-                println!("    hooks: none of its own; a DLL may still hook Obelisk Chamber's sites, which only shows while the game runs");
+                println!("    hooks: none of its own and no hooks.txt; a DLL may still hook Obelisk Chamber's places, which then only shows while the game runs");
             }
         }
         for h in &m.hooks {
@@ -444,6 +456,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
                 "built-in" => " (a place Obelisk Chamber provides)",
                 "another mod's" => " (a place another mod adds)",
                 "unknown" => " (no hook place is known at this address: the hook would not run)",
+                "not checked" => " (not one of the mod's own places; not checked against Obelisk Chamber's, see the note above)",
                 _ => "",
             };
             println!("    {} 0x{:x}{f}{place}: {}", h.kind, h.addr, if h.kind == "hook" { "kind not known" } else { kind_words(&h.kind) });
@@ -508,7 +521,11 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
     }
     // the merged mod must win every file it holds: first by name bytes, or last ignoring case with [fs] mod_priority = last
     let out = out.unwrap_or_else(|| if first_wins { "00-Merged".into() } else { "zz-Merged".into() });
-    let choose = |_: &str, row: &str, x: usize, _: &str| picks.iter().rev().find(|(r, _)| *r == x.to_string() || r == row).map(|(_, w)| *w).or(all);
+    // --pick and --all answer first; a conflict they leave open gets the pick the last merge used for it (picks.tsv)
+    let saved = obelisk_modmerge::folder::read_picks(&Path::new(mods).join(&out));
+    let choose = |path: &str, row: &str, x: usize, incoming: &str| {
+        picks.iter().rev().find(|(r, _)| *r == x.to_string() || r == row).map(|(_, w)| *w).or(all).or_else(|| saved.iter().rev().find(|p| p.fits(path, row, x, incoming)).map(|p| p.pick))
+    };
     let rep = match merge_folder(&Dump::new(Path::new(dump), patch.as_deref().map(Path::new)), Path::new(mods), &out, first_wins, write, dll_dir.as_deref().map(Path::new), &choose) {
         Ok(r) => r,
         Err(e) => {
@@ -548,11 +565,14 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
     let (mut exe, mut cap, mut out, mut first_wins) = (None::<PathBuf>, None::<PathBuf>, None::<String>, true);
     let mut patch: Option<PathBuf> = None;
     let mut run_in: Option<PathBuf> = None;
+    // whether the player named the mod priority; without it the merged mod that is there says which it was made for
+    let mut said = false;
     let mut i = 2;
     while i < args.len() {
         let (k, v) = (args[i].as_str(), args.get(i + 1));
         let step = match (k, v) {
-            ("--last-wins", _) => { first_wins = false; 1 }
+            ("--last-wins", _) => { first_wins = false; said = true; 1 }
+            ("--first-wins", _) => { first_wins = true; said = true; 1 }
             ("--exe", Some(v)) => { exe = Some(PathBuf::from(v)); 2 }
             ("--capture-to", Some(v)) => { cap = Some(PathBuf::from(v)); 2 }
             ("--run-in", Some(v)) => { run_in = Some(PathBuf::from(v)); 2 }
@@ -561,12 +581,22 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
             _ => 0,
         };
         if step == 0 {
-            eprintln!("usage: obelisk-modmerge refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--run-in <game folder>] [--out <name>] [--last-wins]");
+            eprintln!("usage: obelisk-modmerge refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--run-in <game folder>] [--out <name>] [--first-wins | --last-wins] [--patch <update romfs>]");
             return ExitCode::from(2);
         }
         i += step;
     }
+    if !said && out.is_none() && !mods.join("00-Merged").exists() && mods.join("zz-Merged").join(obelisk_modmerge::folder::MARKER).is_file() {
+        first_wins = false;
+    }
     let out = out.unwrap_or_else(|| if first_wins { "00-Merged".into() } else { "zz-Merged".into() });
+    if said {
+        // the priority was changed since the merge: the merged mod made under the other name is taken over
+        if let Err(e) = obelisk_modmerge::folder::adopt_other_name(mods, &out) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
     let cap = cap.unwrap_or_else(|| mods.parent().unwrap_or(Path::new(".")).join("mod_edits_capture"));
     // the capture runs in the game's folder (its ini names the mods and RomFS): the exe's own folder unless --run-in says otherwise
     let run_in = run_in.or_else(|| exe.as_ref().and_then(|e| e.parent().map(Path::to_path_buf))).unwrap_or_else(|| PathBuf::from("."));

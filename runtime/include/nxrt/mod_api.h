@@ -207,7 +207,9 @@ typedef struct NxModApi {
      * game reads anything, on the thread that sets it up. path is the file's path in the game's data ("GameData/Job.bin", '/'
      * separated, ASCII case ignored). A file that does not exist is not created, and files over 256 MiB are not offered. Editors run
      * in the order registered (mods in name order). Returns 1, or 0 when it is too late (the file system is already set up: call
-     * this from nxmod_early) or an argument is missing. Compressed files (.zst) arrive compressed: see zstd_*. */
+     * this from nxmod_early) or an argument is missing. Compressed files (.zst) arrive compressed: see zstd_*. In a mod merger
+     * capture run (--capture-edits) fn is called up to three times for a file, each time with bytes to edit afresh: keep it free
+     * of side effects that a second call would trip over. */
     int (*edit_file)(const char* path, NxModFileFn fn, void* user);
 
     /* The installed mods, in the order they are applied: mod_count() folders, mod_folder(i) = the folder of mod i (UTF-8, no trailing

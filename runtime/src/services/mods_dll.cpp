@@ -7,6 +7,7 @@
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
@@ -829,6 +830,7 @@ struct MergeState {
     std::vector<Captured> captured;
     std::vector<std::pair<std::string, std::string>> order;   // set_romfs_order: (mod name, romfs/ folder), the last laid wins
     bool checked = false;           // check_absorbed has run
+    std::set<std::string> left_out; // merged mods not used for this start (merged_mod_left_out): their lists count for nothing
 };
 MergeState& ms() {
     static MergeState s;
@@ -855,7 +857,7 @@ void load_absorbed() {
     ms().loaded = true;
     if (!capture_dir().empty()) return;
     for (const RomfsMod& m : installed_mods()) {
-        if (m.romfs.empty()) continue;
+        if (m.romfs.empty() || ms().left_out.count(m.name)) continue;
         std::ifstream f(std::filesystem::u8path(m.romfs).parent_path() / "dll_edits.tsv", std::ios::binary);
         std::string line;
         while (f && std::getline(f, line)) {
@@ -949,14 +951,12 @@ void capture_one(const Editor& e, const std::string& image_path, const std::stri
 // <capture folder>/_together/romfs/<image path>. The merger compares it with its own merge of the single copies: when they differ,
 // the edits build on each other (one mod looks for a row another adds) and are left to the game.
 void capture_together(const std::vector<Editor>& run, const std::string& image_path, const std::vector<uint8_t>& original) {
+    // written whenever two or more code mods' editors are offered the file, also when only one of them changed it this way: a mod
+    // that edits alone but not after another one is exactly what the comparison is for
+    if (std::count_if(run.begin(), run.end(), [](const Editor& e) { return e.owner != nullptr; }) < 2) return;
     std::vector<uint8_t> data = original, next;
-    size_t edits = 0;
     for (const Editor& e : run)
-        if (e.owner && run_editor(e, image_path, data, next)) {
-            data = std::move(next);
-            ++edits;
-        }
-    if (edits < 2) return;   // one edit alone is its own copy
+        if (e.owner && run_editor(e, image_path, data, next)) data = std::move(next);
     std::string rel = image_path;
     while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
     const std::filesystem::path out = std::filesystem::u8path(capture_dir()) / "_together" / "romfs" / std::filesystem::u8path(rel);
@@ -991,12 +991,18 @@ bool capturing_edits() { return !capture_dir().empty(); }
 bool merged_mod_stale(const std::string& name, const std::string& romfs, const std::vector<std::pair<std::string, std::string>>& romfs_mods,
                       std::string* why) {
     namespace stdfs = std::filesystem;
-    const stdfs::path root = stdfs::u8path(romfs).parent_path();
     std::error_code ec;
-    if (romfs.empty() || !stdfs::exists(root / "merged_by_obelisk_modmerge.txt", ec)) return false;   // not a merged mod
-    // the mods it was made from (merge_inputs.txt: "mod <name> romfs=on|off exefs=on|off", "file <mod> <path> ..."); a merge made before
-    // records has none and is taken as it is
+    if (romfs.empty()) return false;
+    const stdfs::path root = stdfs::u8path(romfs).parent_path();
+    if (!stdfs::exists(root / "merged_by_obelisk_modmerge.txt", ec)) return false;   // not a merged mod
+    // The record (merge_inputs.txt, tools/modmerge folder.rs merge_state): "mod <name> romfs=on|off exefs=on|off" per mod and
+    // "file <mod> <path> content <fingerprint>" for each mod's copy of a file that was merged ("file <mod> <path> <size> <time>" for
+    // the other files, which the merge does not hold). A merge made before records has none and is taken as it is.
+    struct Copy {
+        std::string mod, path, fingerprint;
+    };
     std::set<std::string> rec_on, with_files;
+    std::vector<Copy> merged_copies;
     bool has_record = false;
     {
         std::ifstream f(root / "merge_inputs.txt", std::ios::binary);
@@ -1012,42 +1018,67 @@ bool merged_mod_stale(const std::string& name, const std::string& romfs, const s
             }
             if (c[0] == "mod" && c.size() >= 3 && c[2] == "romfs=on") rec_on.insert(c[1]);
             if (c[0] == "file" && c.size() >= 2) with_files.insert(c[1]);
+            if (c[0] == "file" && c.size() >= 4 && c[3].compare(0, 8, "content ") == 0) merged_copies.push_back({c[1], c[2], c[3].substr(8)});
         }
     }
-    auto in_title_folder = [](const std::string& n) {   // mods/<16 hex digits>/...: the merger cannot tell which title is this game's
+    // mods/<16 hex digits>/...: the merger records every title's mods, the game lists only this title's. A recorded mod in a title
+    // folder is expected only when that folder still holds a mod the game lists.
+    auto title_of = [](const std::string& n) -> std::string {
         size_t at = 0;
         while (at <= n.size()) {
             const size_t e = n.find('/', at);
             const std::string part = n.substr(at, e == std::string::npos ? std::string::npos : e - at);
-            if (part.size() == 16 && std::all_of(part.begin(), part.end(), [](unsigned char ch) { return std::isxdigit(ch) != 0; })) return true;
+            if (part.size() == 16 && std::all_of(part.begin(), part.end(), [](unsigned char ch) { return std::isxdigit(ch) != 0; })) return part;
             if (e == std::string::npos) break;
             at = e + 1;
         }
-        return false;
+        return std::string();
     };
     if (has_record) {
-        std::set<std::string> now;
-        for (const auto& [n, r] : romfs_mods)
+        std::set<std::string> now, titles;
+        const stdfs::path mods_root = [&] {   // the merged mod's name is its path below the mods folder
+            stdfs::path r = root;
+            for (size_t i = 0; i <= static_cast<size_t>(std::count(name.begin(), name.end(), '/')); ++i) r = r.parent_path();
+            return r;
+        }();
+        for (const auto& [n, r] : romfs_mods) {
+            if (!title_of(n).empty()) titles.insert(title_of(n));
             if (n != name && !r.empty()) now.insert(n);
-        for (const std::string& n : with_files)
-            if (rec_on.count(n) && !now.count(n) && !in_title_folder(n)) {
+        }
+        for (const std::string& n : with_files) {
+            const std::string t = title_of(n);
+            if (rec_on.count(n) && !now.count(n) && (t.empty() || titles.count(t))) {
                 *why = n + " was removed or switched off since";
                 return true;
             }
-        for (const std::string& n : now)
-            if (!with_files.count(n) && !in_title_folder(n) && stdfs::exists(stdfs::u8path(romfs).parent_path().parent_path() / stdfs::u8path(n) / "romfs", ec)) {
-                // a mod with files that the merge never saw (an empty romfs/ leaves no "file" line and changes nothing)
-                bool any = false;
-                for (stdfs::recursive_directory_iterator it(stdfs::u8path(romfs).parent_path().parent_path() / stdfs::u8path(n) / "romfs", ec), end; !ec && it != end; it.increment(ec))
+        }
+        for (const auto& [n, r] : romfs_mods) {
+            if (n == name || r.empty() || with_files.count(n)) continue;
+            // a mod with files that the merge never saw (an empty romfs/ leaves no "file" line and changes nothing)
+            bool any = false;
+            try {
+                for (stdfs::recursive_directory_iterator it(stdfs::u8path(r), ec), end; !ec && it != end; it.increment(ec))
                     if (it->is_regular_file(ec)) {
                         any = true;
                         break;
                     }
-                if (any) {
-                    *why = n + " was added or switched on since";
-                    return true;
-                }
+            } catch (const std::exception&) {   // a name the walk cannot hold: count the mod as having files
+                any = true;
             }
+            if (any) {
+                *why = n + " was added or switched on since";
+                return true;
+            }
+        }
+        // each mod's copy of a merged file must still be the bytes that were merged (a mod updated in place)
+        for (const Copy& c : merged_copies) {
+            if (!now.count(c.mod)) continue;   // another title's, or handled above
+            const std::string got = dll_fingerprint(mods_root / stdfs::u8path(c.mod) / "romfs" / stdfs::u8path(c.path));
+            if (got != c.fingerprint) {
+                *why = c.mod + "'s " + c.path + " changed since";
+                return true;
+            }
+        }
     }
     // the code mods whose edits it holds: each must be loaded and be the same DLL
     std::ifstream f(root / "dll_edits.tsv", std::ios::binary);
@@ -1062,7 +1093,7 @@ bool merged_mod_stale(const std::string& name, const std::string& romfs, const s
             return !m->declined && _stricmp(m->folder.c_str(), c[0].c_str()) == 0 && _stricmp(m->dll_file.c_str(), c[1].c_str()) == 0;
         });
         if (it == st().mods.end()) {
-            *why = c[0] + "'s " + c[1] + " is not loaded any more, and the merge holds its changes";
+            *why = c[0] + "'s " + c[1] + " is not loaded (removed, switched off, or code mods are off), and the merge holds its changes";
             return true;
         }
         if (fingerprint_of(**it) != c[3]) {
@@ -1075,6 +1106,10 @@ bool merged_mod_stale(const std::string& name, const std::string& romfs, const s
 
 void merged_mod_left_out(const std::string& name, const std::string& why) {
     NXLOG_W(kTag, "%s: this merged mod is out of date (%s) and is not used for this start; run the mod merger again", name.c_str(), why.c_str());
+    {
+        std::lock_guard<std::mutex> lk(ms().mu);
+        ms().left_out.insert(name);
+    }
     std::lock_guard<std::mutex> lk(st().mu);
     st().notices.push_back(name + " is out of date (" + why + ") and was not used: run the mod merger again");
 }

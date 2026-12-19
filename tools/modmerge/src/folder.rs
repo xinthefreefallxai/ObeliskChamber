@@ -31,7 +31,8 @@ pub struct DllEdit {
     pub fingerprint: String,
     /// Image path in lower case ("/gamedata/assettable.bin").
     pub key: String,
-    /// The capture ran the edit twice and got the same file (false: the list says "changes", a random or counting edit).
+    /// The capture ran the edit twice and got the same file (false: the list says "changes", a random or counting edit, or says
+    /// nothing, a list from a game build that did not check).
     pub steady: bool,
 }
 
@@ -56,7 +57,7 @@ pub fn read_dll_edits(dir: &Path) -> Result<Vec<DllEdit>, String> {
             return Err(format!("{}: a line is not \"order, mod folder, DLL, fingerprint, path\": {line}", p.display()));
         }
         let order = c[0].parse().map_err(|_| format!("{}: bad order in {line}", p.display()))?;
-        out.push(DllEdit { order, folder: c[1].into(), dll: c[2].into(), fingerprint: c[3].into(), key: c[4].to_ascii_lowercase(), steady: c.get(5) != Some(&"changes") });
+        out.push(DllEdit { order, folder: c[1].into(), dll: c[2].into(), fingerprint: c[3].into(), key: c[4].to_ascii_lowercase(), steady: c.get(5) == Some(&"steady") });
     }
     Ok(out)
 }
@@ -203,7 +204,8 @@ pub fn merge_state(dump_romfs: &Dump, mods_root: &Path, out_name: &str, merged: 
             .unwrap_or_else(|_| "missing".into())
     };
     for (name, d) in find_mods(mods_root) {
-        if name == out_name {
+        // (a merged mod under another name is never an input: it holds the other mods' rows already)
+        if name == out_name || d.join(MARKER).is_file() {
             continue;
         }
         let (r, e) = (part_on(&d, "romfs"), part_on(&d, "exefs"));
@@ -262,7 +264,7 @@ pub const PICKS: &str = "picks.tsv";
 pub fn changed_since_merge(dump_romfs: &Dump, mods_root: &Path, out_name: &str) -> Option<String> {
     let out_root = mods_root.join(out_name);
     let Ok(old) = fs::read_to_string(out_root.join(INPUTS)) else { return Some("no record of what the merge was made from".into()) };
-    let old: Vec<&str> = old.lines().filter(|l| !l.starts_with('#')).collect();
+    let old: Vec<&str> = old.lines().filter(|l| !l.starts_with('#') && !l.starts_with("capture\t")).collect();
     let merged: Vec<String> = old.iter().filter_map(|l| l.strip_prefix("dump\t")).map(|l| l.split('\t').next().unwrap_or("").to_string()).collect();
     let now = merge_state(dump_romfs, mods_root, out_name, &merged);
     let now_set: std::collections::BTreeSet<&str> = now.iter().map(String::as_str).collect();
@@ -373,7 +375,7 @@ pub fn merge_folder(
     pick: &dyn Fn(&str, &str, usize, &str) -> Option<Pick>,
 ) -> Result<FolderReport, String> {
     let mut mods: Vec<(String, PathBuf)> =
-        find_mods(mods_root).into_iter().filter(|(n, d)| n != out_name && d.join("romfs").is_dir() && romfs_on(d)).collect();
+        find_mods(mods_root).into_iter().filter(|(n, d)| n != out_name && !d.join(MARKER).is_file() && d.join("romfs").is_dir() && romfs_on(d)).collect();
     mods.sort_by(|a, b| order_name(&a.0).as_bytes().cmp(order_name(&b.0).as_bytes()));
     if !first_wins {
         mods.reverse();
@@ -416,46 +418,58 @@ pub fn merge_folder(
             }
             // each row needs its copy (<folder>/<mod folder>/<DLL>/romfs/<path>)
             let all: Vec<DllEdit> = read_dll_edits(d)?.into_iter().filter(|e| e.copy(d).is_some()).collect();
-            // a mod that says merge_tables = off keeps its edits to itself: the game runs them at each start
-            let mut live: BTreeMap<String, bool> = BTreeMap::new();
+            // Per file: the edits go into the merge only when they were checked. Each edit must have given the same file twice,
+            // and where two or more code mods edit the file, running them one after the other as the game does
+            // (<capture>/_together) must give the rows that our own merge of the single copies gives: otherwise the edits build on
+            // each other (one mod looks for a row another adds) and all stay with the game. A mod that says merge_tables = off
+            // is part of that check (the game ran it too) and is then left out.
+            let mut wants: BTreeMap<String, bool> = BTreeMap::new();
             let mut keep = Vec::new();
-            for e in all {
-                let wanted = *live.entry(e.folder.to_ascii_lowercase()).or_insert_with(|| mod_dir_named(mods_root, &e.folder).map_or(true, |m| merge_tables_on(&m)));
-                if !wanted {
-                    rep.kept_live.push((e.folder.clone(), e.key.clone(), "its mod.ini says merge_tables = off".into()));
-                } else if !e.steady {
-                    rep.kept_live.push((e.folder.clone(), e.key.clone(), "its edit gave a different file on a second run (random or changing values)".into()));
-                } else {
-                    keep.push(e);
-                }
-            }
-            // the edits of one file run together as in the game (<capture>/_together): when that differs from our own merge of the
-            // single copies, the edits build on each other (one mod looks for a row another adds), and all of them stay with the game
-            let mut files: Vec<String> = keep.iter().map(|e| e.key.clone()).collect();
+            let mut files: Vec<String> = all.iter().map(|e| e.key.clone()).collect();
             files.sort();
             files.dedup();
             for key in files {
-                let mut of: Vec<&DllEdit> = keep.iter().filter(|e| e.key == key).collect();
+                let mut of: Vec<&DllEdit> = all.iter().filter(|e| e.key == key).collect();
                 of.sort_by(|a, b| b.order.cmp(&a.order));
-                let rel = key.trim_start_matches('/');
-                let Some(together) = find_ci(&d.join("_together").join("romfs"), rel) else { continue };
-                let read = |p: &Path| fs::read(p).ok().and_then(|b| Table::read(&b).ok());
-                let (Some(base), Some(tg)) = (dump_romfs.find(rel).and_then(|p| read(&p)), read(&together)) else { continue };
-                let copies: Option<Vec<Table>> = of.iter().map(|e| e.copy(d).and_then(|p| read(&p))).collect();
-                let Some(copies) = copies else { continue };
-                let mut acc = copies[0].clone();
-                for t in &copies[1..] {
-                    let (m, _) = merge_two(&base, &acc, t, &|_, _| None);
-                    acc = match Table::read(&m.write()) {
-                        Ok(t) => t,
-                        Err(_) => break,
+                let mut live_all: Option<&str> = None;
+                if of.iter().any(|e| !e.steady) {
+                    if of.len() > 1 {
+                        live_all = Some("another code mod's edit of this file changes from run to run, so they could not be checked together");
+                    }
+                } else if of.len() > 1 {
+                    let rel = key.trim_start_matches('/');
+                    let read = |p: &Path| fs::read(p).ok().and_then(|b| Table::read(&b).ok());
+                    let together = find_ci(&d.join("_together").join("romfs"), rel).and_then(|p| read(&p));
+                    let base = dump_romfs.find(rel).and_then(|p| read(&p));
+                    let copies: Option<Vec<Table>> = of.iter().map(|e| e.copy(d).and_then(|p| read(&p))).collect();
+                    live_all = match (base, together, copies) {
+                        (Some(base), Some(tg), Some(copies)) => {
+                            let mut acc = Some(copies[0].clone());
+                            for t in &copies[1..] {
+                                acc = acc.and_then(|a| Table::read(&merge_two(&base, &a, t, &|_, _| None).0.write()).ok());
+                            }
+                            match acc {
+                                Some(a) if same_rows(&a, &tg) => None,
+                                _ => Some("the code mods' edits of this file build on each other"),
+                            }
+                        }
+                        // not a table, or no copy of the edits run together (a capture by an older game build)
+                        _ => Some("the code mods' edits of this file could not be checked together"),
                     };
                 }
-                if !same_rows(&acc, &tg) {
-                    for e in keep.iter().filter(|e| e.key == key) {
-                        rep.kept_live.push((e.folder.clone(), key.clone(), "the code mods' edits of this file build on each other".into()));
+                for e in all.iter().filter(|e| e.key == key) {
+                    let wanted = *wants.entry(e.folder.to_ascii_lowercase()).or_insert_with(|| mod_dir_named(mods_root, &e.folder).map_or(true, |m| merge_tables_on(&m)));
+                    let why = if !wanted {
+                        Some("its mod.ini says merge_tables = off")
+                    } else if !e.steady {
+                        Some("its edit gave a different file on a second run (random or changing values), or was not checked")
+                    } else {
+                        live_all
+                    };
+                    match why {
+                        Some(w) => rep.kept_live.push((e.folder.clone(), e.key.clone(), w.into())),
+                        None => keep.push(e.clone()),
                     }
-                    keep.retain(|e| e.key != key);
                 }
             }
             keep
@@ -480,7 +494,11 @@ pub fn merge_folder(
         if idx.len() + file_dlls.len() < 2 {
             continue;
         }
-        let mut names: Vec<String> = file_dlls.iter().map(|e| format!("{} (DLL)", e.folder)).collect();
+        // (two DLLs of one mod are told apart by their file names, so a pick belongs to one of them)
+        let mut names: Vec<String> = file_dlls
+            .iter()
+            .map(|e| if file_dlls.iter().filter(|x| x.folder == e.folder).count() > 1 { format!("{}/{} (DLL)", e.folder, e.dll) } else { format!("{} (DLL)", e.folder) })
+            .collect();
         let mut copies: Vec<PathBuf> = file_dlls.iter().map(|e| e.copy(dll_edits.unwrap()).unwrap()).collect();
         names.extend(idx.iter().map(|&i| mods[i].0.clone()));
         copies.extend(idx.iter().map(|&i| find_ci(&mods[i].1.join("romfs"), &path).unwrap()));
@@ -509,6 +527,12 @@ pub fn merge_folder(
         if write {
             let dst = out_root.join("romfs").join(&path);
             fs::create_dir_all(dst.parent().unwrap()).map_err(|e| e.to_string())?;
+            if !out_root.join(MARKER).is_file() {
+                // a first merge that stops part-way must still be known as ours (cleared next time) and as not finished (the
+                // game leaves it out), never laid as a plain mod with rows the code mods add again
+                fs::write(out_root.join(INPUTS), "# merge stopped part-way\nincomplete\n").map_err(|e| e.to_string())?;
+                fs::write(out_root.join(MARKER), "Made by obelisk-modmerge (not finished).\n").map_err(|e| e.to_string())?;
+            }
             fs::write(&dst, acc.write()).map_err(|e| format!("{}: {e}", dst.display()))?;
             rep.written.push(dst);
             // the game skips these DLL edits of this file from now on: the merged copy holds them
@@ -527,7 +551,7 @@ pub fn merge_folder(
     }
     if write && out_root.join(MARKER).is_file() {
         let merged: Vec<String> = rep.files.iter().filter(|f| matches!(f.outcome, Outcome::Merged { .. })).map(|f| f.path.clone()).collect();
-        write_inputs(dump_romfs, mods_root, out_name, &merged)?;
+        write_inputs(dump_romfs, mods_root, out_name, &merged, if dll_edits.is_some() { "yes" } else { "no" })?;
         let mut picks = String::from("# Picks this merge used, kept when it is made again (file, row, a|b|both, the mod that was B, the row's number in the game's list)\n");
         for f in &rep.files {
             if let Outcome::Merged { steps } = &f.outcome {
@@ -553,10 +577,30 @@ pub fn merge_folder(
     Ok(rep)
 }
 
-fn write_inputs(dump_romfs: &Dump, mods_root: &Path, out_name: &str, merged: &[String]) -> Result<(), String> {
+/// `capture`: "yes" when code mods' edits were captured for this merge, "no" when it was made without a capture run (refresh
+/// with the game's exe then captures once), "failed" when the capture run failed (not tried again until something changes).
+fn write_inputs(dump_romfs: &Dump, mods_root: &Path, out_name: &str, merged: &[String], capture: &str) -> Result<(), String> {
     let state = merge_state(dump_romfs, mods_root, out_name, merged);
     let p = mods_root.join(out_name).join(INPUTS);
-    fs::write(&p, format!("# What this merge was made from (obelisk-modmerge refresh compares it)\n{}\n", state.join("\n"))).map_err(|e| format!("{}: {e}", p.display()))
+    fs::write(&p, format!("# What this merge was made from (obelisk-modmerge refresh compares it)\n{}\ncapture\t{capture}\n", state.join("\n"))).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// [fs] mod_priority was changed: a merged mod made under the other standard name would now lose every clash instead of winning
+/// it. Renames it to `out_name` (its picks go with it) and marks it to be made again, since the winner of each default changed
+/// too. Call it only when the priority is known (the game's ini, or the player said so), before `refresh`. True when renamed.
+pub fn adopt_other_name(mods_root: &Path, out_name: &str) -> Result<bool, String> {
+    const NAMES: [&str; 2] = ["00-Merged", "zz-Merged"];
+    let out_root = mods_root.join(out_name);
+    for other in NAMES {
+        let old = mods_root.join(other);
+        if other != out_name && NAMES.contains(&out_name) && old.join(MARKER).is_file() && !out_root.exists() {
+            // marked first: a stop between the two steps leaves a merge the game does not use and refresh makes again
+            fs::write(old.join(INPUTS), "# made under the other mod priority\nincomplete\n").map_err(|e| e.to_string())?;
+            fs::rename(&old, &out_root).map_err(|e| format!("{}: {e}", old.display()))?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Put in a capture folder before the capture run: proof that it is ours, so a later refresh may empty it even when that run
@@ -585,22 +629,13 @@ pub enum Refresh {
 /// used again.
 pub fn refresh(dump_romfs: &Dump, mods_root: &Path, out_name: &str, first_wins: bool, exe: Option<(&Path, &Path)>, capture_dir: &Path) -> Result<Refresh, String> {
     let out_root = mods_root.join(out_name);
-    // [fs] mod_priority was changed: the merged mod made under the other name would now lose every clash instead of winning it.
-    // It is renamed (its picks go with it) and made again, since the winner of each default changed too.
-    for other in ["00-Merged", "zz-Merged"] {
-        let old = mods_root.join(other);
-        if other != out_name && ["00-Merged", "zz-Merged"].contains(&out_name) && old.join(MARKER).is_file() && !out_root.exists() {
-            fs::rename(&old, &out_root).map_err(|e| format!("{}: {e}", old.display()))?;
-            fs::write(out_root.join(INPUTS), "# made under the other mod priority\nincomplete\n").map_err(|e| e.to_string())?;
-        }
-    }
     if !out_root.join(MARKER).is_file() {
         return Ok(Refresh::NoMerge);
     }
     if !out_root.join(INPUTS).is_file() {
         let mut merged = Vec::new();
         files_below(&out_root.join("romfs"), "", &mut merged);
-        write_inputs(dump_romfs, mods_root, out_name, &merged)?;
+        write_inputs(dump_romfs, mods_root, out_name, &merged, "yes")?;
         return Ok(Refresh::Recorded);
     }
     // never empty a folder inside the mods folder (a mod's own folder could pass the checks below)
@@ -608,12 +643,18 @@ pub fn refresh(dump_romfs: &Dump, mods_root: &Path, out_name: &str, first_wins: 
     if inside(capture_dir) {
         return Err(format!("{} is inside the mods folder: capture code mods' edits somewhere else", capture_dir.display()));
     }
-    let Some(why) = changed_since_merge(dump_romfs, mods_root, out_name) else { return Ok(Refresh::UpToDate) };
+    let never_captured = fs::read_to_string(out_root.join(INPUTS)).is_ok_and(|t| t.lines().any(|l| l == "capture\tno"));
     // capture only when a code mod that is on wants its table edits merged (merge_tables is not off in its mod.ini)
     let code_on = merge_state(dump_romfs, mods_root, out_name, &[])
         .iter()
         .filter_map(|l| l.strip_prefix("code\t"))
         .any(|l| mod_dir_named(mods_root, l.split('\t').next().unwrap_or("")).map_or(true, |d| merge_tables_on(&d)));
+    let why = match changed_since_merge(dump_romfs, mods_root, out_name) {
+        Some(w) => w,
+        // a merge made by hand without a capture run: the code mods' edits are captured for it once the game's exe is known
+        None if never_captured && code_on && exe.is_some() => "code mods' edits were not captured for it yet".to_string(),
+        None => return Ok(Refresh::UpToDate),
+    };
     let mut captured = false;
     let mut capture_failed = None;
     if let (true, Some((exe, run_dir))) = (code_on, exe) {
@@ -625,6 +666,26 @@ pub fn refresh(dump_romfs: &Dump, mods_root: &Path, out_name: &str, first_wins: 
     let picks = read_picks(&out_root);
     let pick = |path: &str, row: &str, index: usize, incoming: &str| picks.iter().rev().find(|p| p.fits(path, row, index, incoming)).map(|p| p.pick);
     let report = merge_folder(dump_romfs, mods_root, out_name, first_wins, true, if captured { Some(capture_dir) } else { None }, &pick)?;
+    if out_root.join(INPUTS).is_file() {
+        // a pick that found nothing to answer this time (its mod is off, a capture failed) is kept for when its mod is back
+        let now = read_picks(&out_root);
+        let mut text = String::new();
+        for p in picks.iter().filter(|p| !now.iter().any(|n| n.path.eq_ignore_ascii_case(&p.path) && n.row == p.row && n.incoming == p.incoming && n.index == p.index)) {
+            if let (Some(m), Some(i)) = (&p.incoming, p.index) {
+                let w = match p.pick { Pick::A => "a", Pick::B => "b", Pick::Both => "both" };
+                text += &format!("{}\t{}\t{w}\t{m}\t{i}\n", p.path, p.row);
+            }
+        }
+        if !text.is_empty() {
+            let mut all = fs::read_to_string(out_root.join(PICKS)).unwrap_or_default();
+            all += &text;
+            fs::write(out_root.join(PICKS), all).map_err(|e| e.to_string())?;
+        }
+        if capture_failed.is_some() {
+            let t = fs::read_to_string(out_root.join(INPUTS)).unwrap_or_default().replace("capture\tno\n", "capture\tfailed\n");
+            fs::write(out_root.join(INPUTS), t).map_err(|e| e.to_string())?;
+        }
+    }
     Ok(Refresh::Remade { why, captured, capture_failed, report })
 }
 
@@ -730,7 +791,9 @@ mod tests {
         put(mods.join("Data mod/romfs/GameData/T.bin"), row_table(&[v[0], (9, "N1", 5), v[1], v[2], (4, "D", 2), v[4]]).write());
         put(cap.join("Pegasus/Pegasus.dll/romfs/gamedata/t.bin"), row_table(&[v[0], v[1], v[2], (8, "P1", 6), v[3], v[4]]).write());
         put(cap.join("Classes/Classes.dll/romfs/gamedata/t.bin"), row_table(&[v[0], v[1], v[2], (4, "D", 5), (7, "K1", 1), v[4]]).write());
-        put(cap.join(DLL_EDITS), b"# list\n0\tPegasus\tPegasus.dll\t0011223344556677\t/gamedata/t.bin\n1\tClasses\tClasses.dll\t8899aabbccddeeff\t/gamedata/t.bin\n".to_vec());
+        put(cap.join(DLL_EDITS), b"# list\n0\tPegasus\tPegasus.dll\t0011223344556677\t/gamedata/t.bin\tsteady\n1\tClasses\tClasses.dll\t8899aabbccddeeff\t/gamedata/t.bin\tsteady\n".to_vec());
+        // run one after the other the two edits give what each gives alone, put together
+        put(cap.join("_together/romfs/gamedata/t.bin"), row_table(&[v[0], v[1], v[2], (8, "P1", 6), (4, "D", 5), (7, "K1", 1), v[4]]).write());
         let rep = merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, Some(&cap), &|_, _, _, _| None).unwrap();
         assert_eq!(rep.files.len(), 1);
         let f = &rep.files[0];
@@ -848,14 +911,13 @@ mod tests {
             b"0\tDice\tDice.dll\t00\t/gamedata/t.bin\tchanges\n1\tSteady\tSteady.dll\t11\t/gamedata/t.bin\tsteady\n2\tX\tX.dll\t22\t/gamedata/u.bin\tsteady\n3\tY\tY.dll\t33\t/gamedata/u.bin\tsteady\n".to_vec(),
         );
         let rep = merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, Some(&cap), &|_, _, _, _| None).unwrap();
-        let t = rep.files.iter().find(|f| f.path.ends_with("T.bin")).unwrap();
-        assert_eq!(t.mods, vec!["Steady (DLL)", "Data mod"]);
-        // U: only the data mod's copy is left, so nothing is merged for it
-        assert!(rep.files.iter().all(|f| !f.path.ends_with("U.bin")));
+        // T: with Dice in the file, Steady's edit cannot be checked against the two run together, so both stay with the game.
+        // U: the edits build on each other. Only the data mod's copy of each file is left, so nothing is merged
+        assert!(rep.files.is_empty());
         let live: Vec<(&str, &str)> = rep.kept_live.iter().map(|(m, f, _)| (m.as_str(), f.as_str())).collect();
-        assert_eq!(live, vec![("Dice", "/gamedata/t.bin"), ("X", "/gamedata/u.bin"), ("Y", "/gamedata/u.bin")]);
-        let list = fs::read_to_string(mods.join("00-Merged").join(DLL_EDITS)).unwrap();
-        assert!(list.contains("Steady") && !list.contains("Dice") && !list.contains("X.dll"));
+        assert_eq!(live, vec![("Dice", "/gamedata/t.bin"), ("Steady", "/gamedata/t.bin"), ("X", "/gamedata/u.bin"), ("Y", "/gamedata/u.bin")]);
+        assert!(rep.kept_live[1].2.contains("changes from run to run") && rep.kept_live[2].2.contains("build on each other"));
+        assert!(!mods.join("00-Merged").join(DLL_EDITS).exists());
         // edits that do not build on each other pass the same check
         put(cap.join("_together/romfs/gamedata/u.bin"), row_table(&[v[0], v[1], v[2], (8, "X1", 6), v[3], (5, "E", 2)]).write());
         let rep = merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, Some(&cap), &|_, _, _, _| None).unwrap();
@@ -896,7 +958,11 @@ mod tests {
         assert_eq!(report.files[0].mods, vec!["M1", "M3"]);
         assert_eq!(value(&report.written[0]), 5);
         // the priority setting changed: the merged mod is found under its other name, renamed and made again (M3 now wins)
+        assert!(matches!(refresh(&Dump::one(&dump), &mods, "zz-Merged", false, None, none).unwrap(), Refresh::NoMerge));
+        assert!(adopt_other_name(&mods, "zz-Merged").unwrap());
         let Refresh::Remade { report, .. } = refresh(&Dump::one(&dump), &mods, "zz-Merged", false, None, none).unwrap() else { panic!() };
+        // M2's pick found nothing to answer while M2 was off, and is still there for when it is back
+        assert!(read_picks(&mods.join("zz-Merged")).iter().any(|p| p.incoming.as_deref() == Some("M2")));
         assert!(!mods.join("00-Merged").exists() && mods.join("zz-Merged").join(MARKER).is_file());
         assert_eq!(report.files[0].mods, vec!["M3", "M1"]);
         assert_eq!(value(&report.written[0]), 8);

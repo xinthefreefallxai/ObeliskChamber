@@ -52,7 +52,7 @@ pub fn kind_words(kind: &str) -> &'static str {
 pub fn parse_sites(text: &str) -> (Option<String>, Vec<(usize, String, u64, String)>) {
     let (mut build, mut recs) = (None, Vec::new());
     let (mut above, mut fresh) = (String::new(), true);
-    for (ln, line) in text.lines().enumerate() {
+    for (ln, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let (code, comment) = match line.split_once('#') {
             Some((c, n)) => (c, n.trim()),
             None => (line, ""),
@@ -93,7 +93,7 @@ pub fn parse_sites(text: &str) -> (Option<String>, Vec<(usize, String, u64, Stri
 /// ```text
 /// about = <one line on what the mod's code does>
 /// @nsobid <build ID of main>          the lines below are for that game version; lines above any @nsobid are for every version
-/// <hex address> = <what the hook there does>
+/// 0x<hex address> = <what the hook there does>
 /// ```
 ///
 /// An address is one the mod hooks: a site of its own `.sites` file, or a place Obelisk Chamber or another mod provides (which
@@ -101,19 +101,21 @@ pub fn parse_sites(text: &str) -> (Option<String>, Vec<(usize, String, u64, Stri
 pub fn parse_hooks_txt(text: &str) -> (String, Vec<(Option<String>, u64, String)>) {
     let (mut about, mut recs, mut build) = (String::new(), Vec::new(), None);
     for line in text.trim_start_matches('\u{feff}').lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let w: Vec<&str> = line.split_whitespace().collect();
-        if let [k, id] = w.as_slice() {
-            if k.eq_ignore_ascii_case("@nsobid") {
-                build = norm_build(id);
-                continue;
-            }
+        // a comment is a whole line: a '#' inside a description is part of it
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        // "@nsobid <id>" as in a .sites file; "@nsobid-<id>" (the pchtxt spelling) is taken too
+        if line.len() >= 7 && line[..7].eq_ignore_ascii_case("@nsobid") {
+            build = norm_build(line[7..].trim_start_matches('-').split_whitespace().next().unwrap_or(""));
+            continue;
         }
         let Some((k, v)) = line.split_once('=') else { continue };
         let (k, v) = (k.trim(), v.trim());
         if k.eq_ignore_ascii_case("about") {
             about = v.to_string();
-        } else if let Ok(addr) = u64::from_str_radix(k.trim_start_matches("0x").trim_start_matches("0X"), 16) {
+        } else if let Some(Ok(addr)) = k.strip_prefix("0x").or(k.strip_prefix("0X")).map(|h| u64::from_str_radix(h, 16)) {
             if !v.is_empty() {
                 recs.push((build.clone(), addr, v.to_string()));
             }
@@ -134,8 +136,19 @@ pub fn built_in_sites(build: &str) -> Vec<(u64, String, String)> {
     LISTS
         .iter()
         .find(|(id, _)| norm_build(id) == want)
-        .map(|(_, text)| parse_sites(text).1.into_iter().map(|(_, kind, a, note)| (a, kind, note)).collect())
+        .map(|(_, text)| parse_sites(text).1.into_iter().map(|(_, kind, a, note)| (a, kind, built_in_name(&note))).collect())
         .unwrap_or_default()
+}
+
+/// What a built-in site is for, in a few words for players: our lists' comments start each site's block with a short name
+/// before "(runtime <file>...)" and go on with notes for developers. A list's heading can run into the first block, so the
+/// name is what stands between the last sentence or bracket end and that "(runtime".
+fn built_in_name(note: &str) -> String {
+    let head = note.split("(runtime").next().unwrap_or(note);
+    let head = head.trim_end();
+    let start = [") ", ". ", ": "].iter().filter_map(|sep| head.rfind(sep).map(|i| i + sep.len())).max().unwrap_or(0);
+    let name = head[start..].trim();
+    if name.is_empty() { "a built-in hook".to_string() } else { name.to_string() }
 }
 
 /// The build of main the installed mods' hook files are for, when they all name one.
@@ -516,7 +529,8 @@ pub struct HookInfo {
     /// ("" when neither says).
     pub note: String,
     /// Whose place it is: "own" (the mod's .sites), "built-in" (one of Obelisk Chamber's sites), "another mod's" (a site another
-    /// mod adds), or "unknown" (hooks.txt names an address that is no site we know: the hook would never run).
+    /// mod adds), "unknown" (hooks.txt names an address that is no site we know: the hook would never run), or "not checked"
+    /// (no list of Obelisk Chamber's sites for this game version was at hand).
     pub place: String,
     /// One of Obelisk Chamber's own sites in the same function (address and what it is for), when `ours` was given.
     pub ours_in_function: Option<(u64, String)>,
@@ -615,6 +629,7 @@ pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>, our
         if mods.len() > 1 {
             let mut by = v.clone();
             by.sort_by_key(|(m, _, _)| order.get(m.as_str()).copied().unwrap_or(usize::MAX));
+            by.dedup_by(|a, b| a.0 == b.0);
             r.shared_sites.push(SharedSite { addr, by });
         }
     }
@@ -674,7 +689,8 @@ pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>, our
                 continue;
             }
             let function = if functions.is_empty() { None } else { func_of(d.addr) };
-            let (kind, place) = kind_at(d.addr).unwrap_or_else(|| ("hook".into(), "unknown"));
+            // without our own list for this game version nothing can be said about an address that is no mod's site
+            let (kind, place) = kind_at(d.addr).unwrap_or_else(|| ("hook".into(), if ours.is_empty() { "not checked" } else { "unknown" }));
             cm.hooks.push(HookInfo { addr: d.addr, kind, function, note: d.text.clone(), place: place.into(), ours_in_function: ours_near(d.addr, function), at: format!("{m}/hooks.txt") });
         }
         if !cm.dlls.is_empty() || cm.patch_files > 0 || !cm.hooks.is_empty() || !cm.about.is_empty() {
@@ -757,7 +773,7 @@ mod tests {
             ("D mod/exefs/d.sites", s3.as_bytes()),
             ("_off/exefs/x.sites", s2.as_bytes()),
             ("D mod/exefs/D.dll", b"MZ"),
-            ("D mod/hooks.txt", b"about = Doubles arena rewards\n0x7100003004 = adds the reward on our frame update # built-in place\n@nsobid 1111111111111111\n0x7100009999 = another version's hook\n"),
+            ("D mod/hooks.txt", b"about = Doubles arena rewards\n0x7100003004 = adds the reward on our frame update\n@nsobid 1111111111111111\n0x7100009999 = another version's hook\n"),
             ("C mod/hooks.txt", b"0x7100002000 = lets every class use staves\n0x7100003004 = counts frames\n0x7100008888 = nowhere\n"),
             ("D mod/mod.ini", b"merge_tables = off\n"),
         ]);
@@ -794,7 +810,14 @@ mod tests {
         assert_eq!((c.hooks[0].place.as_str(), c.hooks[0].note.as_str()), ("own", "lets every class use staves"));
         assert_eq!(c.hooks.iter().map(|h| h.place.as_str()).collect::<Vec<_>>(), vec!["own", "built-in", "unknown"]);
         // sites that follow one another share the comment above the first; a blank line or a new comment ends it
-        assert!(built_in_sites(BID).iter().any(|(a, k, n)| *a == 0x710005d170 && k == "entryhook" && n.contains("frame update")));
+        assert!(built_in_sites(BID).iter().any(|(a, k, n)| *a == 0x710005d170 && k == "entryhook" && n == "frame update"));
+        // a list's heading runs into its first block: the name is still the block's own
+        for id in [BID, "BDE67CF40E0FE77113188F3AA9D01DD545C6B536"] {
+            assert_eq!(built_in_sites(id)[0].2, "frame rate");
+        }
+        let (about, recs) = parse_hooks_txt("\u{feff}# note\nabout = Fixes #12 = done\nadd = not an address\n@nsobid-DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\n0X7100000010 = swaps slot #2\n7100000014 = no prefix\n");
+        assert_eq!(about, "Fixes #12 = done");
+        assert_eq!(recs, vec![(norm_build(BID), 0x7100000010, "swaps slot #2".to_string())]);
         assert!(built_in_sites("00112233445566778899").is_empty());
         let (_, recs) = parse_sites("# one\ninline 0x7100000010\ninline 0x7100000014\n# two\ninline 0x7100000018\n\ninline 0x710000001c\n");
         assert_eq!(recs.iter().map(|r| r.3.as_str()).collect::<Vec<_>>(), vec!["one", "one", "two", ""]);

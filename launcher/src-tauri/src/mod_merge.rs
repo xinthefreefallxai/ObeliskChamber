@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use obelisk_modmerge::folder::{refresh, Dump, Refresh};
+use obelisk_modmerge::folder::{adopt_other_name, refresh, Dump, Refresh};
 
 /// Where the merge's inputs are, set by Play before the game starts.
 #[derive(Clone, Debug)]
@@ -39,6 +39,10 @@ pub fn before_play(exe: &Path, game_dir: &Path, native: bool) -> Option<String> 
     let job = JOB.lock().unwrap().clone()?;
     let out = if job.first_wins { "00-Merged" } else { "zz-Merged" };
     let dump = Dump::new(&job.romfs, job.patch.as_deref());
+    // [fs] mod_priority changed since the merge: the merged mod made under the other name is taken over and made again
+    if let Err(e) = adopt_other_name(&job.mods, out) {
+        return Some(format!("mods: the merged mod could not be renamed to {out}: {e}"));
+    }
     match refresh(&dump, &job.mods, out, job.first_wins, native.then_some((exe, game_dir)), &job.capture) {
         Ok(Refresh::NoMerge) | Ok(Refresh::UpToDate) => None,
         Ok(Refresh::Recorded) => Some(format!("mods: {out} was made before merges kept a record; recorded the mods as they are now")),

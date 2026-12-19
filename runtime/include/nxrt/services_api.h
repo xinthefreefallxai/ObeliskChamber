@@ -91,20 +91,24 @@ bool file_edit_run(const std::string& image_path, std::vector<uint8_t>& data);
 // Merged DLL edits (tools/modmerge, folder.rs):
 // - [mods] capture_edits_to = <folder> (a merger run, normally from --capture-edits): RomFS mods are not laid; each code mod's edit_file
 //   runs alone on the game's own file, and what it writes is saved as <folder>/<mod folder>/<DLL file>/romfs/<image path>, with
-//   <folder>/dll_edits.tsv listing them in the order the edits run (order, mod folder, DLL file, DLL fingerprint, image path). The
-//   process then ends (capture_finish).
+//   <folder>/dll_edits.tsv listing them in the order the edits run (order, mod folder, DLL file, DLL fingerprint, image path,
+//   "steady" or "changes"). Each edit is run twice on the same bytes ("changes": the two files differ), and where two or more
+//   code mods are offered a file their edits are also run one after the other as in play, saved as
+//   <folder>/_together/romfs/<image path>. So in a capture run an edit_file callback is called up to three times for a file.
+//   The process then ends (capture_finish).
 // - A mod folder made by the merger may hold dll_edits.tsv (mod folder, DLL file, image path, DLL fingerprint): those DLL edits are
-//   already in its merged copy of the file, so the DLL's edit of that file is skipped. A DLL whose fingerprint differs (updated since
-//   the merge) is skipped all the same, with a notice to merge again, so its rows are never added twice.
+//   already in its merged copy of the file, so the DLL's edit of that file is skipped. A merged mod whose DLL was updated since is
+//   left out as a whole before that (merged_mod_stale), so its rows are never added twice.
 //   The copy of a DLL's edit is <folder>/<mod folder>/<DLL file>/romfs/<image path> (two DLLs of one mod each get their own).
 //   A row counts only while its merged mod is the one whose copy of the file the game uses (set_romfs_order); a row whose DLL is not
 //   loaded any more is reported (log and notice) once the edits close, since the merged file still holds that DLL's rows.
 bool capturing_edits();
 // A merged mod (a folder with merged_by_obelisk_modmerge.txt beside `romfs`) that no longer fits the installed mods: a mod it was made
-// from is gone or switched off, a mod with files was added, a DLL whose edits it holds is not loaded or is another build, or its last
-// merge stopped part-way. fs.cpp leaves such a mod out for this start (merged_mod_left_out says so in the log and on screen): the
-// other mods' own files and every DLL edit are then used as without a merge, so a stale merge can never show old rows or drop new
-// ones, however the game was started. `romfs_mods`: (name, romfs/ folder) of every installed mod.
+// from is gone or switched off, a mod with files was added, a mod's copy of a merged file is other bytes than were merged, a DLL
+// whose edits it holds is not loaded or is another build, or its last merge stopped part-way. fs.cpp leaves such a mod out for this
+// start (merged_mod_left_out says so in the log and on screen): the other mods' own files and every DLL edit are then used as
+// without a merge, however the game was started. Not seen here (the merger's refresh sees them): a code mod's settings files, the
+// game's own files, and a mod that has only romfslite/ or romfs_ext/. `romfs_mods`: (name, romfs/ folder) of every installed mod.
 bool merged_mod_stale(const std::string& name, const std::string& romfs, const std::vector<std::pair<std::string, std::string>>& romfs_mods,
                       std::string* why);
 void merged_mod_left_out(const std::string& name, const std::string& why);
