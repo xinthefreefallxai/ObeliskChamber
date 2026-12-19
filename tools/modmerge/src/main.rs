@@ -493,7 +493,7 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
     }
     // the merged mod must win every file it holds: first by name bytes, or last ignoring case with [fs] mod_priority = last
     let out = out.unwrap_or_else(|| if first_wins { "00-Merged".into() } else { "zz-Merged".into() });
-    let choose = |_: &str, row: &str, x: usize| picks.iter().rev().find(|(r, _)| *r == x.to_string() || r == row).map(|(_, w)| *w).or(all);
+    let choose = |_: &str, row: &str, x: usize, _: &str| picks.iter().rev().find(|(r, _)| *r == x.to_string() || r == row).map(|(_, w)| *w).or(all);
     let rep = match merge_folder(&Dump::new(Path::new(dump), patch.as_deref().map(Path::new)), Path::new(mods), &out, first_wins, write, dll_dir.as_deref().map(Path::new), &choose) {
         Ok(r) => r,
         Err(e) => {

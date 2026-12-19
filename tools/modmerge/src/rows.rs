@@ -589,6 +589,11 @@ pub(crate) mod tests {
         Table::read(&t.write()).unwrap()
     }
 
+    /// The value field of the `row_table` row at `at`.
+    pub fn row_value(t: &Table, at: u64) -> u64 {
+        u64::from_le_bytes(t.data[at as usize + 16..at as usize + 24].try_into().unwrap())
+    }
+
     #[test]
     fn finds_rows_and_sees_an_insert_as_one_insert() {
         let base = row_table(&[(1, "A", 10), (2, "B", 20), (3, "C", 30), (4, "D", 40), (5, "E", 50)]);

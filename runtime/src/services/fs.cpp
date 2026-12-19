@@ -581,6 +581,19 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
         if (!m.romfslite.empty()) NXLOG_I("mods", "%s: romfslite from %s (under its romfs/, as on Eden)", m.name.c_str(), m.romfslite.c_str());
         if (!m.romfs.empty() || !m.romfslite.empty() || !m.romfs_ext.empty()) romfs_mods.push_back(m);
     }
+    {   // a merged mod that no longer fits the installed mods is left out for this start (services_api.h merged_mod_stale)
+        std::vector<std::pair<std::string, std::string>> all;
+        for (const RomfsMod& m : romfs_mods) all.emplace_back(m.name, m.romfs);
+        for (auto it = romfs_mods.begin(); it != romfs_mods.end();) {
+            std::string why;
+            if (!modapi::capturing_edits() && modapi::merged_mod_stale(it->name, it->romfs, all, &why)) {
+                modapi::merged_mod_left_out(it->name, why);
+                it = romfs_mods.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     // a merger capture run ([mods] capture_edits_to): the code mods' edits must see the game's own files, so no RomFS mod is laid
     if (modapi::capturing_edits() && !romfs_mods.empty()) {
         NXLOG_I("mods", "capturing code mods' file edits: %zu RomFS mod(s) not laid for this run", romfs_mods.size());

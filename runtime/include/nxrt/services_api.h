@@ -100,6 +100,14 @@ bool file_edit_run(const std::string& image_path, std::vector<uint8_t>& data);
 //   A row counts only while its merged mod is the one whose copy of the file the game uses (set_romfs_order); a row whose DLL is not
 //   loaded any more is reported (log and notice) once the edits close, since the merged file still holds that DLL's rows.
 bool capturing_edits();
+// A merged mod (a folder with merged_by_obelisk_modmerge.txt beside `romfs`) that no longer fits the installed mods: a mod it was made
+// from is gone or switched off, a mod with files was added, a DLL whose edits it holds is not loaded or is another build, or its last
+// merge stopped part-way. fs.cpp leaves such a mod out for this start (merged_mod_left_out says so in the log and on screen): the
+// other mods' own files and every DLL edit are then used as without a merge, so a stale merge can never show old rows or drop new
+// ones, however the game was started. `romfs_mods`: (name, romfs/ folder) of every installed mod.
+bool merged_mod_stale(const std::string& name, const std::string& romfs, const std::vector<std::pair<std::string, std::string>>& romfs_mods,
+                      std::string* why);
+void merged_mod_left_out(const std::string& name, const std::string& why);
 // After the RomFS image is built (ok) or failed to build: when capturing, writes the list and ends the process; else nothing.
 void capture_finish(bool ok);
 // The RomFS mods in the order they are laid (the later replacing the earlier, so the last that has a file wins it). fs.cpp, before the
