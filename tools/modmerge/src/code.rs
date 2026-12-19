@@ -87,8 +87,78 @@ pub fn parse_sites(text: &str) -> (Option<String>, Vec<(usize, String, u64, Stri
     (build, recs)
 }
 
+/// The optional `hooks.txt` in a mod's folder (beside mod.ini): what the mod's code does, in the mod maker's words, for the code
+/// report. The standard format, one item per line, `#` starts a comment:
+///
+/// ```text
+/// about = <one line on what the mod's code does>
+/// @nsobid <build ID of main>          the lines below are for that game version; lines above any @nsobid are for every version
+/// <hex address> = <what the hook there does>
+/// ```
+///
+/// An address is one the mod hooks: a site of its own `.sites` file, or a place Obelisk Chamber or another mod provides (which
+/// no file of the mod names otherwise). Returns (about, [(build or None, address, text)]).
+pub fn parse_hooks_txt(text: &str) -> (String, Vec<(Option<String>, u64, String)>) {
+    let (mut about, mut recs, mut build) = (String::new(), Vec::new(), None);
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if let [k, id] = w.as_slice() {
+            if k.eq_ignore_ascii_case("@nsobid") {
+                build = norm_build(id);
+                continue;
+            }
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        if k.eq_ignore_ascii_case("about") {
+            about = v.to_string();
+        } else if let Ok(addr) = u64::from_str_radix(k.trim_start_matches("0x").trim_start_matches("0X"), 16) {
+            if !v.is_empty() {
+                recs.push((build.clone(), addr, v.to_string()));
+            }
+        }
+    }
+    (about, recs)
+}
+
+/// Obelisk Chamber's own hook sites for a build of main (address, kind, what it is for), from the lists in
+/// recomp/games/fefw/builds/<build ID>/main.sites, which are built into the tool so it works on its own. Empty for a build we
+/// have no list for.
+pub fn built_in_sites(build: &str) -> Vec<(u64, String, String)> {
+    const LISTS: [(&str, &str); 2] = [
+        ("DB93B0125F4850601D61C3EDDE012F8EB2ECFE77", include_str!("../../../recomp/games/fefw/builds/DB93B0125F4850601D61C3EDDE012F8EB2ECFE77/main.sites")),
+        ("BDE67CF40E0FE77113188F3AA9D01DD545C6B536", include_str!("../../../recomp/games/fefw/builds/BDE67CF40E0FE77113188F3AA9D01DD545C6B536/main.sites")),
+    ];
+    let want = norm_build(build);
+    LISTS
+        .iter()
+        .find(|(id, _)| norm_build(id) == want)
+        .map(|(_, text)| parse_sites(text).1.into_iter().map(|(_, kind, a, note)| (a, kind, note)).collect())
+        .unwrap_or_default()
+}
+
+/// The build of main the installed mods' hook files are for, when they all name one.
+pub fn build_of_mods(s: &Scan) -> Option<String> {
+    let mut builds: BTreeSet<&str> = s.sites.iter().map(|st| st.build.as_str()).collect();
+    builds.extend(s.described.iter().filter_map(|d| d.build.as_deref()));
+    if builds.len() == 1 { builds.into_iter().next().map(str::to_string) } else { None }
+}
+
+/// A hook a mod's hooks.txt describes.
+#[derive(Debug, Clone)]
+pub struct Described {
+    pub mod_name: String,
+    pub build: Option<String>,
+    pub addr: u64,
+    pub text: String,
+}
+
 #[derive(Debug, Default)]
 pub struct Scan {
+    /// (mod, text) from each hooks.txt `about` line.
+    pub about: Vec<(String, String)>,
+    pub described: Vec<Described>,
     pub mods: Vec<String>,
     /// (mod, DLL file) for every code mod DLL directly in an exefs/.
     pub dlls: Vec<(String, String)>,
@@ -334,6 +404,13 @@ pub fn scan(mods_root: &Path) -> Scan {
     let mut s = Scan::default();
     for (name, d) in find_mods(mods_root) {
         s.mods.push(name.clone());
+        if let Ok(t) = fs::read(d.join("hooks.txt")) {
+            let (about, recs) = parse_hooks_txt(&String::from_utf8_lossy(&t));
+            if !about.is_empty() {
+                s.about.push((name.clone(), about));
+            }
+            s.described.extend(recs.into_iter().map(|(build, addr, text)| Described { mod_name: name.clone(), build, addr, text }));
+        }
         let ex = d.join("exefs");
         if !ex.is_dir() {
             continue;
@@ -435,8 +512,12 @@ pub struct HookInfo {
     pub kind: String,
     /// The game function the site is in, when the function list was given.
     pub function: Option<u64>,
-    /// The author's comment for the site ("" when the file has none).
+    /// What the hook does in the mod maker's words: the mod's hooks.txt line for the address, else the comment in its .sites file
+    /// ("" when neither says).
     pub note: String,
+    /// Whose place it is: "own" (the mod's .sites), "built-in" (one of Obelisk Chamber's sites), "another mod's" (a site another
+    /// mod adds), or "unknown" (hooks.txt names an address that is no site we know: the hook would never run).
+    pub place: String,
     /// One of Obelisk Chamber's own sites in the same function (address and what it is for), when `ours` was given.
     pub ours_in_function: Option<(u64, String)>,
     pub at: String,
@@ -448,6 +529,8 @@ pub struct CodeMod {
     pub dlls: Vec<String>,
     pub patch_files: usize,
     pub hooks: Vec<HookInfo>,
+    /// hooks.txt `about`.
+    pub about: String,
     /// `merge_tables = off` in its mod.ini.
     pub tables_live: bool,
 }
@@ -468,8 +551,8 @@ pub fn read_function_starts(text: &str) -> BTreeSet<u64> {
     out
 }
 
-/// `ours`: Obelisk Chamber's own sites for main's build (address, what it is for), from `parse_sites` on its main.sites.
-pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>, ours: &[(u64, String)]) -> Report {
+/// `ours`: Obelisk Chamber's own sites for main's build (address, kind, what it is for), from `parse_sites` on its main.sites.
+pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>, ours: &[(u64, String, String)]) -> Report {
     let mut r = Report::default();
     let order: BTreeMap<&str, usize> = s.mods.iter().enumerate().map(|(i, m)| (m.as_str(), i)).collect();
     // byte clashes: every pair of records from different mods in one code file
@@ -510,10 +593,29 @@ pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>, our
     for st in s.sites.iter().filter(|st| main_ok(&st.build)) {
         sites_at.entry(st.addr).or_default().push(st);
     }
+    // hooks a hooks.txt describes on a place that is not the mod's own (a built-in site, another mod's): the only way such a hook
+    // shows before the game runs
+    let described: Vec<&Described> = s.described.iter().filter(|d| d.build.as_deref().map_or(true, main_ok)).collect();
+    let kind_at = |addr: u64| -> Option<(String, &'static str)> {
+        ours.iter().find(|(a, _, _)| *a == addr).map(|(_, k, _)| (k.clone(), "built-in")).or_else(|| sites_at.get(&addr).map(|v| (v[0].kind.clone(), "another mod's")))
+    };
+    let mut hooked_at: BTreeMap<u64, Vec<(String, String, String)>> = BTreeMap::new();
     for (&addr, v) in &sites_at {
-        let mods: BTreeSet<&str> = v.iter().map(|st| st.mod_name.as_str()).collect();
+        hooked_at.insert(addr, v.iter().map(|st| (st.mod_name.clone(), st.kind.clone(), st.at.clone())).collect());
+    }
+    for d in &described {
+        let own = sites_at.get(&d.addr).is_some_and(|v| v.iter().any(|st| st.mod_name == d.mod_name));
+        if !own {
+            let kind = kind_at(d.addr).map(|(k, _)| k).unwrap_or_else(|| "hook".into());
+            hooked_at.entry(d.addr).or_default().push((d.mod_name.clone(), kind, format!("{}/hooks.txt", d.mod_name)));
+        }
+    }
+    for (&addr, v) in &hooked_at {
+        let mods: BTreeSet<&str> = v.iter().map(|(m, _, _)| m.as_str()).collect();
         if mods.len() > 1 {
-            r.shared_sites.push(SharedSite { addr, by: v.iter().map(|st| (st.mod_name.clone(), st.kind.clone(), st.at.clone())).collect() });
+            let mut by = v.clone();
+            by.sort_by_key(|(m, _, _)| order.get(m.as_str()).copied().unwrap_or(usize::MAX));
+            r.shared_sites.push(SharedSite { addr, by });
         }
     }
     // patches over another mod's site, and functions touched by several mods (main only: sites are in main)
@@ -557,14 +659,25 @@ pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>, our
             dlls: s.dlls.iter().filter(|(n, _)| n == m).map(|(_, f)| f.clone()).collect(),
             patch_files: s.patches.iter().filter(|p| &p.mod_name == m).count(),
             tables_live: s.tables_live.contains(m),
+            about: s.about.iter().find(|(n, _)| n == m).map(|(_, t)| t.clone()).unwrap_or_default(),
             ..Default::default()
         };
+        let said = |addr: u64| described.iter().find(|d| &d.mod_name == m && d.addr == addr).map(|d| d.text.clone());
+        let ours_near = |addr: u64, function: Option<u64>| ours.iter().find(|(a, _, _)| *a == addr || (function.is_some() && func_of(*a) == function)).map(|(a, _, n)| (*a, n.clone()));
         for st in s.sites.iter().filter(|st| &st.mod_name == m && main_ok(&st.build)) {
             let function = if functions.is_empty() { None } else { func_of(st.addr) };
-            let ours_in_function = ours.iter().find(|(a, _)| *a == st.addr || (function.is_some() && func_of(*a) == function)).cloned();
-            cm.hooks.push(HookInfo { addr: st.addr, kind: st.kind.clone(), function, note: st.note.clone(), ours_in_function, at: st.at.clone() });
+            let note = said(st.addr).unwrap_or_else(|| st.note.clone());
+            cm.hooks.push(HookInfo { addr: st.addr, kind: st.kind.clone(), function, note, place: "own".into(), ours_in_function: ours_near(st.addr, function), at: st.at.clone() });
         }
-        if !cm.dlls.is_empty() || cm.patch_files > 0 || !cm.hooks.is_empty() {
+        for d in described.iter().filter(|d| &d.mod_name == m) {
+            if cm.hooks.iter().any(|h| h.addr == d.addr) {
+                continue;
+            }
+            let function = if functions.is_empty() { None } else { func_of(d.addr) };
+            let (kind, place) = kind_at(d.addr).unwrap_or_else(|| ("hook".into(), "unknown"));
+            cm.hooks.push(HookInfo { addr: d.addr, kind, function, note: d.text.clone(), place: place.into(), ours_in_function: ours_near(d.addr, function), at: format!("{m}/hooks.txt") });
+        }
+        if !cm.dlls.is_empty() || cm.patch_files > 0 || !cm.hooks.is_empty() || !cm.about.is_empty() {
             r.code_mods.push(cm);
         }
     }
@@ -644,18 +757,21 @@ mod tests {
             ("D mod/exefs/d.sites", s3.as_bytes()),
             ("_off/exefs/x.sites", s2.as_bytes()),
             ("D mod/exefs/D.dll", b"MZ"),
+            ("D mod/hooks.txt", b"about = Doubles arena rewards\n0x7100003004 = adds the reward on our frame update # built-in place\n@nsobid 1111111111111111\n0x7100009999 = another version's hook\n"),
+            ("C mod/hooks.txt", b"0x7100002000 = lets every class use staves\n0x7100003004 = counts frames\n0x7100008888 = nowhere\n"),
             ("D mod/mod.ini", b"merge_tables = off\n"),
         ]);
         let s = scan(&dir);
         assert_eq!(s.mods, vec!["A mod", "B mod", "C mod", "D mod"]);
         assert!(s.problems.is_empty(), "{:?}", s.problems);
         let funcs = read_function_starts("void f_7100000f00(Ctx*);\nvoid f_7100001f00(Ctx*);\nvoid f_7100003000(Ctx*);\nvoid f_7100004000(Ctx*);");
-        let r = report(&s, None, &funcs, &[(0x7100003004, "ours: frame update".to_string())]);
+        let r = report(&s, Some(&norm_build(BID).unwrap()), &funcs, &[(0x7100003004, "inline".to_string(), "ours: frame update".to_string())]);
         assert_eq!(r.byte_clashes.len(), 1);
         let c = &r.byte_clashes[0];
         assert_eq!((c.first.0.as_str(), c.later.0.as_str(), c.at, c.bytes), ("A mod", "B mod", 0x1004, 4));
-        assert_eq!(r.shared_sites.len(), 1);
-        assert_eq!(r.shared_sites[0].addr, 0x7100002000);
+        // A and C both add 0x7100002000; C and D both say in hooks.txt that they hook our built-in site
+        assert_eq!(r.shared_sites.iter().map(|x| x.addr).collect::<Vec<_>>(), vec![0x7100002000, 0x7100003004]);
+        assert_eq!(r.shared_sites[1].by.iter().map(|(m, k, _)| (m.as_str(), k.as_str())).collect::<Vec<_>>(), vec![("C mod", "inline"), ("D mod", "inline")]);
         // B's byte at file 0x2000 is guest 0x7100001f00: no site there; file 0x3112 is inside A's midhook at 0x7100003010
         assert_eq!(r.patches_over_sites, vec![PatchOverSite { addr: 0x7100003010, site: ("A mod".into(), "A mod/exefs/a.sites:5".into()), patch: ("B mod".into(), "B mod/exefs/b.pchtxt".into()) }]);
         let starts: Vec<u64> = r.shared_functions.iter().map(|f| f.start).collect();
@@ -670,7 +786,16 @@ mod tests {
         assert_eq!(a.hooks[0].ours_in_function, None);
         let d = r.code_mods.iter().find(|m| m.name == "D mod").unwrap();
         assert_eq!((d.dlls.clone(), d.tables_live, d.hooks[0].note.as_str()), (vec!["D.dll".to_string()], true, ""));
+        // hooks.txt: the mod's own words, also for a hook on a built-in place; another version's lines are left out
+        assert_eq!(d.about, "Doubles arena rewards");
+        assert_eq!(d.hooks.len(), 2);
+        assert_eq!((d.hooks[1].place.as_str(), d.hooks[1].kind.as_str(), d.hooks[1].note.as_str()), ("built-in", "inline", "adds the reward on our frame update"));
+        let c = r.code_mods.iter().find(|m| m.name == "C mod").unwrap();
+        assert_eq!((c.hooks[0].place.as_str(), c.hooks[0].note.as_str()), ("own", "lets every class use staves"));
+        assert_eq!(c.hooks.iter().map(|h| h.place.as_str()).collect::<Vec<_>>(), vec!["own", "built-in", "unknown"]);
         // sites that follow one another share the comment above the first; a blank line or a new comment ends it
+        assert!(built_in_sites(BID).iter().any(|(a, k, n)| *a == 0x710005d170 && k == "entryhook" && n.contains("frame update")));
+        assert!(built_in_sites("00112233445566778899").is_empty());
         let (_, recs) = parse_sites("# one\ninline 0x7100000010\ninline 0x7100000014\n# two\ninline 0x7100000018\n\ninline 0x710000001c\n");
         assert_eq!(recs.iter().map(|r| r.3.as_str()).collect::<Vec<_>>(), vec!["one", "one", "two", ""]);
         let _ = fs::remove_dir_all(&dir);

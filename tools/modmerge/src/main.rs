@@ -347,9 +347,9 @@ fn relayout_one(inp: &str, out: &str) -> ExitCode {
 
 /// `code <mods folder> [--main <build id>] [--functions <file>]`: code conflicts between the installed mods.
 fn code_cmd(args: &[String]) -> ExitCode {
-    use obelisk_modmerge::code::{kind_words, norm_build, parse_sites, read_function_starts, report, scan};
+    use obelisk_modmerge::code::{build_of_mods, built_in_sites, kind_words, norm_build, parse_sites, read_function_starts, report, scan};
     let mut main_build = None;
-    let mut ours: Vec<(u64, String)> = Vec::new();
+    let mut ours: Vec<(u64, String, String)> = Vec::new();
     // a capture run's list (ObeliskChamber.exe --capture-edits): which DLL edits which table files
     let mut edits: Option<Vec<obelisk_modmerge::folder::DllEdit>> = None;
     let mut funcs = std::collections::BTreeSet::new();
@@ -376,7 +376,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
                     let (b, recs) = parse_sites(&t);
                     // our list names its build in its folder, not in an @nsobid line: take it as given for the build asked for
                     let _ = b;
-                    ours = recs.into_iter().map(|(_, _, a, note)| (a, note)).collect();
+                    ours = recs.into_iter().map(|(_, kind, a, note)| (a, kind, note)).collect();
                 }
                 Err(e) => {
                     eprintln!("{f}: {e}");
@@ -396,6 +396,12 @@ fn code_cmd(args: &[String]) -> ExitCode {
     for p in &s.problems {
         println!("  note: {p}");
     }
+    // Obelisk Chamber's own hook places: the list built into the tool for the game version (--main, else the one the mods name)
+    if ours.is_empty() {
+        if let Some(b) = main_build.clone().or_else(|| build_of_mods(&s)) {
+            ours = built_in_sites(&b);
+        }
+    }
     let r = report(&s, main_build.as_deref(), &funcs, &ours);
     println!("mods with code: {}", r.code_mods.len());
     for m in &r.code_mods {
@@ -408,6 +414,9 @@ fn code_cmd(args: &[String]) -> ExitCode {
         }
         has.push(format!("{} hook site(s) of its own", m.hooks.len()));
         println!("  {}: {}", m.name, has.join("; "));
+        if !m.about.is_empty() {
+            println!("    about: {}", m.about);
+        }
         if !m.dlls.is_empty() {
             // the capture run names a mod by its folder's own name
             let folder = m.name.rsplit(['/', '\\']).next().unwrap_or(&m.name);
@@ -431,8 +440,14 @@ fn code_cmd(args: &[String]) -> ExitCode {
         }
         for h in &m.hooks {
             let f = h.function.map(|f| format!(" in f_{f:x}")).unwrap_or_default();
-            println!("    {} 0x{:x}{f}: {}", h.kind, h.addr, kind_words(&h.kind));
-            println!("      what for: {}", if h.note.is_empty() { "the mod's file does not say" } else { &h.note });
+            let place = match h.place.as_str() {
+                "built-in" => " (a place Obelisk Chamber provides)",
+                "another mod's" => " (a place another mod adds)",
+                "unknown" => " (no hook place is known at this address: the hook would not run)",
+                _ => "",
+            };
+            println!("    {} 0x{:x}{f}{place}: {}", h.kind, h.addr, if h.kind == "hook" { "kind not known" } else { kind_words(&h.kind) });
+            println!("      what it does: {}", if h.note.is_empty() { "the mod does not say (no hooks.txt line, no comment in its .sites file)" } else { &h.note });
             if let Some((a, what)) = &h.ours_in_function {
                 println!("      Obelisk Chamber hooks {} too (0x{a:x}): {}", if *a == h.addr { "this instruction" } else { "this function" }, if what.is_empty() { "no comment" } else { what });
             }
@@ -442,7 +457,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
     for c in &r.byte_clashes {
         println!("  {} bytes from offset 0x{:x}: {} ({}) then {} ({}) - {} wins", c.bytes, c.at, c.first.0, c.first.1, c.later.0, c.later.1, c.later.0);
     }
-    println!("hook sites two mods add: {}", r.shared_sites.len());
+    println!("places two or more mods hook: {}", r.shared_sites.len());
     for x in &r.shared_sites {
         let by: Vec<String> = x.by.iter().map(|(m, k, at)| format!("{m} {k} ({at})")).collect();
         println!("  0x{:x}: {}", x.addr, by.join(", "));
@@ -502,6 +517,9 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
         }
     };
     println!("{} mods with RomFS files; {} files in two or more mods", rep.mods.len(), rep.files.len());
+    for (m, f, why) in &rep.kept_live {
+        println!("  {m}'s edit of {f} is left to the game: {why}");
+    }
     for f in &rep.files {
         match &f.outcome {
             Outcome::Merged { steps } => {
@@ -560,6 +578,9 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
             println!("{out} made again: {why}{}", if captured { " (code mods' edits captured)" } else { "" });
             if let Some(e) = capture_failed {
                 println!("  code mods' edits not captured ({e}): merged from the data mods; the game runs the code mods' edits itself");
+            }
+            for (m, f, why) in &report.kept_live {
+                println!("  {m}'s edit of {f} is left to the game: {why}");
             }
             for f in &report.files {
                 println!("  {} ({})", f.path, f.mods.join(" + "));
