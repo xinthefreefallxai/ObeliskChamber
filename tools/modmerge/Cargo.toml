@@ -1,0 +1,18 @@
+[package]
+name = "obelisk-modmerge"
+version = "0.1.0"
+description = "Merges ObeliskChamber mods that change the same game files, against the player's own dump"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "obelisk-modmerge"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3

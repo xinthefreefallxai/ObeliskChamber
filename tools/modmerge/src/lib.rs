@@ -1,0 +1,10 @@
+//! obelisk-modmerge: merges mods that change the same game files.
+//!
+//! Every input file comes from the player's own machine: the game's original from their dump (the base of a three-way merge) and
+//! each mod's copy. Nothing from the game is in this crate; its tests build their own small files.
+//!
+//! - `table`: the game's data tables (`romfs/GameData/**/*.bin`): read and write, byte for byte.
+//! - `model`: a table as named objects (records, arrays, strings), for comparing two copies wherever each put things.
+
+pub mod model;
+pub mod table;
