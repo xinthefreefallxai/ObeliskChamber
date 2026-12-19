@@ -94,17 +94,154 @@ pub struct FolderReport {
     pub written: Vec<PathBuf>,
 }
 
-fn romfs_on(dir: &Path) -> bool {
+/// The game's own RomFS from the dump: the update's folder first when the dump holds only its changed files ([fs] romfs_patch),
+/// then the base ([fs] romfs). A file's original is the first copy found.
+#[derive(Debug, Clone)]
+pub struct Dump {
+    pub roots: Vec<PathBuf>,
+}
+
+impl Dump {
+    pub fn new(romfs: &Path, patch: Option<&Path>) -> Dump {
+        Dump { roots: patch.into_iter().map(Path::to_path_buf).chain(std::iter::once(romfs.to_path_buf())).collect() }
+    }
+    pub fn one(romfs: &Path) -> Dump {
+        Dump::new(romfs, None)
+    }
+    pub fn find(&self, rel: &str) -> Option<PathBuf> {
+        self.roots.iter().find_map(|r| find_ci(r, rel))
+    }
+    /// The path as the dump spells it, or as given.
+    pub fn spell(&self, rel: &str) -> String {
+        self.roots
+            .iter()
+            .find_map(|r| find_ci(r, rel).and_then(|q| q.strip_prefix(r).ok().map(|x| x.to_string_lossy().replace('\\', "/"))))
+            .unwrap_or_else(|| rel.to_string())
+    }
+}
+
+/// A part's switch in the mod's mod.ini (`romfs = on|off`, `exefs = on|off`), as the runtime reads it: missing means on.
+fn part_on(dir: &Path, part: &str) -> bool {
     let Ok(b) = fs::read(dir.join("mod.ini")) else { return true };
     let mut on = true;
     for line in String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').lines() {
         let line = line.split(['#', ';']).next().unwrap_or("");
         let Some((k, v)) = line.split_once('=') else { continue };
-        if k.trim().eq_ignore_ascii_case("romfs") {
+        if k.trim().eq_ignore_ascii_case(part) {
             on = !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no");
         }
     }
     on
+}
+
+fn romfs_on(dir: &Path) -> bool {
+    part_on(dir, "romfs")
+}
+
+/// What a merge was made from, written into the merged mod as `merge_inputs.txt`; `refresh` makes the merge again when it differs.
+/// One line per fact, sorted: each mod's romfs / exefs switches; each RomFS file of each mod that is on (size and time, not the
+/// bytes: a pack can hold gigabytes); for each code mod that is on, a fingerprint over every file of its exefs/ (the DLL and its
+/// settings files) and the .ini files beside its mod.ini, so switching a DLL off, updating it or changing its settings all count;
+/// the dump's copy of each file that was merged.
+pub fn merge_state(dump_romfs: &Dump, mods_root: &Path, out_name: &str, merged: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let meta = |p: &Path| -> String {
+        fs::metadata(p)
+            .map(|m| {
+                let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                format!("{} {}", m.len(), t)
+            })
+            .unwrap_or_else(|_| "missing".into())
+    };
+    for (name, d) in find_mods(mods_root) {
+        if name == out_name {
+            continue;
+        }
+        let (r, e) = (part_on(&d, "romfs"), part_on(&d, "exefs"));
+        out.push(format!("mod\t{name}\tromfs={}\texefs={}", if r { "on" } else { "off" }, if e { "on" } else { "off" }));
+        if r && d.join("romfs").is_dir() {
+            let mut files = Vec::new();
+            files_below(&d.join("romfs"), "", &mut files);
+            for f in files {
+                out.push(format!("file\t{name}\t{f}\t{}", meta(&d.join("romfs").join(&f))));
+            }
+        }
+        let ex = d.join("exefs");
+        if e && ex.is_dir() {
+            let mut files = Vec::new();
+            files_below(&ex, "", &mut files);
+            if files.iter().any(|f| f.to_ascii_lowercase().ends_with(".dll")) {
+                files.sort();
+                let mut all = Vec::new();
+                for f in &files {
+                    all.extend_from_slice(f.as_bytes());
+                    all.extend(fs::read(ex.join(f)).unwrap_or_default());
+                }
+                if let Ok(rd) = fs::read_dir(&d) {
+                    let mut inis: Vec<PathBuf> = rd.flatten().map(|x| x.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ini")) && p.is_file()).collect();
+                    inis.sort();
+                    for p in inis {
+                        all.extend(fs::read(&p).unwrap_or_default());
+                    }
+                }
+                out.push(format!("code\t{name}\t{}", dll_fingerprint(&all)));
+            }
+        }
+    }
+    for f in merged {
+        out.push(format!("dump\t{f}\t{}", dump_romfs.find(f).map(|p| meta(&p)).unwrap_or_else(|| "missing".into())));
+    }
+    out.sort();
+    out
+}
+
+/// Written into the merged mod: what it was made from, and the picks it used.
+pub const INPUTS: &str = "merge_inputs.txt";
+pub const PICKS: &str = "picks.tsv";
+
+/// None when the merged mod `out_name` was made from the mods as they are now; else what changed, in words. A folder without a
+/// record (never merged, or made before records) counts as changed.
+pub fn changed_since_merge(dump_romfs: &Dump, mods_root: &Path, out_name: &str) -> Option<String> {
+    let out_root = mods_root.join(out_name);
+    let Ok(old) = fs::read_to_string(out_root.join(INPUTS)) else { return Some("no record of what the merge was made from".into()) };
+    let old: Vec<&str> = old.lines().filter(|l| !l.starts_with('#')).collect();
+    let merged: Vec<String> = old.iter().filter_map(|l| l.strip_prefix("dump\t")).map(|l| l.split('\t').next().unwrap_or("").to_string()).collect();
+    let now = merge_state(dump_romfs, mods_root, out_name, &merged);
+    let now_set: std::collections::BTreeSet<&str> = now.iter().map(String::as_str).collect();
+    let old_set: std::collections::BTreeSet<&str> = old.iter().copied().collect();
+    let say = |l: &str, gone: bool| -> String {
+        let c: Vec<&str> = l.split('\t').collect();
+        match (c[0], gone) {
+            ("mod", true) => format!("{} was switched or removed", c[1]),
+            ("mod", false) => format!("{} was added or switched ({}, {})", c[1], c.get(2).unwrap_or(&""), c.get(3).unwrap_or(&"")),
+            ("code", _) => format!("{}'s code mod or its settings changed", c[1]),
+            ("file", _) => format!("{}'s file {} changed", c[1], c.get(2).unwrap_or(&"")),
+            ("dump", _) => format!("the game's {} changed", c[1]),
+            _ => l.to_string(),
+        }
+    };
+    if let Some(l) = old_set.difference(&now_set).next() {
+        return Some(say(l, true));
+    }
+    now_set.difference(&old_set).next().map(|l| say(l, false))
+}
+
+/// The picks a merged mod was made with: (file path, row name, pick).
+pub fn read_picks(out_root: &Path) -> Vec<(String, String, Pick)> {
+    let Ok(t) = fs::read_to_string(out_root.join(PICKS)) else { return Vec::new() };
+    t.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            let p = match *c.get(2)? {
+                "a" => Pick::A,
+                "b" => Pick::B,
+                "both" => Pick::Both,
+                _ => return None,
+            };
+            Some((c[0].to_string(), c[1].to_string(), p))
+        })
+        .collect()
 }
 
 /// A mod's name as the load order sorts it: inside a title ID folder, its own name.
@@ -148,7 +285,7 @@ fn find_ci(root: &Path, rel: &str) -> Option<PathBuf> {
 /// `mods_root/<out_name>/romfs/`, which is cleared first when it carries the marker (and refused when it exists without it).
 /// `pick(path, row name, row number)` answers a conflict; None keeps the winner's version.
 pub fn merge_folder(
-    dump_romfs: &Path,
+    dump_romfs: &Dump,
     mods_root: &Path,
     out_name: &str,
     first_wins: bool,
@@ -205,7 +342,7 @@ pub fn merge_folder(
             let lower = rel.to_ascii_lowercase();
             if !by_path.contains_key(&lower) {
                 // spell the path as the game does when the dump has it
-                let spelled = find_ci(dump_romfs, rel).and_then(|q| q.strip_prefix(dump_romfs).ok().map(|r| r.to_string_lossy().replace('\\', "/"))).unwrap_or_else(|| rel.to_string());
+                let spelled = dump_romfs.spell(rel);
                 by_path.insert(lower.clone(), (spelled, Vec::new()));
             }
         }
@@ -226,8 +363,8 @@ pub fn merge_folder(
             + if file_dlls.is_empty() { "" } else { " (code mods' edits on top)" };
         let whole = |why: String| FileClash { path: path.clone(), mods: names.clone(), outcome: Outcome::WholeFile { why, used: used.clone() } };
         let read = |p: &Path| fs::read(p).ok().and_then(|b| Table::read(&b).ok());
-        let Some(base) = find_ci(dump_romfs, &path).and_then(|p| read(&p)) else {
-            let why = if find_ci(dump_romfs, &path).is_some() { "not a data table" } else { "not in the game (added by the mods)" };
+        let Some(base) = dump_romfs.find(&path).and_then(|p| read(&p)) else {
+            let why = if dump_romfs.find(&path).is_some() { "not a data table" } else { "not in the game (added by the mods)" };
             rep.files.push(whole(why.into()));
             continue;
         };
@@ -263,6 +400,23 @@ pub fn merge_folder(
         fs::write(out_root.join(MARKER), note).map_err(|e| e.to_string())?;
     }
     if write && out_root.join(MARKER).is_file() {
+        let merged: Vec<String> = rep.files.iter().filter(|f| matches!(f.outcome, Outcome::Merged { .. })).map(|f| f.path.clone()).collect();
+        let state = merge_state(dump_romfs, mods_root, out_name, &merged);
+        fs::write(out_root.join(INPUTS), format!("# What this merge was made from (obelisk-modmerge refresh compares it)\n{}\n", state.join("\n"))).map_err(|e| e.to_string())?;
+        let mut picks = String::from("# Picks this merge used, kept when it is made again (file, row, a|b|both)\n");
+        for f in &rep.files {
+            if let Outcome::Merged { steps } = &f.outcome {
+                for (_, cs) in steps {
+                    for c in cs {
+                        if let Some(w) = c.picked {
+                            let w = match w { Pick::A => "a", Pick::B => "b", Pick::Both => "both" };
+                            picks += &format!("{}\t{}\t{w}\n", f.path, c.row);
+                        }
+                    }
+                }
+            }
+        }
+        fs::write(out_root.join(PICKS), picks).map_err(|e| e.to_string())?;
         let list = out_root.join(DLL_EDITS);
         if absorbed.is_empty() {
             let _ = fs::remove_file(&list);
@@ -272,6 +426,65 @@ pub fn merge_folder(
         }
     }
     Ok(rep)
+}
+
+/// What `refresh` did.
+#[derive(Debug)]
+pub enum Refresh {
+    /// No merged mod in the mods folder: merging is the player's choice, so nothing is made.
+    NoMerge,
+    UpToDate,
+    /// Made again: why, whether code mods' edits were captured for it, and the report.
+    Remade { why: String, captured: bool, report: FolderReport },
+}
+
+/// Before Play: makes the merged mod again when the mods changed since it was made (a mod or a DLL switched off in mod.ini, a DLL
+/// or its settings updated, a file changed). With `exe` (ObeliskChamber.exe) and code mods that are on, their edits are captured
+/// first into `capture_dir` (`--capture-edits`, which must be outside the mods folder; it is emptied first). The picks the last
+/// merge used are used again.
+pub fn refresh(dump_romfs: &Dump, mods_root: &Path, out_name: &str, first_wins: bool, exe: Option<&Path>, capture_dir: &Path) -> Result<Refresh, String> {
+    let out_root = mods_root.join(out_name);
+    if !out_root.join(MARKER).is_file() {
+        return Ok(Refresh::NoMerge);
+    }
+    let Some(why) = changed_since_merge(dump_romfs, mods_root, out_name) else { return Ok(Refresh::UpToDate) };
+    let code_on = merge_state(dump_romfs, mods_root, out_name, &[]).iter().any(|l| l.starts_with("code\t"));
+    let mut captured = false;
+    if let (true, Some(exe)) = (code_on, exe) {
+        if capture_dir.exists() {
+            let ours = capture_dir.join(DLL_EDITS).is_file() || fs::read_dir(capture_dir).map(|mut d| d.next().is_none()).unwrap_or(false);
+            if !ours {
+                return Err(format!("{} is not empty and holds no capture: choose another folder", capture_dir.display()));
+            }
+            fs::remove_dir_all(capture_dir).map_err(|e| format!("{}: {e}", capture_dir.display()))?;
+        }
+        fs::create_dir_all(capture_dir).map_err(|e| format!("{}: {e}", capture_dir.display()))?;
+        let mut child = std::process::Command::new(exe)
+            .arg("--capture-edits")
+            .arg(capture_dir)
+            .current_dir(exe.parent().unwrap_or(Path::new(".")))
+            .spawn()
+            .map_err(|e| format!("{}: {e}", exe.display()))?;
+        let t0 = std::time::Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+                break st;
+            }
+            if t0.elapsed() > std::time::Duration::from_secs(300) {
+                let _ = child.kill();
+                return Err("the game did not finish capturing code mods' edits within 5 minutes (see capture_edits.log)".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        if !status.success() {
+            return Err(format!("capturing code mods' edits failed ({status}; see capture_edits.log)"));
+        }
+        captured = true;
+    }
+    let picks = read_picks(&out_root);
+    let pick = |path: &str, row: &str, _: usize| picks.iter().rev().find(|(p, r, _)| p.eq_ignore_ascii_case(path) && r == row).map(|(_, _, w)| *w);
+    let report = merge_folder(dump_romfs, mods_root, out_name, first_wins, true, if captured { Some(capture_dir) } else { None }, &pick)?;
+    Ok(Refresh::Remade { why, captured, report })
 }
 
 #[cfg(test)]
@@ -298,7 +511,7 @@ mod tests {
         put(mods.join("Mod 1/romfs/GameData/Pic.dat"), b"1".to_vec());
         put(mods.join("Mod 3/romfs/GameData/Pic.dat"), b"3".to_vec());
         put(mods.join("Mod 2/mod.ini"), b"romfs = on\n".to_vec());
-        let rep = merge_folder(&dump, &mods, "00-Merged", true, true, None, &|_, _, _| None).unwrap();
+        let rep = merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, None, &|_, _, _| None).unwrap();
         assert_eq!(rep.mods, vec!["Mod 1", "Mod 2", "Mod 3"]);
         assert_eq!(rep.files.len(), 2);
         let pic = rep.files.iter().find(|f| f.path.ends_with("Pic.dat")).unwrap();
@@ -313,9 +526,9 @@ mod tests {
         assert_eq!(names, vec!["A", "N1", "B", "C", "N2", "D", "E"]);
         assert!(mods.join("00-Merged").join(MARKER).is_file());
         // a second run replaces its own folder; a folder that is not the merger's is refused
-        merge_folder(&dump, &mods, "00-Merged", true, true, None, &|_, _, _| None).unwrap();
+        merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, None, &|_, _, _| None).unwrap();
         fs::create_dir_all(mods.join("Mine/romfs")).unwrap();
-        assert!(merge_folder(&dump, &mods, "Mine", true, true, None, &|_, _, _| None).is_err());
+        assert!(merge_folder(&Dump::one(&dump), &mods, "Mine", true, true, None, &|_, _, _| None).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -336,7 +549,7 @@ mod tests {
         put(cap.join("Pegasus/Pegasus.dll/romfs/gamedata/t.bin"), row_table(&[v[0], v[1], v[2], (8, "P1", 6), v[3], v[4]]).write());
         put(cap.join("Classes/Classes.dll/romfs/gamedata/t.bin"), row_table(&[v[0], v[1], v[2], (4, "D", 5), (7, "K1", 1), v[4]]).write());
         put(cap.join(DLL_EDITS), b"# list\n0\tPegasus\tPegasus.dll\t0011223344556677\t/gamedata/t.bin\n1\tClasses\tClasses.dll\t8899aabbccddeeff\t/gamedata/t.bin\n".to_vec());
-        let rep = merge_folder(&dump, &mods, "00-Merged", true, true, Some(&cap), &|_, _, _| None).unwrap();
+        let rep = merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, Some(&cap), &|_, _, _| None).unwrap();
         assert_eq!(rep.files.len(), 1);
         let f = &rep.files[0];
         // the last DLL edit first, then the earlier one, then the data mods
@@ -351,9 +564,49 @@ mod tests {
         assert_eq!(names, vec!["A", "N1", "B", "C", "P1", "D", "K1", "E"]);
         let list = fs::read_to_string(mods.join("00-Merged").join(DLL_EDITS)).unwrap();
         // a capture folder inside the mods folder is refused
-        assert!(merge_folder(&dump, &mods, "00-Merged", true, false, Some(&mods), &|_, _, _| None).is_err());
+        assert!(merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, false, Some(&mods), &|_, _, _| None).is_err());
         assert!(list.contains("Classes\tClasses.dll\t/gamedata/t.bin\t8899aabbccddeeff"));
         assert!(list.contains("Pegasus\tPegasus.dll\t/gamedata/t.bin\t0011223344556677"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn switching_a_mod_off_is_seen_and_refresh_keeps_the_picks() {
+        let dir = std::env::temp_dir().join(format!("obmm_refresh_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (dump, mods) = (dir.join("romfs"), dir.join("mods"));
+        let v = [(1, "A", 7), (2, "B", 3), (3, "C", 9), (4, "D", 1), (5, "E", 4)];
+        let put = |p: PathBuf, b: Vec<u8>| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b).unwrap();
+        };
+        put(dump.join("GameData/T.bin"), row_table(&v).write());
+        put(mods.join("M1/romfs/GameData/T.bin"), row_table(&[v[0], (2, "B", 5), v[2], v[3], v[4]]).write());
+        put(mods.join("M2/romfs/GameData/T.bin"), row_table(&[v[0], (2, "B", 6), v[2], v[3], (6, "N2", 1), v[4]]).write());
+        put(mods.join("M3/romfs/GameData/T.bin"), row_table(&[v[0], v[1], v[2], (7, "N3", 2), v[3], v[4]]).write());
+        // a DLL-only mod: its exefs (DLL + settings) is part of the record
+        put(mods.join("Code/exefs/Code.dll"), b"MZ1".to_vec());
+        put(mods.join("Code/exefs/Code.ini"), b"feature = on".to_vec());
+        let rep = merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, None, &|_, _, _| Some(Pick::B)).unwrap();
+        assert_eq!(rep.written.len(), 1);
+        assert_eq!(changed_since_merge(&Dump::one(&dump), &mods, "00-Merged"), None);
+        let none = Path::new("/nonexistent-capture");
+        assert!(matches!(refresh(&Dump::one(&dump), &mods, "00-Merged", true, None, none).unwrap(), Refresh::UpToDate));
+        // the DLL's own settings change
+        put(mods.join("Code/exefs/Code.ini"), b"feature = off".to_vec());
+        assert!(changed_since_merge(&Dump::one(&dump), &mods, "00-Merged").unwrap().contains("Code"));
+        assert!(matches!(refresh(&Dump::one(&dump), &mods, "00-Merged", true, None, none).unwrap(), Refresh::Remade { .. }));
+        // the DLL mod switched off in mod.ini
+        put(mods.join("Code/mod.ini"), b"exefs = off\n".to_vec());
+        assert!(changed_since_merge(&Dump::one(&dump), &mods, "00-Merged").unwrap().contains("Code"));
+        // a data mod switched off: made again without it, the B pick still applied where it still means something
+        put(mods.join("M3/mod.ini"), b"romfs = off\n".to_vec());
+        let Refresh::Remade { report, .. } = refresh(&Dump::one(&dump), &mods, "00-Merged", true, None, none).unwrap() else { panic!() };
+        assert_eq!(report.files[0].mods, vec!["M1", "M2"]);
+        let Outcome::Merged { steps } = &report.files[0].outcome else { panic!() };
+        assert_eq!(steps[0].1[0].picked, Some(Pick::B));
+        assert!(matches!(refresh(&Dump::one(&dump), &mods, "00-Merged", true, None, none).unwrap(), Refresh::UpToDate));
         let _ = fs::remove_dir_all(&dir);
     }
 

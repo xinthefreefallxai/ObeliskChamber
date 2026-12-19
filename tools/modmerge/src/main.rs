@@ -400,12 +400,13 @@ fn code_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...`
+/// `merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...`
 fn merge_folder_cmd(args: &[String]) -> ExitCode {
-    use obelisk_modmerge::folder::{merge_folder, Outcome};
+    use obelisk_modmerge::folder::{merge_folder, Dump, Outcome};
     let (dump, mods) = (&args[0], &args[1]);
     let (mut out, mut first_wins, mut write, mut all) = (None::<String>, true, true, None);
     let mut dll_dir: Option<String> = None;
+    let mut patch: Option<String> = None;
     let mut picks: Vec<(String, Pick)> = Vec::new();
     let mut i = 2;
     while i < args.len() {
@@ -415,12 +416,13 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
             ("--dry-run", _) => { write = false; 1 }
             ("--out", Some(v)) => { out = Some(v.clone()); 2 }
             ("--dll-edits", Some(v)) => { dll_dir = Some(v.clone()); 2 }
+            ("--patch", Some(v)) => { patch = Some(v.clone()); 2 }
             ("--all", Some(v)) => match parse_pick(v) { Some(p) => { all = Some(p); 2 } None => 0 },
             ("--pick", Some(v)) => match v.rsplit_once('=').and_then(|(r, w)| Some((r.to_string(), parse_pick(w)?))) { Some(p) => { picks.push(p); 2 } None => 0 },
             _ => 0,
         };
         if step == 0 {
-            eprintln!("usage: obelisk-modmerge merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...");
+            eprintln!("usage: obelisk-modmerge merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...");
             return ExitCode::from(2);
         }
         i += step;
@@ -428,7 +430,7 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
     // the merged mod must win every file it holds: first by name bytes, or last ignoring case with [fs] mod_priority = last
     let out = out.unwrap_or_else(|| if first_wins { "00-Merged".into() } else { "zz-Merged".into() });
     let choose = |_: &str, row: &str, x: usize| picks.iter().rev().find(|(r, _)| *r == x.to_string() || r == row).map(|(_, w)| *w).or(all);
-    let rep = match merge_folder(Path::new(dump), Path::new(mods), &out, first_wins, write, dll_dir.as_deref().map(Path::new), &choose) {
+    let rep = match merge_folder(&Dump::new(Path::new(dump), patch.as_deref().map(Path::new)), Path::new(mods), &out, first_wins, write, dll_dir.as_deref().map(Path::new), &choose) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
@@ -457,6 +459,48 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--out <name>] [--last-wins]`
+fn refresh_cmd(args: &[String]) -> ExitCode {
+    use obelisk_modmerge::folder::{refresh, Dump, Refresh};
+    let (dump, mods) = (Path::new(&args[0]), Path::new(&args[1]));
+    let (mut exe, mut cap, mut out, mut first_wins) = (None::<PathBuf>, None::<PathBuf>, None::<String>, true);
+    let mut patch: Option<PathBuf> = None;
+    let mut i = 2;
+    while i < args.len() {
+        let (k, v) = (args[i].as_str(), args.get(i + 1));
+        let step = match (k, v) {
+            ("--last-wins", _) => { first_wins = false; 1 }
+            ("--exe", Some(v)) => { exe = Some(PathBuf::from(v)); 2 }
+            ("--capture-to", Some(v)) => { cap = Some(PathBuf::from(v)); 2 }
+            ("--patch", Some(v)) => { patch = Some(PathBuf::from(v)); 2 }
+            ("--out", Some(v)) => { out = Some(v.clone()); 2 }
+            _ => 0,
+        };
+        if step == 0 {
+            eprintln!("usage: obelisk-modmerge refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--out <name>] [--last-wins]");
+            return ExitCode::from(2);
+        }
+        i += step;
+    }
+    let out = out.unwrap_or_else(|| if first_wins { "00-Merged".into() } else { "zz-Merged".into() });
+    let cap = cap.unwrap_or_else(|| mods.parent().unwrap_or(Path::new(".")).join("mod_edits_capture"));
+    match refresh(&Dump::new(dump, patch.as_deref()), mods, &out, first_wins, exe.as_deref(), &cap) {
+        Ok(Refresh::NoMerge) => println!("no merged mod ({out}): nothing to do"),
+        Ok(Refresh::UpToDate) => println!("{out} is up to date"),
+        Ok(Refresh::Remade { why, captured, report }) => {
+            println!("{out} made again: {why}{}", if captured { " (code mods' edits captured)" } else { "" });
+            for f in &report.files {
+                println!("  {} ({})", f.path, f.mods.join(" + "));
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -468,11 +512,12 @@ fn main() -> ExitCode {
         Some("plan") if args.len() == 4 => plan_cmd(&args[1], &args[2], &args[3]),
         Some("merge") if args.len() >= 5 => merge_cmd(&args[1..]),
         Some("relayout-one") if args.len() == 3 => relayout_one(&args[1], &args[2]),
+        Some("refresh") if args.len() >= 3 => refresh_cmd(&args[1..]),
         Some("merge-folder") if args.len() >= 3 => merge_folder_cmd(&args[1..]),
         Some("code") if args.len() >= 2 => code_cmd(&args[1..]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...");
+            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
             ExitCode::from(2)
         }
     }
