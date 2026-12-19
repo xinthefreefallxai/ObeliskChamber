@@ -206,6 +206,19 @@ class Segments(Base):
         self.assertEqual(applied, ['n'])
         self.assertIn('main.sites', left['m'])
 
+    def test_byte_clash_between_mods_is_recorded(self):
+        clashes = []
+        patches = [('a', 'a/exefs/x.ips', [(0x10, b'\x01\x02')]), ('b', 'b/exefs/y.ips', [(0x11, b'\x03')]),
+                   ('b', 'b/exefs/z.ips', [(0x11, b'\x04')])]          # a mod's own files overwriting each other: not a clash
+        applied, _ = fb.apply_exefs_patches(self.main, patches, (), clashes=clashes)
+        self.assertEqual(applied, ['a', 'b'])
+        self.assertEqual(clashes, [{'module': 'main', 'at': 0x11, 'winner': 'b', 'winner_file': 'b/exefs/y.ips', 'loser': 'a',
+                                    'loser_file': 'a/exefs/x.ips'}])
+        rec = fb.setup_conflicts('AB' * 20, clashes + clashes, {'c': 'why'})
+        self.assertEqual(rec['patch_clashes'], [{'winner': 'b', 'loser': 'a', 'module': 'main', 'at': 0x11, 'records': 2,
+                                                 'files': ['b/exefs/y.ips', 'a/exefs/x.ips']}])
+        self.assertEqual(rec['left_out'], [{'mod': 'c', 'why': 'why'}])
+
     def test_rodata_padding(self):
         applied, _, segs = self.apply([('r', 'r/exefs/x.ips', [(RO[0] + RO[1], b'\x99' * 4)])])
         self.assertEqual(applied, ['r'])

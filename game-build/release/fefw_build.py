@@ -469,6 +469,37 @@ def write_json(path, value):
     os.replace(tmp, path)
 
 
+# What the launcher's Mods page shows as conflicts from the last Set up (launcher/src-tauri/src/mod_conflicts.rs): mods whose code
+# patches write the same bytes (the later one wins) and mods Set up left out, with why. Written next to ObeliskChamber.exe once the
+# exe is ready, so it always describes the exe that runs; a Set up that fails leaves the previous file.
+SETUP_CONFLICTS = 'ObeliskChamber_setup_conflicts.json'
+
+
+def setup_conflicts(build_id, clashes, left_out):
+    """The record write_setup_conflicts writes: one entry per (winner, loser, module) with the first offset and the count of clashing
+    files, so a pack with hundreds of overlapping records stays short."""
+    pairs = {}
+    for c in clashes:
+        k = (c['winner'], c['loser'], c['module'])
+        e = pairs.get(k)
+        if e is None:
+            pairs[k] = e = {'winner': c['winner'], 'loser': c['loser'], 'module': c['module'], 'at': c['at'], 'records': 0,
+                            'files': []}
+        e['records'] += 1
+        for f in (c['winner_file'], c['loser_file']):
+            if f not in e['files'] and len(e['files']) < 10:
+                e['files'].append(f)
+    return {'version': 1, 'main_build_id': build_id, 'patch_clashes': [pairs[k] for k in sorted(pairs)],
+            'left_out': [{'mod': n, 'why': left_out[n]} for n in sorted(left_out)]}
+
+
+def write_setup_conflicts(game, record):
+    try:
+        write_json(os.path.join(game, SETUP_CONFLICTS), record)
+    except OSError as e:
+        progress('finish', 0, 1, 'Note: could not write %s: %s' % (SETUP_CONFLICTS, e))
+
+
 def nso_build_id(path):
     """main's build ID in an NSO header (20 bytes at 0x40, lower-case hex), or None when the file is missing or not a decrypted NSO."""
     try:
@@ -1345,7 +1376,7 @@ def address_targets(text, ts, pc):
     return out
 
 
-def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=None, bss=False, module=0, written=None):
+def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=None, bss=False, module=0, written=None, clashes=None):
     """Write the patches into the plain main NSO (uncompressed segments) and fix its header. Mod by mod: a mod with a patch that
     cannot be applied (outside main, on a main.sites site or one a mod adds, or in padding another mod already wrote) is left out whole
     with a note, and the rest apply. A patch in the padding after text or rodata (a code cave, segment_limit) grows that segment: the
@@ -1354,7 +1385,8 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
     is read recomp). `bss`: [mods] bss_patches, a record in .bss is applied for a mod read with the emulator rules (the data segment grows
     over it). `module`: the index in MODULES of the NSO patched (its main.sites sites are checked). `written` (a list, when given) gets
     the (memory offset, length) of each record as it was written: only applied mods, after records past the image were cut or
-    dropped (write_plain_ranges). -> ([mod names applied], {mod name: why it was left out})."""
+    dropped (write_plain_ranges). `clashes` (a list, when given) gets one dict per patch file that overwrites bytes another mod's
+    file patched (write_setup_conflicts). -> ([mod names applied], {mod name: why it was left out})."""
     mname = MODULES[module][0]
     if not patches:
         return [], {}
@@ -1369,6 +1401,7 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
     for where, kind, addr in mod_sites:
         sites.setdefault(addr - MODULES[0][2], '%s (%s)' % (kind, where))
     owner = {}                           # memory offset -> file, for bytes patched so far
+    owner_mod = {}                       # file -> its mod, for the clashes list
     cave_owner = {}                      # the same for bytes in a segment's padding: two mods there is an error, not "the later wins"
     caves = {}                           # mod name -> [lo, hi) it wrote in the padding after text
     by_mod = []
@@ -1426,6 +1459,10 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
             clash = next((owner[a] for a in range(off, off + len(b)) if owner.get(a, where) != where), None)
             if clash:
                 progress('verify', 0, 1, 'Note: %s overwrites bytes %s patched at 0x%x (the later mod wins)' % (where, clash, off))
+                if clashes is not None and owner_mod.get(clash) != name:
+                    clashes.append({'module': mname, 'at': off, 'winner': name, 'winner_file': where,
+                                    'loser': owner_mod.get(clash, ''), 'loser_file': clash})
+            owner_mod[where] = name
             for a in range(off, off + len(b)):
                 owner[a] = where
             mo = segs[seg][1]
@@ -1964,13 +2001,14 @@ def collect_layered(game, dump_exefs, rules_by_mod, notes=None, modules_on=True)
     return out, left, layered_stamp(picks, modules_on), grows
 
 
-def apply_mod_patches(exefs, plain, build, patches, left_out, rules_by_mod, modules, mod_sites, notes, bss, grows=None):
+def apply_mod_patches(exefs, plain, build, patches, left_out, rules_by_mod, modules, mod_sites, notes, bss, grows=None, clashes=None):
     """Writes the dump's NSOs (`exefs`) to `plain` and applies the mods' patches: main's (`patches`, `left_out`, `rules_by_mod` from
     collect_exefs_patches, `mod_sites`) and the other modules' (`modules`, collect_module_patches). A mod is applied whole or not at
     all across its modules, as for one module (a patch of a mod that goes wrong could leave the game in a state its author never
     tried): when a mod is left out of one module and its bytes went into another, the NSOs are written again without it. `notes`
     gets the notes of the last pass. `grows`: {module name: (mod name, image end)} (collect_layered): while that mod is in, the
-    module's .bss is made to end there first (longer or shorter). -> ([mod names applied], {mod name: why it was left out}, {module name: patched ranges file})."""
+    module's .bss is made to end there first (longer or shorter). `clashes` (a list, when given) gets the last pass's byte clashes
+    between mods (apply_exefs_patches). -> ([mod names applied], {mod name: why it was left out}, {module name: patched ranges file})."""
     # a mod is applied whole or not at all, across all its modules: a mod left out of one module (when its patches are read, or
     # when they are written) is left out of every module, and the NSOs are written again without it
     drop = dict(left_out)
@@ -1985,9 +2023,11 @@ def apply_mod_patches(exefs, plain, build, patches, left_out, rules_by_mod, modu
             if gmod not in drop:
                 grow_image(os.path.join(plain, next(m[1] for m in MODULES if m[0] == mname)), end)
         notes_now = list(notes)
+        clashes_now = []
         keep = [p for p in patches if p[0] not in drop]
         written = []
-        applied, refused = apply_exefs_patches(os.path.join(plain, 'main'), keep, mod_sites, rules_by_mod, notes_now, bss, 0, written)
+        applied, refused = apply_exefs_patches(os.path.join(plain, 'main'), keep, mod_sites, rules_by_mod, notes_now, bss, 0, written,
+                                               clashes_now)
         now = dict(refused)                  # this pass's refusals (a mod refused only because of another may pass next time)
         plain_ranges = {'main': write_plain_ranges(os.path.join(build, 'mod_patched.txt'), written)}
         mod_applied = set()
@@ -1998,7 +2038,7 @@ def apply_mod_patches(exefs, plain, build, patches, left_out, rules_by_mod, modu
             mapplied, mwritten = [], []
             if mkeep:
                 unpack_nso(mpath)
-                mapplied, mrefused = apply_exefs_patches(mpath, mkeep, (), mrules, notes_now, bss, k, mwritten)
+                mapplied, mrefused = apply_exefs_patches(mpath, mkeep, (), mrules, notes_now, bss, k, mwritten, clashes_now)
                 for n, why in mrefused.items():
                     now.setdefault(n, 'its %s patches: %s' % (mname, why))
             mod_applied.update(mapplied)
@@ -2014,6 +2054,8 @@ def apply_mod_patches(exefs, plain, build, patches, left_out, rules_by_mod, modu
             progress('verify', 0, 1, 'Note: %s is left out of every module: %s. Set up writes the patches again without it; '
                      'the notes above about it no longer apply' % (n, again[n]))
     notes[:] = notes_now
+    if clashes is not None:
+        clashes[:] = [c for c in clashes_now if c['winner'] not in drop and c['loser'] not in drop]
     applied = [n for n in applied if n not in drop] + sorted(n for n in mod_applied if n not in drop and n not in applied)
     # a whole file that changes only the module's size (its .bss) is applied too: the module now ends where the file does
     applied += sorted({m for m, _ in (grows or {}).values() if m not in drop and m not in applied})
@@ -2748,8 +2790,10 @@ def main():
                 if mname != 'main':
                     mp, mleft, mrules = modules.get(mname, ([], {}, {}))
                     modules[mname] = (recs + mp, mleft, dict(mrules, **{m: 'emulator' for m, _, _ in recs}))
+        patch_clashes = []
         applied, left_out_all, plain_ranges = apply_mod_patches(a.exefs, plain, build, patches, left_out, rules_by_mod, modules,
-                                                                mod_sites, patch_notes, bss_patches(game), grows)
+                                                                mod_sites, patch_notes, bss_patches(game), grows, patch_clashes)
+        conflicts = setup_conflicts(want['main_build_id'], patch_clashes, left_out_all)
         unused = [n for n in unused if n not in applied and n not in left_out_all]
         layout_path, entry_paths = None, {}
         if cross_file_jumps_on(game) and any(plain_ranges.values()):      # mod code lifted for Eden's module layout
@@ -2768,6 +2812,7 @@ def main():
                                                                 cross_file_jumps_on(game)),
                                      mod_sites_stamp(mod_sites))}
         if unshelve(game, shelf, stamp):
+            write_setup_conflicts(game, conflicts)
             progress('finish', 1, 1, 'ObeliskChamber.exe for %s is ready: the earlier build with these tools was kept' % want['version'])
             return 0
         state_p = os.path.join(build, 'state.json')
@@ -2808,6 +2853,7 @@ def main():
                 shutil.rmtree(os.path.join(build, d), ignore_errors=True)
         done = dict(stamp, exe_sha256=sha256(exe), seconds=times, finished=time.strftime('%Y-%m-%d %H:%M:%S'))
         write_json(os.path.join(build, 'done.json'), done)
+        write_setup_conflicts(game, conflicts)
         progress('finish', 1, 1, 'ObeliskChamber.exe is ready (%d s)' % (time.time() - t0))
         return 0
     except Cancelled:

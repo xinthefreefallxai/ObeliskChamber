@@ -126,6 +126,11 @@ struct State {
     std::vector<DllStatus> status;                            // one per DLL found, in load order
     std::vector<std::pair<std::string, int>> missing_sites;   // mods whose hook sites this build lacks: (mod, count)
     bool dll_mods = true;        // [fs] dll_mods
+    // Every midhook and entry hook a mod added in its nxmod_init, for shared_hooks in <exe>_mods.json: two mods at one address run
+    // in load order and the first that returns "handled" ends the chain (hooks.cpp run_chain), so the launcher lists them as a
+    // conflict. Inline hooks all run and are not listed.
+    struct HookOwner { const char* kind; uint64_t addr; uint32_t id; const Mod* mod; };
+    std::vector<HookOwner> hook_owners;
 };
 State& st() {
     static State s;
@@ -234,15 +239,28 @@ uint32_t api_hook_inline(uint64_t addr, NxModInlineFn fn, void* user) {
     check_hook("hook_inline", "inline", addr);
     return track(hook_add_inline(addr, fn, user));
 }
+uint32_t own(const char* kind, uint64_t addr, uint32_t id) {
+    if (id && st().in_init) {
+        std::lock_guard<std::mutex> lk(st().mu);
+        st().hook_owners.push_back({kind, addr, id, st().in_init});
+    }
+    return id;
+}
 uint32_t api_hook_mid(uint64_t addr, NxModSiteFn fn, void* user) {
     check_hook("hook_mid", "midhook", addr);
-    return track(hook_add_mid(addr, fn, user));
+    return own("midhook", addr, track(hook_add_mid(addr, fn, user)));
 }
 uint32_t api_hook_entry(uint64_t addr, NxModSiteFn fn, void* user) {
     check_hook("hook_entry", "entryhook", addr);
-    return track(hook_add_entry(addr, fn, user));
+    return own("entryhook", addr, track(hook_add_entry(addr, fn, user)));
 }
-int api_hook_remove(uint32_t id) { return hook_remove(id) ? 1 : 0; }
+int api_hook_remove(uint32_t id) {
+    {
+        std::lock_guard<std::mutex> lk(st().mu);
+        std::erase_if(st().hook_owners, [id](const State::HookOwner& h) { return h.id == id; });
+    }
+    return hook_remove(id) ? 1 : 0;
+}
 
 int api_is_function(uint64_t addr) { return addr && (fn_lookup(addr) || hle_is_thunk(addr)) ? 1 : 0; }
 
@@ -441,6 +459,7 @@ void withdraw(Mod* m) {
     m->hooks.clear();
     std::lock_guard<std::mutex> lk(st().mu);
     std::erase_if(st().frame, [m](const FrameFn& f) { return f.owner == m; });
+    std::erase_if(st().hook_owners, [m](const State::HookOwner& h) { return h.mod == m; });
     std::erase_if(st().editors, [m](const Editor& e) { return e.owner == m; });
     std::erase_if(st().panels, [m](const Panel& p) { return p.owner == m; });   // never live: their mod had not started
     for (auto& [name, f] : st().fns)   // the thunks stay (the game may hold their addresses): they answer 0 from now on
@@ -491,7 +510,26 @@ void write_status(const char* phase) {
         for (size_t i = 0; i < st().missing_sites.size(); ++i)
             j += std::string(i ? ", " : "") + "{\"mod\": " + json_str(st().missing_sites[i].first) +
                  ", \"count\": " + std::to_string(st().missing_sites[i].second) + "}";
-        j += "]\n}\n";
+        j += "],\n  \"shared_hooks\": [";
+        // (kind, address) -> the mods with a hook there, in the order their hooks run (registration order), each once
+        std::map<std::pair<std::string, uint64_t>, std::vector<std::string>> at;
+        for (const State::HookOwner& h : st().hook_owners) {
+            const std::string& who = h.mod->status < st().status.size() ? st().status[h.mod->status].mod : h.mod->name;
+            std::vector<std::string>& v = at[{h.kind, h.addr}];
+            if (std::find(v.begin(), v.end(), who) == v.end()) v.push_back(who);
+        }
+        bool first = true;
+        for (const auto& [key, who] : at) {
+            if (who.size() < 2) continue;
+            char addr[24];
+            std::snprintf(addr, sizeof addr, "0x%llx", static_cast<unsigned long long>(key.second));
+            j += std::string(first ? "\n    " : ",\n    ") + "{\"kind\": " + json_str(key.first) + ", \"addr\": \"" + addr +
+                 "\", \"mods\": [";
+            for (size_t i = 0; i < who.size(); ++i) j += std::string(i ? ", " : "") + json_str(who[i]);
+            j += "]}";
+            first = false;
+        }
+        j += first ? "]\n}\n" : "\n  ]\n}\n";
     }
     std::filesystem::path tmp = file;
     tmp += L".tmp";
