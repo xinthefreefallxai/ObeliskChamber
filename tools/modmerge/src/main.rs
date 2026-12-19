@@ -350,6 +350,8 @@ fn code_cmd(args: &[String]) -> ExitCode {
     use obelisk_modmerge::code::{kind_words, norm_build, parse_sites, read_function_starts, report, scan};
     let mut main_build = None;
     let mut ours: Vec<(u64, String)> = Vec::new();
+    // a capture run's list (ObeliskChamber.exe --capture-edits): which DLL edits which table files
+    let mut edits: Option<Vec<obelisk_modmerge::folder::DllEdit>> = None;
     let mut funcs = std::collections::BTreeSet::new();
     let mut i = 1;
     while i < args.len() {
@@ -359,6 +361,13 @@ fn code_cmd(args: &[String]) -> ExitCode {
                 Ok(t) => funcs = read_function_starts(&t),
                 Err(e) => {
                     eprintln!("{f}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            ("--dll-edits", Some(d)) => match obelisk_modmerge::folder::read_dll_edits(Path::new(d)) {
+                Ok(e) => edits = Some(e),
+                Err(e) => {
+                    eprintln!("{e}");
                     return ExitCode::FAILURE;
                 }
             },
@@ -375,7 +384,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
                 }
             },
             _ => {
-                eprintln!("usage: obelisk-modmerge code <mods folder> [--main <build id>] [--functions <file>] [--our-sites <main.sites>]");
+                eprintln!("usage: obelisk-modmerge code <mods folder> [--main <build id>] [--functions <file>] [--our-sites <main.sites>] [--dll-edits <capture folder>]");
                 return ExitCode::from(2);
             }
         }
@@ -400,7 +409,22 @@ fn code_cmd(args: &[String]) -> ExitCode {
         has.push(format!("{} hook site(s) of its own", m.hooks.len()));
         println!("  {}: {}", m.name, has.join("; "));
         if !m.dlls.is_empty() {
-            println!("    table edits: {}", if m.tables_live { "kept out of the merged mod (merge_tables = off): the game runs them at each start" } else { "put into the merged mod when it makes any (capture run)" });
+            // the capture run names a mod by its folder's own name
+            let folder = m.name.rsplit(['/', '\\']).next().unwrap_or(&m.name);
+            let files: Option<Vec<String>> = edits.as_ref().map(|es| {
+                let mut f: Vec<String> = es.iter().filter(|e| e.folder.eq_ignore_ascii_case(folder)).map(|e| e.key.clone()).collect();
+                f.sort();
+                f.dedup();
+                f
+            });
+            let what = match (&files, m.tables_live) {
+                (Some(f), _) if f.is_empty() => "none: this DLL edits no game file, so it has no part in the table merge".to_string(),
+                (Some(f), true) => format!("{} - kept out of the merged mod (merge_tables = off): the game runs them at each start", f.join(", ")),
+                (Some(f), false) => format!("{} - put into the merged mod", f.join(", ")),
+                (None, true) => "kept out of the merged mod (merge_tables = off): the game runs them at each start".to_string(),
+                (None, false) => "not known without a capture run (--dll-edits); any it makes go into the merged mod".to_string(),
+            };
+            println!("    table edits: {what}");
             if m.hooks.is_empty() {
                 println!("    hooks: none of its own; a DLL may still hook Obelisk Chamber's sites, which only shows while the game runs");
             }
