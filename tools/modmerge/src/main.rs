@@ -10,11 +10,14 @@
 //!   obelisk-modmerge rows <table.bin>           the row lists found in a table (start, row size, rows, first row names)
 //!   obelisk-modmerge diffrows <dump.bin> <mod.bin>     the mod's changes row by row: inserted rows (and the row they follow),
 //!                                               deleted rows and changed rows
+//!   obelisk-modmerge plan <dump.bin> <a.bin> <b.bin>   both mods against vanilla and each other: conflicts, rows merged field
+//!                                               by field, rows both changed the same way, added rows moved out of a group
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use obelisk_modmerge::model::{compare, Model};
+use obelisk_modmerge::merge3::{plan, Conflict, Source};
 use obelisk_modmerge::rows::{diff_lists, View};
 use obelisk_modmerge::table::Table;
 
@@ -215,6 +218,50 @@ fn diffrows_cmd(base: &str, m: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn plan_cmd(base: &str, a: &str, b: &str) -> ExitCode {
+    let (t0, ta, tb) = match (read_table(base), read_table(a), read_table(b)) {
+        (Ok(x), Ok(y), Ok(z)) => (x, y, z),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (v0, va, vb) = (View::new(&t0), View::new(&ta), View::new(&tb));
+    let (l0, la, lb) = (v0.row_lists(MIN_ROWS), va.row_lists(MIN_ROWS), vb.row_lists(MIN_ROWS));
+    let (mut ja, mut jb) = (0, 0);
+    for l in &l0 {
+        let fa = la[ja..].iter().position(|x| x.stride == l.stride);
+        let fb = lb[jb..].iter().position(|x| x.stride == l.stride);
+        let (Some(ka), Some(kb)) = (fa, fb) else { continue };
+        let (xa, xb) = (&la[ja + ka], &lb[jb + kb]);
+        ja += ka + 1;
+        jb += kb + 1;
+        let p = plan(&v0, l, &va, xa, &vb, xb);
+        let from_a = p.rows.iter().filter(|r| matches!(r, Source::A(_))).count();
+        let from_b = p.rows.iter().filter(|r| matches!(r, Source::B(_))).count();
+        if from_a == 0 && from_b == 0 && p.field_merges.is_empty() && p.conflicts.is_empty() {
+            continue;
+        }
+        println!("list of 0x{:x}-byte rows: {} vanilla -> {} merged ({} rows from A, {} from B, {} changed the same way by both, {} merged field by field, {} added by both and kept once, {} conflicts)",
+                 l.stride, l.count, p.rows.len(), from_a, from_b, p.agreed, p.field_merges.len(), p.duplicates, p.conflicts.len());
+        let vname = |x: usize| v0.row_name(l.row_at(x as u64), l.stride);
+        for c in &p.conflicts {
+            match c {
+                Conflict::SameField(x, f) => println!("  CONFLICT: both changed {} at field(s) {:x?} differently (A kept)", vname(*x), f),
+                Conflict::ChangedDeleted(x, who) => println!("  CONFLICT: {} deleted {}, the other mod changed it (change kept)", who, vname(*x)),
+            }
+        }
+        for (x, _) in &p.field_merges {
+            println!("  merged field by field: {}", vname(*x));
+        }
+        for (from, to, g) in &p.moved {
+            println!("  moved B's added rows from after {} to after {} (out of group {g})",
+                     from.map(vname).unwrap_or_default(), to.map(vname).unwrap_or_default());
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -223,9 +270,10 @@ fn main() -> ExitCode {
         Some("relayout") if args.len() == 2 => relayout(&args[1]),
         Some("rows") if args.len() == 2 => rows_cmd(&args[1]),
         Some("diffrows") if args.len() == 3 => diffrows_cmd(&args[1], &args[2]),
+        Some("plan") if args.len() == 4 => plan_cmd(&args[1], &args[2], &args[3]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin>");
+            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin>");
             ExitCode::from(2)
         }
     }

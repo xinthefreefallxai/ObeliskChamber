@@ -75,7 +75,7 @@ impl<'a> View<'a> {
         self.starts.range(at + 1..).next().copied().unwrap_or(self.data_len())
     }
 
-    fn slot_pattern(&self, at: u64, len: u64) -> Vec<u64> {
+    pub fn slot_pattern(&self, at: u64, len: u64) -> Vec<u64> {
         self.slots.range(at..at + len).map(|s| s - at).collect()
     }
 
@@ -416,6 +416,46 @@ fn myers<T: PartialEq>(a: &[T], b: &[T]) -> Vec<Edit> {
     edits
 }
 
+/// Pairs the deleted and inserted rows of one diff block as changed rows: first rows with the same name, then, in order, rows
+/// with the same pointer layout (rows with no name of their own, such as most AssetTable rows, are told apart this way).
+/// -> (pairs (deleted, inserted), deleted rows left, inserted rows left).
+pub fn pair_block(va: &View, a: &RowList, vb: &View, b: &RowList, dels: &[usize], ins: &[usize]) -> (Vec<(usize, usize)>, Vec<usize>, Vec<usize>) {
+    let name_a = |i: usize| va.row_name(a.row_at(i as u64), a.stride);
+    let name_b = |i: usize| vb.row_name(b.row_at(i as u64), b.stride);
+    let shape_a = |i: usize| va.slot_pattern(a.row_at(i as u64), a.stride);
+    let shape_b = |i: usize| vb.slot_pattern(b.row_at(i as u64), b.stride);
+    let mut used = vec![false; ins.len()];
+    let mut pairs = Vec::new();
+    let mut left = Vec::new();
+    for &x in dels {
+        let nx = name_a(x);
+        let named = !nx.starts_with("row@");
+        match (0..ins.len()).find(|&j| !used[j] && named && name_b(ins[j]) == nx) {
+            Some(j) => {
+                used[j] = true;
+                pairs.push((x, ins[j]));
+            }
+            None => left.push(x),
+        }
+    }
+    let mut still = Vec::new();
+    let mut j0 = 0;
+    for x in left {
+        let sx = shape_a(x);
+        match (j0..ins.len()).find(|&j| !used[j] && shape_b(ins[j]) == sx && (name_a(x).starts_with("row@") == name_b(ins[j]).starts_with("row@"))) {
+            Some(j) => {
+                used[j] = true;
+                j0 = j + 1;
+                pairs.push((x, ins[j]));
+            }
+            None => still.push(x),
+        }
+    }
+    let ins_left = ins.iter().enumerate().filter(|(j, _)| !used[*j]).map(|(_, &y)| y).collect();
+    pairs.sort();
+    (pairs, still, ins_left)
+}
+
 /// One row list compared between the dump and a mod.
 #[derive(Debug, Default)]
 pub struct ListDiff {
@@ -455,7 +495,7 @@ pub fn diff_lists(va: &View, a: &RowList, vb: &View, b: &RowList) -> ListDiff {
                 i += 1;
             }
             _ => {
-                // a block of deletes and inserts: pair them by name first, then by order, as changed rows
+                // a block of deletes and inserts: pair them as changed rows (pair_block)
                 let mut dels = Vec::new();
                 let mut ins = Vec::new();
                 while i < edits.len() && !matches!(edits[i], Edit::Same(..)) {
@@ -466,21 +506,11 @@ pub fn diff_lists(va: &View, a: &RowList, vb: &View, b: &RowList) -> ListDiff {
                     }
                     i += 1;
                 }
-                let mut used_ins = vec![false; ins.len()];
-                let mut left_dels = Vec::new();
-                for &x in &dels {
-                    let nx = name_a(x);
-                    if let Some(j) = (0..ins.len()).find(|&j| !used_ins[j] && name_b(ins[j]) == nx) {
-                        used_ins[j] = true;
-                        d.changed.push((x, ins[j], nx));
-                    } else {
-                        left_dels.push(x);
-                    }
+                let (pairs, left_dels, left_ins) = pair_block(va, a, vb, b, &dels, &ins);
+                for (x, y) in pairs {
+                    d.changed.push((x, y, name_a(x)));
                 }
-                for (j, &y) in ins.iter().enumerate() {
-                    if used_ins[j] {
-                        continue;
-                    }
+                for y in left_ins {
                     d.inserted.push((y, name_b(y), last_base.map(name_a)));
                 }
                 for x in left_dels {
@@ -496,7 +526,7 @@ pub fn diff_lists(va: &View, a: &RowList, vb: &View, b: &RowList) -> ListDiff {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
 
@@ -525,7 +555,7 @@ mod tests {
     }
 
     /// A table whose data is `rows` 32-byte rows (u64 id, ptr name, u64 value, u64 0) pointed to by a root object at the end.
-    fn row_table(rows: &[(u64, &str, u64)]) -> Table {
+    pub fn row_table(rows: &[(u64, &str, u64)]) -> Table {
         use crate::table::Label;
         let stride = 32u64;
         let data_len = rows.len() as u64 * stride + 16;
