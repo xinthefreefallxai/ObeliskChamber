@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::merge3::{Plan, Source};
+use crate::merge3::{plan, Conflict, Lists, Pick, Plan, Source};
 use crate::model::{Field, Model, Object, Ref};
 use crate::rows::{RowList, View};
 use crate::table::Table;
@@ -250,6 +250,89 @@ pub fn merge_tables(t0: &Table, ta: &Table, tb: &Table, lists: &[ListPlan]) -> T
     objects.extend(tail);
     let merged = Model { extra: m0.extra, objects, alias_labels: m0.alias_labels.clone() };
     merged.to_table()
+}
+
+/// Shortest row list the merge looks at.
+pub const MIN_ROWS: u64 = 4;
+
+/// The row lists of three copies of a table, paired in order by row size.
+pub fn paired_lists(v0: &View, va: &View, vb: &View) -> Vec<(RowList, RowList, RowList)> {
+    let (l0, la, lb) = (v0.row_lists(MIN_ROWS), va.row_lists(MIN_ROWS), vb.row_lists(MIN_ROWS));
+    let (mut ja, mut jb) = (0, 0);
+    let mut out = Vec::new();
+    for l in l0 {
+        let fa = la[ja..].iter().position(|x| x.stride == l.stride);
+        let fb = lb[jb..].iter().position(|x| x.stride == l.stride);
+        let (Some(ka), Some(kb)) = (fa, fb) else { continue };
+        out.push((l, la[ja + ka].clone(), lb[jb + kb].clone()));
+        ja += ka + 1;
+        jb += kb + 1;
+    }
+    out
+}
+
+/// One conflict of a two-way merge, as the player sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictNote {
+    /// The vanilla row's name and number in its list.
+    pub row: String,
+    pub index: usize,
+    /// "both changed field(s) 0x118" or "A deleted it, B changed it".
+    pub what: String,
+    /// The pick applied, or None when it was left to the default (A's version, or the change over a delete).
+    pub picked: Option<Pick>,
+}
+
+#[derive(Debug, Default)]
+pub struct MergeResult {
+    pub lists: usize,
+    pub rows_from_a: usize,
+    pub rows_from_b: usize,
+    pub agreed: usize,
+    pub field_merges: usize,
+    pub duplicates: usize,
+    pub moved: usize,
+    pub conflicts: Vec<ConflictNote>,
+}
+
+/// Merges two mods' copies of one table against vanilla. `pick` answers a conflict by (row name, row number); None keeps the
+/// default. Lists no mod changed stay as vanilla has them.
+pub fn merge_two(t0: &Table, ta: &Table, tb: &Table, pick: &dyn Fn(&str, usize) -> Option<Pick>) -> (Table, MergeResult) {
+    let (v0, va, vb) = (View::new(t0), View::new(ta), View::new(tb));
+    let pairs = paired_lists(&v0, &va, &vb);
+    let mut r = MergeResult::default();
+    let mut plans: Vec<Plan> = Vec::new();
+    for (l0, la, lb) in &pairs {
+        let mut p = plan(&v0, l0, &va, la, &vb, lb);
+        let lists = Lists { v0: &v0, l0, va: &va, la, vb: &vb, lb };
+        for c in p.conflicts.clone() {
+            let (x, what) = match &c {
+                Conflict::SameField(x, f) => (*x, format!("both changed field(s) {}", f.iter().map(|k| format!("0x{k:x}")).collect::<Vec<_>>().join(", "))),
+                Conflict::ChangedDeleted(x, who) => (*x, format!("{who} deleted it, {} changed it", if *who == 'A' { 'B' } else { 'A' })),
+            };
+            let name = v0.row_name(l0.row_at(x as u64), l0.stride);
+            let w = pick(&name, x);
+            if let Some(w) = w {
+                p.resolve(x, w, &lists);
+            }
+            r.conflicts.push(ConflictNote { row: name, index: x, what, picked: w });
+        }
+        r.rows_from_a += p.rows.iter().filter(|s| matches!(s, Source::A(_))).count();
+        r.rows_from_b += p.rows.iter().filter(|s| matches!(s, Source::B(_))).count();
+        r.agreed += p.agreed;
+        r.field_merges += p.field_merges.len();
+        r.duplicates += p.duplicates;
+        r.moved += p.moved.len();
+        plans.push(p);
+    }
+    let lists: Vec<ListPlan> = pairs
+        .iter()
+        .zip(&plans)
+        .filter(|(_, p)| p.rows.iter().any(|s| !matches!(s, Source::Vanilla(_))) || !p.field_merges.is_empty())
+        .map(|((l0, la, lb), p)| ListPlan { l0: l0.clone(), la: la.clone(), lb: lb.clone(), plan: p })
+        .collect();
+    r.lists = lists.len();
+    (merge_tables(t0, ta, tb, &lists), r)
 }
 
 #[cfg(test)]

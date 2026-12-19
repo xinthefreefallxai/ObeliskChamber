@@ -9,9 +9,11 @@
 //! - `write`: the merged table (vanilla with both mods' planned rows), laid out again.
 //! - `code`: code conflicts in the mods folder (same bytes patched, same hook site, a patch over a site, one function changed
 //!   by several mods).
+//! - `folder`: a whole mods folder: every RomFS clash merged in load order into one more mod, `00-Merged`.
 //! - `model`: a table as named objects (records, arrays, strings), for comparing two copies wherever each put things.
 
 pub mod code;
+pub mod folder;
 pub mod merge3;
 pub mod model;
 pub mod rows;

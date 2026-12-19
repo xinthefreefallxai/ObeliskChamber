@@ -20,9 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use obelisk_modmerge::model::{compare, Model};
-use obelisk_modmerge::merge3::{plan, Conflict, Lists, Pick, Source};
-use obelisk_modmerge::rows::{diff_lists, RowList, View};
-use obelisk_modmerge::write::{merge_tables, ListPlan};
+use obelisk_modmerge::merge3::{plan, Conflict, Pick, Source};
+use obelisk_modmerge::rows::{diff_lists, View};
+use obelisk_modmerge::write::{merge_two, MIN_ROWS};
 use obelisk_modmerge::table::Table;
 
 fn tables_below(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -162,7 +162,6 @@ fn compare_cmd(base: &str, mods: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-const MIN_ROWS: u64 = 4;
 
 fn rows_cmd(p: &str) -> ExitCode {
     let t = match read_table(p) {
@@ -267,21 +266,6 @@ fn plan_cmd(base: &str, a: &str, b: &str) -> ExitCode {
 }
 
 /// Vanilla's lists paired with A's and B's (in order, by row size).
-fn paired_lists(v0: &View, va: &View, vb: &View) -> Vec<(RowList, RowList, RowList)> {
-    let (l0, la, lb) = (v0.row_lists(MIN_ROWS), va.row_lists(MIN_ROWS), vb.row_lists(MIN_ROWS));
-    let (mut ja, mut jb) = (0, 0);
-    let mut out = Vec::new();
-    for l in l0 {
-        let fa = la[ja..].iter().position(|x| x.stride == l.stride);
-        let fb = lb[jb..].iter().position(|x| x.stride == l.stride);
-        let (Some(ka), Some(kb)) = (fa, fb) else { continue };
-        out.push((l, la[ja + ka].clone(), lb[jb + kb].clone()));
-        ja += ka + 1;
-        jb += kb + 1;
-    }
-    out
-}
-
 fn parse_pick(t: &str) -> Option<Pick> {
     match t.to_ascii_lowercase().as_str() {
         "a" => Some(Pick::A),
@@ -317,33 +301,14 @@ fn merge_cmd(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (v0, va, vb) = (View::new(&t0), View::new(&ta), View::new(&tb));
-    let pairs = paired_lists(&v0, &va, &vb);
-    let mut plans: Vec<_> = pairs.iter().map(|(l0, la, lb)| plan(&v0, l0, &va, la, &vb, lb)).collect();
-    let mut picked = 0;
-    for ((l0, la, lb), p) in pairs.iter().zip(plans.iter_mut()) {
-        let lists = Lists { v0: &v0, l0, va: &va, la, vb: &vb, lb };
-        let rows: Vec<usize> = p.sides.keys().copied().collect();
-        for x in rows {
-            let name = v0.row_name(l0.row_at(x as u64), l0.stride);
-            let pick = picks.iter().rev().find(|(r, _)| *r == x.to_string() || *r == name).map(|(_, w)| *w).or(all);
-            if let Some(w) = pick {
-                if p.resolve(x, w, &lists) {
-                    picked += 1;
-                    println!("  picked {:?} for {name} (row {x})", w);
-                }
-            }
+    let choose = |name: &str, x: usize| picks.iter().rev().find(|(r, _)| *r == x.to_string() || r == name).map(|(_, w)| *w).or(all);
+    let (merged, r) = merge_two(&t0, &ta, &tb, &choose);
+    for c in &r.conflicts {
+        match c.picked {
+            Some(w) => println!("  {} (row {}): {}; picked {:?}", c.row, c.index, c.what, w),
+            None => println!("  CONFLICT {} (row {}): {}; default kept", c.row, c.index, c.what),
         }
     }
-    // only lists a mod changed are rewritten
-    let lists: Vec<ListPlan> = pairs
-        .iter()
-        .zip(&plans)
-        .filter(|(_, p)| p.rows.iter().any(|r| !matches!(r, Source::Vanilla(_))) || !p.field_merges.is_empty())
-        .map(|((l0, la, lb), p)| ListPlan { l0: l0.clone(), la: la.clone(), lb: lb.clone(), plan: p })
-        .collect();
-    let conflicts: usize = plans.iter().map(|p| p.conflicts.len()).sum();
-    let merged = merge_tables(&t0, &ta, &tb, &lists);
     let bytes = merged.write();
     if let Err(e) = Table::read(&bytes) {
         eprintln!("the merged table does not read back: {e}");
@@ -353,7 +318,8 @@ fn merge_cmd(args: &[String]) -> ExitCode {
         eprintln!("{out}: {e}");
         return ExitCode::FAILURE;
     }
-    println!("{out}: {} bytes, {} lists merged, {picked} conflicts picked, {conflicts} left (A kept)", bytes.len(), lists.len());
+    let picked = r.conflicts.iter().filter(|c| c.picked.is_some()).count();
+    println!("{out}: {} bytes, {} lists merged, {picked} conflicts picked, {} left (default kept)", bytes.len(), r.lists, r.conflicts.len() - picked);
     ExitCode::SUCCESS
 }
 
@@ -434,6 +400,59 @@ fn code_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--all a|b|both] [--pick <row>=a|b|both]...`
+fn merge_folder_cmd(args: &[String]) -> ExitCode {
+    use obelisk_modmerge::folder::{merge_folder, Outcome};
+    let (dump, mods) = (&args[0], &args[1]);
+    let (mut out, mut first_wins, mut write, mut all) = ("00-Merged".to_string(), true, true, None);
+    let mut picks: Vec<(String, Pick)> = Vec::new();
+    let mut i = 2;
+    while i < args.len() {
+        let (k, v) = (args[i].as_str(), args.get(i + 1));
+        let step = match (k, v) {
+            ("--last-wins", _) => { first_wins = false; 1 }
+            ("--dry-run", _) => { write = false; 1 }
+            ("--out", Some(v)) => { out = v.clone(); 2 }
+            ("--all", Some(v)) => match parse_pick(v) { Some(p) => { all = Some(p); 2 } None => 0 },
+            ("--pick", Some(v)) => match v.rsplit_once('=').and_then(|(r, w)| Some((r.to_string(), parse_pick(w)?))) { Some(p) => { picks.push(p); 2 } None => 0 },
+            _ => 0,
+        };
+        if step == 0 {
+            eprintln!("usage: obelisk-modmerge merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--all a|b|both] [--pick <row>=a|b|both]...");
+            return ExitCode::from(2);
+        }
+        i += step;
+    }
+    let choose = |_: &str, row: &str, x: usize| picks.iter().rev().find(|(r, _)| *r == x.to_string() || r == row).map(|(_, w)| *w).or(all);
+    let rep = match merge_folder(Path::new(dump), Path::new(mods), &out, first_wins, write, &choose) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("{} mods with RomFS files; {} files in two or more mods", rep.mods.len(), rep.files.len());
+    for f in &rep.files {
+        match &f.outcome {
+            Outcome::Merged { steps } => {
+                let n: usize = steps.iter().map(|(_, c)| c.len()).sum();
+                println!("  merged {} ({}): {} conflict(s)", f.path, f.mods.join(" + "), n);
+                for (m, cs) in steps {
+                    for c in cs {
+                        let how = c.picked.map(|w| format!("picked {w:?}")).unwrap_or_else(|| "earlier mod kept".into());
+                        println!("    with {m}: {} (row {}): {}; {how}", c.row, c.index, c.what);
+                    }
+                }
+            }
+            Outcome::WholeFile { why, used } => println!("  not merged {} ({}): {why}; the game uses {used}'s", f.path, f.mods.join(", ")),
+        }
+    }
+    for w in &rep.written {
+        println!("  wrote {}", w.display());
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -445,10 +464,11 @@ fn main() -> ExitCode {
         Some("plan") if args.len() == 4 => plan_cmd(&args[1], &args[2], &args[3]),
         Some("merge") if args.len() >= 5 => merge_cmd(&args[1..]),
         Some("relayout-one") if args.len() == 3 => relayout_one(&args[1], &args[2]),
+        Some("merge-folder") if args.len() >= 3 => merge_folder_cmd(&args[1..]),
         Some("code") if args.len() >= 2 => code_cmd(&args[1..]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>]");
+            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--all a|b|both] [--pick <row>=a|b|both]...");
             ExitCode::from(2)
         }
     }
