@@ -459,12 +459,13 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--out <name>] [--last-wins]`
+/// `refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--run-in <game folder>] [--out <name>] [--last-wins]`
 fn refresh_cmd(args: &[String]) -> ExitCode {
     use obelisk_modmerge::folder::{refresh, Dump, Refresh};
     let (dump, mods) = (Path::new(&args[0]), Path::new(&args[1]));
     let (mut exe, mut cap, mut out, mut first_wins) = (None::<PathBuf>, None::<PathBuf>, None::<String>, true);
     let mut patch: Option<PathBuf> = None;
+    let mut run_in: Option<PathBuf> = None;
     let mut i = 2;
     while i < args.len() {
         let (k, v) = (args[i].as_str(), args.get(i + 1));
@@ -472,23 +473,30 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
             ("--last-wins", _) => { first_wins = false; 1 }
             ("--exe", Some(v)) => { exe = Some(PathBuf::from(v)); 2 }
             ("--capture-to", Some(v)) => { cap = Some(PathBuf::from(v)); 2 }
+            ("--run-in", Some(v)) => { run_in = Some(PathBuf::from(v)); 2 }
             ("--patch", Some(v)) => { patch = Some(PathBuf::from(v)); 2 }
             ("--out", Some(v)) => { out = Some(v.clone()); 2 }
             _ => 0,
         };
         if step == 0 {
-            eprintln!("usage: obelisk-modmerge refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--out <name>] [--last-wins]");
+            eprintln!("usage: obelisk-modmerge refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--run-in <game folder>] [--out <name>] [--last-wins]");
             return ExitCode::from(2);
         }
         i += step;
     }
     let out = out.unwrap_or_else(|| if first_wins { "00-Merged".into() } else { "zz-Merged".into() });
     let cap = cap.unwrap_or_else(|| mods.parent().unwrap_or(Path::new(".")).join("mod_edits_capture"));
-    match refresh(&Dump::new(dump, patch.as_deref()), mods, &out, first_wins, exe.as_deref(), &cap) {
+    // the capture runs in the game's folder (its ini names the mods and RomFS): the exe's own folder unless --run-in says otherwise
+    let run_in = run_in.or_else(|| exe.as_ref().and_then(|e| e.parent().map(Path::to_path_buf))).unwrap_or_else(|| PathBuf::from("."));
+    match refresh(&Dump::new(dump, patch.as_deref()), mods, &out, first_wins, exe.as_deref().map(|e| (e, run_in.as_path())), &cap) {
         Ok(Refresh::NoMerge) => println!("no merged mod ({out}): nothing to do"),
         Ok(Refresh::UpToDate) => println!("{out} is up to date"),
-        Ok(Refresh::Remade { why, captured, report }) => {
+        Ok(Refresh::Recorded) => println!("{out} was made before merges kept a record: recorded the mods as they are now, not made again"),
+        Ok(Refresh::Remade { why, captured, capture_failed, report }) => {
             println!("{out} made again: {why}{}", if captured { " (code mods' edits captured)" } else { "" });
+            if let Some(e) = capture_failed {
+                println!("  code mods' edits not captured ({e}): merged from the data mods; the game runs the code mods' edits itself");
+            }
             for f in &report.files {
                 println!("  {} ({})", f.path, f.mods.join(" + "));
             }

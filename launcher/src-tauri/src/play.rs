@@ -311,7 +311,7 @@ pub fn start(app: &AppHandle, exe: &Path, game_dir: &Path, launcher_dir: &Path, 
         }
         // the merged mod, made again when the mods changed since it was made (mod_merge.rs); it never stops the game from starting
         set_status(&app2, Status { state: "running".into(), message: "Checking the merged mod...".into(), ..Default::default() });
-        if let Some(line) = crate::mod_merge::before_play(&exe, runner.is_empty()) {
+        if let Some(line) = crate::mod_merge::before_play(&exe, &dir, runner.is_empty()) {
             eprintln!("{line}");
         }
         let mut cmd = game_command(&exe, &dir, &launcher_dir, &runner);

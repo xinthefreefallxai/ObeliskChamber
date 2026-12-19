@@ -34,18 +34,21 @@ pub fn job_for(p: &crate::setup::Paths) -> MergeJob {
 
 /// Runs the refresh for the job Play set. `exe` is used to capture code mods' edits only when the game runs natively (`native`): under a
 /// Linux runner the capture would need that runner, so the merge is made from the data mods and the game runs the code mods' edits
-/// as usual. Returns a line for the log, or None when there was nothing to do.
-pub fn before_play(exe: &Path, native: bool) -> Option<String> {
+/// as usual. The capture runs in `game_dir`, where the game runs (its ObeliskChamber.ini names the mods and RomFS). Returns a line for the log, or None when there was nothing to do.
+pub fn before_play(exe: &Path, game_dir: &Path, native: bool) -> Option<String> {
     let job = JOB.lock().unwrap().clone()?;
     let out = if job.first_wins { "00-Merged" } else { "zz-Merged" };
     let dump = Dump::new(&job.romfs, job.patch.as_deref());
-    match refresh(&dump, &job.mods, out, job.first_wins, native.then_some(exe), &job.capture) {
+    match refresh(&dump, &job.mods, out, job.first_wins, native.then_some((exe, game_dir)), &job.capture) {
         Ok(Refresh::NoMerge) | Ok(Refresh::UpToDate) => None,
-        Ok(Refresh::Remade { why, captured, report }) => Some(format!(
-            "mods: {out} made again ({why}{}): {} file(s) merged",
+        Ok(Refresh::Recorded) => Some(format!("mods: {out} was made before merges kept a record; recorded the mods as they are now")),
+        Ok(Refresh::Remade { why, captured, capture_failed, report }) => Some(format!(
+            "mods: {out} made again ({why}{}): {} file(s) merged{}",
             if captured { "; code mods' edits captured" } else { "" },
-            report.written.len()
+            report.written.len(),
+            capture_failed.map(|e| format!("; code mods' edits not captured ({e}), the game runs them itself")).unwrap_or_default()
         )),
-        Err(e) => Some(format!("mods: {out} could not be made again: {e} (the game starts with the earlier merge)")),
+        // a merge that stopped part-way has dropped its list of DLL edits, so the game runs them all itself; the next Play tries again
+        Err(e) => Some(format!("mods: {out} could not be made again: {e} (the next Play tries again)")),
     }
 }

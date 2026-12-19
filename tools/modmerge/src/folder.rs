@@ -318,6 +318,10 @@ pub fn merge_folder(
             if !out_root.join(MARKER).is_file() {
                 return Err(format!("{} exists and is not the merger's own folder; rename it or choose another name", out_root.display()));
             }
+            // if this merge stops part-way: the game must run every DLL edit itself again (no list), and the next refresh must see a
+            // changed record (not a missing one, which is taken as an older merge and only recorded)
+            let _ = fs::remove_file(out_root.join(DLL_EDITS));
+            fs::write(out_root.join(INPUTS), "# merge stopped part-way\nincomplete\n").map_err(|e| e.to_string())?;
             fs::remove_dir_all(out_root.join("romfs")).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|e| e.to_string())?;
         }
     }
@@ -401,8 +405,7 @@ pub fn merge_folder(
     }
     if write && out_root.join(MARKER).is_file() {
         let merged: Vec<String> = rep.files.iter().filter(|f| matches!(f.outcome, Outcome::Merged { .. })).map(|f| f.path.clone()).collect();
-        let state = merge_state(dump_romfs, mods_root, out_name, &merged);
-        fs::write(out_root.join(INPUTS), format!("# What this merge was made from (obelisk-modmerge refresh compares it)\n{}\n", state.join("\n"))).map_err(|e| e.to_string())?;
+        write_inputs(dump_romfs, mods_root, out_name, &merged)?;
         let mut picks = String::from("# Picks this merge used, kept when it is made again (file, row, a|b|both)\n");
         for f in &rep.files {
             if let Outcome::Merged { steps } = &f.outcome {
@@ -428,6 +431,16 @@ pub fn merge_folder(
     Ok(rep)
 }
 
+fn write_inputs(dump_romfs: &Dump, mods_root: &Path, out_name: &str, merged: &[String]) -> Result<(), String> {
+    let state = merge_state(dump_romfs, mods_root, out_name, merged);
+    let p = mods_root.join(out_name).join(INPUTS);
+    fs::write(&p, format!("# What this merge was made from (obelisk-modmerge refresh compares it)\n{}\n", state.join("\n"))).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// Put in a capture folder before the capture run: proof that it is ours, so a later refresh may empty it even when that run
+/// stopped part-way (killed, crashed) and left copies but no list.
+pub const CAPTURE_MARKER: &str = ".obelisk_capture";
+
 /// What `refresh` did.
 #[derive(Debug)]
 pub enum Refresh {
@@ -435,56 +448,90 @@ pub enum Refresh {
     NoMerge,
     UpToDate,
     /// Made again: why, whether code mods' edits were captured for it, and the report.
-    Remade { why: String, captured: bool, report: FolderReport },
+    /// `capture_failed`: capturing code mods' edits failed, so the merge was made from the data mods alone and the game runs the code
+    /// mods' edits itself, as without a merge.
+    Remade { why: String, captured: bool, capture_failed: Option<String>, report: FolderReport },
+    /// A merged mod made before merges kept a record: its record is written from the mods as they are now and it is not made again
+    /// (it has no saved picks, so making it again would lose the picks it was made with).
+    Recorded,
 }
 
 /// Before Play: makes the merged mod again when the mods changed since it was made (a mod or a DLL switched off in mod.ini, a DLL
 /// or its settings updated, a file changed). With `exe` (ObeliskChamber.exe) and code mods that are on, their edits are captured
-/// first into `capture_dir` (`--capture-edits`, which must be outside the mods folder; it is emptied first). The picks the last
-/// merge used are used again.
-pub fn refresh(dump_romfs: &Dump, mods_root: &Path, out_name: &str, first_wins: bool, exe: Option<&Path>, capture_dir: &Path) -> Result<Refresh, String> {
+/// first into `capture_dir` (`--capture-edits`, which must be outside the mods folder; it is emptied first), running the exe in
+/// `run_dir` (the folder the game runs in: its ObeliskChamber.ini says which mods and RomFS). The picks the last merge used are
+/// used again.
+pub fn refresh(dump_romfs: &Dump, mods_root: &Path, out_name: &str, first_wins: bool, exe: Option<(&Path, &Path)>, capture_dir: &Path) -> Result<Refresh, String> {
     let out_root = mods_root.join(out_name);
     if !out_root.join(MARKER).is_file() {
         return Ok(Refresh::NoMerge);
     }
+    if !out_root.join(INPUTS).is_file() {
+        let mut merged = Vec::new();
+        files_below(&out_root.join("romfs"), "", &mut merged);
+        write_inputs(dump_romfs, mods_root, out_name, &merged)?;
+        return Ok(Refresh::Recorded);
+    }
+    // never empty a folder inside the mods folder (a mod's own folder could pass the checks below)
+    let inside = |d: &Path| matches!((d.canonicalize(), mods_root.canonicalize()), (Ok(c), Ok(m)) if c.starts_with(&m));
+    if inside(capture_dir) {
+        return Err(format!("{} is inside the mods folder: capture code mods' edits somewhere else", capture_dir.display()));
+    }
     let Some(why) = changed_since_merge(dump_romfs, mods_root, out_name) else { return Ok(Refresh::UpToDate) };
     let code_on = merge_state(dump_romfs, mods_root, out_name, &[]).iter().any(|l| l.starts_with("code\t"));
     let mut captured = false;
-    if let (true, Some(exe)) = (code_on, exe) {
-        if capture_dir.exists() {
-            let ours = capture_dir.join(DLL_EDITS).is_file() || fs::read_dir(capture_dir).map(|mut d| d.next().is_none()).unwrap_or(false);
-            if !ours {
-                return Err(format!("{} is not empty and holds no capture: choose another folder", capture_dir.display()));
-            }
-            fs::remove_dir_all(capture_dir).map_err(|e| format!("{}: {e}", capture_dir.display()))?;
+    let mut capture_failed = None;
+    if let (true, Some((exe, run_dir))) = (code_on, exe) {
+        match capture(exe, run_dir, capture_dir) {
+            Ok(()) => captured = true,
+            Err(e) => capture_failed = Some(e),
         }
-        fs::create_dir_all(capture_dir).map_err(|e| format!("{}: {e}", capture_dir.display()))?;
-        let mut child = std::process::Command::new(exe)
-            .arg("--capture-edits")
-            .arg(capture_dir)
-            .current_dir(exe.parent().unwrap_or(Path::new(".")))
-            .spawn()
-            .map_err(|e| format!("{}: {e}", exe.display()))?;
-        let t0 = std::time::Instant::now();
-        let status = loop {
-            if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
-                break st;
-            }
-            if t0.elapsed() > std::time::Duration::from_secs(300) {
-                let _ = child.kill();
-                return Err("the game did not finish capturing code mods' edits within 5 minutes (see capture_edits.log)".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        };
-        if !status.success() {
-            return Err(format!("capturing code mods' edits failed ({status}; see capture_edits.log)"));
-        }
-        captured = true;
     }
     let picks = read_picks(&out_root);
     let pick = |path: &str, row: &str, _: usize| picks.iter().rev().find(|(p, r, _)| p.eq_ignore_ascii_case(path) && r == row).map(|(_, _, w)| *w);
     let report = merge_folder(dump_romfs, mods_root, out_name, first_wins, true, if captured { Some(capture_dir) } else { None }, &pick)?;
-    Ok(Refresh::Remade { why, captured, report })
+    Ok(Refresh::Remade { why, captured, capture_failed, report })
+}
+
+/// Runs `exe --capture-edits capture_dir` in `run_dir`, emptying the folder first when it is ours (marker, list, or empty).
+fn capture(exe: &Path, run_dir: &Path, capture_dir: &Path) -> Result<(), String> {
+    if capture_dir.exists() {
+        let ours = capture_dir.join(CAPTURE_MARKER).is_file()
+            || capture_dir.join(DLL_EDITS).is_file()
+            || fs::read_dir(capture_dir).map(|mut d| d.next().is_none()).unwrap_or(false);
+        if !ours {
+            return Err(format!("{} is not empty and holds no capture: choose another folder", capture_dir.display()));
+        }
+        fs::remove_dir_all(capture_dir).map_err(|e| format!("{}: {e}", capture_dir.display()))?;
+    }
+    fs::create_dir_all(capture_dir).map_err(|e| format!("{}: {e}", capture_dir.display()))?;
+    fs::write(capture_dir.join(CAPTURE_MARKER), "Code mods' file edits captured by ObeliskChamber --capture-edits for obelisk-modmerge; emptied before each capture.\n")
+        .map_err(|e| format!("{}: {e}", capture_dir.display()))?;
+    let mut child = std::process::Command::new(exe)
+        .arg("--capture-edits")
+        .arg(capture_dir)
+        .current_dir(run_dir)
+        .spawn()
+        .map_err(|e| format!("{}: {e}", exe.display()))?;
+    let t0 = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break st;
+        }
+        if t0.elapsed() > std::time::Duration::from_secs(300) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("the game did not finish capturing code mods' edits within 5 minutes (see capture_edits.log)".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    if !status.success() {
+        return Err(format!("capturing code mods' edits failed ({status}; see capture_edits.log)"));
+    }
+    if !capture_dir.join(DLL_EDITS).is_file() {
+        return Err("the capture run wrote no list of edits (see capture_edits.log)".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -607,7 +654,50 @@ mod tests {
         let Outcome::Merged { steps } = &report.files[0].outcome else { panic!() };
         assert_eq!(steps[0].1[0].picked, Some(Pick::B));
         assert!(matches!(refresh(&Dump::one(&dump), &mods, "00-Merged", true, None, none).unwrap(), Refresh::UpToDate));
+        // a merge made before records: recorded as it is, not made again (it has no saved picks to make it with)
+        fs::remove_file(mods.join("00-Merged").join(INPUTS)).unwrap();
+        let before = fs::read(&report.written[0]).unwrap();
+        assert!(matches!(refresh(&Dump::one(&dump), &mods, "00-Merged", true, None, none).unwrap(), Refresh::Recorded));
+        assert_eq!(fs::read(&report.written[0]).unwrap(), before);
+        assert!(matches!(refresh(&Dump::one(&dump), &mods, "00-Merged", true, None, none).unwrap(), Refresh::UpToDate));
+        // a capture folder inside the mods folder is refused before anything is emptied
+        put(mods.join("M1/mod.ini"), b"romfs = on\n".to_vec());
+        put(mods.join("Code/mod.ini"), b"exefs = on\n".to_vec());
+        let fake_exe = dir.join("no-such.exe");
+        assert!(refresh(&Dump::one(&dump), &mods, "00-Merged", true, Some((&fake_exe, &dir)), &mods.join("M1")).is_err());
+        assert!(mods.join("M1/romfs/GameData/T.bin").is_file());
+        // a capture that fails (no exe here) still makes the merge again, from the data mods alone
+        let Refresh::Remade { captured, capture_failed, .. } = refresh(&Dump::one(&dump), &mods, "00-Merged", true, Some((&fake_exe, &dir)), &dir.join("cap")).unwrap() else { panic!() };
+        assert!(!captured && capture_failed.is_some());
+        assert!(dir.join("cap").join(CAPTURE_MARKER).is_file());
+        // a folder left part-way by a stopped capture (copies, no list) is ours by its marker and emptied next time
+        put(dir.join("cap/Code/Code.dll/romfs/x.bin"), b"half".to_vec());
+        put(mods.join("Code/exefs/Code.ini"), b"feature = again".to_vec());
+        let Refresh::Remade { capture_failed, .. } = refresh(&Dump::one(&dump), &mods, "00-Merged", true, Some((&fake_exe, &dir)), &dir.join("cap")).unwrap() else { panic!() };
+        assert!(!capture_failed.unwrap().contains("choose another folder"));
+        assert!(!dir.join("cap/Code").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_merge_that_stops_part_way_drops_its_dll_list_and_counts_as_changed() {
+        let dir = std::env::temp_dir().join(format!("obmm_stop_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (dump, mods) = (dir.join("romfs"), dir.join("mods"));
+        let v = [(1, "A", 7), (2, "B", 3), (3, "C", 9)];
+        let put = |p: PathBuf, b: Vec<u8>| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b).unwrap();
+        };
+        put(dump.join("GameData/T.bin"), row_table(&v).write());
+        put(mods.join("M1/romfs/GameData/T.bin"), row_table(&[v[0], (2, "B", 5), v[2]]).write());
+        put(mods.join("M2/romfs/GameData/T.bin"), row_table(&[v[0], v[1], (3, "C", 1)]).write());
+        merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, None, &|_, _, _| None).unwrap();
+        put(mods.join("00-Merged").join(DLL_EDITS), b"Code\tCode.dll\t/gamedata/t.bin\t0\n".to_vec());
+        // a capture folder that does not read stops the merge after the old merge was cleared
+        assert!(merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, Some(&dir.join("missing")), &|_, _, _| None).is_err());
+        assert!(!mods.join("00-Merged").join(DLL_EDITS).exists());
+        assert!(changed_since_merge(&Dump::one(&dump), &mods, "00-Merged").is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
