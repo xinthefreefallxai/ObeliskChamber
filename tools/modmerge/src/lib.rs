@@ -7,8 +7,11 @@
 //! - `rows`: row lists found from the pointer layout, and a line-by-line diff of two copies.
 //! - `merge3`: two mods' changes to one row list set against each other (conflicts, field merges, where added rows go).
 //! - `write`: the merged table (vanilla with both mods' planned rows), laid out again.
+//! - `code`: code conflicts in the mods folder (same bytes patched, same hook site, a patch over a site, one function changed
+//!   by several mods).
 //! - `model`: a table as named objects (records, arrays, strings), for comparing two copies wherever each put things.
 
+pub mod code;
 pub mod merge3;
 pub mod model;
 pub mod rows;

@@ -1,0 +1,574 @@
+//! Code conflicts between installed mods: patches that write the same bytes, hook sites two mods add, a patch over another mod's
+//! site, and (given the game's function list) two mods changing or hooking the same function.
+//!
+//! This reads the mods folder only, before any Set up, so the launcher can show it as soon as mods are installed. Set up's own
+//! record (game-build/release/fefw_build.py, ObeliskChamber_setup_conflicts.json) stays the word on what was built; the rules
+//! here follow it: mod folders as find_mod_dirs finds them, name order ignoring case (the later mod's bytes win), `.ips` /
+//! `.ips32` named by build ID, `.pchtxt` read as Eden's IPSwitchCompiler reads it unless the mod's mod.ini says
+//! `patch_rules = recomp`, `.sites` lines `<kind> <guest address>` under `@nsobid <id>`.
+//! Patch offsets count from the start of the uncompressed code file with its 0x100-byte header, as on Atmosphere and Eden, so
+//! main's guest address is 0x7100000000 + offset - 0x100.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const MAIN_BASE: u64 = 0x71_0000_0000;
+const NSO_HEADER: u64 = 0x100;
+
+/// One mod's patch file and the byte ranges it writes: (file offset, length).
+#[derive(Debug, Clone)]
+pub struct PatchFile {
+    pub mod_name: String,
+    pub file: String,
+    /// Build ID it is for, lower-case hex padded with zeros to 64 digits.
+    pub build: String,
+    pub ranges: Vec<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Site {
+    pub mod_name: String,
+    pub at: String,
+    pub kind: String,
+    pub build: String,
+    pub addr: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub mods: Vec<String>,
+    pub patches: Vec<PatchFile>,
+    pub sites: Vec<Site>,
+    /// Files that could not be read, with why.
+    pub problems: Vec<String>,
+}
+
+pub fn norm_build(text: &str) -> Option<String> {
+    let t = text.trim().to_ascii_lowercase();
+    if t.len() < 16 || t.len() > 64 || !t.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("{t:0<64}"))
+}
+
+/// The mods below `root` as the runtime finds them: a folder with romfs/, romfslite/, romfs_ext/ or exefs/ is a mod; names
+/// starting with -, _ or . are off; up to four levels down (title ID folders). Sorted by name ignoring case.
+pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
+    fn walk(d: &Path, name: &str, depth: u32, out: &mut Vec<(String, PathBuf)>) {
+        if depth > 0 && ["romfs", "romfslite", "romfs_ext", "exefs"].iter().any(|k| d.join(k).is_dir()) {
+            out.push((name.to_string(), d.to_path_buf()));
+            return;
+        }
+        if depth >= 4 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(d) else { return };
+        let mut subs: Vec<_> = rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        subs.sort();
+        for s in subs {
+            if s.is_empty() || "-_.".contains(s.chars().next().unwrap()) {
+                continue;
+            }
+            let n = if name.is_empty() { s.clone() } else { format!("{name}/{s}") };
+            walk(&d.join(&s), &n, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, "", 0, &mut out);
+    out.sort_by_key(|(n, _)| n.to_lowercase());
+    out
+}
+
+fn mod_rules_recomp(d: &Path) -> bool {
+    let Ok(t) = fs::read_to_string(d.join("mod.ini")) else { return false };
+    t.lines().any(|l| {
+        let l = l.split(['#', ';']).next().unwrap_or("");
+        let mut kv = l.splitn(2, '=');
+        kv.next().map(|k| k.trim().eq_ignore_ascii_case("patch_rules")).unwrap_or(false)
+            && kv.next().map(|v| v.trim().eq_ignore_ascii_case("recomp")).unwrap_or(false)
+    })
+}
+
+/// IPS (PATCH..EOF) or IPS32 (IPS32..EEOF) records as (offset, length).
+pub fn parse_ips(b: &[u8]) -> Result<Vec<(u64, u64)>, String> {
+    let (osz, end, mut p) = if b.starts_with(b"IPS32") {
+        (4usize, &b"EEOF"[..], 5usize)
+    } else if b.starts_with(b"PATCH") {
+        (3, &b"EOF"[..], 5)
+    } else {
+        return Err("not an IPS patch (no PATCH or IPS32 header)".into());
+    };
+    let mut out = Vec::new();
+    loop {
+        if b.get(p..p + end.len()) == Some(end) && p + end.len() + 3 >= b.len() {
+            return Ok(out);
+        }
+        if p + osz + 2 > b.len() {
+            return Err(format!("ends without {}", String::from_utf8_lossy(end)));
+        }
+        let off = b[p..p + osz].iter().fold(0u64, |a, &c| a << 8 | c as u64);
+        let size = u16::from_be_bytes([b[p + osz], b[p + osz + 1]]) as u64;
+        p += osz + 2;
+        if size == 0 {
+            if p + 3 > b.len() {
+                return Err("an RLE record is cut short".into());
+            }
+            out.push((off, u16::from_be_bytes([b[p], b[p + 1]]) as u64));
+            p += 3;
+        } else {
+            if p + size as usize > b.len() {
+                return Err(format!("a record at 0x{off:x} is cut short"));
+            }
+            out.push((off, size));
+            p += size as usize;
+        }
+    }
+}
+
+fn strip_comment(raw: &str, emulator: bool) -> &str {
+    let b = raw.as_bytes();
+    let mut q: Option<u8> = None;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' && q.is_some() {
+            i += 2;
+            continue;
+        }
+        if c == b'"' || (emulator && c == b'\'') {
+            q = if q == Some(c) { None } else { q.or(Some(c)) };
+        } else if q.is_none() && c == b'/' && (emulator || b.get(i + 1) == Some(&b'/')) {
+            return raw[..i].trim();
+        } else if q.is_none() && emulator && c == b'#' && i > 0 {
+            return raw[..i].trim();
+        }
+        i += 1;
+    }
+    raw.trim()
+}
+
+/// C strtoll(text, 0, 0): Eden's offset_shift.
+fn c_strtoll(text: &str) -> i64 {
+    let mut t = text.trim_start();
+    let mut sign = 1i128;
+    if let Some(r) = t.strip_prefix('-') {
+        sign = -1;
+        t = r;
+    } else if let Some(r) = t.strip_prefix('+') {
+        t = r;
+    }
+    let (base, rest) = if (t.starts_with("0x") || t.starts_with("0X")) && t[2..].chars().next().is_some_and(|c| c.is_ascii_hexdigit()) {
+        (16, &t[2..])
+    } else if t.starts_with('0') {
+        (8, t)
+    } else {
+        (10, t)
+    };
+    let mut n: i128 = 0;
+    for c in rest.chars() {
+        let Some(d) = c.to_digit(base) else { break };
+        n = (n * base as i128 + d as i128).min(1 << 64);
+    }
+    (sign * n).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+/// Byte length a pchtxt value writes, or None when it is neither "a string" nor hex bytes.
+fn value_len(val: &str, emulator: bool) -> Option<u64> {
+    let first = val.as_bytes()[0];
+    if first == b'"' || (emulator && first == b'\'') {
+        if val.len() < 2 || !val.ends_with(first as char) {
+            return None;
+        }
+        let body = &val.as_bytes()[1..val.len() - 1];
+        let mut n = 0u64;
+        let mut i = 0;
+        while i < body.len() {
+            i += if body[i] == b'\\' && i + 1 < body.len() { 2 } else { 1 };
+            n += 1;
+        }
+        return Some(n);
+    }
+    let hx: String = if emulator { val.split_whitespace().last()?.to_string() } else { val.split_whitespace().collect() };
+    if hx.is_empty() || hx.len() % 2 != 0 || !hx.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hx.len() as u64 / 2)
+}
+
+/// A .pchtxt file's build ID (the last @nsobid- line on Eden's rules, the first otherwise) and the ranges it writes.
+pub fn parse_pchtxt(text: &str, emulator: bool) -> (Option<String>, Vec<(u64, u64)>) {
+    let mut out = Vec::new();
+    let mut shift: i64 = 0;
+    let mut enabled = if emulator { None } else { Some(true) };
+    let mut bid: Option<String> = None;
+    for raw in text.lines() {
+        let line = strip_comment(raw, emulator);
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if let Some(id) = low.strip_prefix("@nsobid-") {
+            if emulator || bid.is_none() {
+                bid = Some(id.trim().to_string());
+            }
+            continue;
+        }
+        match low.as_str() {
+            "@stop" => break,
+            "@enabled" => {
+                enabled = Some(true);
+                continue;
+            }
+            "@disabled" => {
+                enabled = Some(false);
+                continue;
+            }
+            _ => {}
+        }
+        if low.starts_with("@flag") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 && parts[1].eq_ignore_ascii_case("offset_shift") {
+                shift = if emulator {
+                    c_strtoll(parts[2])
+                } else {
+                    let v = parts[2];
+                    let (neg, body) = v.strip_prefix('-').map(|b| (true, b)).unwrap_or((false, v));
+                    let body = body.strip_prefix("0x").or(body.strip_prefix("0X")).unwrap_or(body);
+                    i64::from_str_radix(body, 16).map(|n| if neg { -n } else { n }).unwrap_or(shift)
+                };
+            }
+            continue;
+        }
+        if low.starts_with('@') {
+            continue;
+        }
+        let body = line.strip_prefix("0x").or(line.strip_prefix("0X")).unwrap_or(line);
+        let digits = body.bytes().take_while(|c| c.is_ascii_hexdigit()).count();
+        if digits == 0 || !body[digits..].starts_with(char::is_whitespace) {
+            continue;
+        }
+        let val = body[digits..].trim();
+        let Some(len) = value_len(val, emulator) else { continue };
+        if enabled != Some(true) {
+            continue;
+        }
+        let Ok(a) = u64::from_str_radix(&body[..digits], 16) else { continue };
+        let addr = if emulator { ((a.min(0xFFFF_FFFF) as i64).wrapping_add(shift) as u64) & 0xFFFF_FFFF } else { (a as i64 + shift) as u64 };
+        out.push((addr, len));
+    }
+    (bid, out)
+}
+
+fn files_below(d: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(d) else { return };
+    let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    for p in v {
+        if p.is_dir() {
+            files_below(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
+/// Reads every mod's exefs patches and sites.
+pub fn scan(mods_root: &Path) -> Scan {
+    let mut s = Scan::default();
+    for (name, d) in find_mods(mods_root) {
+        s.mods.push(name.clone());
+        let ex = d.join("exefs");
+        if !ex.is_dir() {
+            continue;
+        }
+        let emulator = !mod_rules_recomp(&d);
+        let mut files = Vec::new();
+        files_below(&ex, &mut files);
+        for f in files {
+            let rel = f.strip_prefix(&d).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+            let where_ = format!("{name}/{rel}");
+            let fname = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let lower = fname.to_lowercase();
+            let stem = fname.split('.').next().unwrap_or("");
+            if lower.ends_with(".ips") || lower.ends_with(".ips32") {
+                let Some(build) = norm_build(stem) else {
+                    s.problems.push(format!("{where_}: the name is not a build ID"));
+                    continue;
+                };
+                match fs::read(&f).map_err(|e| e.to_string()).and_then(|b| parse_ips(&b)) {
+                    Ok(ranges) => s.patches.push(PatchFile { mod_name: name.clone(), file: where_, build, ranges }),
+                    Err(e) => s.problems.push(format!("{where_}: {e}")),
+                }
+            } else if lower.ends_with(".pchtxt") {
+                let Ok(t) = fs::read(&f) else {
+                    s.problems.push(format!("{where_}: cannot be read"));
+                    continue;
+                };
+                let (bid, ranges) = parse_pchtxt(&String::from_utf8_lossy(&t), emulator);
+                match bid.as_deref().and_then(norm_build) {
+                    Some(build) => s.patches.push(PatchFile { mod_name: name.clone(), file: where_, build, ranges }),
+                    None => s.problems.push(format!("{where_}: no usable @nsobid- line")),
+                }
+            } else if lower.ends_with(".sites") && f.parent() == Some(ex.as_path()) {
+                let Ok(t) = fs::read(&f) else { continue };
+                let t = String::from_utf8_lossy(&t);
+                let mut build = None;
+                let mut recs = Vec::new();
+                for (ln, line) in t.lines().enumerate() {
+                    let w: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
+                    match w.as_slice() {
+                        [] => {}
+                        [k, id] if k.eq_ignore_ascii_case("@nsobid") => build = norm_build(id),
+                        [kind @ ("inline" | "midhook" | "entryhook"), a] => {
+                            if let Ok(addr) = u64::from_str_radix(a.trim_start_matches("0x").trim_start_matches("0X"), 16) {
+                                recs.push((format!("{where_}:{}", ln + 1), kind.to_string(), addr));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                match build {
+                    Some(b) => s.sites.extend(recs.into_iter().map(|(at, kind, addr)| Site { mod_name: name.clone(), at, kind, build: b.clone(), addr })),
+                    None => s.problems.push(format!("{where_}: no @nsobid line")),
+                }
+            }
+        }
+    }
+    s
+}
+
+/// Two mods writing the same bytes of one code file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteClash {
+    pub build: String,
+    /// The mod applied first and the one applied later (whose bytes win), with their files.
+    pub first: (String, String),
+    pub later: (String, String),
+    /// First clashing offset and how many bytes clash in all.
+    pub at: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedSite {
+    pub addr: u64,
+    /// (mod, kind, file:line) for each mod that adds it, in load order.
+    pub by: Vec<(String, String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchOverSite {
+    pub addr: u64,
+    pub site: (String, String),
+    pub patch: (String, String),
+}
+
+/// A game function two or more mods change (patch bytes in it) or hook (a site in it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedFunction {
+    pub start: u64,
+    /// (mod, "patch" | site kind, file) per mod and way, in load order.
+    pub by: Vec<(String, String, String)>,
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub byte_clashes: Vec<ByteClash>,
+    pub shared_sites: Vec<SharedSite>,
+    pub patches_over_sites: Vec<PatchOverSite>,
+    pub shared_functions: Vec<SharedFunction>,
+}
+
+/// Function starts from a list: hex addresses, or any `f_<hex>` names (the lifter's funcs.h), one or more per line.
+pub fn read_function_starts(text: &str) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    for tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        let h = tok.strip_prefix("f_").or(tok.strip_prefix("0x")).unwrap_or(tok);
+        if h.len() >= 8 && h.len() <= 16 && h.bytes().all(|c| c.is_ascii_hexdigit()) {
+            if let Ok(v) = u64::from_str_radix(h, 16) {
+                if v >= MAIN_BASE {
+                    out.insert(v);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>) -> Report {
+    let mut r = Report::default();
+    let order: BTreeMap<&str, usize> = s.mods.iter().enumerate().map(|(i, m)| (m.as_str(), i)).collect();
+    // byte clashes: every pair of records from different mods in one code file
+    let mut by_build: BTreeMap<&str, Vec<(u64, u64, usize)>> = BTreeMap::new();
+    for (pi, p) in s.patches.iter().enumerate() {
+        for &(o, l) in &p.ranges {
+            if l > 0 {
+                by_build.entry(&p.build).or_default().push((o, o + l, pi));
+            }
+        }
+    }
+    let mut clash: BTreeMap<(String, usize, usize), (u64, u64)> = BTreeMap::new();
+    for (b, recs) in by_build.iter_mut() {
+        recs.sort();
+        let mut open: Vec<(u64, u64, usize)> = Vec::new();
+        for &(o, e, pi) in recs.iter() {
+            open.retain(|&(_, oe, _)| oe > o);
+            for &(oo, oe, opi) in &open {
+                let (pa, pb) = (&s.patches[opi], &s.patches[pi]);
+                if pa.mod_name == pb.mod_name {
+                    continue;
+                }
+                let (f, l) = if order[pa.mod_name.as_str()] <= order[pb.mod_name.as_str()] { (opi, pi) } else { (pi, opi) };
+                let ent = clash.entry((b.to_string(), f, l)).or_insert((u64::MAX, 0));
+                ent.0 = ent.0.min(o.max(oo));
+                ent.1 += e.min(oe) - o.max(oo);
+            }
+            open.push((o, e, pi));
+        }
+    }
+    for ((build, f, l), (at, bytes)) in clash {
+        let (pf, pl) = (&s.patches[f], &s.patches[l]);
+        r.byte_clashes.push(ByteClash { build, first: (pf.mod_name.clone(), pf.file.clone()), later: (pl.mod_name.clone(), pl.file.clone()), at, bytes });
+    }
+    // sites: only those for main's build when it is known
+    let main_ok = |b: &str| main_build.map_or(true, |m| m == b);
+    let mut sites_at: BTreeMap<u64, Vec<&Site>> = BTreeMap::new();
+    for st in s.sites.iter().filter(|st| main_ok(&st.build)) {
+        sites_at.entry(st.addr).or_default().push(st);
+    }
+    for (&addr, v) in &sites_at {
+        let mods: BTreeSet<&str> = v.iter().map(|st| st.mod_name.as_str()).collect();
+        if mods.len() > 1 {
+            r.shared_sites.push(SharedSite { addr, by: v.iter().map(|st| (st.mod_name.clone(), st.kind.clone(), st.at.clone())).collect() });
+        }
+    }
+    // patches over another mod's site, and functions touched by several mods (main only: sites are in main)
+    let site_builds: BTreeSet<&str> = s.sites.iter().map(|st| st.build.as_str()).collect();
+    let mut fn_by: BTreeMap<u64, Vec<(String, String, String)>> = BTreeMap::new();
+    let func_of = |a: u64| functions.range(..=a).next_back().copied();
+    for p in &s.patches {
+        let is_main = main_build.map_or(site_builds.contains(p.build.as_str()), |m| m == p.build);
+        if !is_main {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        for &(o, l) in &p.ranges {
+            if o + l <= NSO_HEADER || l == 0 {
+                continue;
+            }
+            let (ga, ge) = (MAIN_BASE + o.max(NSO_HEADER) - NSO_HEADER, MAIN_BASE + o + l - NSO_HEADER);
+            for (&addr, v) in sites_at.range(ga.saturating_sub(3)..ge) {
+                if addr + 4 > ga {
+                    for st in v.iter().filter(|st| st.mod_name != p.mod_name) {
+                        r.patches_over_sites.push(PatchOverSite { addr, site: (st.mod_name.clone(), st.at.clone()), patch: (p.mod_name.clone(), p.file.clone()) });
+                    }
+                }
+            }
+            if !functions.is_empty() {
+                let mut f = func_of(ga);
+                while let Some(fs) = f {
+                    if fs >= ge || !seen.insert(fs) {
+                        break;
+                    }
+                    fn_by.entry(fs).or_default().push((p.mod_name.clone(), "patch".into(), p.file.clone()));
+                    f = functions.range(fs + 1..).next().copied();
+                }
+            }
+        }
+    }
+    r.patches_over_sites.dedup();
+    if !functions.is_empty() {
+        for (&addr, v) in &sites_at {
+            if let Some(fs) = func_of(addr) {
+                for st in v {
+                    fn_by.entry(fs).or_default().push((st.mod_name.clone(), st.kind.clone(), st.at.clone()));
+                }
+            }
+        }
+    }
+    for (start, mut v) in fn_by {
+        v.sort_by_key(|(m, _, _)| order.get(m.as_str()).copied().unwrap_or(usize::MAX));
+        v.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        let mods: BTreeSet<&str> = v.iter().map(|(m, _, _)| m.as_str()).collect();
+        if mods.len() > 1 {
+            r.shared_functions.push(SharedFunction { start, by: v });
+        }
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BID: &str = "DB93B0125F4850601D61C3EDDE012F8EB2ECFE77";
+
+    #[test]
+    fn ips_and_ips32_records() {
+        let mut b = b"PATCH".to_vec();
+        b.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x04, 1, 2, 3, 4]);
+        b.extend_from_slice(&[0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x10, 0xff]);
+        b.extend_from_slice(b"EOF");
+        assert_eq!(parse_ips(&b).unwrap(), vec![(0x100, 4), (0x200, 0x10)]);
+        let mut b = b"IPS32".to_vec();
+        b.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 9, 9]);
+        b.extend_from_slice(b"EEOF");
+        assert_eq!(parse_ips(&b).unwrap(), vec![(0x1000000, 2)]);
+        assert!(parse_ips(b"PATCH\x00\x01").is_err());
+    }
+
+    #[test]
+    fn pchtxt_blocks_shift_and_values() {
+        let t = format!("@nsobid-{BID}\n@flag offset_shift 0x100\n00000010 AABB\n@enabled\n00000020 1F2003D5 // nop\n00000030 \"ab\"\n@disabled\n00000040 00\n");
+        let (bid, r) = parse_pchtxt(&t, true);
+        assert_eq!(bid, Some(BID.to_lowercase()));
+        // Eden: nothing before the first block applies
+        assert_eq!(r, vec![(0x120, 4), (0x130, 2)]);
+        let (_, r) = parse_pchtxt(&t, false);
+        assert_eq!(r, vec![(0x110, 2), (0x120, 4), (0x130, 2)]);
+    }
+
+    fn mods(dir: &Path, files: &[(&str, &[u8])]) {
+        for (p, b) in files {
+            let f = dir.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, b).unwrap();
+        }
+    }
+
+    #[test]
+    fn report_finds_clashes_sites_and_functions() {
+        let dir = std::env::temp_dir().join(format!("obmm_code_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let p1 = format!("@nsobid-{BID}\n@enabled\n00001000 1F2003D51F2003D5\n");
+        let p2 = format!("@nsobid-{BID}\n@enabled\n00001004 C0035FD6\n00002000 00\n00003112 0000\n");
+        let s1 = format!("@nsobid {BID}\nentryhook 0x7100002000\nmidhook 0x7100003010\n");
+        let s2 = format!("@nsobid {BID}\nentryhook 0x7100002000\n");
+        let s3 = format!("@nsobid {BID}\nmidhook 0x7100003020\n");
+        mods(&dir, &[
+            ("A mod/exefs/a.pchtxt", p1.as_bytes()),
+            ("B mod/exefs/b.pchtxt", p2.as_bytes()),
+            ("A mod/exefs/a.sites", s1.as_bytes()),
+            ("C mod/exefs/c.sites", s2.as_bytes()),
+            ("D mod/exefs/d.sites", s3.as_bytes()),
+            ("_off/exefs/x.sites", s2.as_bytes()),
+        ]);
+        let s = scan(&dir);
+        assert_eq!(s.mods, vec!["A mod", "B mod", "C mod", "D mod"]);
+        assert!(s.problems.is_empty(), "{:?}", s.problems);
+        let funcs = read_function_starts("void f_7100000f00(Ctx*);\nvoid f_7100001f00(Ctx*);\nvoid f_7100003000(Ctx*);\nvoid f_7100004000(Ctx*);");
+        let r = report(&s, None, &funcs);
+        assert_eq!(r.byte_clashes.len(), 1);
+        let c = &r.byte_clashes[0];
+        assert_eq!((c.first.0.as_str(), c.later.0.as_str(), c.at, c.bytes), ("A mod", "B mod", 0x1004, 4));
+        assert_eq!(r.shared_sites.len(), 1);
+        assert_eq!(r.shared_sites[0].addr, 0x7100002000);
+        // B's byte at file 0x2000 is guest 0x7100001f00: no site there; file 0x3112 is inside A's midhook at 0x7100003010
+        assert_eq!(r.patches_over_sites, vec![PatchOverSite { addr: 0x7100003010, site: ("A mod".into(), "A mod/exefs/a.sites:3".into()), patch: ("B mod".into(), "B mod/exefs/b.pchtxt".into()) }]);
+        let starts: Vec<u64> = r.shared_functions.iter().map(|f| f.start).collect();
+        // 0x7100000f00: A and B patch it; 0x7100001f00: A and C hook 0x7100002000, B patches; 0x7100003000: A and D hook it
+        assert_eq!(starts, vec![0x7100000f00, 0x7100001f00, 0x7100003000]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

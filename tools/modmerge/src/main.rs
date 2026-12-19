@@ -337,6 +337,61 @@ fn relayout_one(inp: &str, out: &str) -> ExitCode {
     }
 }
 
+/// `code <mods folder> [--main <build id>] [--functions <file>]`: code conflicts between the installed mods.
+fn code_cmd(args: &[String]) -> ExitCode {
+    use obelisk_modmerge::code::{norm_build, read_function_starts, report, scan};
+    let mut main_build = None;
+    let mut funcs = std::collections::BTreeSet::new();
+    let mut i = 1;
+    while i < args.len() {
+        match (args[i].as_str(), args.get(i + 1)) {
+            ("--main", Some(b)) => main_build = norm_build(b),
+            ("--functions", Some(f)) => match std::fs::read_to_string(f) {
+                Ok(t) => funcs = read_function_starts(&t),
+                Err(e) => {
+                    eprintln!("{f}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            _ => {
+                eprintln!("usage: obelisk-modmerge code <mods folder> [--main <build id>] [--functions <file>]");
+                return ExitCode::from(2);
+            }
+        }
+        i += 2;
+    }
+    let s = scan(Path::new(&args[0]));
+    println!("{} mods, {} patch files, {} hook sites{}", s.mods.len(), s.patches.len(), s.sites.len(),
+             if funcs.is_empty() { String::new() } else { format!(", {} game functions", funcs.len()) });
+    for p in &s.problems {
+        println!("  note: {p}");
+    }
+    let r = report(&s, main_build.as_deref(), &funcs);
+    println!("same bytes patched by two mods: {}", r.byte_clashes.len());
+    for c in &r.byte_clashes {
+        println!("  {} bytes from offset 0x{:x}: {} ({}) then {} ({}) - {} wins", c.bytes, c.at, c.first.0, c.first.1, c.later.0, c.later.1, c.later.0);
+    }
+    println!("hook sites two mods add: {}", r.shared_sites.len());
+    for x in &r.shared_sites {
+        let by: Vec<String> = x.by.iter().map(|(m, k, at)| format!("{m} {k} ({at})")).collect();
+        println!("  0x{:x}: {}", x.addr, by.join(", "));
+    }
+    println!("patches over another mod's hook site: {}", r.patches_over_sites.len());
+    for x in &r.patches_over_sites {
+        println!("  0x{:x}: {} ({}) patches {}'s site ({})", x.addr, x.patch.0, x.patch.1, x.site.0, x.site.1);
+    }
+    if funcs.is_empty() {
+        println!("functions changed by several mods: not checked (pass --functions <funcs.h or list>)");
+    } else {
+        println!("functions changed or hooked by several mods: {}", r.shared_functions.len());
+        for x in &r.shared_functions {
+            let by: Vec<String> = x.by.iter().map(|(m, k, at)| format!("{m} {k} ({at})")).collect();
+            println!("  f_{:x}: {}", x.start, by.join(", "));
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -348,9 +403,10 @@ fn main() -> ExitCode {
         Some("plan") if args.len() == 4 => plan_cmd(&args[1], &args[2], &args[3]),
         Some("merge") if args.len() == 5 => merge_cmd(&args[1], &args[2], &args[3], &args[4]),
         Some("relayout-one") if args.len() == 3 => relayout_one(&args[1], &args[2]),
+        Some("code") if args.len() >= 2 => code_cmd(&args[1..]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> | relayout-one <in.bin> <out.bin>");
+            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>]");
             ExitCode::from(2)
         }
     }
