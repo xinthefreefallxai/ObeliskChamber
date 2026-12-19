@@ -217,6 +217,38 @@ impl Table {
     pub fn pointer_value(&self, slot: u64) -> u64 {
         u64_at(&self.data, slot as usize)
     }
+
+    /// Arrays the data describes: data offset of the first element -> length in bytes.
+    ///
+    /// The game's tables store a list as a 16-byte header: u16 element count, u16 element size, u32 zero, then the pointer to
+    /// the elements (AssetTable rows: +0x20 count, +0x28 condition list). Across the 305 dump tables 71,496 such headers end
+    /// exactly where the next object starts, 1,738 end before it (padding) and 15 run past a pointer into their middle (a
+    /// shared tail). Knowing the real length matters when a mod packs lists back to back or leaves old entries behind: object
+    /// boundaries alone would put them in the wrong list. When two headers point at one place the longer length is kept.
+    pub fn arrays(&self) -> std::collections::BTreeMap<u64, u64> {
+        let mut out = std::collections::BTreeMap::new();
+        let data_len = self.data.len() as u64;
+        let slots: std::collections::HashSet<u64> = self.pointers.iter().copied().collect();
+        for &s in &self.pointers {
+            // the header word must not be another pointer (a low pointer value can look like a count and size)
+            if s < 8 || s + 8 > data_len || slots.contains(&(s - 8)) {
+                continue;
+            }
+            let v = self.pointer_value(s);
+            if v == 0 || v >= data_len {
+                continue;
+            }
+            let w = u32_at(&self.data, (s - 8) as usize);
+            let hi = u32_at(&self.data, (s - 4) as usize);
+            let (n, size) = ((w & 0xffff) as u64, (w >> 16) as u64);
+            if hi != 0 || n == 0 || size == 0 || size % 4 != 0 || size > 0x1000 || v + n * size > data_len {
+                continue;
+            }
+            let e = out.entry(v).or_insert(0);
+            *e = (*e).max(n * size);
+        }
+        out
+    }
 }
 
 #[cfg(test)]

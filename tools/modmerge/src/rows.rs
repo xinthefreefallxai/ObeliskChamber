@@ -35,6 +35,8 @@ pub struct View<'a> {
     pub starts: BTreeSet<u64>,
     /// Data offsets pointers point to (labels not counted).
     pub targets: BTreeSet<u64>,
+    /// Arrays with a count header (Table::arrays): first element -> length in bytes.
+    pub arrays: std::collections::BTreeMap<u64, u64>,
     pool: u64,
     names: Vec<u8>,
 }
@@ -55,7 +57,7 @@ impl<'a> View<'a> {
             starts.insert(l.at as u64);
         }
         let pool = (t.data.len() + t.pointers.len() * 8 + t.labels.len() * 8) as u64;
-        View { t, slots, starts, targets, pool, names: t.names_block().into_owned() }
+        View { t, slots, starts, targets, arrays: t.arrays(), pool, names: t.names_block().into_owned() }
     }
 
     /// The string a pointer value points to, when it points into the name block.
@@ -71,7 +73,11 @@ impl<'a> View<'a> {
     }
 
     /// Where the object starting at `at` ends: the next object start (or the end of the data).
+    /// An array with a count header ends after its last element, whatever follows it.
     pub fn object_end(&self, at: u64) -> u64 {
+        if let Some(&len) = self.arrays.get(&at) {
+            return at + len;
+        }
         self.starts.range(at + 1..).next().copied().unwrap_or(self.data_len())
     }
 

@@ -86,9 +86,13 @@ impl Model {
                 starts.insert(l.at as u64);
             }
         }
+        // a pointer into the middle of a counted array (a shared tail) refers inside it rather than cutting it in two, so the
+        // array moves and copies whole
+        let arrays = t.arrays();
+        let inside_array = |v: u64| arrays.range(..v).next_back().is_some_and(|(&a, &len)| v < a + len);
         for &s in &slots {
             let v = t.pointer_value(s);
-            if v < data_len {
+            if v < data_len && !(inside_array(v) && !starts.contains(&v)) {
                 starts.insert(v);
             }
         }
@@ -345,4 +349,25 @@ mod tests {
         assert_eq!(c.changed.get("ID_B"), Some(&Some(vec![0])));
         assert!(c.added.is_empty() && c.removed.is_empty());
     }
+    #[test]
+    fn a_counted_array_stays_whole_when_something_points_into_it() {
+        use crate::table::Table;
+        // 0x00: header (count 2, size 0x10) + pointer to 0x20; 0x10: plain pointer to 0x30 (the array's second element)
+        let mut data = Vec::new();
+        data.extend_from_slice(&(2u32 | 0x10 << 16).to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0x20u64.to_le_bytes());
+        data.extend_from_slice(&7u64.to_le_bytes());
+        data.extend_from_slice(&0x30u64.to_le_bytes());
+        data.extend_from_slice(&[0xaa; 0x20]);
+        let t = Table::with_names([0; 16], data, vec![8, 0x18], vec![], vec![], &Default::default());
+        let t = Table::read(&t.write()).unwrap();
+        assert_eq!(t.arrays().get(&0x20), Some(&0x20));
+        let m = Model::from_table(&t);
+        let arr = m.objects.iter().find(|o| o.at == 0x20).unwrap();
+        assert_eq!(arr.len(), 0x20);
+        assert!(m.objects.iter().all(|o| o.at != 0x30));
+        assert_eq!(Model::from_table(&Table::read(&m.to_table().write()).unwrap()), m);
+    }
+
 }
