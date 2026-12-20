@@ -525,6 +525,13 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
     }
     // the merged mod must win every file it holds: first by name bytes, or last ignoring case with [fs] mod_priority = last
     let out = out.unwrap_or_else(|| if first_wins { "00-Merged".into() } else { "zz-Merged".into() });
+    // a merged mod left under the other name (00-/zz-Merged) would still load beside the new one: take it over
+    if write {
+        if let Err(e) = obelisk_modmerge::folder::adopt_other_name(Path::new(mods), &out) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
     // --pick and --all answer first; a conflict they leave open gets the pick the last merge used for it (picks.tsv)
     let saved = obelisk_modmerge::folder::read_picks(&Path::new(mods).join(&out));
     let choose = |path: &str, row: &str, x: usize, incoming: &str| {
@@ -674,7 +681,8 @@ fn main() -> ExitCode {
         let kind = match args.get(i + 1).map(|v| v.to_ascii_lowercase()).as_deref() {
             Some("yuzu" | "eden") => obelisk_modmerge::host::Kind::YuzuFamily,
             Some("ryujinx") => obelisk_modmerge::host::Kind::Ryujinx,
-            Some("fefw-recomp" | "emblemweave") => obelisk_modmerge::host::Kind::FefwRecomp,
+            Some("fefw-recomp") => obelisk_modmerge::host::Kind::FefwRecomp,
+            Some("emblemweave") => obelisk_modmerge::host::Kind::EmblemWeave,
             Some("obeliskchamber") => obelisk_modmerge::host::Kind::ObeliskChamber,
             _ => {
                 eprintln!("--plays-on takes yuzu, fefw-recomp, emblemweave, ryujinx or obeliskchamber");

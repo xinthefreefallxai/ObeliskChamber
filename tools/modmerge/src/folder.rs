@@ -383,7 +383,9 @@ pub fn merge_folder(
 ) -> Result<FolderReport, String> {
     let mut mods: Vec<(String, PathBuf)> =
         find_mods(mods_root).into_iter().filter(|(n, d)| n != out_name && !d.join(MARKER).is_file() && d.join("romfs").is_dir() && romfs_on(d)).collect();
-    mods.sort_by(|a, b| crate::host::order(order_name(&a.0), order_name(&b.0)));
+    // fefw-recomp and EmblemWeave sort the whole folder path (title folder included); the others the mod's own name
+    let key = |n: &str| -> String { if crate::host::fefw_family() { n.to_string() } else { order_name(n).to_string() } };
+    mods.sort_by(|a, b| crate::host::order(&key(&a.0), &key(&b.0)));
     if !first_wins {
         mods.reverse();
     }

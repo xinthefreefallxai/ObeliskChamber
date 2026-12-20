@@ -236,6 +236,119 @@ fn mod_rules_recomp(d: &Path) -> bool {
     })
 }
 
+/// A `.pchtxt` as fefw-recomp's Set up reads it (game-build/release/fefw_build.py `parse_pchtxt`): `//` comments, lines off
+/// until `@enabled`, a patch line is exactly 8 hex digits then a value, `offset_shift` is a Python `int(x, 0)` (256 is decimal).
+fn parse_pchtxt_fefw(text: &str) -> (Option<String>, Vec<(u64, u64)>) {
+    let mut out = Vec::new();
+    let (mut shift, mut enabled, mut bid) = (0i64, false, None::<String>);
+    for raw in text.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if let Some(id) = low.strip_prefix("@nsobid-") {
+            bid.get_or_insert_with(|| id.trim().to_string());
+            continue;
+        }
+        match low.as_str() {
+            "@stop" => break,
+            "@enabled" => {
+                enabled = true;
+                continue;
+            }
+            "@disabled" => {
+                enabled = false;
+                continue;
+            }
+            _ => {}
+        }
+        if low.starts_with("@flag") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 && parts[1].eq_ignore_ascii_case("offset_shift") {
+                if let Some(v) = python_int0(parts[2]) {
+                    shift = v;
+                }
+            }
+            continue;
+        }
+        if low.starts_with('@') {
+            continue;
+        }
+        let b = line.as_bytes();
+        if b.len() < 10 || !b[..8].iter().all(u8::is_ascii_hexdigit) || !b[8].is_ascii_whitespace() {
+            continue;
+        }
+        if !enabled {
+            continue;
+        }
+        let val = line[8..].trim();
+        let len = if let Some(st) = val.strip_prefix('"') {
+            match st.strip_suffix('"') {
+                Some(body) => unescape_len(body),
+                None => continue,
+            }
+        } else {
+            let hx: String = val.chars().filter(|c| !c.is_whitespace()).collect();
+            if hx.len() % 2 != 0 || !hx.bytes().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            (hx.len() / 2) as u64
+        };
+        let Ok(a) = u64::from_str_radix(&line[..8], 16) else { continue };
+        out.push(((a as i64 + shift) as u64, len));
+    }
+    (bid, out)
+}
+
+/// Python's `int(x, 0)`: 0x/0o/0b prefixes, a leading sign, `_` between digits; a decimal with a leading 0 is refused.
+fn python_int0(v: &str) -> Option<i64> {
+    let (neg, body) = match v.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, v.strip_prefix('+').unwrap_or(v)),
+    };
+    let body = body.replace('_', "");
+    let low = body.to_ascii_lowercase();
+    let n = if let Some(h) = low.strip_prefix("0x") {
+        i64::from_str_radix(h, 16).ok()?
+    } else if let Some(o) = low.strip_prefix("0o") {
+        i64::from_str_radix(o, 8).ok()?
+    } else if let Some(b) = low.strip_prefix("0b") {
+        i64::from_str_radix(b, 2).ok()?
+    } else if low.len() > 1 && low.starts_with('0') && low.bytes().any(|c| c != b'0') {
+        return None;
+    } else {
+        low.parse::<i64>().ok()?
+    };
+    Some(if neg { -n } else { n })
+}
+
+/// Bytes of a string value after Python's `unicode_escape` decode then latin-1 encode (one byte per escape or character).
+fn unescape_len(body: &str) -> u64 {
+    let mut n = 0u64;
+    let mut it = body.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('x') => {
+                    it.next();
+                    it.next();
+                }
+                Some(d) if d.is_digit(8) => {
+                    for _ in 0..2 {
+                        if it.peek().is_some_and(|c| c.is_digit(8)) {
+                            it.next();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        n += 1;
+    }
+    n
+}
+
 /// IPS (PATCH..EOF) or IPS32 (IPS32..EEOF) records as (offset, length).
 pub fn parse_ips(b: &[u8]) -> Result<Vec<(u64, u64)>, String> {
     let (osz, end, mut p) = if b.starts_with(b"IPS32") {
@@ -344,6 +457,9 @@ fn value_len(val: &str, emulator: bool) -> Option<u64> {
 
 /// A .pchtxt file's build ID (the last @nsobid- line on Eden's rules, the first otherwise) and the ranges it writes.
 pub fn parse_pchtxt(text: &str, emulator: bool) -> (Option<String>, Vec<(u64, u64)>) {
+    if !emulator && crate::host::fefw_patch_rules() {
+        return parse_pchtxt_fefw(text);
+    }
     let mut out = Vec::new();
     let mut shift: i64 = 0;
     let mut enabled = if emulator { None } else { Some(true) };
@@ -730,6 +846,18 @@ pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>, our
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fefw_pchtxt_rules() {
+        // off until @enabled, "Fade 00" is a title (not 8 digits), 256 is decimal, // comments
+        let t = "@nsobid-ABCD\n@flag offset_shift 256\n00000010 AABB\nFade 00\n@enabled\nFade 00\n00000020 \"hi\\x00\" // two plus one\n00000030 11 22 33\n";
+        let (bid, r) = parse_pchtxt_fefw(t);
+        assert_eq!(bid.as_deref(), Some("abcd"));
+        assert_eq!(r, vec![(0x20 + 256, 3), (0x30 + 256, 3)]);
+        assert_eq!(python_int0("0x100"), Some(256));
+        assert_eq!(python_int0("0100"), None);
+        assert_eq!(python_int0("-16"), Some(-16));
+    }
+
     use super::*;
 
     const BID: &str = "DB93B0125F4850601D61C3EDDE012F8EB2ECFE77";

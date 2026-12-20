@@ -26,8 +26,15 @@ pub enum Kind {
     ObeliskChamber,
     YuzuFamily,
     Ryujinx,
-    /// fefw-recomp and EmblemWeave.
+    /// fefw-recomp.
     FefwRecomp,
+    /// EmblemWeave: fefw-recomp's mod folder rules, its own patch reader (the recomp rules).
+    EmblemWeave,
+}
+
+/// fefw-recomp and EmblemWeave share one mods-folder runtime.
+pub fn fefw_family() -> bool {
+    matches!(kind(), Kind::FefwRecomp | Kind::EmblemWeave)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -78,22 +85,27 @@ pub fn mod_depth() -> u32 {
 
 /// Folders starting with `-`, `_` or `.` are not mods (the recomps' way to set a mod aside; emulators read them all).
 pub fn skips_prefixed() -> bool {
-    matches!(kind(), Kind::ObeliskChamber | Kind::FefwRecomp)
+    kind() == Kind::ObeliskChamber || fefw_family()
 }
 
 /// `.sites` hooks and DLL code mods load (the recomps); an emulator loads only patch files.
 pub fn loads_code_mods() -> bool {
-    matches!(kind(), Kind::ObeliskChamber | Kind::FefwRecomp)
+    kind() == Kind::ObeliskChamber || fefw_family()
 }
 
-/// Code patches are read by the recomp rules (fefw-recomp, EmblemWeave) rather than the emulator's.
+/// Code patches are read by the recomp rules (EmblemWeave, apps/emblemweave/src/patches.rs) rather than the emulator's.
 pub fn recomp_patch_rules() -> bool {
+    kind() == Kind::EmblemWeave
+}
+
+/// Code patches are read by fefw-recomp's own Set up reader (game-build/release/fefw_build.py parse_pchtxt).
+pub fn fefw_patch_rules() -> bool {
     kind() == Kind::FefwRecomp
 }
 
 /// The host gives a file to the last mod in its order (fefw-recomp, EmblemWeave), so the merged mod must sort last.
 pub fn last_wins() -> bool {
-    kind() == Kind::FefwRecomp
+    fefw_family()
 }
 
 /// Load-order compare of two mod names: name bytes, or ignoring case for Ryujinx on Windows.
@@ -102,7 +114,12 @@ pub fn order(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn order_for(k: Kind, a: &str, b: &str) -> std::cmp::Ordering {
-    if matches!(k, Kind::Ryujinx | Kind::FefwRecomp) {
+    if matches!(k, Kind::FefwRecomp | Kind::EmblemWeave) {
+        // _stricmp: A-Z folded to lower case, every other byte as is (so '_' and '[' sort after the letters' upper case but
+        // before their lower case)
+        let fold = |s: &str| s.bytes().map(|c| c.to_ascii_lowercase()).collect::<Vec<u8>>();
+        fold(a).cmp(&fold(b)).then_with(|| a.cmp(b))
+    } else if k == Kind::Ryujinx {
         a.to_uppercase().cmp(&b.to_uppercase()).then_with(|| a.cmp(b))
     } else {
         a.as_bytes().cmp(b.as_bytes())
@@ -248,5 +265,8 @@ mod tests {
     fn ryujinx_order_ignores_case() {
         assert_eq!(order_for(Kind::Ryujinx, "a mod", "B mod"), std::cmp::Ordering::Less);
         assert_eq!(order_for(Kind::YuzuFamily, "a mod", "B mod"), std::cmp::Ordering::Greater);
+        // _stricmp folds to lower case: '[' (0x5b) and '_' (0x5f) sort before 'b', 'z_fix' before 'zz-merged'
+        assert_eq!(order_for(Kind::FefwRecomp, "[HD] Textures", "Better Maps"), std::cmp::Ordering::Less);
+        assert_eq!(order_for(Kind::FefwRecomp, "z_fix", "zz-Merged"), std::cmp::Ordering::Less);
     }
 }

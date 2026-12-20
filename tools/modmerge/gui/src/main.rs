@@ -386,13 +386,19 @@ impl App {
             subheading(ui, "The merged mod");
             ui.label(RichText::new(state).color(color));
             if !s.ahead.is_empty() {
+                let one = s.ahead.len() == 1;
+                let (pos, fix) = if self.settings.last_wins() {
+                    ("after", "before it (for example, take off a leading 'zz', '~' or a letter outside A-Z)")
+                } else {
+                    ("ahead of", "after it (for example, take off a leading space, '!', '(' or '0')")
+                };
                 ui.label(RichText::new(format!(
-                    "{} {} ahead of {out} by name, so {} own copies of a merged file would win over it. Rename {} so {} after it (for example, take off a leading space, '!', '(' or '0').",
+                    "{} {} {pos} {out} by name, so {} own copies of a merged file would win over it. Rename {} so {} {fix}.",
                     s.ahead.join(", "),
-                    if s.ahead.len() == 1 { "sorts" } else { "sort" },
-                    if s.ahead.len() == 1 { "its" } else { "their" },
-                    if s.ahead.len() == 1 { "it" } else { "them" },
-                    if s.ahead.len() == 1 { "it sorts" } else { "they sort" }
+                    if one { "sorts" } else { "sort" },
+                    if one { "its" } else { "their" },
+                    if one { "it" } else { "them" },
+                    if one { "it sorts" } else { "they sort" }
                 )).color(CRIMSON));
             }
             if self.settings.kind() == Kind::ObeliskChamber && !self.settings.exe.trim().is_empty() {

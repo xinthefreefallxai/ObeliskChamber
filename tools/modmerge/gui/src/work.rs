@@ -48,7 +48,8 @@ impl Choice {
     pub fn kind(self) -> Kind {
         match self {
             Choice::ObeliskChamber => Kind::ObeliskChamber,
-            Choice::FefwRecomp | Choice::EmblemWeave => Kind::FefwRecomp,
+            Choice::FefwRecomp => Kind::FefwRecomp,
+            Choice::EmblemWeave => Kind::EmblemWeave,
             Choice::EdenFamily => Kind::YuzuFamily,
         }
     }
@@ -170,7 +171,7 @@ impl Settings {
     pub fn last_wins(&self) -> bool {
         match self.kind() {
             Kind::ObeliskChamber => self.last_wins,
-            k => k == Kind::FefwRecomp,
+            k => matches!(k, Kind::FefwRecomp | Kind::EmblemWeave),
         }
     }
 
@@ -185,7 +186,7 @@ impl Settings {
     pub fn emulator_switches(&self) -> Option<PathBuf> {
         let root = self.mods_root();
         match self.kind() {
-            Kind::ObeliskChamber | Kind::FefwRecomp => None,
+            Kind::ObeliskChamber | Kind::FefwRecomp | Kind::EmblemWeave => None,
             Kind::YuzuFamily => {
                 let user = root.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("load")))?.parent()?;
                 let mut tries = vec![user.join("config").join("qt-config.ini")];
@@ -209,7 +210,7 @@ impl Settings {
     pub fn apply_host(&self) -> String {
         let mut h = Host { kind: self.kind(), ..Default::default() };
         let note = match (self.kind(), self.emulator_switches()) {
-            (Kind::ObeliskChamber | Kind::FefwRecomp, _) => String::new(),
+            (Kind::ObeliskChamber | Kind::FefwRecomp | Kind::EmblemWeave, _) => String::new(),
             (_, None) => "Could not tell which emulator folder this is, so every mod counts as switched on.".into(),
             (k, Some(p)) => match fs::read_to_string(&p) {
                 Ok(t) => {
@@ -251,7 +252,7 @@ impl Settings {
         let names: &[&str] = match kind {
             Kind::YuzuFamily => &["eglantine", "lichii", "fritchii", "orchid", "guarana", "eden", "yuzu", "suyu", "sudachi", "citron", "torzu"],
             Kind::Ryujinx => &["Ryujinx"],
-            Kind::ObeliskChamber | Kind::FefwRecomp => &[],
+            Kind::ObeliskChamber | Kind::FefwRecomp | Kind::EmblemWeave => &[],
         };
         let mut out = Vec::new();
         // a portable yuzu-family install (a "user" folder beside the emulator) when Fateloom sits beside it
@@ -385,7 +386,7 @@ pub fn scan(s: &Settings, picks: &Picks) -> Result<ScanResult, String> {
     }
     // mods that would beat the merged mod: sorting ahead of it (first wins) or after it (last wins)
     let beats = if s.last_wins() { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
-    let ahead: Vec<String> = mods.iter().filter(|m| !m.merged_mod && m.romfs_on && m.has_romfs && host::order(m.name.rsplit('/').next().unwrap_or(&m.name), out) == beats).map(|m| m.name.clone()).collect();
+    let ahead: Vec<String> = mods.iter().filter(|m| !m.merged_mod && m.romfs_on && m.has_romfs && host::order(if host::fefw_family() { &m.name } else { m.name.rsplit('/').next().unwrap_or(&m.name) }, out) == beats).map(|m| m.name.clone()).collect();
     let merged = root.join(out).join(MARKER).is_file().then(|| folder::changed_since_merge(&s.dump(), &root, out));
     Ok(ScanResult { mods, tables, code_scan, code, built_in_checked: !ours.is_empty(), merged, saved_picks: saved, capture_used: cap.is_some(), host_note, ahead })
 }
