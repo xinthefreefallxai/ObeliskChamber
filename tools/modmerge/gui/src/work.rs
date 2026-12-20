@@ -21,20 +21,49 @@ pub struct Settings {
     /// [fs] mod_priority = last: the mod sorted last wins, and the merged mod is zz-Merged (ObeliskChamber only).
     pub last_wins: bool,
     /// Where the player plays: the mods folder is read by that program's rules.
-    pub host: Kind,
+    pub host: Choice,
 }
 
-pub const HOSTS: [(Kind, &str, &str); 3] = [
-    (Kind::YuzuFamily, "Eden / yuzu family", "Eden, yuzu, suyu, sudachi, citron, torzu"),
-    (Kind::Ryujinx, "Ryujinx", "Ryujinx and its forks"),
-    (Kind::ObeliskChamber, "ObeliskChamber", "the PC port"),
-];
+/// What the player picks. Fortune's Weave is a Switch 2 game: of the emulators only Eden's Switch 2 forks run it (Ryujinx and
+/// the Switch 1 yuzu forks don't), and those keep yuzu's mod rules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Choice {
+    #[default]
+    ObeliskChamber,
+    FefwRecomp,
+    EmblemWeave,
+    EdenFamily,
+}
 
-fn host_key(k: Kind) -> &'static str {
-    match k {
-        Kind::ObeliskChamber => "obeliskchamber",
-        Kind::YuzuFamily => "yuzu",
-        Kind::Ryujinx => "ryujinx",
+/// (choice, button text, hover text, settings key)
+pub const RECOMPS: [(Choice, &str, &str, &str); 3] = [
+    (Choice::ObeliskChamber, "ObeliskChamber", "the ObeliskChamber PC port", "obeliskchamber"),
+    (Choice::FefwRecomp, "fefw-recomp", "the fefw-recomp PC port", "fefw-recomp"),
+    (Choice::EmblemWeave, "EmblemWeave", "EmblemWeave (it carries its own fefw-recomp)", "emblemweave"),
+];
+pub const EMULATORS: [(Choice, &str, &str, &str); 1] =
+    [(Choice::EdenFamily, "Eden family", "Eden's Switch 2 forks: Eglantine, Lichii, Fortune's Eden, Orchid, Fritchii and others", "yuzu")];
+
+impl Choice {
+    pub fn kind(self) -> Kind {
+        match self {
+            Choice::ObeliskChamber => Kind::ObeliskChamber,
+            Choice::FefwRecomp | Choice::EmblemWeave => Kind::FefwRecomp,
+            Choice::EdenFamily => Kind::YuzuFamily,
+        }
+    }
+    pub fn is_emulator(self) -> bool {
+        self == Choice::EdenFamily
+    }
+    fn key(self) -> &'static str {
+        RECOMPS.iter().chain(EMULATORS.iter()).find(|c| c.0 == self).map(|c| c.3).unwrap_or("obeliskchamber")
+    }
+    fn from_key(v: &str) -> Choice {
+        // a "ryujinx" from an older Fateloom: Ryujinx can't run the game, the Eden family is the nearest
+        if v == "ryujinx" {
+            return Choice::EdenFamily;
+        }
+        RECOMPS.iter().chain(EMULATORS.iter()).find(|c| c.3 == v).map(|c| c.0).unwrap_or_default()
     }
 }
 
@@ -53,9 +82,9 @@ impl Settings {
 
     pub fn load() -> Settings {
         // a first start offers the emulators first (most players); a settings file from before this choice was ObeliskChamber's
-        let mut s = Settings { host: Kind::YuzuFamily, ..Default::default() };
+        let mut s = Settings { host: Choice::EdenFamily, ..Default::default() };
         if let Ok(t) = fs::read_to_string(Self::file()) {
-            s.host = Kind::ObeliskChamber;
+            s.host = Choice::ObeliskChamber;
             for line in t.lines() {
                 let Some((k, v)) = line.split_once('=') else { continue };
                 let v = v.trim().to_string();
@@ -65,7 +94,7 @@ impl Settings {
                     "romfs_patch" => s.romfs_patch = v,
                     "exe" => s.exe = v,
                     "mod_priority" => s.last_wins = v == "last",
-                    "plays_on" => s.host = HOSTS.iter().map(|h| h.0).find(|k| host_key(*k) == v).unwrap_or_default(),
+                    "plays_on" => s.host = Choice::from_key(&v),
                     _ => {}
                 }
             }
@@ -76,7 +105,7 @@ impl Settings {
     pub fn save(&self) {
         let t = format!(
             "# Fateloom settings\nplays_on = {}\nmods = {}\nromfs = {}\nromfs_patch = {}\nexe = {}\nmod_priority = {}\n",
-            host_key(self.host),
+            self.host.key(),
             self.mods,
             self.romfs,
             self.romfs_patch,
@@ -119,7 +148,13 @@ impl Settings {
         self.romfs = abs(romfs.as_deref().unwrap_or("game/romfs")).display().to_string();
         self.romfs_patch = patch.filter(|p| !p.is_empty()).map(|p| abs(&p).display().to_string()).unwrap_or_default();
         self.last_wins = prio.as_deref() == Some("last");
-        self.host = Kind::ObeliskChamber;
+        // ObeliskChamber.ini, or fefw.ini of fefw-recomp / EmblemWeave (same [fs] keys)
+        let fefw = ini.file_name().is_some_and(|n| n.eq_ignore_ascii_case("fefw.ini"));
+        if !fefw {
+            self.host = Choice::ObeliskChamber;
+        } else if self.host == Choice::ObeliskChamber || self.host.is_emulator() {
+            self.host = Choice::FefwRecomp;
+        }
         let exe = dir.join("ObeliskChamber.exe");
         if exe.is_file() {
             self.exe = exe.display().to_string();
@@ -133,7 +168,14 @@ impl Settings {
 
     /// Emulators always give a file to the first mod in name order.
     pub fn last_wins(&self) -> bool {
-        self.host == Kind::ObeliskChamber && self.last_wins
+        match self.kind() {
+            Kind::ObeliskChamber => self.last_wins,
+            k => k == Kind::FefwRecomp,
+        }
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.host.kind()
     }
 
     /// The emulator's own settings that switch mods off, found from where its mods folder is: yuzu family
@@ -142,8 +184,8 @@ impl Settings {
     /// On Linux the yuzu family keeps its settings in `~/.config/<name>/` instead, so both are tried: the first that exists.
     pub fn emulator_switches(&self) -> Option<PathBuf> {
         let root = self.mods_root();
-        match self.host {
-            Kind::ObeliskChamber => None,
+        match self.kind() {
+            Kind::ObeliskChamber | Kind::FefwRecomp => None,
             Kind::YuzuFamily => {
                 let user = root.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("load")))?.parent()?;
                 let mut tries = vec![user.join("config").join("qt-config.ini")];
@@ -165,9 +207,9 @@ impl Settings {
 
     /// Sets the rules of the program the player plays on for this process; says what was read.
     pub fn apply_host(&self) -> String {
-        let mut h = Host { kind: self.host, ..Default::default() };
-        let note = match (self.host, self.emulator_switches()) {
-            (Kind::ObeliskChamber, _) => String::new(),
+        let mut h = Host { kind: self.kind(), ..Default::default() };
+        let note = match (self.kind(), self.emulator_switches()) {
+            (Kind::ObeliskChamber | Kind::FefwRecomp, _) => String::new(),
             (_, None) => "Could not tell which emulator folder this is, so every mod counts as switched on.".into(),
             (k, Some(p)) => match fs::read_to_string(&p) {
                 Ok(t) => {
@@ -207,9 +249,9 @@ impl Settings {
             }
         }
         let names: &[&str] = match kind {
-            Kind::YuzuFamily => &["eden", "yuzu", "suyu", "sudachi", "citron", "torzu"],
+            Kind::YuzuFamily => &["eglantine", "lichii", "fritchii", "orchid", "guarana", "eden", "yuzu", "suyu", "sudachi", "citron", "torzu"],
             Kind::Ryujinx => &["Ryujinx"],
-            Kind::ObeliskChamber => &[],
+            Kind::ObeliskChamber | Kind::FefwRecomp => &[],
         };
         let mut out = Vec::new();
         // a portable yuzu-family install (a "user" folder beside the emulator) when Fateloom sits beside it
@@ -259,7 +301,7 @@ impl Settings {
             return Err("Choose your mods folder first.".into());
         }
         let title = self.mods_root().file_name().is_some_and(|n| n.len() == 16 && n.to_string_lossy().bytes().all(|c| c.is_ascii_hexdigit()));
-        if self.host != Kind::ObeliskChamber && !title {
+        if self.kind() == Kind::YuzuFamily && !title {
             return Err("Choose the game's own folder inside the emulator's mods folder: the one named by its 16-character title id.".into());
         }
         if self.romfs.trim().is_empty() || !Path::new(self.romfs.trim()).is_dir() {
@@ -322,10 +364,10 @@ pub fn scan(s: &Settings, picks: &Picks) -> Result<ScanResult, String> {
     let root = s.mods_root();
     let out = s.out_name();
     let saved = folder::read_picks(&root.join(out));
-    let cap = if s.host == Kind::ObeliskChamber { capture_ready(s) } else { None };
+    let cap = if s.kind() == Kind::ObeliskChamber { capture_ready(s) } else { None };
     let tables = folder::merge_folder(&s.dump(), &root, out, !s.last_wins(), false, cap.as_deref(), &pick_fn(picks, &saved))?;
     let code_scan = code::scan(&root);
-    let ours = if s.host == Kind::ObeliskChamber { build_of_mods(&code_scan).map(|b| built_in_sites(&b)).unwrap_or_default() } else { Vec::new() };
+    let ours = if s.kind() == Kind::ObeliskChamber { build_of_mods(&code_scan).map(|b| built_in_sites(&b)).unwrap_or_default() } else { Vec::new() };
     let code = code::report(&code_scan, build_of_mods(&code_scan).as_deref(), &Default::default(), &ours);
     let mut mods = Vec::new();
     for (name, d) in code::find_mods(&root) {
@@ -341,11 +383,9 @@ pub fn scan(s: &Settings, picks: &Picks) -> Result<ScanResult, String> {
             hooks,
         });
     }
-    let ahead: Vec<String> = if s.last_wins() {
-        Vec::new()
-    } else {
-        mods.iter().filter(|m| !m.merged_mod && m.romfs_on && m.has_romfs && host::order(m.name.rsplit('/').next().unwrap_or(&m.name), out) == std::cmp::Ordering::Less).map(|m| m.name.clone()).collect()
-    };
+    // mods that would beat the merged mod: sorting ahead of it (first wins) or after it (last wins)
+    let beats = if s.last_wins() { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
+    let ahead: Vec<String> = mods.iter().filter(|m| !m.merged_mod && m.romfs_on && m.has_romfs && host::order(m.name.rsplit('/').next().unwrap_or(&m.name), out) == beats).map(|m| m.name.clone()).collect();
     let merged = root.join(out).join(MARKER).is_file().then(|| folder::changed_since_merge(&s.dump(), &root, out));
     Ok(ScanResult { mods, tables, code_scan, code, built_in_checked: !ours.is_empty(), merged, saved_picks: saved, capture_used: cap.is_some(), host_note, ahead })
 }
@@ -369,7 +409,7 @@ pub fn merge(s: &Settings, picks: &Picks) -> Result<MergeResult, String> {
         n != out && folder::part_on(d, "exefs") && folder::merge_tables_on(d) && fs::read_dir(d.join("exefs")).map(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))).unwrap_or(false)
     });
     let (mut captured, mut capture_error) = (false, None);
-    if code_wanted && s.host == Kind::ObeliskChamber && !s.exe.trim().is_empty() {
+    if code_wanted && s.kind() == Kind::ObeliskChamber && !s.exe.trim().is_empty() {
         let exe = PathBuf::from(s.exe.trim());
         let run_dir = exe.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
         match folder::capture(&exe, &run_dir, &s.capture_dir()) {

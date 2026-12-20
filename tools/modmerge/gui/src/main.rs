@@ -14,7 +14,7 @@ use obelisk_modmerge::host::Kind;
 use obelisk_modmerge::merge3::Pick;
 use std::sync::mpsc::{channel, Receiver};
 use theme::*;
-use work::{MergeResult, Picks, ScanResult, Settings};
+use work::{Choice, MergeResult, Picks, ScanResult, Settings};
 
 fn main() -> eframe::Result<()> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo_256.png")).ok();
@@ -52,6 +52,8 @@ struct App {
     status: Option<(bool, String)>,
     confirm_remove: bool,
     logo: egui::TextureHandle,
+    /// The "Where do you play?" group shown open: true = emulators, false = recomps.
+    emulator_open: bool,
 }
 
 impl App {
@@ -63,7 +65,8 @@ impl App {
             cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
         };
         let settings = Settings::load();
-        let mut app = App { settings, page: Page::Overview, scan: None, picks: Picks::new(), picks_dirty: false, busy: None, rx: None, status: None, confirm_remove: false, logo };
+        let mut app = App { settings, page: Page::Overview, scan: None, picks: Picks::new(), picks_dirty: false, busy: None, rx: None, status: None, confirm_remove: false, logo, emulator_open: false };
+        app.emulator_open = app.settings.host.is_emulator();
         if app.settings.check().is_ok() {
             app.start_scan(&cc.egui_ctx);
         }
@@ -271,20 +274,34 @@ impl App {
         ui.add_space(6.0);
         card(ui, |ui| {
             subheading(ui, "Where do you play?");
+            ui.horizontal(|ui| {
+                for (emu, label) in [(false, "Recomp (PC port)"), (true, "Emulator")] {
+                    let open = self.emulator_open == emu;
+                    let b = egui::Button::new(RichText::new(label).color(if open { GOLD } else { PARCH })).fill(if open { PANEL_HI } else { Color32::TRANSPARENT });
+                    if ui.add(b).clicked() {
+                        self.emulator_open = emu;
+                    }
+                }
+            });
             ui.horizontal_wrapped(|ui| {
-                for (k, name, what) in work::HOSTS {
-                    let on = self.settings.host == k;
-                    let b = egui::Button::new(RichText::new(name).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI });
-                    if ui.add(b).on_hover_text(what).clicked() && !on {
-                        self.settings.host = k;
+                ui.add_space(14.0);
+                let list: &[(Choice, &str, &str, &str)] = if self.emulator_open { &work::EMULATORS } else { &work::RECOMPS };
+                for (c, name, what, _) in list {
+                    let on = self.settings.host == *c;
+                    let b = egui::Button::new(RichText::new(*name).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI });
+                    if ui.add(b).on_hover_text(*what).clicked() && !on {
+                        self.settings.host = *c;
                         self.scan = None;
                     }
                 }
             });
+            if self.emulator_open {
+                ui.label(RichText::new("Fortune's Weave is a Switch 2 game: only Eden's Switch 2 forks run it (Eglantine, Lichii, Fortune's Eden, Orchid, Fritchii...). Ryujinx and the Switch 1 emulators don't.").color(MUTED).small());
+            }
             ui.label(RichText::new(match self.settings.host {
-                Kind::YuzuFamily => "Your mods folder is the game's folder in the emulator's load folder: right-click the game, Open Mod Data Location. Mods you switch off in the game's Properties (Add-Ons) are left out.",
-                Kind::Ryujinx => "Your mods folder is the game's folder in Ryujinx's mods\\contents folder: right-click the game, Open Mods Directory. Mods you switch off in Manage Mods are left out.",
-                Kind::ObeliskChamber => "Your mods folder is the one ObeliskChamber.ini names ([fs] mods). mod.ini switches count, and code mods' table edits can be woven in.",
+                Choice::EdenFamily => "Your mods folder is the game's folder in the emulator's load folder: right-click the game, Open Mod Data Location. Mods you switch off in the game's Properties (Add-Ons) are left out. The first mod by name wins a file, so the merged mod is 00-Merged.",
+                Choice::FefwRecomp | Choice::EmblemWeave => "Your mods folder is the one fefw.ini names ([fs] mods, usually mods beside the game). Folders starting with - or _ are off. The last mod by name wins a file, so the merged mod is zz-Merged.",
+                Choice::ObeliskChamber => "Your mods folder is the one ObeliskChamber.ini names ([fs] mods). mod.ini switches count, and code mods' table edits can be woven in.",
             }).color(MUTED).small());
         });
         ui.add_space(10.0);
@@ -292,9 +309,9 @@ impl App {
             ui.horizontal(|ui| {
                 subheading(ui, "Your folders");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.settings.host != Kind::ObeliskChamber {
+                    if self.settings.host.is_emulator() {
                         if ui.button("Find my mods folder").on_hover_text("Looks in the emulator's usual folders for this game's mods").clicked() {
-                            let found = Settings::find_emulator_mods(self.settings.host);
+                            let found = Settings::find_emulator_mods(self.settings.kind());
                             match found.first() {
                                 Some(p) => {
                                     self.settings.mods = p.display().to_string();
@@ -304,8 +321,8 @@ impl App {
                                 None => self.status = Some((false, "No mods folder with this game's data mods found in the usual places; use Browse.".into())),
                             }
                         }
-                    } else if ui.button("Fill from ObeliskChamber.ini...").on_hover_text("Reads the game's mods folder, romfs and mod priority from its settings file").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("ObeliskChamber.ini", &["ini"]).pick_file() {
+                    } else if ui.button(if self.settings.host == Choice::ObeliskChamber { "Fill from ObeliskChamber.ini..." } else { "Fill from fefw.ini..." }).on_hover_text("Reads the game's mods folder and romfs from its settings file").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("settings", &["ini"]).pick_file() {
                             match self.settings.from_game_ini(&p) {
                                 Ok(()) => self.status = Some((true, "Folders filled from the game's settings.".into())),
                                 Err(e) => self.status = Some((false, e)),
@@ -314,11 +331,11 @@ impl App {
                     }
                 });
             });
-            let emu = self.settings.host != Kind::ObeliskChamber;
+            let emu = self.settings.host.is_emulator();
             Self::folder_row(ui, "Mods folder", if emu { "e.g. ...\\load\\<game's title id>" } else { "e.g. C:\\ObeliskChamber\\mods" }, &mut self.settings.mods, None);
-            Self::folder_row(ui, if self.settings.host == Kind::Ryujinx { "Game romfs (right-click the game: Extract Data, RomFS)" } else if emu { "Game romfs (right-click the game in the emulator: Dump RomFS)" } else { "Game romfs (from your dump)" }, "", &mut self.settings.romfs, None);
+            Self::folder_row(ui, if emu { "Game romfs (right-click the game in the emulator: Dump RomFS)" } else { "Game romfs (from your dump)" }, "", &mut self.settings.romfs, None);
             Self::folder_row(ui, "Update romfs (only for a dump of just the update's files; else leave empty)", "", &mut self.settings.romfs_patch, None);
-            if !emu {
+            if self.settings.host == Choice::ObeliskChamber {
                 Self::folder_row(ui, "ObeliskChamber.exe (to weave code mods' table edits in; optional)", "", &mut self.settings.exe, Some(("ObeliskChamber.exe", &["exe"])));
                 ui.horizontal(|ui| {
                     ui.label("When two mods have the same file:");
@@ -360,8 +377,8 @@ impl App {
         let (state, color) = match &s.merged {
             None => (format!("No merged mod yet. Weaving writes {out} into your mods folder."), MUTED),
             Some(None) => (format!("{out} is up to date with your mods."), SAGE),
-            Some(Some(why)) if self.settings.host == Kind::ObeliskChamber => (format!("{out} is out of date: {why}. Weave again, or the game will leave it out."), GOLD),
-            Some(Some(why)) => (format!("{out} is out of date: {why}. Weave again: until then the emulator still uses the old merge."), GOLD),
+            Some(Some(why)) if self.settings.kind() == Kind::ObeliskChamber => (format!("{out} is out of date: {why}. Weave again, or the game will leave it out."), GOLD),
+            Some(Some(why)) => (format!("{out} is out of date: {why}. Weave again: until then the game still uses the old merge."), GOLD),
         };
         let mut do_merge = false;
         let mut do_remove = false;
@@ -378,7 +395,7 @@ impl App {
                     if s.ahead.len() == 1 { "it sorts" } else { "they sort" }
                 )).color(CRIMSON));
             }
-            if self.settings.host == Kind::ObeliskChamber && !self.settings.exe.trim().is_empty() {
+            if self.settings.kind() == Kind::ObeliskChamber && !self.settings.exe.trim().is_empty() {
                 ui.label(RichText::new("Weaving starts the game once without a window to record code mods' table edits (up to 2 minutes).").color(MUTED).small());
             }
             ui.horizontal(|ui| {
@@ -404,7 +421,11 @@ impl App {
         heading(ui, "Threads");
         ui.label(RichText::new("Every installed mod, in the order the game loads them, with its thread colour.").color(MUTED));
         let Some(s) = &self.scan else { return };
-        let off_where = if self.settings.host == Kind::ObeliskChamber { "switched off in mod.ini" } else { "switched off in the emulator" };
+        let off_where = match self.settings.host {
+            Choice::ObeliskChamber => "switched off in mod.ini",
+            Choice::EdenFamily => "switched off in the emulator",
+            _ => "switched off",
+        };
         let mut i = 0;
         for m in &s.mods {
             // The merged mod is not a thread of its own; it keeps gold so the mods' colours don't shift once it exists.
@@ -486,7 +507,7 @@ impl App {
                                             }
                                         }
                                         if cur.is_none() {
-                                            ui.label(RichText::new("(not chosen yet: the first one wins)").color(MUTED).small());
+                                            ui.label(RichText::new(format!("(not chosen yet: {ahead} wins)")).color(MUTED).small());
                                         }
                                     });
                                 });
@@ -508,7 +529,7 @@ impl App {
                 }
             });
         }
-        if self.settings.host == Kind::ObeliskChamber && !s.capture_used && !s.code_scan.dlls.is_empty() {
+        if self.settings.kind() == Kind::ObeliskChamber && !s.capture_used && !s.code_scan.dlls.is_empty() {
             ui.label(RichText::new("Code mods' table edits are not in this preview: set ObeliskChamber.exe on the Overview and Weave to record them.").color(MUTED).small());
         }
         for (k, p) in changes {
@@ -526,14 +547,14 @@ impl App {
 
     fn code_page(&mut self, ui: &mut egui::Ui) {
         heading(ui, "Code and hooks");
-        let obelisk = self.settings.host == Kind::ObeliskChamber;
+        let obelisk = !self.settings.host.is_emulator();
         ui.label(RichText::new(if obelisk {
             "What each code mod hooks or patches, in its maker's words where the mod includes a hooks.txt, and where mods clash."
         } else {
             "Where two mods' code patches (exefs .pchtxt, .ips) write the same bytes: only one of them can work there."
         }).color(MUTED));
         let Some(s) = &self.scan else { return };
-        if obelisk && !s.built_in_checked {
+        if self.settings.kind() == Kind::ObeliskChamber && !s.built_in_checked {
             ui.label(RichText::new("ObeliskChamber's own hook places were not checked: the mods name no game version, or more than one.").color(GOLD).small());
         }
         let clashes = s.code.shared_sites.len() + s.code.byte_clashes.len() + s.code.patches_over_sites.len();
@@ -580,7 +601,7 @@ impl App {
                 if !m.about.is_empty() {
                     ui.label(RichText::new(&m.about).italics());
                 }
-                if obelisk && m.hooks.is_empty() {
+                if self.settings.kind() == Kind::ObeliskChamber && m.hooks.is_empty() {
                     ui.label(RichText::new("No hooks of its own listed. Hooks on ObeliskChamber's places only show while the game runs, unless the mod lists them in hooks.txt.").color(MUTED).small());
                 }
                 for h in &m.hooks {

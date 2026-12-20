@@ -519,6 +519,10 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
         }
         i += step;
     }
+    // the host decides which mod wins a file (emulators: the first; fefw-recomp and EmblemWeave: the last)
+    if obelisk_modmerge::host::kind() != obelisk_modmerge::host::Kind::ObeliskChamber {
+        first_wins = !obelisk_modmerge::host::last_wins();
+    }
     // the merged mod must win every file it holds: first by name bytes, or last ignoring case with [fs] mod_priority = last
     let out = out.unwrap_or_else(|| if first_wins { "00-Merged".into() } else { "zz-Merged".into() });
     // --pick and --all answer first; a conflict they leave open gets the pick the last merge used for it (picks.tsv)
@@ -587,7 +591,7 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
         i += step;
     }
     if obelisk_modmerge::host::kind() != obelisk_modmerge::host::Kind::ObeliskChamber {
-        first_wins = true;
+        first_wins = !obelisk_modmerge::host::last_wins();
         said = true;
     }
     if !said && out.is_none() && !mods.join("00-Merged").exists() && mods.join("zz-Merged").join(obelisk_modmerge::folder::MARKER).is_file() {
@@ -645,7 +649,7 @@ fn help_and_wait() -> ExitCode {
     println!("  fateloom-cli refresh <game romfs folder> <mods folder> [--exe <ObeliskChamber.exe>]");
     println!("      makes 00-Merged again after you change your mods");
     println!();
-    println!("Add --plays-on yuzu (Eden and the yuzu family) or --plays-on ryujinx when you play on an emulator.");
+    println!("Add --plays-on yuzu (Eden and its forks), --plays-on fefw-recomp or --plays-on emblemweave when you don't play on ObeliskChamber.");
     println!();
     println!("Example:");
     println!("  fateloom-cli merge-folder \"D:\\dump\\romfs\" \"%APPDATA%\\eden\\load\\<title id>\" --plays-on yuzu --dry-run");
@@ -670,9 +674,10 @@ fn main() -> ExitCode {
         let kind = match args.get(i + 1).map(|v| v.to_ascii_lowercase()).as_deref() {
             Some("yuzu" | "eden") => obelisk_modmerge::host::Kind::YuzuFamily,
             Some("ryujinx") => obelisk_modmerge::host::Kind::Ryujinx,
+            Some("fefw-recomp" | "emblemweave") => obelisk_modmerge::host::Kind::FefwRecomp,
             Some("obeliskchamber") => obelisk_modmerge::host::Kind::ObeliskChamber,
             _ => {
-                eprintln!("--plays-on takes yuzu, ryujinx or obeliskchamber");
+                eprintln!("--plays-on takes yuzu, fefw-recomp, emblemweave, ryujinx or obeliskchamber");
                 return ExitCode::from(2);
             }
         };

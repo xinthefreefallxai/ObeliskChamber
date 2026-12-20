@@ -1,45 +1,50 @@
 # Fateloom
 
-Fateloom is a mod merger for Fire Emblem: Fortune's Weave. It works with Eden and the rest of the yuzu family, with Ryujinx, and with
-the Obelisk Chamber PC port. It finds where your installed mods clash and merges the data tables that two or more mods change
-into one new mod, `00-Merged`, in your mods folder. It also reports where mods' code patches write the same bytes. Your own mods
-are never changed.
+Fateloom is a mod merger for Fire Emblem: Fortune's Weave. It finds where your installed mods clash and merges the data tables
+that two or more mods change into one new mod in your mods folder. It also reports where mods' code patches write the same
+bytes. Your own mods are never changed.
+
+It works with:
+- **Recomps (PC ports):** ObeliskChamber, fefw-recomp and EmblemWeave.
+- **Emulators:** the Eden family. Fortune's Weave is a Switch 2 game, so only Eden's Switch 2 forks run it (Eglantine, Lichii,
+  Fortune's Eden, Orchid, Fritchii and others). Ryujinx and the Switch 1 emulators don't.
 
 ## For players
 
 1. Open `Fateloom.exe`.
-2. Pick where you play: **Eden / yuzu family**, **Ryujinx** or **ObeliskChamber**.
-3. Set your mods folder. **Find my mods folder** looks in the emulator's usual places.
-   - Eden / yuzu family: right-click the game, then **Open Mod Data Location**.
-   - Ryujinx: right-click the game, then **Open Mods Directory**.
+2. Under **Where do you play?**, open **Recomp** or **Emulator** and pick yours.
+3. Set your mods folder.
+   - Eden family: right-click the game, then **Open Mod Data Location**. **Find my mods folder** looks in the usual places.
    - ObeliskChamber: use **Fill from ObeliskChamber.ini**.
-4. Set the game's RomFS folder from your own copy of the game.
-   - Eden / yuzu family: right-click the game, then **Dump RomFS**.
-   - Ryujinx: right-click the game, then **Extract Data**, then **RomFS**.
+   - fefw-recomp and EmblemWeave: use **Fill from fefw.ini**.
+4. Set the game's RomFS folder from your own copy of the game. In the Eden family, right-click the game, then **Dump RomFS**.
 5. Press **Read mods** and look through the pages:
    - **Data tables** lists every table two mods change. Where two mods change the same row, pick which one wins, or **Keep both**.
      Keep both adds the second mod's row as a new line below the first mod's group of rows.
-   - **Code and hooks** lists where code patches clash.
-6. Press **Weave**. Fateloom writes `00-Merged`. Its name sorts first, so it wins those files over the single mods, in every
-   one of these programs.
+   - **Code and hooks** lists where code patches and hooks clash.
+6. Press **Weave**. Fateloom names the merged mod so that it wins those files over the single mods:
+
+| Where you play | Which mod wins a file | Merged mod | Switching a mod off |
+|---|---|---|---|
+| Eden family | The first by name | `00-Merged` | The game's Properties, under Add-Ons |
+| fefw-recomp, EmblemWeave | The last by name (ignoring case) | `zz-Merged` | Start its folder name with `-` or `_` |
+| ObeliskChamber | The first by name, or the last with `[fs] mod_priority = last` | `00-Merged` or `zz-Merged` | `mod.ini` |
+
+Fateloom warns you when a mod's name would sort past the merged mod, since that mod would then win over it.
 
 What merges and what doesn't:
 - Tables (`GameData/*.bin`) are compared row by row against the game's own copy. Every row that only one mod changes or adds
   is kept.
 - Other files (models, textures, sound) can't be merged. Fateloom says which mod's copy is used.
 
-Mods you switch off are left out:
-- Eden / yuzu family: switched off in the game's Properties, under Add-Ons.
-- Ryujinx: switched off in Manage Mods.
-- ObeliskChamber: switched off in the mod's `mod.ini`.
-
-After you add, remove or switch mods, open Fateloom and weave again. The Overview says when `00-Merged` is out of date.
-In ObeliskChamber the game also checks at every start and leaves an out-of-date merged mod out.
+After you add, remove or switch mods, open Fateloom and weave again. The Overview says when the merged mod is out of date.
+ObeliskChamber also checks at every start and leaves out a merged mod that no longer fits.
 
 ### Command line
 
-`fateloom-cli` does the same from a terminal. Add `--plays-on yuzu` or `--plays-on ryujinx` for an emulator. That flag only
-sets the emulator's rules: the command line doesn't read the emulator's list of switched-off mods.
+`fateloom-cli` does the same from a terminal. Add `--plays-on yuzu` (Eden family), `--plays-on fefw-recomp` or
+`--plays-on emblemweave` when you don't play on ObeliskChamber. The flag sets that program's rules only: the command line
+doesn't read the emulator's list of switched-off mods.
 
 ```
 fateloom-cli merge-folder <game romfs> <mods folder> [--dry-run]   merge every table two or more mods change
@@ -56,10 +61,10 @@ fateloom-cli refresh <game romfs> <mods folder>                    merge again i
   with files was added, or a DLL whose edits it holds is not loaded or was updated, the game leaves the merged mod out for
   that start and says so on screen. A changed settings file of a code mod is only seen when you weave again.
 
-## For mod makers (ObeliskChamber code mods)
+## For mod makers (code mods for the recomps)
 
-Nothing here is required. Fateloom works with any mod. These two optional files are for code mods made for ObeliskChamber
-(`.sites` hooks and DLLs); emulators don't load those.
+Nothing here is required. Fateloom works with any mod. These two optional files are for code mods (`.sites` hooks and DLLs)
+made for the recomps; emulators don't load those. `merge_tables` and the capture run are ObeliskChamber's only.
 
 ### `hooks.txt`: say what your code does
 

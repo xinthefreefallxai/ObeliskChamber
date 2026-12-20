@@ -221,6 +221,9 @@ pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn mod_rules_recomp(d: &Path) -> bool {
+    if crate::host::recomp_patch_rules() {
+        return true;
+    }
     if !crate::host::reads_mod_ini() {
         return false;
     }
@@ -427,7 +430,7 @@ pub fn scan(mods_root: &Path) -> Scan {
                 s.about.push((name.clone(), about));
             }
             // its addresses name hook places in ObeliskChamber's lifted code; an emulator has none
-            s.described.extend(recs.into_iter().filter(|_| crate::host::reads_mod_ini()).map(|(build, addr, text)| Described { mod_name: name.clone(), build, addr, text }));
+            s.described.extend(recs.into_iter().filter(|_| crate::host::loads_code_mods()).map(|(build, addr, text)| Described { mod_name: name.clone(), build, addr, text }));
         }
         let ex = d.join("exefs");
         if !ex.is_dir() || crate::host::is_off(&d) {
@@ -464,8 +467,8 @@ pub fn scan(mods_root: &Path) -> Scan {
                     Some(build) => s.patches.push(PatchFile { mod_name: name.clone(), file: where_, build, ranges }),
                     None => s.problems.push(format!("{where_}: no usable @nsobid- line")),
                 }
-            } else if !crate::host::reads_mod_ini() {
-                // .sites hooks and DLL code mods are ObeliskChamber's; an emulator loads neither
+            } else if !crate::host::loads_code_mods() {
+                // .sites hooks and DLL code mods are the recomps'; an emulator loads neither
                 continue;
             } else if lower.ends_with(".sites") && f.parent() == Some(ex.as_path()) {
                 let Ok(t) = fs::read(&f) else { continue };

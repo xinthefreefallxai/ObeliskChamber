@@ -7,6 +7,10 @@
 //!   `[DisabledAddOns]`) leaves mods out; every sub-folder counts; mod folders are sorted by name bytes and the first one that
 //!   has a file wins it (yuzu `PatchManager::PatchRomFS`, `std::sort` by `GetName()`, `LayeredVfsDirectory` returns the first
 //!   layer's file).
+//! - fefw-recomp and EmblemWeave (which carries its own fefw-recomp): no mod.ini; a folder starting with `-` or `_` is off; mods
+//!   are sorted by name ignoring case and the LAST one that has a file wins it (fefw-recomp docs/MODS.md "whose name sorts last
+//!   wins", common.cpp installed_mods `_stricmp` sort, fs_romfs.cpp lays each overlay over the ones before). Code patches are
+//!   read by the recomp rules, `.sites` hooks and DLL mods load.
 //! - Ryujinx: no mod.ini; `games/<title id>/mods.json` switches mods off; mods are taken in the order Windows lists the folder
 //!   (NTFS: names compared ignoring case) and the first one that has a file wins it (Ryujinx `ModLoader.AddFiles`: a later copy
 //!   of a path already added is skipped).
@@ -22,6 +26,8 @@ pub enum Kind {
     ObeliskChamber,
     YuzuFamily,
     Ryujinx,
+    /// fefw-recomp and EmblemWeave.
+    FefwRecomp,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -70,9 +76,24 @@ pub fn mod_depth() -> u32 {
     if kind() == Kind::YuzuFamily { 1 } else { 4 }
 }
 
-/// Folders starting with `-`, `_` or `.` are not mods (ObeliskChamber's way to set a mod aside; emulators read them all).
+/// Folders starting with `-`, `_` or `.` are not mods (the recomps' way to set a mod aside; emulators read them all).
 pub fn skips_prefixed() -> bool {
-    kind() == Kind::ObeliskChamber
+    matches!(kind(), Kind::ObeliskChamber | Kind::FefwRecomp)
+}
+
+/// `.sites` hooks and DLL code mods load (the recomps); an emulator loads only patch files.
+pub fn loads_code_mods() -> bool {
+    matches!(kind(), Kind::ObeliskChamber | Kind::FefwRecomp)
+}
+
+/// Code patches are read by the recomp rules (fefw-recomp, EmblemWeave) rather than the emulator's.
+pub fn recomp_patch_rules() -> bool {
+    kind() == Kind::FefwRecomp
+}
+
+/// The host gives a file to the last mod in its order (fefw-recomp, EmblemWeave), so the merged mod must sort last.
+pub fn last_wins() -> bool {
+    kind() == Kind::FefwRecomp
 }
 
 /// Load-order compare of two mod names: name bytes, or ignoring case for Ryujinx on Windows.
@@ -81,7 +102,7 @@ pub fn order(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn order_for(k: Kind, a: &str, b: &str) -> std::cmp::Ordering {
-    if k == Kind::Ryujinx {
+    if matches!(k, Kind::Ryujinx | Kind::FefwRecomp) {
         a.to_uppercase().cmp(&b.to_uppercase()).then_with(|| a.cmp(b))
     } else {
         a.as_bytes().cmp(b.as_bytes())
