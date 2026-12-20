@@ -803,14 +803,30 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## tools/modmerge/examples
 
+- `demo_mods.rs` (71) Writes a small made-up game RomFS and mods folder for trying Fateloom (screenshots, by-hand checks): no game data.
 - `synth.rs` (52) Times row-list finding on a synthetic table shaped like the big game tables (6000 rows of 0x180, 20 pointers each, every row labelled, each row pointing to its own 3-entry sub-l...
+
+## tools/modmerge/gui
+
+- `build.rs` (8) The Windows exe's icon and version text (assets/fateloom.rc).
+
+## tools/modmerge/gui/assets
+
+- `logo_gen.py` (119) Fateloom logo concepts (our own drawings), rendered with rsvg-convert
+
+## tools/modmerge/gui/src
+
+- `main.rs` (612) Fateloom: the window app of the Obelisk Chamber mod merger.
+- `theme.rs` (105) Fateloom's look: night indigo with gold thread and parchment text, and one thread colour per mod.
+- `work.rs` (412) What the window does, without the window: settings, the scan (a dry-run merge plus the code report), the merge, removing the merged mod.
 
 ## tools/modmerge/src
 
-- `code.rs` (833) Code conflicts between installed mods: patches that write the same bytes, hook sites two mods add, a patch over another mod's site, and (given the game's function list) two mods...
+- `code.rs` (834) Code conflicts between installed mods: patches that write the same bytes, hook sites two mods add, a patch over another mod's site, and (given the game's function list) two mods...
 - `folder.rs` (1000) A whole mods folder: every RomFS file two or more mods replace, merged where it is a data table, and the result written as one more mod (`00-Merged` by default) that wins over t...
+- `host.rs` (231) Where the player plays: ObeliskChamber, or an emulator.
 - `lib.rs` (23) obelisk-modmerge: merges mods that change the same game files.
-- `main.rs` (696) obelisk-modmerge command line. obelisk-modmerge info <table.bin>...
+- `main.rs` (700) obelisk-modmerge command line. obelisk-modmerge info <table.bin>...
 - `merge3.rs` (459) Three-way comparison of one row list: the dump's copy (vanilla) and two mods' copies.
 - `model.rs` (373) A table as a graph of objects, for comparing and merging without knowing each table's record layout.
 - `rows.rs` (639) Row lists inside a table, and a line-by-line diff of two copies of one.

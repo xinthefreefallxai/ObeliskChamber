@@ -586,6 +586,10 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
         }
         i += step;
     }
+    if obelisk_modmerge::host::kind() != obelisk_modmerge::host::Kind::ObeliskChamber {
+        first_wins = true;
+        said = true;
+    }
     if !said && out.is_none() && !mods.join("00-Merged").exists() && mods.join("zz-Merged").join(obelisk_modmerge::folder::MARKER).is_file() {
         first_wins = false;
     }
@@ -673,7 +677,7 @@ fn main() -> ExitCode {
             }
         };
         args.drain(i..i + 2);
-        obelisk_modmerge::host::set(obelisk_modmerge::host::Host { kind, off: Vec::new() });
+        obelisk_modmerge::host::set(obelisk_modmerge::host::Host { kind, ..Default::default() });
     }
     match args.first().map(String::as_str) {
         Some("info") if args.len() > 1 => info(&args[1..]),

@@ -40,7 +40,16 @@ fn put(p: &Path, b: &[u8]) {
 fn main() {
     let root = std::env::args().nth(1).expect("folder");
     let root = Path::new(&root);
-    let _ = fs::remove_dir_all(root);
+    // only a folder this example made is replaced
+    if root.exists() {
+        if !root.join("fateloom_demo.txt").is_file() {
+            eprintln!("{} exists and is not a demo folder; give a new folder", root.display());
+            std::process::exit(2);
+        }
+        fs::remove_dir_all(root).expect("remove the old demo");
+    }
+    fs::create_dir_all(root).expect("create");
+    fs::write(root.join("fateloom_demo.txt"), "made by cargo run --example demo_mods\n").expect("marker");
     let v = [(1, "IID_IronSword", 5), (2, "IID_SteelSword", 8), (3, "IID_Vulnerary", 1), (4, "IID_SilverLance", 12), (5, "IID_Elixir", 3), (6, "IID_KillerBow", 9)];
     put(&root.join("romfs/GameData/Item.bin"), &row_table(&v).write());
     put(&root.join("romfs/GameData/Shop.bin"), &row_table(&v).write());

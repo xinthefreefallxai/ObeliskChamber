@@ -29,6 +29,8 @@ pub struct Host {
     pub kind: Kind,
     /// Mod folder names (lower case) the emulator has switched off.
     pub off: Vec<String>,
+    /// Ryujinx: switched-off paths (lower case, `/` separators); a mod is off when its path contains one, as Ryujinx matches.
+    pub off_paths: Vec<String>,
 }
 
 static HOST: RwLock<Option<Host>> = RwLock::new(None);
@@ -52,7 +54,20 @@ pub fn is_off(dir: &Path) -> bool {
     let Some(h) = g.as_ref() else { return false };
     let Some(n) = dir.file_name() else { return false };
     let n = n.to_string_lossy().to_lowercase();
-    h.off.iter().any(|o| *o == n)
+    if h.off.iter().any(|o| *o == n) {
+        return true;
+    }
+    let full = norm_path(&dir.to_string_lossy());
+    h.off_paths.iter().any(|p| !p.is_empty() && (full.contains(p.as_str()) || format!("{full}/romfs").contains(p.as_str())))
+}
+
+fn norm_path(p: &str) -> String {
+    p.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// How deep below the mods folder a mod folder may be: the yuzu family reads only the title folder's own sub-folders.
+pub fn mod_depth() -> u32 {
+    if kind() == Kind::YuzuFamily { 1 } else { 4 }
 }
 
 /// Folders starting with `-`, `_` or `.` are not mods (ObeliskChamber's way to set a mod aside; emulators read them all).
@@ -109,38 +124,70 @@ pub fn yuzu_disabled(config: &str, mods_root: &Path) -> Vec<String> {
     names.into_iter().filter(|(n, _)| tids.get(n) == Some(&tid)).map(|(_, m)| m.to_lowercase()).collect()
 }
 
+/// A JSON string body (after the opening quote) up to its closing quote, with escapes decoded (System.Text.Json writes `'`, `&`,
+/// `+`, `<`, `>` and every non-ASCII character as `\uXXXX`).
+fn json_string(s: &str) -> String {
+    let mut v = String::new();
+    let mut it = s.chars();
+    let hex4 = |it: &mut std::str::Chars| -> Option<u32> { u32::from_str_radix(&it.by_ref().take(4).collect::<String>(), 16).ok() };
+    while let Some(c) = it.next() {
+        match c {
+            '"' => break,
+            '\\' => match it.next() {
+                Some('n') => v.push('\n'),
+                Some('t') => v.push('\t'),
+                Some('r') => v.push('\r'),
+                Some('b') => v.push('\u{8}'),
+                Some('f') => v.push('\u{c}'),
+                Some('u') => {
+                    let Some(hi) = hex4(&mut it) else { continue };
+                    let code = if (0xd800..0xdc00).contains(&hi) {
+                        let mut look = it.clone();
+                        if look.next() == Some('\\') && look.next() == Some('u') {
+                            match hex4(&mut look) {
+                                Some(lo) if (0xdc00..0xe000).contains(&lo) => {
+                                    it = look;
+                                    0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00)
+                                }
+                                _ => 0xfffd,
+                            }
+                        } else {
+                            0xfffd
+                        }
+                    } else {
+                        hi
+                    };
+                    v.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                }
+                Some(o) => v.push(o),
+                None => break,
+            },
+            o => v.push(o),
+        }
+    }
+    v
+}
+
 /// The mods switched off in a Ryujinx `mods.json` (`{"mods":[{"name":..,"path":..,"enabled":false}]}`): the last part of each
 /// switched-off path (Ryujinx matches a mod's folder when its path contains the listed one).
-pub fn ryujinx_disabled(json: &str) -> Vec<String> {
+pub fn ryujinx_disabled(json: &str) -> (Vec<String>, Vec<String>) {
     // a small reader for this one shape: split into objects, read "path" and "enabled"
     let mut out = Vec::new();
+    let mut paths = Vec::new();
     for obj in json.split('{').skip(1) {
         let obj = obj.split('}').next().unwrap_or("");
         let field = |k: &str| -> Option<String> {
             let at = obj.find(&format!("\"{k}\""))?;
             let rest = obj[at + k.len() + 2..].trim_start().strip_prefix(':')?.trim_start();
             if let Some(s) = rest.strip_prefix('"') {
-                let mut v = String::new();
-                let mut esc = false;
-                for c in s.chars() {
-                    if esc {
-                        v.push(c);
-                        esc = false;
-                    } else if c == '\\' {
-                        esc = true;
-                    } else if c == '"' {
-                        break;
-                    } else {
-                        v.push(c);
-                    }
-                }
-                Some(v)
+                Some(json_string(s))
             } else {
                 Some(rest.split([',', '}']).next().unwrap_or("").trim().to_string())
             }
         };
         if field("enabled").as_deref() == Some("false") {
             if let Some(p) = field("path") {
+                paths.push(norm_path(&p));
                 let p = p.trim_end_matches(['/', '\\']);
                 // the listed path may end in the mod folder or in its romfs/exefs folder
                 let mut parts = p.rsplit(['/', '\\']);
@@ -152,7 +199,7 @@ pub fn ryujinx_disabled(json: &str) -> Vec<String> {
             }
         }
     }
-    out
+    (out, paths)
 }
 
 #[cfg(test)]
@@ -170,8 +217,10 @@ mod tests {
 
     #[test]
     fn ryujinx_list() {
-        let j = r#"{"mods":[{"name":"A","path":"C:\\R\\mods\\contents\\0123456789abcdef\\Hard Mode","enabled":false},{"name":"B","path":"C:\\R\\mods\\contents\\0123456789abcdef\\Shops\\romfs","enabled":true},{"name":"C","path":"/r/mods/contents/0123456789abcdef/Title/romfs","enabled": false}]}"#;
-        assert_eq!(ryujinx_disabled(j), vec!["hard mode".to_string(), "title".to_string()]);
+        let j = r#"{"mods":[{"name":"A","path":"C:\\R\\mods\\contents\\0123456789abcdef\\Kai\u0027s Mode","enabled":false},{"name":"B","path":"C:\\R\\mods\\contents\\0123456789abcdef\\Shops\\romfs","enabled":true},{"name":"C","path":"/r/mods/contents/0123456789abcdef/Titl\u00e9 \ud83d\ude00/romfs","enabled": false}]}"#;
+        let (names, paths) = ryujinx_disabled(j);
+        assert_eq!(names, vec!["kai's mode".to_string(), "titlé 😀".to_string()]);
+        assert_eq!(paths[0], "c:/r/mods/contents/0123456789abcdef/kai's mode");
     }
 
     #[test]

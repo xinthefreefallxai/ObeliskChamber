@@ -199,7 +199,7 @@ pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
             out.push((name.to_string(), d.to_path_buf()));
             return;
         }
-        if depth >= 4 {
+        if depth >= crate::host::mod_depth() {
             return;
         }
         let Ok(rd) = fs::read_dir(d) else { return };
@@ -215,7 +215,8 @@ pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
     }
     let mut out = Vec::new();
     walk(root, "", 0, &mut out);
-    out.sort_by_key(|(n, _)| n.to_lowercase());
+    // the host's load order (name bytes; Ryujinx ignoring case)
+    out.sort_by(|a, b| crate::host::order(&a.0, &b.0));
     out
 }
 

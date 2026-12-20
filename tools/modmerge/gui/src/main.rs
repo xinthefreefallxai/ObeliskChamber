@@ -368,6 +368,16 @@ impl App {
         card(ui, |ui| {
             subheading(ui, "The merged mod");
             ui.label(RichText::new(state).color(color));
+            if !s.ahead.is_empty() {
+                ui.label(RichText::new(format!(
+                    "{} {} ahead of {out} by name, so {} own copies of a merged file would win over it. Rename {} so {} after it (for example, take off a leading space, '!', '(' or '0').",
+                    s.ahead.join(", "),
+                    if s.ahead.len() == 1 { "sorts" } else { "sort" },
+                    if s.ahead.len() == 1 { "its" } else { "their" },
+                    if s.ahead.len() == 1 { "it" } else { "them" },
+                    if s.ahead.len() == 1 { "it sorts" } else { "they sort" }
+                )).color(CRIMSON));
+            }
             if self.settings.host == Kind::ObeliskChamber && !self.settings.exe.trim().is_empty() {
                 ui.label(RichText::new("Weaving starts the game once without a window to record code mods' table edits (up to 2 minutes).").color(MUTED).small());
             }
