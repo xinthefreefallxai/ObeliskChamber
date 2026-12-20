@@ -9,7 +9,7 @@ license = "GPL-3.0-or-later"
 path = "src/lib.rs"
 
 [[bin]]
-name = "fateloom"
+name = "fateloom-cli"
 path = "src/main.rs"
 
 [dependencies]

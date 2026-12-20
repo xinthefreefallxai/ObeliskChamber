@@ -128,7 +128,14 @@ impl Dump {
 }
 
 /// A part's switch in the mod's mod.ini (`romfs = on|off`, `exefs = on|off`), as the runtime reads it: missing means on.
-fn part_on(dir: &Path, part: &str) -> bool {
+/// An emulator never reads mod.ini; its own list of switched-off mods turns the whole mod off (`host`).
+pub fn part_on(dir: &Path, part: &str) -> bool {
+    if crate::host::is_off(dir) && !part.eq_ignore_ascii_case("merge_tables") {
+        return false;
+    }
+    if !crate::host::reads_mod_ini() {
+        return true;
+    }
     let Ok(b) = fs::read(dir.join("mod.ini")) else { return true };
     let mut on = true;
     for line in String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').lines() {
@@ -376,7 +383,7 @@ pub fn merge_folder(
 ) -> Result<FolderReport, String> {
     let mut mods: Vec<(String, PathBuf)> =
         find_mods(mods_root).into_iter().filter(|(n, d)| n != out_name && !d.join(MARKER).is_file() && d.join("romfs").is_dir() && romfs_on(d)).collect();
-    mods.sort_by(|a, b| order_name(&a.0).as_bytes().cmp(order_name(&b.0).as_bytes()));
+    mods.sort_by(|a, b| crate::host::order(order_name(&a.0), order_name(&b.0)));
     if !first_wins {
         mods.reverse();
     }
@@ -690,7 +697,7 @@ pub fn refresh(dump_romfs: &Dump, mods_root: &Path, out_name: &str, first_wins: 
 }
 
 /// Runs `exe --capture-edits capture_dir` in `run_dir`, emptying the folder first when it is ours (marker, list, or empty).
-fn capture(exe: &Path, run_dir: &Path, capture_dir: &Path) -> Result<(), String> {
+pub fn capture(exe: &Path, run_dir: &Path, capture_dir: &Path) -> Result<(), String> {
     if capture_dir.exists() {
         let ours = capture_dir.join(CAPTURE_MARKER).is_file()
             || capture_dir.join(DLL_EDITS).is_file()

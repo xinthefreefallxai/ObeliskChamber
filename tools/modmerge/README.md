@@ -1,33 +1,65 @@
 # Fateloom
 
-Fateloom is a standalone mod merger for Obelisk Chamber (the crate is `obelisk-modmerge`, the program `fateloom`). It finds where installed mods clash, merges data tables that two or more mods
-change into one mod folder, and reports what every code mod hooks. It never changes a mod: the result is a new folder,
-`00-Merged`, in the mods folder.
+Fateloom is a mod merger for Fire Emblem: Fortune's Weave. It works with Eden and the rest of the yuzu family, with Ryujinx, and with
+the Obelisk Chamber PC port. It finds where your installed mods clash and merges the data tables that two or more mods change
+into one new mod, `00-Merged`, in your mods folder. It also reports where mods' code patches write the same bytes. Your own mods
+are never changed.
 
 ## For players
 
+1. Open `Fateloom.exe`.
+2. Pick where you play: **Eden / yuzu family**, **Ryujinx** or **ObeliskChamber**.
+3. Set your mods folder. **Find my mods folder** looks in the emulator's usual places.
+   - Eden / yuzu family: right-click the game, then **Open Mod Data Location**.
+   - Ryujinx: right-click the game, then **Open Mods Directory**.
+   - ObeliskChamber: use **Fill from ObeliskChamber.ini**.
+4. Set the game's RomFS folder from your own copy of the game.
+   - Eden / yuzu family: right-click the game, then **Dump RomFS**.
+   - Ryujinx: right-click the game, then **Extract Data**, then **RomFS**.
+5. Press **Read mods** and look through the pages:
+   - **Data tables** lists every table two mods change. Where two mods change the same row, pick which one wins, or **Keep both**.
+     Keep both adds the second mod's row as a new line below the first mod's group of rows.
+   - **Code and hooks** lists where code patches clash.
+6. Press **Weave**. Fateloom writes `00-Merged`. Its name sorts first, so it wins those files over the single mods, in every
+   one of these programs.
+
+What merges and what doesn't:
+- Tables (`GameData/*.bin`) are compared row by row against the game's own copy. Every row that only one mod changes or adds
+  is kept.
+- Other files (models, textures, sound) can't be merged. Fateloom says which mod's copy is used.
+
+Mods you switch off are left out:
+- Eden / yuzu family: switched off in the game's Properties, under Add-Ons.
+- Ryujinx: switched off in Manage Mods.
+- ObeliskChamber: switched off in the mod's `mod.ini`.
+
+After you add, remove or switch mods, open Fateloom and weave again. The Overview says when `00-Merged` is out of date.
+In ObeliskChamber the game also checks at every start and leaves an out-of-date merged mod out.
+
+### Command line
+
+`fateloom-cli` does the same from a terminal. Add `--plays-on yuzu` or `--plays-on ryujinx` for an emulator. That flag only
+sets the emulator's rules: the command line doesn't read the emulator's list of switched-off mods.
+
 ```
-fateloom merge-folder <game dump romfs> <mods folder>      merge every table two or more mods change
-fateloom code <mods folder>                                code mods: hooks, patches, clashes
-fateloom refresh <game dump romfs> <mods folder>           make the merge again if the mods changed
+fateloom-cli merge-folder <game romfs> <mods folder> [--dry-run]   merge every table two or more mods change
+fateloom-cli code <mods folder>                                    code patches and hooks, and where they clash
+fateloom-cli refresh <game romfs> <mods folder>                    merge again if the mods changed
 ```
 
-- Tables (`GameData/*.bin`) are compared row by row against the game's own copy. Rows only one mod changes or adds are all
-  kept. Where two mods change the same row, the mod that would win anyway keeps it unless you pick (`--pick <row>=a|b|both`;
-  `both` keeps the second mod's row as a new line below the first mod's group of rows).
-- Other files (models, textures, sound) cannot be merged: the report says which mod's copy is used.
-- Code mods (DLLs) that edit tables are merged too. `refresh ... --exe <ObeliskChamber.exe>` starts the game once without a
-  window to record each DLL's edits (also the first time after a `merge-folder`). A DLL that edits no table has no part in
-  the merge.
-- With `[fs] mod_priority = last` in the game's settings, add `--last-wins`: the merged mod is then named `zz-Merged`.
-- After changing mods, run `refresh`. If you forget, the game checks at each start: when a mod the merge was made from is
-  gone, switched off or has another copy of a merged file, a mod with files was added, or a DLL whose edits it holds is not
-  loaded or was updated, the merged mod is left out for that start and the game says so on screen. A changed settings file
-  of a code mod is only seen by `refresh`.
+### ObeliskChamber only
 
-## For mod makers
+- **Code mods (DLLs) that edit tables are merged too.** Set ObeliskChamber.exe in the app, or pass `refresh ... --exe <ObeliskChamber.exe>`,
+  and the game starts once without a window to record each DLL's edits. A DLL that edits no table has no part in the merge.
+- **`[fs] mod_priority = last`:** the merged mod is named `zz-Merged`. On the command line, add `--last-wins`.
+- **The start-up check:** when a mod the merge was made from is gone or switched off, has another copy of a merged file, a mod
+  with files was added, or a DLL whose edits it holds is not loaded or was updated, the game leaves the merged mod out for
+  that start and says so on screen. A changed settings file of a code mod is only seen when you weave again.
 
-Nothing here is required. Fateloom works with any mod. Two optional files make its report say more about your mod.
+## For mod makers (ObeliskChamber code mods)
+
+Nothing here is required. Fateloom works with any mod. These two optional files are for code mods made for ObeliskChamber
+(`.sites` hooks and DLLs); emulators don't load those.
 
 ### `hooks.txt`: say what your code does
 
@@ -84,7 +116,7 @@ and all of them one after the other, and Fateloom leaves such edits to the game 
 
 - The merged folder records what it was made from (`merge_inputs.txt`), the picks (`picks.tsv`, each tied to the mod it was
   made against) and the DLL edits it holds (`dll_edits.tsv`).
-- `refresh` makes it again when a mod is added, removed or switched, a merged file changes, or a code mod's DLL or settings
+- Weaving again (or `refresh`) makes it again when a mod is added, removed or switched, a merged file changes, or a code mod's DLL or settings
   change.
-- The game checks the record at every start (mods, the merged files' copies, the DLLs) and does not use a merged mod that
+- ObeliskChamber checks the record at every start (mods, the merged files' copies, the DLLs) and does not use a merged mod that
   no longer fits.

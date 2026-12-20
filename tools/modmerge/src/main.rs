@@ -289,7 +289,7 @@ fn merge_cmd(args: &[String]) -> ExitCode {
             _ => false,
         };
         if !ok {
-            eprintln!("usage: fateloom merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]...");
+            eprintln!("usage: fateloom-cli merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]...");
             return ExitCode::from(2);
         }
         i += 2;
@@ -384,7 +384,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
                 }
             },
             _ => {
-                eprintln!("usage: fateloom code <mods folder> [--main <build id>] [--functions <file>] [--our-sites <main.sites>] [--dll-edits <capture folder>]");
+                eprintln!("usage: fateloom-cli code <mods folder> [--main <build id>] [--functions <file>] [--our-sites <main.sites>] [--dll-edits <capture folder>]");
                 return ExitCode::from(2);
             }
         }
@@ -514,7 +514,7 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
             _ => 0,
         };
         if step == 0 {
-            eprintln!("usage: fateloom merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...");
+            eprintln!("usage: fateloom-cli merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...");
             return ExitCode::from(2);
         }
         i += step;
@@ -581,7 +581,7 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
             _ => 0,
         };
         if step == 0 {
-            eprintln!("usage: fateloom refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--run-in <game folder>] [--out <name>] [--first-wins | --last-wins] [--patch <update romfs>]");
+            eprintln!("usage: fateloom-cli refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--run-in <game folder>] [--out <name>] [--first-wins | --last-wins] [--patch <update romfs>]");
             return ExitCode::from(2);
         }
         i += step;
@@ -627,22 +627,24 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
 /// Started with no arguments (a double-click in Explorer): a short help screen that waits for Enter, so the window does not
 /// close before it can be read.
 fn help_and_wait() -> ExitCode {
-    println!("Fateloom - mod merger for Obelisk Chamber");
+    println!("Fateloom command line - mod merger for Fire Emblem: Fortune's Weave mods");
     println!();
-    println!("Fateloom runs from a terminal for now (a window version is coming). Open a terminal in this folder");
+    println!("For the window version, open Fateloom.exe. This one runs from a terminal: open one in this folder");
     println!("(in Explorer: type cmd in the address bar and press Enter) and run one of:");
     println!();
-    println!("  fateloom code <mods folder>");
+    println!("  fateloom-cli code <mods folder>");
     println!("      what every code mod hooks or patches, and where mods clash");
-    println!("  fateloom merge-folder <game romfs folder> <mods folder> --dry-run");
+    println!("  fateloom-cli merge-folder <game romfs folder> <mods folder> --dry-run");
     println!("      which data tables two or more mods change, and how they would merge");
-    println!("  fateloom merge-folder <game romfs folder> <mods folder>");
+    println!("  fateloom-cli merge-folder <game romfs folder> <mods folder>");
     println!("      writes the merged mod, 00-Merged, into the mods folder (your mods are not changed)");
-    println!("  fateloom refresh <game romfs folder> <mods folder> [--exe <ObeliskChamber.exe>]");
+    println!("  fateloom-cli refresh <game romfs folder> <mods folder> [--exe <ObeliskChamber.exe>]");
     println!("      makes 00-Merged again after you change your mods");
     println!();
+    println!("Add --plays-on yuzu (Eden and the yuzu family) or --plays-on ryujinx when you play on an emulator.");
+    println!();
     println!("Example:");
-    println!("  fateloom code \"C:\\ObeliskChamber-run\\mods\"");
+    println!("  fateloom-cli merge-folder \"D:\\dump\\romfs\" \"%APPDATA%\\eden\\load\\<title id>\" --plays-on yuzu --dry-run");
     println!();
     println!("More in README.md beside this program.");
     println!();
@@ -655,9 +657,23 @@ fn help_and_wait() -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         return help_and_wait();
+    }
+    // `--plays-on yuzu|ryujinx|obeliskchamber` anywhere: read the mods folder by that program's rules (default ObeliskChamber)
+    if let Some(i) = args.iter().position(|a| a == "--plays-on") {
+        let kind = match args.get(i + 1).map(|v| v.to_ascii_lowercase()).as_deref() {
+            Some("yuzu" | "eden") => obelisk_modmerge::host::Kind::YuzuFamily,
+            Some("ryujinx") => obelisk_modmerge::host::Kind::Ryujinx,
+            Some("obeliskchamber") => obelisk_modmerge::host::Kind::ObeliskChamber,
+            _ => {
+                eprintln!("--plays-on takes yuzu, ryujinx or obeliskchamber");
+                return ExitCode::from(2);
+            }
+        };
+        args.drain(i..i + 2);
+        obelisk_modmerge::host::set(obelisk_modmerge::host::Host { kind, off: Vec::new() });
     }
     match args.first().map(String::as_str) {
         Some("info") if args.len() > 1 => info(&args[1..]),
@@ -673,7 +689,7 @@ fn main() -> ExitCode {
         Some("code") if args.len() >= 2 => code_cmd(&args[1..]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: fateloom info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
+            eprintln!("usage: fateloom-cli info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
             ExitCode::from(2)
         }
     }

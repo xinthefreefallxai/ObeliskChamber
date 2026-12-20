@@ -1,0 +1,182 @@
+//! Where the player plays: ObeliskChamber, or an emulator. Each reads a mods folder its own way, and the merge must follow the
+//! same rules to be right there:
+//!
+//! - ObeliskChamber: each mod's `mod.ini` switches its parts (`romfs = off`...), folders starting with `-`, `_` or `.` are skipped,
+//!   mods load in name-byte order.
+//! - The yuzu family (Eden and its forks): no mod.ini; the emulator's own list of switched-off add-ons (its settings file,
+//!   `[DisabledAddOns]`) leaves mods out; every sub-folder counts; mod folders are sorted by name bytes and the first one that
+//!   has a file wins it (yuzu `PatchManager::PatchRomFS`, `std::sort` by `GetName()`, `LayeredVfsDirectory` returns the first
+//!   layer's file).
+//! - Ryujinx: no mod.ini; `games/<title id>/mods.json` switches mods off; mods are taken in the order Windows lists the folder
+//!   (NTFS: names compared ignoring case) and the first one that has a file wins it (Ryujinx `ModLoader.AddFiles`: a later copy
+//!   of a path already added is skipped).
+//!
+//! The rules are set once for the process (the app and the command line set them before any merge); unset = ObeliskChamber.
+
+use std::path::Path;
+use std::sync::RwLock;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    ObeliskChamber,
+    YuzuFamily,
+    Ryujinx,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Host {
+    pub kind: Kind,
+    /// Mod folder names (lower case) the emulator has switched off.
+    pub off: Vec<String>,
+}
+
+static HOST: RwLock<Option<Host>> = RwLock::new(None);
+
+pub fn set(h: Host) {
+    *HOST.write().unwrap() = Some(h);
+}
+
+pub fn kind() -> Kind {
+    HOST.read().unwrap().as_ref().map(|h| h.kind).unwrap_or_default()
+}
+
+/// The mod's `mod.ini` counts (ObeliskChamber only).
+pub fn reads_mod_ini() -> bool {
+    kind() == Kind::ObeliskChamber
+}
+
+/// The emulator has switched this mod folder off.
+pub fn is_off(dir: &Path) -> bool {
+    let g = HOST.read().unwrap();
+    let Some(h) = g.as_ref() else { return false };
+    let Some(n) = dir.file_name() else { return false };
+    let n = n.to_string_lossy().to_lowercase();
+    h.off.iter().any(|o| *o == n)
+}
+
+/// Folders starting with `-`, `_` or `.` are not mods (ObeliskChamber's way to set a mod aside; emulators read them all).
+pub fn skips_prefixed() -> bool {
+    kind() == Kind::ObeliskChamber
+}
+
+/// Load-order compare of two mod names: name bytes, or ignoring case for Ryujinx on Windows.
+pub fn order(a: &str, b: &str) -> std::cmp::Ordering {
+    order_for(kind(), a, b)
+}
+
+fn order_for(k: Kind, a: &str, b: &str) -> std::cmp::Ordering {
+    if k == Kind::Ryujinx {
+        a.to_uppercase().cmp(&b.to_uppercase()).then_with(|| a.cmp(b))
+    } else {
+        a.as_bytes().cmp(b.as_bytes())
+    }
+}
+
+/// Title folder names are 16 hex digits; yuzu's settings file keys add-ons by the title id as a decimal number.
+fn title_id(dir: &Path) -> Option<u64> {
+    dir.ancestors().filter_map(|a| a.file_name()).map(|n| n.to_string_lossy().into_owned()).find(|n| n.len() == 16 && n.bytes().all(|c| c.is_ascii_hexdigit())).and_then(|n| u64::from_str_radix(&n, 16).ok())
+}
+
+/// The add-ons switched off for the title whose mods are in `mods_root`, from a yuzu-family settings file (`qt-config.ini`):
+/// `[DisabledAddOns]` with `N\title_id=<decimal>`, `N\disabled\M\d=<name>`.
+pub fn yuzu_disabled(config: &str, mods_root: &Path) -> Vec<String> {
+    let Some(tid) = title_id(mods_root) else { return Vec::new() };
+    let mut in_sec = false;
+    let mut tids: std::collections::HashMap<String, u64> = Default::default();
+    let mut names: Vec<(String, String)> = Vec::new();
+    for line in config.trim_start_matches('\u{feff}').lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_sec = l.eq_ignore_ascii_case("[DisabledAddOns]");
+            continue;
+        }
+        if !in_sec {
+            continue;
+        }
+        let Some((k, v)) = l.split_once('=') else { continue };
+        let parts: Vec<&str> = k.trim().split('\\').collect();
+        match parts.as_slice() {
+            [n, "title_id"] => {
+                if let Ok(t) = v.trim().parse::<u64>() {
+                    tids.insert(n.to_string(), t);
+                }
+            }
+            [n, "disabled", _, "d"] => names.push((n.to_string(), v.trim().trim_matches('"').to_string())),
+            _ => {}
+        }
+    }
+    names.into_iter().filter(|(n, _)| tids.get(n) == Some(&tid)).map(|(_, m)| m.to_lowercase()).collect()
+}
+
+/// The mods switched off in a Ryujinx `mods.json` (`{"mods":[{"name":..,"path":..,"enabled":false}]}`): the last part of each
+/// switched-off path (Ryujinx matches a mod's folder when its path contains the listed one).
+pub fn ryujinx_disabled(json: &str) -> Vec<String> {
+    // a small reader for this one shape: split into objects, read "path" and "enabled"
+    let mut out = Vec::new();
+    for obj in json.split('{').skip(1) {
+        let obj = obj.split('}').next().unwrap_or("");
+        let field = |k: &str| -> Option<String> {
+            let at = obj.find(&format!("\"{k}\""))?;
+            let rest = obj[at + k.len() + 2..].trim_start().strip_prefix(':')?.trim_start();
+            if let Some(s) = rest.strip_prefix('"') {
+                let mut v = String::new();
+                let mut esc = false;
+                for c in s.chars() {
+                    if esc {
+                        v.push(c);
+                        esc = false;
+                    } else if c == '\\' {
+                        esc = true;
+                    } else if c == '"' {
+                        break;
+                    } else {
+                        v.push(c);
+                    }
+                }
+                Some(v)
+            } else {
+                Some(rest.split([',', '}']).next().unwrap_or("").trim().to_string())
+            }
+        };
+        if field("enabled").as_deref() == Some("false") {
+            if let Some(p) = field("path") {
+                let p = p.trim_end_matches(['/', '\\']);
+                // the listed path may end in the mod folder or in its romfs/exefs folder
+                let mut parts = p.rsplit(['/', '\\']);
+                let last = parts.next().unwrap_or("");
+                let name = if ["romfs", "exefs"].iter().any(|k| last.eq_ignore_ascii_case(k)) { parts.next().unwrap_or("") } else { last };
+                if !name.is_empty() {
+                    out.push(name.to_lowercase());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yuzu_list_for_this_title_only() {
+        let cfg = "[UI]\nx=1\n[DisabledAddOns]\nsize=2\n1\\title_id=72057594037927936\n1\\disabled\\size=1\n1\\disabled\\1\\d=Other Game Mod\n2\\title_id=81985529216486895\n2\\disabled\\size=2\n2\\disabled\\1\\d=Hard Mode\n2\\disabled\\2\\d=Update\n";
+        // 81985529216486895 = 0x0123456789ABCDEF
+        let off = yuzu_disabled(cfg, Path::new("/x/load/0123456789ABCDEF"));
+        assert_eq!(off, vec!["hard mode".to_string(), "update".to_string()]);
+        assert!(yuzu_disabled(cfg, Path::new("/x/load")).is_empty());
+    }
+
+    #[test]
+    fn ryujinx_list() {
+        let j = r#"{"mods":[{"name":"A","path":"C:\\R\\mods\\contents\\0123456789abcdef\\Hard Mode","enabled":false},{"name":"B","path":"C:\\R\\mods\\contents\\0123456789abcdef\\Shops\\romfs","enabled":true},{"name":"C","path":"/r/mods/contents/0123456789abcdef/Title/romfs","enabled": false}]}"#;
+        assert_eq!(ryujinx_disabled(j), vec!["hard mode".to_string(), "title".to_string()]);
+    }
+
+    #[test]
+    fn ryujinx_order_ignores_case() {
+        assert_eq!(order_for(Kind::Ryujinx, "a mod", "B mod"), std::cmp::Ordering::Less);
+        assert_eq!(order_for(Kind::YuzuFamily, "a mod", "B mod"), std::cmp::Ordering::Greater);
+    }
+}

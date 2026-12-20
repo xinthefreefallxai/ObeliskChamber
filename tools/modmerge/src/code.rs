@@ -206,7 +206,7 @@ pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
         let mut subs: Vec<_> = rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         subs.sort();
         for s in subs {
-            if s.is_empty() || "-_.".contains(s.chars().next().unwrap()) {
+            if s.is_empty() || (crate::host::skips_prefixed() && "-_.".contains(s.chars().next().unwrap())) {
                 continue;
             }
             let n = if name.is_empty() { s.clone() } else { format!("{name}/{s}") };
@@ -220,6 +220,9 @@ pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn mod_rules_recomp(d: &Path) -> bool {
+    if !crate::host::reads_mod_ini() {
+        return false;
+    }
     let Ok(t) = fs::read_to_string(d.join("mod.ini")) else { return false };
     t.lines().any(|l| {
         let l = l.split(['#', ';']).next().unwrap_or("");
@@ -422,10 +425,11 @@ pub fn scan(mods_root: &Path) -> Scan {
             if !about.is_empty() {
                 s.about.push((name.clone(), about));
             }
-            s.described.extend(recs.into_iter().map(|(build, addr, text)| Described { mod_name: name.clone(), build, addr, text }));
+            // its addresses name hook places in ObeliskChamber's lifted code; an emulator has none
+            s.described.extend(recs.into_iter().filter(|_| crate::host::reads_mod_ini()).map(|(build, addr, text)| Described { mod_name: name.clone(), build, addr, text }));
         }
         let ex = d.join("exefs");
-        if !ex.is_dir() {
+        if !ex.is_dir() || crate::host::is_off(&d) {
             continue;
         }
         if !crate::folder::merge_tables_on(&d) {
@@ -459,6 +463,9 @@ pub fn scan(mods_root: &Path) -> Scan {
                     Some(build) => s.patches.push(PatchFile { mod_name: name.clone(), file: where_, build, ranges }),
                     None => s.problems.push(format!("{where_}: no usable @nsobid- line")),
                 }
+            } else if !crate::host::reads_mod_ini() {
+                // .sites hooks and DLL code mods are ObeliskChamber's; an emulator loads neither
+                continue;
             } else if lower.ends_with(".sites") && f.parent() == Some(ex.as_path()) {
                 let Ok(t) = fs::read(&f) else { continue };
                 let (build, recs) = parse_sites(&String::from_utf8_lossy(&t));

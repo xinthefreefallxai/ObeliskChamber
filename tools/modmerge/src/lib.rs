@@ -10,10 +10,12 @@
 //! - `code`: code conflicts in the mods folder (same bytes patched, same hook site, a patch over a site, one function changed
 //!   by several mods).
 //! - `folder`: a whole mods folder: every RomFS clash merged in load order into one more mod, `00-Merged`.
+//! - `host`: where the player plays (ObeliskChamber or an emulator) and that host's rules for a mods folder.
 //! - `model`: a table as named objects (records, arrays, strings), for comparing two copies wherever each put things.
 
 pub mod code;
 pub mod folder;
+pub mod host;
 pub mod merge3;
 pub mod model;
 pub mod rows;
