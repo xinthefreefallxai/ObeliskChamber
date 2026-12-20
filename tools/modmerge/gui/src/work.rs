@@ -42,7 +42,7 @@ pub const RECOMPS: [(Choice, &str, &str, &str); 3] = [
     (Choice::EmblemWeave, "EmblemWeave", "EmblemWeave (it carries its own fefw-recomp)", "emblemweave"),
 ];
 pub const EMULATORS: [(Choice, &str, &str, &str); 1] =
-    [(Choice::EdenFamily, "Eden family", "Eden's Switch 2 forks: Eglantine, Lichii, Fortune's Eden, Orchid, Fritchii and others", "yuzu")];
+    [(Choice::EdenFamily, "Emulator", "Eden's Switch 2 forks: Eglantine, Lichii, Fortune's Eden, Orchid, Fritchii and others", "yuzu")];
 
 impl Choice {
     pub fn kind(self) -> Kind {

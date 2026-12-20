@@ -6,13 +6,13 @@ bytes. Your own mods are never changed.
 
 It works with:
 - **Recomps (PC ports):** ObeliskChamber, fefw-recomp and EmblemWeave.
-- **Emulators:** the Eden family. Fortune's Weave is a Switch 2 game, so only Eden's Switch 2 forks run it (Eglantine, Lichii,
+- **Emulator:** Eden's Switch 2 forks. Fortune's Weave is a Switch 2 game, so only Eden's Switch 2 forks run it (Eglantine, Lichii,
   Fortune's Eden, Orchid, Fritchii and others). Ryujinx and the Switch 1 emulators don't.
 
 ## For players
 
 1. Open `Fateloom.exe`.
-2. Under **Where do you play?**, open **Recomp** or **Emulator** and pick yours.
+2. Under **Where do you play?**, pick **Emulator**, or open **Recomp** and pick your PC port.
 3. Set your mods folder.
    - Eden family: right-click the game, then **Open Mod Data Location**. **Find my mods folder** looks in the usual places.
    - ObeliskChamber: use **Fill from ObeliskChamber.ini**.

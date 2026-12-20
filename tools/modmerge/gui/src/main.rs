@@ -275,27 +275,35 @@ impl App {
         card(ui, |ui| {
             subheading(ui, "Where do you play?");
             ui.horizontal(|ui| {
-                for (emu, label) in [(false, "Recomp (PC port)"), (true, "Emulator")] {
-                    let open = self.emulator_open == emu;
-                    let b = egui::Button::new(RichText::new(label).color(if open { GOLD } else { PARCH })).fill(if open { PANEL_HI } else { Color32::TRANSPARENT });
-                    if ui.add(b).clicked() {
-                        self.emulator_open = emu;
-                    }
+                // Recomp opens the list of PC ports; Emulator is one choice (only Eden's Switch 2 forks run the game, all with
+                // the same mod rules)
+                let recomp_on = !self.settings.host.is_emulator();
+                let b = egui::Button::new(RichText::new("Recomp (PC port)").color(if recomp_on { GOLD } else { PARCH })).fill(if recomp_on { PANEL_HI } else { Color32::TRANSPARENT });
+                if ui.add(b).clicked() {
+                    self.emulator_open = false;
+                }
+                let emu_on = self.settings.host.is_emulator();
+                let b = egui::Button::new(RichText::new("Emulator").color(if emu_on { DEEP } else { PARCH })).fill(if emu_on { GOLD } else { PANEL_HI });
+                if ui.add(b).on_hover_text("Eden's Switch 2 forks: Eglantine, Lichii, Fortune's Eden, Orchid, Fritchii and others").clicked() && !emu_on {
+                    self.emulator_open = true;
+                    self.settings.host = Choice::EdenFamily;
+                    self.scan = None;
                 }
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(14.0);
-                let list: &[(Choice, &str, &str, &str)] = if self.emulator_open { &work::EMULATORS } else { &work::RECOMPS };
-                for (c, name, what, _) in list {
-                    let on = self.settings.host == *c;
-                    let b = egui::Button::new(RichText::new(*name).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI });
-                    if ui.add(b).on_hover_text(*what).clicked() && !on {
-                        self.settings.host = *c;
-                        self.scan = None;
+            if !self.emulator_open {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(14.0);
+                    for (c, name, what, _) in &work::RECOMPS {
+                        let on = self.settings.host == *c;
+                        let b = egui::Button::new(RichText::new(*name).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI });
+                        if ui.add(b).on_hover_text(*what).clicked() && !on {
+                            self.settings.host = *c;
+                            self.scan = None;
+                        }
                     }
-                }
-            });
-            if self.emulator_open {
+                });
+            }
+            if self.settings.host.is_emulator() {
                 ui.label(RichText::new("Fortune's Weave is a Switch 2 game: only Eden's Switch 2 forks run it (Eglantine, Lichii, Fortune's Eden, Orchid, Fritchii...). Ryujinx and the Switch 1 emulators don't.").color(MUTED).small());
             }
             ui.label(RichText::new(match self.settings.host {
