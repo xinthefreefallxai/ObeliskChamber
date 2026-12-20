@@ -531,7 +531,7 @@ pub fn merge_folder(
                 // a first merge that stops part-way must still be known as ours (cleared next time) and as not finished (the
                 // game leaves it out), never laid as a plain mod with rows the code mods add again
                 fs::write(out_root.join(INPUTS), "# merge stopped part-way\nincomplete\n").map_err(|e| e.to_string())?;
-                fs::write(out_root.join(MARKER), "Made by obelisk-modmerge (not finished).\n").map_err(|e| e.to_string())?;
+                fs::write(out_root.join(MARKER), "Made by Fateloom (not finished).\n").map_err(|e| e.to_string())?;
             }
             fs::write(&dst, acc.write()).map_err(|e| format!("{}: {e}", dst.display()))?;
             rep.written.push(dst);
@@ -543,7 +543,7 @@ pub fn merge_folder(
         rep.files.push(FileClash { path, mods: names, outcome: Outcome::Merged { steps } });
     }
     if write && !rep.written.is_empty() {
-        let mut note = String::from("Made by obelisk-modmerge from these mods' RomFS clashes (winner first). Run it again after changing your mods.\n");
+        let mut note = String::from("Made by Fateloom from these mods' RomFS clashes (winner first). Run it again after changing your mods.\n");
         for f in &rep.files {
             note += &format!("{}: {}\n", f.path, f.mods.join(", "));
         }
@@ -582,7 +582,7 @@ pub fn merge_folder(
 fn write_inputs(dump_romfs: &Dump, mods_root: &Path, out_name: &str, merged: &[String], capture: &str) -> Result<(), String> {
     let state = merge_state(dump_romfs, mods_root, out_name, merged);
     let p = mods_root.join(out_name).join(INPUTS);
-    fs::write(&p, format!("# What this merge was made from (obelisk-modmerge refresh compares it)\n{}\ncapture\t{capture}\n", state.join("\n"))).map_err(|e| format!("{}: {e}", p.display()))
+    fs::write(&p, format!("# What this merge was made from (Fateloom's refresh compares it)\n{}\ncapture\t{capture}\n", state.join("\n"))).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// [fs] mod_priority was changed: a merged mod made under the other standard name would now lose every clash instead of winning

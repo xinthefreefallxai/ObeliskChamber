@@ -1105,13 +1105,13 @@ bool merged_mod_stale(const std::string& name, const std::string& romfs, const s
 }
 
 void merged_mod_left_out(const std::string& name, const std::string& why) {
-    NXLOG_W(kTag, "%s: this merged mod is out of date (%s) and is not used for this start; run the mod merger again", name.c_str(), why.c_str());
+    NXLOG_W(kTag, "%s: this merged mod is out of date (%s) and is not used for this start; run Fateloom again", name.c_str(), why.c_str());
     {
         std::lock_guard<std::mutex> lk(ms().mu);
         ms().left_out.insert(name);
     }
     std::lock_guard<std::mutex> lk(st().mu);
-    st().notices.push_back(name + " is out of date (" + why + ") and was not used: run the mod merger again");
+    st().notices.push_back(name + " is out of date (" + why + ") and was not used: run Fateloom again");
 }
 
 void set_romfs_order(const std::vector<std::pair<std::string, std::string>>& mods) {

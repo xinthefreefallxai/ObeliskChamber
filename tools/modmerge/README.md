@@ -1,15 +1,15 @@
-# Obelisk Mod Merger (`obelisk-modmerge`)
+# Fateloom
 
-A standalone tool for Obelisk Chamber mods. It finds where installed mods clash, merges data tables that two or more mods
+Fateloom is a standalone mod merger for Obelisk Chamber (the crate is `obelisk-modmerge`, the program `fateloom`). It finds where installed mods clash, merges data tables that two or more mods
 change into one mod folder, and reports what every code mod hooks. It never changes a mod: the result is a new folder,
 `00-Merged`, in the mods folder.
 
 ## For players
 
 ```
-obelisk-modmerge merge-folder <game dump romfs> <mods folder>      merge every table two or more mods change
-obelisk-modmerge code <mods folder>                                code mods: hooks, patches, clashes
-obelisk-modmerge refresh <game dump romfs> <mods folder>           make the merge again if the mods changed
+fateloom merge-folder <game dump romfs> <mods folder>      merge every table two or more mods change
+fateloom code <mods folder>                                code mods: hooks, patches, clashes
+fateloom refresh <game dump romfs> <mods folder>           make the merge again if the mods changed
 ```
 
 - Tables (`GameData/*.bin`) are compared row by row against the game's own copy. Rows only one mod changes or adds are all
@@ -27,11 +27,11 @@ obelisk-modmerge refresh <game dump romfs> <mods folder>           make the merg
 
 ## For mod makers
 
-Nothing here is required. The merger works with any mod. Two optional files make its report say more about your mod.
+Nothing here is required. Fateloom works with any mod. Two optional files make its report say more about your mod.
 
 ### `hooks.txt`: say what your code does
 
-Put a text file named `hooks.txt` in your mod's folder, beside `mod.ini`. The merger shows its lines to players in the code
+Put a text file named `hooks.txt` in your mod's folder, beside `mod.ini`. Fateloom shows its lines to players in the code
 report, next to each hook, and uses the addresses to find mods that hook the same place.
 
 ```
@@ -60,10 +60,10 @@ The format:
 | `# ...` | A comment: a whole line that starts with `#`. Blank lines are fine. |
 
 - List every address your DLL hooks: the sites of your own `.sites` file, and also any place you hook that Obelisk Chamber or
-  another mod provides. Those hooks are in no other file, so `hooks.txt` is the only way the merger can see them before the
+  another mod provides. Those hooks are in no other file, so `hooks.txt` is the only way Fateloom can see them before the
   game runs.
 - Write what the hook changes for the player ("Raises the support cap for pairs with Kai"), not how ("midhook, sets w25").
-- Without `hooks.txt` the merger falls back to the comments in your `.sites` file (the text after `#` on a site's line, or the
+- Without `hooks.txt` Fateloom falls back to the comments in your `.sites` file (the text after `#` on a site's line, or the
   comment lines just above it), and without those it says the mod does not describe the hook.
 
 ### `mod.ini`: `merge_tables = off`
@@ -75,9 +75,9 @@ A DLL's table edits are normally put into the merged mod, and the game then skip
 merge_tables = off
 ```
 
-Use it when the edit depends on something the merger cannot see: the player's save, the date, or rows that a data mod adds.
+Use it when the edit depends on something Fateloom cannot see: the player's save, the date, or rows that a data mod adds.
 You do not need it for random values or for edits that build on another DLL's rows: the capture run calls each edit twice
-and all of them one after the other, and the merger leaves such edits to the game by itself. That also means your
+and all of them one after the other, and Fateloom leaves such edits to the game by itself. That also means your
 `edit_file` callback is called up to three times for a file in a capture run, so it must not rely on being called once.
 
 ## How a merge stays correct

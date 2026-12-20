@@ -289,7 +289,7 @@ fn merge_cmd(args: &[String]) -> ExitCode {
             _ => false,
         };
         if !ok {
-            eprintln!("usage: obelisk-modmerge merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]...");
+            eprintln!("usage: fateloom merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]...");
             return ExitCode::from(2);
         }
         i += 2;
@@ -384,7 +384,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
                 }
             },
             _ => {
-                eprintln!("usage: obelisk-modmerge code <mods folder> [--main <build id>] [--functions <file>] [--our-sites <main.sites>] [--dll-edits <capture folder>]");
+                eprintln!("usage: fateloom code <mods folder> [--main <build id>] [--functions <file>] [--our-sites <main.sites>] [--dll-edits <capture folder>]");
                 return ExitCode::from(2);
             }
         }
@@ -514,7 +514,7 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
             _ => 0,
         };
         if step == 0 {
-            eprintln!("usage: obelisk-modmerge merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...");
+            eprintln!("usage: fateloom merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...");
             return ExitCode::from(2);
         }
         i += step;
@@ -581,7 +581,7 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
             _ => 0,
         };
         if step == 0 {
-            eprintln!("usage: obelisk-modmerge refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--run-in <game folder>] [--out <name>] [--first-wins | --last-wins] [--patch <update romfs>]");
+            eprintln!("usage: fateloom refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--run-in <game folder>] [--out <name>] [--first-wins | --last-wins] [--patch <update romfs>]");
             return ExitCode::from(2);
         }
         i += step;
@@ -640,7 +640,7 @@ fn main() -> ExitCode {
         Some("code") if args.len() >= 2 => code_cmd(&args[1..]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: obelisk-modmerge info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
+            eprintln!("usage: fateloom info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
             ExitCode::from(2)
         }
     }

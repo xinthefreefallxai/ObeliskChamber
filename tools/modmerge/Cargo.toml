@@ -9,7 +9,7 @@ license = "GPL-3.0-or-later"
 path = "src/lib.rs"
 
 [[bin]]
-name = "obelisk-modmerge"
+name = "fateloom"
 path = "src/main.rs"
 
 [dependencies]
