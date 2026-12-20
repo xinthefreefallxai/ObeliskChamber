@@ -624,8 +624,41 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Started with no arguments (a double-click in Explorer): a short help screen that waits for Enter, so the window does not
+/// close before it can be read.
+fn help_and_wait() -> ExitCode {
+    println!("Fateloom - mod merger for Obelisk Chamber");
+    println!();
+    println!("Fateloom runs from a terminal for now (a window version is coming). Open a terminal in this folder");
+    println!("(in Explorer: type cmd in the address bar and press Enter) and run one of:");
+    println!();
+    println!("  fateloom code <mods folder>");
+    println!("      what every code mod hooks or patches, and where mods clash");
+    println!("  fateloom merge-folder <game romfs folder> <mods folder> --dry-run");
+    println!("      which data tables two or more mods change, and how they would merge");
+    println!("  fateloom merge-folder <game romfs folder> <mods folder>");
+    println!("      writes the merged mod, 00-Merged, into the mods folder (your mods are not changed)");
+    println!("  fateloom refresh <game romfs folder> <mods folder> [--exe <ObeliskChamber.exe>]");
+    println!("      makes 00-Merged again after you change your mods");
+    println!();
+    println!("Example:");
+    println!("  fateloom code \"C:\\ObeliskChamber-run\\mods\"");
+    println!();
+    println!("More in README.md beside this program.");
+    println!();
+    print!("Press Enter to close.");
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        return help_and_wait();
+    }
     match args.first().map(String::as_str) {
         Some("info") if args.len() > 1 => info(&args[1..]),
         Some("roundtrip") if args.len() == 2 => roundtrip(&args[1]),
