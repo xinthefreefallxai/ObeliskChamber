@@ -812,7 +812,7 @@ int fefw_run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--force")) boot_opts.emplace_back("build_pipelines_force", "1");
         else if (arg("--threads")) boot_opts.emplace_back("build_pipelines_threads", argv[++i]);
         else if (arg("--status")) boot_opts.emplace_back("build_pipelines_status", argv[++i]);
-        // the mod merger (tools/modmerge): runs each code mod's file edits alone on the game's own files, saves them in the folder
+        // the Fateloom mod merger (github.com/xinthefreefallxai/Fateloom): runs each code mod's file edits alone on the game's own files, saves them in the folder
         // and ends once the RomFS is set up (services_api.h capture_finish), headless
         else if (arg("--capture-edits")) { capture_to = argv[++i]; boot_opts.emplace_back("gfx", "headless"); }
         else { std::fprintf(stderr, "fefw: unknown argument %s\n", argv[i]); return 2; }

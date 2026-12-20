@@ -67,7 +67,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `main.rs` (1454) Launcher for the fefw recomp (ObeliskChamber.exe).
 - `mod_browse.rs` (872) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
 - `mod_install.rs` (1681) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
-- `mod_merge.rs` (58) The merged mod (tools/modmerge, `obelisk-modmerge`): before each Play, a merged mod the player made (`00-Merged`, or `zz-Merged` with [fs] mod_priority = last) is made again whe...
+- `mod_merge.rs` (58) The merged mod (Fateloom, github.com/xinthefreefallxai/Fateloom, crate `fateloom`): before each Play, a merged mod the player made (`00-Merged`, or `zz-Merged` with [fs] mod_pri...
 - `mods.rs` (1001) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
 - `nup.rs` (267) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
 - `pipelines.rs` (403) The pipeline build before play (S1). `ObeliskChamber.exe --build-pipelines` builds every pipeline the player's own earlier sessions recorded (pipeline_keys.bin in the run folder...
@@ -800,38 +800,6 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## tools/gpu
 
 - `rdc_report.py` (269) Turns a RenderDoc capture (.rdc, from [gfx] renderdoc) into a pass-by-pass report: what the frame does and where its GPU time goes.
-
-## tools/modmerge/examples
-
-- `demo_mods.rs` (71) Writes a small made-up game RomFS and mods folder for trying Fateloom (screenshots, by-hand checks): no game data.
-- `synth.rs` (52) Times row-list finding on a synthetic table shaped like the big game tables (6000 rows of 0x180, 20 pointers each, every row labelled, each row pointing to its own 3-entry sub-l...
-
-## tools/modmerge/gui
-
-- `build.rs` (8) The Windows exe's icon and version text (assets/fateloom.rc).
-
-## tools/modmerge/gui/assets
-
-- `logo_gen.py` (119) Fateloom logo concepts (our own drawings), rendered with rsvg-convert
-
-## tools/modmerge/gui/src
-
-- `main.rs` (633) Fateloom: the window app of the Obelisk Chamber mod merger.
-- `theme.rs` (105) Fateloom's look: night indigo with gold thread and parchment text, and one thread colour per mod.
-- `work.rs` (452) What the window does, without the window: settings, the scan (a dry-run merge plus the code report), the merge, removing the merged mod.
-
-## tools/modmerge/src
-
-- `code.rs` (837) Code conflicts between installed mods: patches that write the same bytes, hook sites two mods add, a patch over another mod's site, and (given the game's function list) two mods...
-- `folder.rs` (1000) A whole mods folder: every RomFS file two or more mods replace, merged where it is a data table, and the result written as one more mod (`00-Merged` by default) that wins over t...
-- `host.rs` (252) Where the player plays: ObeliskChamber, or an emulator.
-- `lib.rs` (23) obelisk-modmerge: merges mods that change the same game files.
-- `main.rs` (705) obelisk-modmerge command line. obelisk-modmerge info <table.bin>...
-- `merge3.rs` (459) Three-way comparison of one row list: the dump's copy (vanilla) and two mods' copies.
-- `model.rs` (373) A table as a graph of objects, for comparing and merging without knowing each table's record layout.
-- `rows.rs` (639) Row lists inside a table, and a line-by-line diff of two copies of one.
-- `table.rs` (345) The game's data tables (`romfs/GameData/**/*.bin`), read and written byte for byte.
-- `write.rs` (367) Writes a merged table: vanilla with two mods' row changes applied as merge3 planned them.
 
 ## tools/nso
 

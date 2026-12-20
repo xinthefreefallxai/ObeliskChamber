@@ -1,4 +1,4 @@
-//! The merged mod (tools/modmerge, `obelisk-modmerge`): before each Play, a merged mod the player made (`00-Merged`, or `zz-Merged` with
+//! The merged mod (Fateloom, github.com/xinthefreefallxai/Fateloom, crate `fateloom`): before each Play, a merged mod the player made (`00-Merged`, or `zz-Merged` with
 //! [fs] mod_priority = last) is made again when the mods changed since: a mod or a code mod switched off in its mod.ini, a DLL or its
 //! settings updated, a RomFS file changed. Code mods' table edits are captured first with `ObeliskChamber.exe --capture-edits`, and the
 //! picks the player made for conflicts are kept. Nothing is made when there is no merged mod: merging is the player's choice.
@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use obelisk_modmerge::folder::{adopt_other_name, refresh, Dump, Refresh};
+use fateloom::folder::{adopt_other_name, refresh, Dump, Refresh};
 
 /// Where the merge's inputs are, set by Play before the game starts.
 #[derive(Clone, Debug)]

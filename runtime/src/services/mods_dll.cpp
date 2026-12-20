@@ -66,7 +66,7 @@ struct Mod {
     mutable std::string fingerprint;   // dll_fingerprint(), read once
 };
 
-// A DLL's fingerprint for merged edits: FNV-1a 64 over its bytes, 16 lower-case hex digits ("" when it can't be read). tools/modmerge
+// A DLL's fingerprint for merged edits: FNV-1a 64 over its bytes, 16 lower-case hex digits ("" when it can't be read). Fateloom
 // (folder.rs dll_fingerprint) computes the same.
 std::string dll_fingerprint(const std::filesystem::path& p) {
     std::ifstream f(p, std::ios::binary);
@@ -995,7 +995,7 @@ bool merged_mod_stale(const std::string& name, const std::string& romfs, const s
     if (romfs.empty()) return false;
     const stdfs::path root = stdfs::u8path(romfs).parent_path();
     if (!stdfs::exists(root / "merged_by_obelisk_modmerge.txt", ec)) return false;   // not a merged mod
-    // The record (merge_inputs.txt, tools/modmerge folder.rs merge_state): "mod <name> romfs=on|off exefs=on|off" per mod and
+    // The record (merge_inputs.txt, Fateloom core/src/folder.rs merge_state): "mod <name> romfs=on|off exefs=on|off" per mod and
     // "file <mod> <path> content <fingerprint>" for each mod's copy of a file that was merged ("file <mod> <path> <size> <time>" for
     // the other files, which the merge does not hold). A merge made before records has none and is taken as it is.
     struct Copy {
@@ -1126,7 +1126,7 @@ void capture_finish(bool ok) {
         log_flush();
         TerminateProcess(GetCurrentProcess(), 1);
     }
-    std::string text = "# Code mods' file edits, each run alone on the game's own file, in the order the game runs them (tools/modmerge)\n"
+    std::string text = "# Code mods' file edits, each run alone on the game's own file, in the order the game runs them (Fateloom)\n"
                        "# order\tmod folder\tDLL\tDLL fingerprint\timage path\tsteady (the same file from two runs) or changes\n";
     {
         std::lock_guard<std::mutex> lk(ms().mu);

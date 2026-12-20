@@ -88,7 +88,7 @@ int sites_missing(const std::string& mod_dir);
 // What the overlay shows on screen at start about code mods (installed mods whose sites are missing): lines, "" for nothing.
 std::string notice();
 bool file_edit_run(const std::string& image_path, std::vector<uint8_t>& data);
-// Merged DLL edits (tools/modmerge, folder.rs):
+// Merged DLL edits (Fateloom, github.com/xinthefreefallxai/Fateloom, core/src/folder.rs):
 // - [mods] capture_edits_to = <folder> (a merger run, normally from --capture-edits): RomFS mods are not laid; each code mod's edit_file
 //   runs alone on the game's own file, and what it writes is saved as <folder>/<mod folder>/<DLL file>/romfs/<image path>, with
 //   <folder>/dll_edits.tsv listing them in the order the edits run (order, mod folder, DLL file, DLL fingerprint, image path,

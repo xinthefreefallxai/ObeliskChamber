@@ -964,6 +964,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fateloom"
+version = "0.1.0"
+source = "git+https://github.com/xinthefreefallxai/Fateloom?rev=c1c5a228e6eb8e7e71fb6d879f7150415442a1f2#c1c5a228e6eb8e7e71fb6d879f7150415442a1f2"
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -976,8 +981,8 @@ dependencies = [
 name = "fefw-launcher"
 version = "0.5.0"
 dependencies = [
+ "fateloom",
  "libc",
- "obelisk-modmerge",
  "serde",
  "serde_json",
  "sevenz-rust2",
@@ -2167,10 +2172,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[package]]
-name = "obelisk-modmerge"
-version = "0.1.0"
 
 [[package]]
 name = "objc2"

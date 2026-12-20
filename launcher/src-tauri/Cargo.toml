@@ -21,7 +21,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "util"] }
 tauri-plugin-single-instance = "2"
 # the merged mod (mod_merge.rs): our own merger, no dependencies of its own
-obelisk-modmerge = { path = "../../tools/modmerge" }
+fateloom = { git = "https://github.com/xinthefreefallxai/Fateloom", rev = "c1c5a228e6eb8e7e71fb6d879f7150415442a1f2" }
 
 # free disk space before Set up (diskspace.rs), and the job object of --play (prepare.rs); both are already in the dependency tree through Tauri
 [target.'cfg(windows)'.dependencies]

@@ -7,9 +7,9 @@ name: Launcher
 on:
   push:
     branches: ['master']
-    paths: ['launcher/**', 'tools/modmerge/**', 'runtime/docs/experimental.json', '.github/workflows/launcher.yml']
+    paths: ['launcher/**', 'runtime/docs/experimental.json', '.github/workflows/launcher.yml']
   pull_request:
-    paths: ['launcher/**', 'tools/modmerge/**', 'runtime/docs/experimental.json', '.github/workflows/launcher.yml']
+    paths: ['launcher/**', 'runtime/docs/experimental.json', '.github/workflows/launcher.yml']
   workflow_dispatch:
 
 jobs:
