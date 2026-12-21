@@ -310,6 +310,10 @@ void dynres_set(double target_fps, double min_scale, double min_gain_pct);   // 
 int dynres_scale_percent();                                               // the scale in force (0: dynamic resolution is off)
 void untile_scratch_tick(uint64_t presents);                              // render thread, start of a submission: idle untile scratch released
 void dynres_tick(uint64_t presents);                                      // render thread, start of a submission
+// [nvn] dynres_mode = gpu (nvn_gpu_texture.cpp, read once): the controller steps on GPU time per frame instead of the frame rate.
+bool dynres_gpu_mode();
+// The game's GPU time so far (nvn_gpu.cpp; nvn.cnt.gpu_us in ns); false while submissions are not timed.
+bool gpu_busy_total(uint64_t& ns);
 // Records an upload when the texture's memory was not yet uploaded or the CPU wrote it since (and the GPU did not render it).
 // Must be called with no render pass open on `f.cb`. Leaves the image in SHADER_READ_ONLY_OPTIMAL after an upload.
 void tex_ensure_current(Texture* t, Frame& f);

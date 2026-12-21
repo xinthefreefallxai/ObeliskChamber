@@ -886,6 +886,14 @@ Slot& acquire_slot() {
 
 }  // namespace
 
+// GPU time of the game's submissions so far, overlaps counted once; false while no submission is timed (no timestamp pool).
+bool gpu_busy_total(uint64_t& ns) {
+    Gpu* gp = g;
+    if (!gp || !gp->qpool) return false;
+    ns = gp->gpu_busy_ns.load(std::memory_order_relaxed);
+    return true;
+}
+
 // ---- Frame ---------------------------------------------------------------------------------------------------------------
 UploadAlloc Frame::upload(VkDeviceSize size, VkDeviceSize align) {
     Slot& s = *static_cast<Slot*>(slot);
@@ -1908,7 +1916,8 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     // frame trace, [prof] gpu_stats, or a soak ([diag] soak_csv: GPU time per submission for nvn.cnt.gpu_us)
     // [prof] submit_timeline needs the slots' stamps too
     gfx::timeline::attach(&dev);
-    if (ft::on() || gp->stats.every > 0 || !config_get_str("diag", "soak_csv", "").empty() || gfx::timeline::wanted()) {
+    // [nvn] dynres_mode = gpu: the controller steps on the game's GPU time per frame (gpu_busy_ns), which needs the slots' stamps
+    if (ft::on() || gp->stats.every > 0 || !config_get_str("diag", "soak_csv", "").empty() || gfx::timeline::wanted() || dynres_gpu_mode()) {
         VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
         qi.queryCount = kSlots * kQpSlot;
