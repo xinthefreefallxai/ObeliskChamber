@@ -28,6 +28,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/experimental.h"
 #include "nxrt/gauge.h"
+#include "nxrt/ftrace.h"
 #include "nxrt/memguard.h"
 #include "nxrt/gfx.h"
 #include "nxrt/gpu_capture.h"
@@ -52,14 +53,33 @@ PFN_vkAllocateMemory driver_allocate_memory;
 PFN_vkFreeMemory driver_free_memory;
 std::mutex memory_count_mu;
 std::unordered_map<VkDeviceMemory, VkDeviceSize> memory_sizes;
+// The hitch line: vkAllocateMemory calls in the frame (VMA blocks, memory of its own, and the pool and slab imports of host memory, which pin
+// pages), failed ones included, their size and the time inside the driver call, on all threads and on the render thread.
+std::atomic<uint64_t> g_drv_allocs{0}, g_drv_alloc_bytes{0}, g_drv_alloc_ticks{0}, g_drv_alloc_rt_ticks{0};   // rt: on the render thread
+const bool g_drv_alloc_hitch_registered =
+    (nxrt::hitch_add_counter("vk_allocs", []() -> uint64_t { return g_drv_allocs.load(std::memory_order_relaxed); }),
+     nxrt::hitch_add_counter("vk_alloc_mb", []() -> uint64_t { return g_drv_alloc_bytes.load(std::memory_order_relaxed) >> 20; }),
+     nxrt::hitch_add_counter("vk_alloc_rt_us", []() -> uint64_t {
+         static const uint64_t per_us = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart / 1000000); }();
+         return per_us ? g_drv_alloc_rt_ticks.load(std::memory_order_relaxed) / per_us : 0;
+     }),
+     nxrt::hitch_add_counter("vk_alloc_us", []() -> uint64_t {
+         static const uint64_t per_us = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart / 1000000); }();
+         return per_us ? g_drv_alloc_ticks.load(std::memory_order_relaxed) / per_us : 0;
+     }), true);
 VKAPI_ATTR VkResult VKAPI_CALL counted_allocate_memory(VkDevice d, const VkMemoryAllocateInfo* info,
                                                       const VkAllocationCallbacks* cb, VkDeviceMemory* out) {
     *out = VK_NULL_HANDLE;
+    const uint64_t t_alloc0 = nxrt::hitch_ticks();
     static const bool inject = config_get_bool("diag", "fail_small_vk_allocation", false);
     static std::atomic<bool> injected{false};
     const bool fail = inject && !info->pNext && info->allocationSize <= 65536 && !injected.exchange(true);
     if (fail) NXLOG_W("vk.memory", "diagnostic small allocation failure injected");
     const VkResult r = fail ? VK_ERROR_OUT_OF_DEVICE_MEMORY : driver_allocate_memory(d, info, cb, out);
+    g_drv_alloc_ticks.fetch_add(nxrt::hitch_ticks() - t_alloc0, std::memory_order_relaxed);
+    if (nxrt::hitch_on_render_thread()) g_drv_alloc_rt_ticks.fetch_add(nxrt::hitch_ticks() - t_alloc0, std::memory_order_relaxed);
+    g_drv_allocs.fetch_add(1, std::memory_order_relaxed);
+    g_drv_alloc_bytes.fetch_add(info->allocationSize, std::memory_order_relaxed);
     if (r == VK_SUCCESS) {
         std::lock_guard<std::mutex> lock(memory_count_mu);
         memory_sizes[*out] = info->allocationSize;
@@ -1711,7 +1731,9 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     Image img;
     VkImage handle = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;
-    VkResult r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
+    const uint64_t t_create0 = nxrt::hitch_ticks();   // [diag] slow_image_ms
+    VkResult r;
+    { NXFT("vk.create_image"); r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr); }
     if (r != VK_SUCCESS && ai.pool && (rt_or_storage || to_textures) && !d.small_pool) {
         // a custom pool has no other memory type to fall back to: the default pools do (system memory when video memory is full)
         impl_->kind_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -1744,6 +1766,19 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
         (rt ? impl_->rt_images : impl_->other_images).fetch_add(1, std::memory_order_relaxed);
         if (dr.prefersDedicatedAllocation) (rt ? impl_->rt_prefer : impl_->other_prefer).fetch_add(1, std::memory_order_relaxed);
         if (i2.dedicatedMemory) (rt ? impl_->rt_dedicated : impl_->other_dedicated).fetch_add(1, std::memory_order_relaxed);
+        // [diag] slow_image_ms (diagnostic, 0 = off): an image whose creation took this long or more is logged with its shape, whether the
+        // driver wanted memory of its own and got it, and its memory (a new block or memory of its own is a driver allocation in the frame).
+        static const int64_t slow_ms = std::max<int64_t>(0, config_get_int("diag", "slow_image_ms", 0));
+        if (slow_ms) {
+            static const double per_ms = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<double>(f.QuadPart) / 1000.0; }();
+            const double ms = static_cast<double>(nxrt::hitch_ticks() - t_create0) / per_ms;
+            static std::atomic<int> logged{0};
+            if (ms >= static_cast<double>(slow_ms) && logged.fetch_add(1, std::memory_order_relaxed) < 200)
+                NXLOG_I(kTag, "[diag] slow_image_ms: image '%s' %ux%ux%u, %u levels, %u layers, format %d, usage 0x%x: %.2f ms; %llu KiB, driver %s memory of its own, %s, %s pool",
+                        d.name ? d.name : "?", d.width, d.height, d.depth, d.mip_levels, d.array_layers, static_cast<int>(d.format), static_cast<unsigned>(d.usage), ms,
+                        static_cast<unsigned long long>(i2.allocationInfo.size >> 10), dr.prefersDedicatedAllocation ? "prefers" : "does not want",
+                        i2.dedicatedMemory ? "got it" : "in a block", ai.pool ? "a kind" : (d.small_pool ? "small" : "the default"));
+        }
     }
     {   // very large images are worth a line: they decide the process' memory footprint
         VmaAllocationInfo inf{};
