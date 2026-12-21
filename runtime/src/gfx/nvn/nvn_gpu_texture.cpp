@@ -1121,7 +1121,8 @@ struct Ctl {
     int hist_n = 0;
     int low_windows = 0;
     int settle = 0;            // windows left: above 3 they are skipped (the rebuild), the last 3 are measured
-    double before = 0.0;       // the frame rate before the step being judged
+    double before = 0.0;       // the frame rate before the step being judged (mode gpu: the GPU ms)
+    double before_fps = 0.0;   // mode gpu: the frame rate before the step being judged
     float block_scale = 0.0f;  // a step down to this scale (or lower) gained too little: not tried again before block_until
     double block_s = 60.0, up_hold_s = 10.0;
     // [nvn] dynres_mode = gpu: hist holds GPU ms per frame, fhist the same windows' frame rates
@@ -1269,10 +1270,13 @@ void window_gpu(double fps, double gms, bool noisy) {
     if (c.state == Ctl::Down) {
         if (--c.settle > 0) return;
         const double cut = c.before > 0.0 ? (c.before - avg) / c.before * 100.0 : 0.0;
+        const double fgain = c.before_fps > 0.0 ? (favg - c.before_fps) / c.before_fps * 100.0 : 0.0;
         c.state = Ctl::Steady;
-        if (gain_min > 0.0 && cut < gain_min && avg > budget) {
-            NXLOG_I(kTag, "[dynres] gpu: %.2f cut GPU time %+.1f%% (%.2f -> %.2f ms), under %.1f%%: undone, not tried again for %.0f s", static_cast<double>(g_cur),
-                    cut, c.before, avg, gain_min, c.block_s);
+        // undone when it saved too little GPU time, or when the frame rate did not follow (held by a frame cap or vsync under the target,
+        // or by the CPU after all): pixels lost for nothing
+        if (gain_min > 0.0 && ((cut < gain_min && avg > budget) || (fgain < gain_min && favg < tgt * 0.99))) {
+            NXLOG_I(kTag, "[dynres] gpu: %.2f cut GPU time %+.1f%% (%.2f -> %.2f ms), frame rate %+.1f%% (%.1f -> %.1f), under %.1f%%: undone, not tried again for %.0f s",
+                    static_cast<double>(g_cur), cut, c.before, avg, fgain, c.before_fps, favg, gain_min, c.block_s);
             c.block_scale = g_cur;
             c.block_until = now + secs(c.block_s);
             c.block_s = std::min(c.block_s * 2.0, 480.0);
@@ -1313,6 +1317,7 @@ void window_gpu(double fps, double gms, bool noisy) {
         const bool blocked = c.block_scale > 0.0f && next <= c.block_scale + 0.001f && now < c.block_until;
         if (c.low_windows >= 2 && next >= fl - 0.001f && !blocked) {
             c.before = avg;
+            c.before_fps = favg;
             set_scale(next, "GPU over its budget", favg, tgt);
             c.state = Ctl::Down;
             c.settle = 5;
@@ -1324,6 +1329,7 @@ void window_gpu(double fps, double gms, bool noisy) {
         const double predicted = avg * (up * up) / (static_cast<double>(g_cur) * g_cur);
         if (predicted < budget * 0.95) {
             c.before = avg;
+            c.before_fps = favg;
             set_scale(g_cur + kStep, "GPU time leaves room", favg, tgt);
             c.state = Ctl::Up;
             c.settle = 5;
@@ -2349,10 +2355,8 @@ void dynres_enable(void (*apply)(float scale)) {
         gfx::tuning().dynres_host_scale.store(1.0f, std::memory_order_relaxed);   // the upscaler: host dynres at full size
         gfx::tuning().dynres_host_one_mode.store(true, std::memory_order_relaxed);
     }
-    uint64_t busy = 0;
     if (dynres_gpu_mode())
-        NXLOG_I(kTag, "[dynres] mode gpu: steps on GPU time per frame, budget %.0f%% of the target's frame time%s", dynres::gpu_budget_frac() * 100.0,
-                gpu_busy_total(busy) ? "" : " (no GPU timestamps: the scale stays at 1)");
+        NXLOG_I(kTag, "[dynres] mode gpu: steps on GPU time per frame, budget %.0f%% of the target's frame time", dynres::gpu_budget_frac() * 100.0);
     NXLOG_I(kTag, "[dynres] on: target %.0f fps, lowest scale %.2f, least gain per step %.1f%%, steps of %.0f%%%s", dynres::target(),
             static_cast<double>(dynres::floor_scale()), dynres::min_gain(), static_cast<double>(dynres::kStep) * 100.0,
             dynres_host_on() ? "; the host scales the scene's targets with images for the neighbouring scales made ahead, DLSS keeps one mode"
@@ -2408,6 +2412,11 @@ void dynres_tick(uint64_t presents) {
         // GPU ms per presented frame over the window (submissions are read back a few frames late; at 0.5 s windows that is noise)
         uint64_t busy = 0;
         const bool ok = gpu_busy_total(busy);
+        static bool warned = false;
+        if (!ok && !warned) {
+            warned = true;
+            NXLOG_W(kTag, "[dynres] mode gpu: the game's submissions are not timed ([nvn] dynres was off at start?): the scale stays where it is");
+        }
         const double gms = ok && c.busy_ok && busy >= c.win_busy && n ? static_cast<double>(busy - c.win_busy) * 1e-6 / static_cast<double>(n) : 0.0;
         c.win_busy = busy;
         c.busy_ok = ok;

@@ -266,6 +266,9 @@ struct Gpu {
     GpuStats stats;
     std::atomic<uint64_t> gpu_busy_ns{0};   // nvn.cnt.gpu_us (qpool: frame trace or [diag] soak_csv)
     uint64_t gpu_last_end = 0;              // render thread: last submission's end timestamp
+    bool dyn_timed = false;                 // [nvn] dynres_mode = gpu with [nvn] dynres: dyn_busy_ns is counted
+    std::atomic<uint64_t> dyn_busy_ns{0};   // its GPU time: split parts' union, overlaps once (render thread writes)
+    uint64_t dyn_last_end = 0;              // render thread
     uint32_t next_slot = 0;
     Counters ctr;
 
@@ -839,6 +842,27 @@ Slot& acquire_slot() {
             if (ts[1] > from && g->gpu_last_end) g->gpu_busy_ns.fetch_add(static_cast<uint64_t>(static_cast<double>(ts[1] - from) * g->dev->properties().limits.timestampPeriod), std::memory_order_relaxed);
             else if (!g->gpu_last_end) g->gpu_busy_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
             g->gpu_last_end = std::max(g->gpu_last_end, ts[1]);
+            if (g->dyn_timed) {
+                // [nvn] dynres_mode = gpu: the union of the split parts (the gaps between them are CPU recording, not GPU work), overlaps
+                // with earlier submissions counted once. Stamps that go back past the last end (the counter wrapped: Intel reports
+                // fewer valid bits) start the count afresh instead of freezing it.
+                uint64_t& last = g->dyn_last_end;
+                if (ts[1] < last) last = 0;
+                uint64_t busy = 0;
+                auto add = [&](uint64_t a, uint64_t b) {
+                    if (b <= a) return;
+                    if (a < last) a = last;
+                    if (b > a) busy += b - a;
+                    if (b > last) last = b;
+                };
+                uint64_t start = ts[0];
+                for (uint32_t k = 0; k < s.parts; k++) {
+                    add(start, ts[2 + 2 * k]);
+                    start = ts[3 + 2 * k];
+                }
+                add(start, ts[1]);
+                g->dyn_busy_ns.fetch_add(static_cast<uint64_t>(static_cast<double>(busy) * period), std::memory_order_relaxed);
+            }
         }
     }
     s.parts = 0;
@@ -886,11 +910,11 @@ Slot& acquire_slot() {
 
 }  // namespace
 
-// GPU time of the game's submissions so far, overlaps counted once; false while no submission is timed (no timestamp pool).
+// [nvn] dynres_mode = gpu: GPU time of the game's submissions so far (split parts' union, overlaps once); false while not counted.
 bool gpu_busy_total(uint64_t& ns) {
     Gpu* gp = g;
-    if (!gp || !gp->qpool) return false;
-    ns = gp->gpu_busy_ns.load(std::memory_order_relaxed);
+    if (!gp || !gp->qpool || !gp->dyn_timed) return false;
+    ns = gp->dyn_busy_ns.load(std::memory_order_relaxed);
     return true;
 }
 
@@ -1916,13 +1940,16 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     // frame trace, [prof] gpu_stats, or a soak ([diag] soak_csv: GPU time per submission for nvn.cnt.gpu_us)
     // [prof] submit_timeline needs the slots' stamps too
     gfx::timeline::attach(&dev);
-    // [nvn] dynres_mode = gpu: the controller steps on the game's GPU time per frame (gpu_busy_ns), which needs the slots' stamps
-    if (ft::on() || gp->stats.every > 0 || !config_get_str("diag", "soak_csv", "").empty() || gfx::timeline::wanted() || dynres_gpu_mode()) {
+    // [nvn] dynres_mode = gpu with [nvn] dynres on: the controller steps on the game's GPU time per frame (dyn_busy_ns), which needs the
+    // slots' stamps (dynres turned on later from the menu finds none and keeps the scale)
+    const bool dyn_timed = dynres_gpu_mode() && config_get_bool("nvn", "dynres", false);
+    if (ft::on() || gp->stats.every > 0 || !config_get_str("diag", "soak_csv", "").empty() || gfx::timeline::wanted() || dyn_timed) {
         VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
         qi.queryCount = kSlots * kQpSlot;
         if (vkCreateQueryPool(dev.device(), &qi, nullptr, &gp->qpool) != VK_SUCCESS) gp->qpool = VK_NULL_HANDLE;
         else vk_gauge_query_pools().add(1);
+        gp->dyn_timed = dyn_timed && gp->qpool;
     }
     if ((ft::on() || gp->stats.every > 0) && config_get_bool("prof", "gpu_passes", false)) {
         VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
