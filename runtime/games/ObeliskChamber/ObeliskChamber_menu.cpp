@@ -20,6 +20,7 @@
 #include "ObeliskChamber_presets.h"
 
 #include <algorithm>
+#include <utility>
 #include <atomic>
 #include <chrono>
 #include <array>
@@ -39,6 +40,7 @@
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
+#include "nxrt/audio_post.h"
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
 #include "nxrt/cpu_info.h"
@@ -203,7 +205,7 @@ struct Menu {
     double notice_until = 0;
     std::vector<std::string> monitors;
     double monitors_at = -1e9;
-    std::vector<std::string> audio_devices;
+    std::vector<std::pair<std::string, std::string>> audio_devices;   // (endpoint id, shown name)
     bool audio_loaded = false;
     // Experimental page: each feature as it was at start (restart notes), and the feature waiting for "Yes" on its first tick
     std::map<std::string, std::string> exp_boot;
@@ -584,6 +586,21 @@ void display_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
         if (check(m, "##shots", &f.in_screenshots)) apply(host, m);
         row(m, "Hotkey", When::Info, "[fps] key in controls.ini.");
         const std::string key = play::input_name(f.key);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(key.empty() ? tr("none") : key.c_str());
+        end_rows();
+    }
+    section("Screenshots");
+    if (begin_rows("shot")) {
+        play::ScreenshotSettings& sh = m.edit.shot;
+        bool on = sh.key.kind == play::InKind::Key;
+        row(m, "Screenshot key", When::Live, "Saves a picture in the screenshots folder next to the game. Steam's overlay also uses F12.");
+        if (check(m, "##shot_on", &on)) {
+            sh.key = on ? play::InputId{play::InKind::Key, play::kScancodeF12} : play::InputId{};
+            apply(host, m);
+        }
+        row(m, "Key", When::Info, "[screenshot] key in controls.ini.");
+        const std::string key = on ? play::input_name(sh.key) : std::string();
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(key.empty() ? tr("none") : key.c_str());
         end_rows();
@@ -1242,22 +1259,31 @@ void audio_page(UiHost& host, Menu& m) {
         if (check(m, "##mute", &a.mute_unfocused)) apply(host, m);
 
         if (!m.audio_loaded) {
+            // Stored by endpoint id (two devices with one name stay apart); a repeated name gets " (2)".
             m.audio_devices.clear();
-            for (const audio::OutputDevice& dev : audio::list_output_devices())
-                if (!dev.name.empty()) m.audio_devices.push_back(dev.name);
+            std::vector<std::string> seen;
+            for (const audio::OutputDevice& dev : audio::list_output_devices()) {
+                if (dev.id_utf8.empty()) continue;
+                const std::string name = dev.name.empty() ? std::string("Output device") : dev.name;
+                const int same = 1 + static_cast<int>(std::count(seen.begin(), seen.end(), name));
+                seen.push_back(name);
+                m.audio_devices.emplace_back(dev.id_utf8, same > 1 ? name + " (" + std::to_string(same) + ")" : name);
+            }
             m.audio_loaded = true;
         }
         row(m, "Output device", When::Live, "Where the sound plays. A change opens the new device within a second.");
         std::vector<const char*> names = {"System default"};
-        for (const std::string& s : m.audio_devices) names.push_back(s.c_str());
+        for (const auto& d : m.audio_devices) names.push_back(d.second.c_str());
         int idx = a.device.empty() || a.device == "default" ? 0 : -1;
-        for (size_t i = 0; i < m.audio_devices.size(); ++i)
-            if (a.device == m.audio_devices[i]) idx = static_cast<int>(i) + 1;
-        if (combo(m, "##dev", &idx, names.data(), static_cast<int>(names.size()), a.device.c_str())) {
-            a.device = idx == 0 ? "default" : m.audio_devices[static_cast<size_t>(idx - 1)];
+        for (size_t i = 0; i < m.audio_devices.size() && idx < 0; ++i)   // the id, or a name stored by an older version
+            if (a.device == m.audio_devices[i].first || a.device == m.audio_devices[i].second) idx = static_cast<int>(i) + 1;
+        if (combo(m, "##dev", &idx, names.data(), static_cast<int>(names.size()), "Not connected")) {
+            a.device = idx <= 0 ? "default" : m.audio_devices[static_cast<size_t>(idx - 1)].first;
             apply(host, m);
         }
         end_rows();
+        const std::string playing = audio::output_status();   // the route the output takes now, and why spatial isn't playing if so
+        if (!playing.empty()) ImGui::TextDisabled(tr("Playing through: %s"), playing.c_str());
     }
 }
 

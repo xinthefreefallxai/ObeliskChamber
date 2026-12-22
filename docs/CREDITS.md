@@ -191,6 +191,8 @@ The idea and its findings; our own code, written here.
   under theirs), with [rcheevos](https://github.com/RetroAchievements/rcheevos) and cJSON inside it (MIT): RecompLauncher achievements.
 - [RenHDrum](https://github.com/trzz1214/RenHDrum) (MIT or Apache-2.0): the DualSense haptics library (`renhdrum.dll`).
 - [Kenney input prompts](https://kenney.nl/assets/input-prompts) (CC0), DejaVu fonts, [Tauri](https://tauri.app), [Lucide](https://lucide.dev) icons (ISC).
+- [Trinity](https://github.com/XiONDiGiTaL/Trinity) (XiØN, MIT): the launcher's Trinity page and the bundled Trinity Core, the shared
+  plugin layer for EmblemWeave, fefw-recomp and ObeliskChamber (`launcher/src/trinity/`, `plugins/TrinityCore/`).
 
 Licence texts: `runtime/THIRD_PARTY_NOTICES.md`, `recomp/THIRD_PARTY.md`, `tools/*/licenses/`, `tools/textures/THIRD_PARTY.md` and the
 licence files inside `runtime/third_party/`. All of these licences are compatible with the GPL-3.0 this project is released under.

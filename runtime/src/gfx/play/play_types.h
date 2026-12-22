@@ -236,6 +236,14 @@ struct FpsSettings {
     bool in_screenshots = false;                         // [fps] in_screenshots: the counter is drawn into screenshots too (test tooling asks for this)
 };
 
+// ---- screenshot key ------------------------------------------------------------------------------------------------------------------
+// [screenshot] key: a keyboard key that saves the next presented frame as a PNG in the screenshots folder beside the exe (play.cpp
+// take_screenshot). The key never reaches the game; "none" in the file (InKind::None) turns it off.
+constexpr int32_t kScancodeF12 = 69;                     // SDL_SCANCODE_F12
+struct ScreenshotSettings {
+    InputId key = {InKind::Key, kScancodeF12};           // [screenshot] key
+};
+
 // ---- lock-on and camera feel (S32) --------------------------------------------------------------------------------------------
 // [aim] lock_mode: classic is the game's own lock-on (the view turns to the target); free starts the same way (the game centres the target)
 // and then lets the mouse and the right stick move the view, as long as the target stays on the screen (free_lock_margin).
@@ -264,6 +272,7 @@ struct Settings {
     extras::Settings extras;       // the [hdr] [upscale] [latency] [picture] sections (nxrt/extras.h): HDR output, upscaling, low latency
     PromptSettings prompts;
     FpsSettings fps;
+    ScreenshotSettings shot;       // [screenshot]
     FastbootSettings fastboot;     // [tweaks] skip_intro skip_boot_logos fast_menus menu_speed (play_fastboot.h, S46)
     Output out[kActCount];         // the [switch] table; defaulted from ActInfo::default_out
     std::vector<Binding> bindings;

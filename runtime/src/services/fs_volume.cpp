@@ -123,6 +123,25 @@ HANDLE open_host(const stdfs::path& p, bool write, DWORD disposition) {
                        nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
+// Writes a file's data out of the OS cache (before a commit is decided). False, with GetLastError(), only when the flush itself fails
+// (a write error). A file that can't be opened for it (held by a backup or sync tool without write sharing, a read-only copy) and a file
+// system without the call (ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED: some network and virtual drives) pass, as before: a commit is
+// not refused for them.
+bool flush_to_disk(const stdfs::path& p) {
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        NXLOG_W("fs", "commit: %s could not be opened to write it to disk (error %lu); committed from the cache", to_u8(p).c_str(),
+                static_cast<unsigned long>(GetLastError()));
+        return true;
+    }
+    bool ok = FlushFileBuffers(h) != 0;
+    const DWORD err = ok ? 0 : GetLastError();
+    if (!ok && (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED)) ok = true;
+    CloseHandle(h);
+    SetLastError(err);
+    return ok;
+}
+
 bool pid_alive(DWORD pid) {
     HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (!p) return GetLastError() == ERROR_ACCESS_DENIED;
@@ -154,26 +173,59 @@ private:
 
 // Applies a decided commit. Marker lines: "W <work folder>", "R <committed folder>", then "D rel" (delete), "M rel" (make folder),
 // "F rel" (move file work -> committed). Every step can be repeated, so a commit interrupted here is finished by running it again.
-// Returns the number of steps, -1 when the marker cannot be read or a move fails (the marker then stays, to be run again).
-// `stop_after` (> 0) stops after that many steps (crash simulation).
+// Returns the number of steps, -1 when the marker cannot be read or a step fails: a delete or a folder that fails, a move that fails, or
+// an F whose file is neither in the work folder nor already in the committed one. The other steps still run, and the marker stays, to be
+// run again (outside review, Dec 2026: failed deletes and folders and missing files were counted as done and the marker removed). `stop_after` (> 0) stops after that many steps (crash simulation).
+//
+// The W and R paths are the ones the commit was decided with. The save folder may have moved since, with its marker and work folder in
+// it (the per-update layout change renames save to save-131072, launcher and game: fefw_main.cpp flip_layout, layout.rs), so a marker
+// is run where it is now: R is the marker's own path without ".commit", W the folder of W's name beside it (marker_paths).
 //
 // A run again must not undo what the first run did. The D lines come first, and a path deleted and then written again before the commit
 // (delete X, write X; or a folder deleted and made again with new files) has both a D and an F line: a second run would delete the X the
 // first run moved in, and its F would find no work file left to move, so X was lost. So an F whose work file is gone and whose committed
 // file is there was already moved, and a D keeps it (and the folders on its way), deleting everything else under the D's path.
 namespace {
-// The work folder a marker names (its W line); empty when it can't be read.
-stdfs::path marker_work(const stdfs::path& marker) {
+// The committed folder and work folder a marker stands for where the marker is now (see apply_marker): `root` is the marker's path without
+// ".commit", `work` the folder named by its W line, taken beside `root`. `named_root` is the R line as written. Paths stay empty when
+// the marker has no such line.
+struct MarkerPaths {
+    stdfs::path work, root, named_root;
+};
+MarkerPaths marker_paths(const stdfs::path& marker, const std::vector<std::string>& lines) {
+    MarkerPaths m;
+    stdfs::path named_work;
+    for (const std::string& line : lines) {
+        if (line.size() <= 2) continue;
+        if (line[0] == 'W') named_work = u8(line.substr(2));
+        else if (line[0] == 'R') m.named_root = u8(line.substr(2));
+    }
+    const std::string name = to_u8(marker.filename());
+    static constexpr char kSuffix[] = ".commit";
+    const size_t n = sizeof kSuffix - 1;
+    if (!m.named_root.empty() && name.size() > n && name.compare(name.size() - n, n, kSuffix) == 0)
+        m.root = marker.parent_path() / u8(name.substr(0, name.size() - n));
+    else
+        m.root = m.named_root;   // not named <root>.commit (never written so): as written
+    if (!named_work.empty() && !named_work.filename().empty()) m.work = m.root.parent_path() / named_work.filename();
+    return m;
+}
+std::vector<std::string> marker_lines(const stdfs::path& marker, bool* ok = nullptr) {
+    std::vector<std::string> lines;
     std::ifstream in(marker, std::ios::binary);
+    if (ok) *ok = static_cast<bool>(in);
     std::string line;
     while (std::getline(in, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-        if (line.size() > 2 && line[0] == 'W') return u8(line.substr(2));
+        if (line.size() >= 3) lines.push_back(line);
     }
-    return {};
+    return lines;
 }
-// Deletes `at` (the committed copy of `rel`) except the kept paths at or below it; true when something was kept.
-bool remove_all_but(const stdfs::path& at, const std::string& rel, const std::set<std::string>& kept) {
+// The work folder a marker names (its W line, beside the marker); empty when it can't be read.
+stdfs::path marker_work(const stdfs::path& marker) { return marker_paths(marker, marker_lines(marker)).work; }
+// Deletes `at` (the committed copy of `rel`) except the kept paths at or below it. False, with `err`, when something that had to go
+// could not be deleted (or its folder listed).
+bool remove_all_but(const stdfs::path& at, const std::string& rel, const std::set<std::string>& kept, std::error_code& err) {
     bool inside = false;
     for (const std::string& k : kept)
         if (k == rel || (k.size() > rel.size() && k.compare(0, rel.size(), rel) == 0 && k[rel.size()] == '/')) {
@@ -183,34 +235,33 @@ bool remove_all_but(const stdfs::path& at, const std::string& rel, const std::se
     std::error_code ec;
     if (!inside) {
         stdfs::remove_all(at, ec);
-        return false;
+        if (ec) err = ec;
+        return !ec;
     }
     if (!stdfs::is_directory(at, ec)) return true;
     std::vector<std::pair<stdfs::path, std::string>> children;
     for (stdfs::directory_iterator it(at, ec), end; !ec && it != end; it.increment(ec))
         children.emplace_back(it->path(), rel + "/" + to_u8(it->path().filename()));
-    for (const auto& [p, r] : children) remove_all_but(p, r, kept);
-    return true;
+    if (ec) {
+        err = ec;
+        return false;
+    }
+    bool all = true;
+    for (const auto& [p, r] : children) all = remove_all_but(p, r, kept, err) && all;
+    return all;
 }
 }  // namespace
 
 int apply_marker(const stdfs::path& marker, int stop_after = 0) {
-    std::vector<std::string> lines;
-    {
-        std::ifstream in(marker, std::ios::binary);
-        if (!in) return -1;
-        std::string line;
-        while (std::getline(in, line)) {
-            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-            if (line.size() >= 3) lines.push_back(line);
-        }
-    }
-    stdfs::path work, root;
+    bool readable = false;
+    const std::vector<std::string> lines = marker_lines(marker, &readable);
+    if (!readable) return -1;
+    const MarkerPaths mp = marker_paths(marker, lines);
+    const stdfs::path work = mp.work, root = mp.root;
     std::error_code ec;
-    for (const std::string& line : lines) {
-        if (line[0] == 'W') work = u8(line.substr(2));
-        else if (line[0] == 'R') root = u8(line.substr(2));
-    }
+    if (!root.empty() && root != mp.named_root)
+        NXLOG_W("fs", "commit: the save folder moved after this commit was decided (%s): it is finished in %s", to_u8(mp.named_root).c_str(),
+                to_u8(root).c_str());
     std::set<std::string> moved;   // F lines a run before this one already applied
     if (!work.empty() && !root.empty())
         for (const std::string& line : lines)
@@ -219,25 +270,46 @@ int apply_marker(const stdfs::path& marker, int stop_after = 0) {
                 if (!stdfs::exists(work / u8(arg), ec) && stdfs::exists(root / u8(arg), ec)) moved.insert(arg);
             }
     int n = 0;
+    bool failed = false;   // a step that failed: the others still run (each left undone would be lost if a later commit replaces this marker)
     for (const std::string& line : lines) {
         const std::string arg = line.substr(2);
         if (line[0] == 'W' || line[0] == 'R' || work.empty() || root.empty()) continue;
         if (line[0] == 'D') {
+            ec.clear();
             if (moved.empty()) stdfs::remove_all(root / u8(arg), ec);
-            else remove_all_but(root / u8(arg), arg, moved);
+            else remove_all_but(root / u8(arg), arg, moved, ec);
+            if (ec) {
+                NXLOG_E("fs", "commit: deleting %s failed: %s", arg.c_str(), ec.message().c_str());
+                failed = true;
+            }
             n++;
         } else if (line[0] == 'M') {
+            ec.clear();
             stdfs::create_directories(root / u8(arg), ec);
+            if (ec || !stdfs::is_directory(root / u8(arg), ec)) {
+                NXLOG_E("fs", "commit: making the folder %s failed: %s", arg.c_str(), ec ? ec.message().c_str() : "a file is in its place");
+                failed = true;
+            }
             n++;
         } else if (line[0] == 'F') {
             const stdfs::path a = work / u8(arg), b = root / u8(arg);
-            if (stdfs::exists(a, ec)) {
+            ec.clear();
+            const bool staged = stdfs::exists(a, ec);
+            if (ec) {
+                NXLOG_E("fs", "commit: checking %s failed: %s", arg.c_str(), ec.message().c_str());
+                failed = true;
+            } else if (staged) {
                 stdfs::create_directories(b.parent_path(), ec);
+                ec.clear();
                 stdfs::rename(a, b, ec);
                 if (ec) {
                     NXLOG_E("fs", "commit: moving %s failed: %s", arg.c_str(), ec.message().c_str());
-                    return -1;
+                    failed = true;
                 }
+            } else if (!stdfs::is_regular_file(b, ec)) {   // moved by a run before this one, or lost
+                NXLOG_E("fs", "commit: %s is neither in %s nor in %s%s%s", arg.c_str(), to_u8(work).c_str(), to_u8(root).c_str(),
+                        ec ? ": " : "", ec ? ec.message().c_str() : "");
+                failed = true;
             }
             n++;
         } else {
@@ -245,6 +317,7 @@ int apply_marker(const stdfs::path& marker, int stop_after = 0) {
         }
         if (stop_after > 0 && n >= stop_after) return n;
     }
+    if (failed) return -1;   // the marker stays: the next run tries what is left (the steps done are skipped or repeated harmlessly)
     stdfs::remove(marker, ec);
     return n;
 }
@@ -807,17 +880,18 @@ uint32_t Volume::commit() {
             dirs.push_back(g);
         } else {
             files.push_back(g);
-            HANDLE h = CreateFileW(it->path().c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
-                FlushFileBuffers(h);
-                CloseHandle(h);
+            if (!flush_to_disk(it->path())) {
+                ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+                break;
             }
         }
     }
     // A scan that stopped early (a path too long, a folder that can't be read) would leave files out of the commit, and the work
-    // folder is removed after it: nothing is decided then, and the changes stay for the next commit.
+    // folder is removed after it: nothing is decided then, and the changes stay for the next commit. The same for a changed file that
+    // could not be written to disk: a decided commit would move a file whose data may not be there after a power cut.
     if (ec) {
-        NXLOG_E("fs", "commit %s: the changed files could not all be listed (%s): not committed", to_u8(s.root).c_str(), ec.message().c_str());
+        NXLOG_E("fs", "commit %s: the changed files could not all be listed and written to disk (%s): not committed", to_u8(s.root).c_str(),
+                ec.message().c_str());
         return rc::kGenericFailure;
     }
     for (const std::string& d : dirs) body += "M " + d + "\n";
@@ -829,12 +903,12 @@ uint32_t Volume::commit() {
         j.flush();
         if (!j) return rc::kGenericFailure;
     }
-    {
-        HANDLE h = CreateFileW(s.journal_file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            FlushFileBuffers(h);
-            CloseHandle(h);
-        }
+    if (!flush_to_disk(s.journal_file)) {
+        NXLOG_E("fs", "commit %s: the change list could not be written to disk (error %lu): not committed", to_u8(s.root).c_str(),
+                static_cast<unsigned long>(GetLastError()));
+        std::error_code rm;
+        stdfs::remove(s.journal_file, rm);
+        return rc::kGenericFailure;
     }
     if (!MoveFileExW(s.journal_file.c_str(), s.marker.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return rc::kGenericFailure;
     if (g_crash_point == 1) return rc::kGenericFailure;   // decided, nothing applied

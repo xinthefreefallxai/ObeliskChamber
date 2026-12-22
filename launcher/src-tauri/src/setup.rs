@@ -367,7 +367,8 @@ fn lift_sites_file(p: &Paths) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-/// The mods' exefs files and mod.ini files (names, sizes, times), in mod folders up to four levels below mods/ as Set up finds them
+/// The mods' exefs files (also those in folders inside exefs/, where Set up finds patches too) and mod.ini files (names, sizes,
+/// times), in mod folders up to four levels below mods/ as Set up finds them
 /// (packs too): part of the release package's check key, so installing, updating or removing a code mod, or changing its mod.ini
 /// (exefs on / off, patch_rules: Set up reads both), while the launcher runs asks fefw_build.py --check again.
 fn mods_exefs_stamp(p: &Paths) -> u64 {
@@ -386,11 +387,7 @@ fn mods_exefs_stamp(p: &Paths) -> u64 {
                 files.push((dp.join("mod.ini"), m.len(), m.modified().ok()));
             }
             if ["romfs", "romfslite", "romfs_ext", "exefs"].iter().any(|k| dp.join(k).is_dir()) {
-                for f in fs::read_dir(dp.join("exefs")).into_iter().flatten().flatten() {
-                    if let Ok(m) = f.metadata() {
-                        files.push((f.path(), m.len(), m.modified().ok()));
-                    }
-                }
+                exefs_files_stamped(&dp.join("exefs"), &mut files);
             } else if depth < 3 {
                 stack.push((dp, depth + 1));
             }
@@ -399,6 +396,24 @@ fn mods_exefs_stamp(p: &Paths) -> u64 {
     files.sort();
     files.hash(&mut h);
     h.finish()
+}
+
+/// The files in a mod's exefs/ and in the folders below it, skipping folders whose name starts with "." (as Set up finds patches:
+/// fefw_build.py exefs_files), with their sizes and times.
+fn exefs_files_stamped(exefs: &Path, files: &mut Vec<(PathBuf, u64, Option<std::time::SystemTime>)>) {
+    let mut stack = vec![(exefs.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        for f in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(t) = f.file_type() else { continue };
+            if t.is_dir() {
+                if depth < 16 && !f.file_name().to_string_lossy().starts_with('.') {
+                    stack.push((f.path(), depth + 1));
+                }
+            } else if let Ok(m) = f.metadata() {
+                files.push((f.path(), m.len(), m.modified().ok()));
+            }
+        }
+    }
 }
 
 /// The last `fefw_build.py --check`: (done.json mtime and size, ObeliskChamber.exe mtime, the mods' exefs files, the game's
@@ -1424,6 +1439,23 @@ mod tests {
         fs::write(d.join("a/x.bin"), b"123").unwrap();
         fs::write(d.join("a/b/y.bin"), b"45").unwrap();
         assert_eq!(romfs_count(&d, &|_| true), Some((2, 5)));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn exefs_stamp_sees_patches_in_nested_folders() {
+        let d = std::env::temp_dir().join(format!("oc-exefs-stamp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("exefs/1.1.0/sub")).unwrap();
+        fs::create_dir_all(d.join("exefs/.git")).unwrap();
+        fs::write(d.join("exefs/top.ips"), b"1").unwrap();
+        fs::write(d.join("exefs/1.1.0/sub/deep.pchtxt"), b"2").unwrap();
+        fs::write(d.join("exefs/.git/x"), b"3").unwrap();
+        let mut files = Vec::new();
+        exefs_files_stamped(&d.join("exefs"), &mut files);
+        let mut names: Vec<String> = files.iter().map(|f| f.0.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, vec!["deep.pchtxt", "top.ips"]);
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -1301,6 +1301,24 @@ class CrossFileJumps(unittest.TestCase):
         self.assertNotEqual(fb.exefs_patch_stamp(p, {}, 'emulator'), fb.exefs_patch_stamp(p, {}, 'emulator', True, False))
 
 
+class ModIniSwitches(unittest.TestCase):
+    """The exefs switch of mod.ini, on the cases the game (common.cpp read_mod_state) and the launcher (mods.rs read_state) are
+    tested against too: runtime/tests/data/mod_ini_switches.txt."""
+
+    def test_shared_cases(self):
+        with open(os.path.join(ROOT, 'runtime', 'tests', 'data', 'mod_ini_switches.txt'), encoding='utf-8') as f:
+            cases = [l.rstrip('\n').split('\t', 2) for l in f if l.strip() and not l.startswith('#')]
+        self.assertGreaterEqual(len(cases), 10)
+        d = tempfile.mkdtemp()
+        try:
+            for _romfs, exefs, line in cases:
+                with open(os.path.join(d, 'mod.ini'), 'w', encoding='utf-8') as f:
+                    f.write(line + '\n')
+                self.assertEqual(fb.mod_exefs_on(d), exefs == 'on', line)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)
 

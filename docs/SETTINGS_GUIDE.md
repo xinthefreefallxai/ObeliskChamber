@@ -312,6 +312,7 @@ when `ObeliskChamber.ini` doesn't set the same key.
 | `[fefw] pager_dpad` | `small` | A D-pad for the tutorial's page-turn glyphs with a PlayStation or Xbox pad | Taste |
 | `[fefw] mouse_switch_now` | `1` | The game's mouse controls switch on and off at once | Leave it |
 | `[fps] show` | `0` | Frame rate counter (F2) | You want it on at start |
+| `[screenshot] key` | `F12` | Saves a screenshot in the `screenshots` folder next to the game | Another key, or `none` (Steam's overlay also takes screenshots with F12) |
 | `[audio] volume` | `1.0` | Master volume, up to `2.0` (200 %) | Taste |
 | `[audio] channels` | `2` | `6` for 5.1 speakers | You have 5.1 |
 | `[audio] spatial` | `false` | `true` plays through Windows spatial audio (Windows Sonic / Dolby Atmos for Headphones, turned on in Windows' sound settings); use with `[audio] channels = 6` for surround on headphones | You use headphones with Windows Sonic or Atmos |
@@ -319,6 +320,10 @@ when `ObeliskChamber.ini` doesn't set the same key.
 | `[audio] positional` | `false` | `true` (experimental): our renderer places each 3D sound at its own direction on your speakers instead of the game's front / rear pan: the centre speaker for sounds ahead, and with `[audio] spatial = true` on a Dolby Atmos or 7.1.4 setup the height speakers too. Needs `[audio] channels = 6` (with the default stereo mix nothing is panned) and the native renderer. `log` only writes what it would do to the log. If a scene's 3D sounds stay loud when the game should fade or muffle them, try `[audio] positional_aux_bypass = false` (pans nothing in this game, but tells us the cause) | You have surround speakers or Atmos and want sounds to come from where they are |
 | `[audio] positional_camera` | `false` | With `positional = true`: sounds also follow the camera's tilt, so one at the top of the screen sounds higher and one in the middle sounds ahead | You use height speakers and want more from them |
 | `[audio] positional_height` | `0.6` | With `positional = true`: how much of a sound's height reaches the top speakers (0 to 1) | Taste; `1.0` for the most height |
+| `[audio] night_mode` | `off` | `reduced` or `night`: loud moments like battles turned down, nothing made louder, for playing quietly (Recomp Options > Audio > Night Mode, live) | Late-night play, or dialogue lost under music |
+| `[audio] crossfeed` | `off` | `light` or `strong`: on stereo headphones, a little of each side in the other so sounds feel less inside your head (Headphone Crossfeed) | Plain stereo headphones |
+| `[audio] balance` | `0` | `-100` to `100`: turns the right or left side down (Balance) | One side louder than the other |
+| `[audio] level_center` / `level_surround` / `level_lfe` / `level_height` | `0` | `0` to `-12` dB per speaker group against the fronts (Centre, Surround, Subwoofer, Height Level). Recomp Options > Audio > Speaker Test plays noise on one speaker at a time to set them | Surround speakers or a subwoofer too loud |
 | `[audio] mute_unfocused` | `0` | `1` silences the game when its window isn't focused | Taste |
 | `[audio] renderer` | `native` | Our own audio renderer. `ryujinx` switches back to the old one (the Ryujinx.Audio port), kept for one more release | Sound breaks, crackles or goes missing: try `ryujinx`, and say so in your bug report |
 

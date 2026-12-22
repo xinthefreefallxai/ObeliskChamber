@@ -335,6 +335,73 @@ NXTEST(journal_crash_after_folder_recreate_keeps_new_files) {
     CHECK_EQ(v.entry_type("/d/b", &type), rc::kPathNotFound);
 }
 
+// A delete the commit could not do (the file held open by another program) is not counted as done: the marker stays and the next
+// commit finishes it, instead of the deleted file coming back (outside review, Dec 2026).
+NXTEST(journal_failed_delete_keeps_the_commit) {
+    TempDir t("faildel");
+    Volume v(t.root("save"), true, false, 0);
+    CHECK(put(v, "/f", "F"));
+    CHECK(put(v, "/g", "G"));
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(v.delete_file("/f"), 0u);
+    CHECK(put(v, "/g", "G2", false));
+    HANDLE h = CreateFileW((t.p / "save" / "f").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    CHECK(v.commit() != 0);
+    CHECK(stdfs::exists(t.p / "save.commit"));                   // decided, not finished
+    uint32_t type;
+    CHECK_EQ(v.entry_type("/f", &type), rc::kPathNotFound);     // still deleted as the game sees it
+    CloseHandle(h);
+    CHECK_EQ(v.commit(), 0u);
+    CHECK(!stdfs::exists(t.p / "save" / "f"));
+    CHECK(!stdfs::exists(t.p / "save.commit"));
+    CHECK_EQ(read_all(v, "/g"), std::string("G2"));
+}
+
+// A file the marker moves that is neither in the work folder nor in the committed one is lost: the marker is not removed as finished.
+// The marker's other steps still run (a later commit may replace the marker, and what it had left undone would be lost).
+NXTEST(journal_replay_with_a_missing_file_keeps_the_marker) {
+    TempDir t("missingf");
+    stdfs::create_directories(t.p / "save");
+    stdfs::create_directories(t.p / "save.work.4000000000");   // a process that no longer runs
+    std::ofstream(t.p / "save.work.4000000000" / "here", std::ios::binary) << "H";
+    std::ofstream(t.p / "save.commit", std::ios::binary) << "W " << (t.p / "save.work.4000000000").string() << "\nR " << (t.p / "save").string()
+                                                         << "\nF gone\nF here\n";
+    {
+        Volume v(t.root("save"), true, false, 0);
+        CHECK(stdfs::exists(t.p / "save.commit"));
+        CHECK(stdfs::exists(t.p / "save.work.4000000000"));     // kept with its marker
+        CHECK_EQ(read_all(v, "/here"), std::string("H"));       // the step after the missing file was done
+    }
+}
+
+// The save folder moved after a commit was decided (the per-update layout change renames save to save-131072 with the marker and work
+// folder in it): the commit is finished where the folder is now, never in the folder at its old path (by then another update's).
+NXTEST(journal_replay_after_the_save_folder_moved) {
+    TempDir t("moved");
+    const stdfs::path before = t.p / "base", after = t.p / "base-131072";
+    {
+        Volume v((before / "save").string(), true, false, 0);
+        CHECK(put(v, "/f", "old"));
+        CHECK_EQ(v.commit(), 0u);
+        CHECK(put(v, "/f", "new", false));
+        CHECK(put(v, "/g", "G"));
+        Volume::set_crash_point_for_tests(1);       // decided (marker renamed), nothing applied
+        CHECK(v.commit() != 0);
+        Volume::set_crash_point_for_tests(0);
+    }
+    stdfs::rename(before, after);
+    stdfs::create_directories(before / "save");    // the newest update's folder at the old path
+    {
+        Volume v((after / "save").string(), true, false, 0);
+        CHECK_EQ(read_all(v, "/f"), std::string("new"));
+        CHECK_EQ(read_all(v, "/g"), std::string("G"));
+        CHECK(!stdfs::exists(after / "save.commit"));
+    }
+    CHECK(!stdfs::exists(before / "save" / "f"));
+    CHECK(!stdfs::exists(before / "save" / "g"));
+}
+
 // A read-only mount of a save that is also mounted writable reads the committed state and leaves the writable mount's
 // uncommitted writes alone (they shared the work folder's name, and the read-only mount removed it).
 NXTEST(journal_read_only_mount_keeps_pending_writes) {

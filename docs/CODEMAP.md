@@ -29,7 +29,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `build_fefw.ps1` (42) Configure + build ObeliskChamber.exe into game-build\fefw\build\<config> (runtime sources are compiled in;
 - `make-release-linux.sh` (158)
-- `make-release.ps1` (253) Packs the player zip: no game code or data in it.
+- `make-release.ps1` (271) Packs the player zip: no game code or data in it.
 
 ## launcher
 
@@ -45,7 +45,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `experimental.js` (34) Experimental features: the off-by-default switches of runtime/docs/experimental.json, imported at build time, so the launcher's Settings > Experimental tab, the Play page's chip...
 - `gameart.js` (349) The launcher drawn with the game's own menu art, read from the player's own game files when the launcher starts (Settings, Launcher, "Use the game's assets").
 - `i18n.js` (98)
-- `main.js` (167)
+- `main.js` (170)
 - `menu.js` (388) Game-menu behaviour for the launcher: a cursor that follows the focus, the arrow keys and a controller to move it, confirm and back, tabs on Q / E (L / R on a pad), the help box...
 - `rusttext.js` (168)
 - `update.js` (29)
@@ -64,24 +64,25 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `ini.rs` (281) A careful line editor for the runtime's ini files (ObeliskChamber.ini, controls.ini).
 - `layout.rs` (216) Each supported update of the game keeps its own saves, save backups and mods: the newest update (1.2.0) uses the plain folders (`save`, `save-backups`, `mods`), an older one the...
 - `locale.rs` (112) Language packs: plain data files next to the launcher, `<launcher folder>/locales/<code>.json`.
-- `main.rs` (1452) Launcher for the fefw recomp (ObeliskChamber.exe).
+- `main.rs` (1525) Launcher for the fefw recomp (ObeliskChamber.exe).
 - `mod_browse.rs` (872) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
 - `mod_install.rs` (1681) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
-- `mods.rs` (1001) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
-- `nup.rs` (267) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
+- `mods.rs` (1010) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
+- `nup.rs` (361) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
 - `pipelines.rs` (403) The pipeline build before play (S1). `ObeliskChamber.exe --build-pipelines` builds every pipeline the player's own earlier sessions recorded (pipeline_keys.bin in the run folder...
 - `play.rs` (487) Starts ObeliskChamber.exe in the run folder, watches it, and reports how it ended.
 - `prepare.rs` (366) `ObeliskChamber-launcher.exe --prepare --game <dump folder or .nup>`: Set up without a window, for RecompLauncher (recomplauncher.json at the top of the release;
-- `saves.rs` (658) Save backups: copies of the game's save folder in `save-backups/` of the run folder, made by the launcher before Play when something changed (the first Play, a new launcher vers...
+- `saves.rs` (981) Save backups: copies of the game's save folder in `save-backups/` of the run folder, made by the launcher before Play when something changed (the first Play, a new launcher vers...
 - `settings.rs` (406) Reads and edits the runtime's ini files in the run folder: ObeliskChamber.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the play-mode file the game writes on its fir...
 - `setup.rs` (1620) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
 - `steam.rs` (534) Linux: adds ObeliskChamber.exe to Steam as a non-Steam game (userdata/<account>/config/shortcuts.vdf), so it can be started from Steam and from the Steam Deck's Game Mode.
+- `trinity.rs` (679) Trinity Core (XiØN's shared plugin layer, github.com/XiONDiGiTaL/Trinity) as a bundled code mod with updates.
 - `update.rs` (767) Updates of the release package from inside the launcher: asks GitHub for the latest release, downloads its package for this platform (the -win64.zip, or the -linux-x64.tar.gz) w...
 
 ## launcher/src/locales
 
-- `en.js` (685) English: the source text. Every key here is the fallback for the other packs.
-- `zh.js` (683) 简体中文。键与 en.js 一一对应；缺的键回退英文，不会显示原始 key。
+- `en.js` (754) English: the source text. Every key here is the fallback for the other packs.
+- `zh.js` (752) 简体中文。键与 en.js 一一对应；缺的键回退英文，不会显示原始 key。
 
 ## launcher/src/pages
 
@@ -90,6 +91,11 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `play.js` (210)
 - `settings.js` (699)
 - `setup.js` (304)
+- `trinity.js` (92) The launcher's Trinity page (ours; see ../trinity/README.md).
+
+## launcher/src/trinity
+
+- `trinity-ui.js` (227) The launcher's Trinity page (ObeliskChamber's own, from XiØN's Trinity launcher surface, github.com/XiONDiGiTaL/Trinity, MIT: see LICENSE in this folder).
 
 ## recomp/include/nxrecomp
 
@@ -144,7 +150,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## runtime/include/nxrt
 
 - `abi.h` (30) The generated-code ABI as the runtime sees it.
-- `audio_sink.h` (179) Host audio output for the audio services (S3c).
+- `audio_post.h` (55) Player output processing on the final mix, after the game's own DSP and the master volume: night mode (less dynamic range), headphone crossfeed, left/right balance, speaker leve...
+- `audio_sink.h` (192) Host audio output for the audio services (S3c).
 - `boot_gpu.h` (15) [boot] gpu_thread (C1, a shorter start): the graphics device, the renderer and the NVN back end are made on their own thread while the main thread loads and links the game's mod...
 - `boot_timeline.h` (13) Start-up timeline (M4): the moments of a start, in seconds since the log began, gathered into one log line at the first presented frame, with the longest step named.
 - `config.h` (70) Configuration: an ini file plus environment-variable switches.
@@ -285,7 +292,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `menu_i18n.cpp` (186) The F1 menu's translation table (declarations in include/nxrt/menu_i18n.h).
 - `nxp_capture_sink.cpp` (85) Binds nxp.capture (nxrt/mod_nxp.h) to the renderer's presented-frame PNG path.
 - `nxp_render_sink.cpp` (30) Binds the renderer to nxp.graphics (nxrt/mod_nxp.h): the output size and kind a plugin reads.
-- `overlay.cpp` (1613) Dear ImGui overlay (declarations in include/nxrt/overlay.h).
+- `overlay.cpp` (1632) Dear ImGui overlay (declarations in include/nxrt/overlay.h).
 - `pad_diag.cpp` (139) Controller diagnostics for the log (declarations in pad_diag.h).
 - `pad_diag.h` (17) What the log says about controllers beyond the pads that were opened, for "no controller connected" reports.
 - `platform.cpp` (765) SDL3 platform layer (declarations in include/nxrt/platform.h): window, fullscreen, raw relative mouse, gamepad hot-plug, Vulkan surface, and the translation of SDL events into n...
@@ -454,7 +461,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `play_tweaks.h` (200) [tweaks] in controls.ini: optional looks the player can change, all off by default (the game's own look).
 - `play_types.cpp` (401) Play mode: names and parsers for contexts, triggers, actions, Switch outputs and inputs.
 - `play_types.h` (382) Play mode (S8): the data model shared by the settings file, the binding engine and the settings page.
-- `play_ui.cpp` (1475) Play mode settings page: the "Controls" window of the F1 overlay.
+- `play_ui.cpp` (1487) Play mode settings page: the "Controls" window of the F1 overlay.
 - `play_ui.h` (63) Play mode: the settings page (the "Controls" window of the F1 overlay).
 - `play_ui_about.cpp` (112) The About page of the F1 settings menu (play_ui.h draw_about_page): which build this is and where the files in use are.
 - `play_ui_fastboot.cpp` (31) The F1 page's start-up and menu tweaks (S46, play_fastboot.h): a group at the end of the Extras tab.
@@ -521,14 +528,15 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `album.cpp` (214) caps:su (IScreenShotApplicationService): the photos the game saves are written as PNG files into the album folder ([album] dir, default "album" next to the exe).
 - `am.cpp` (1459) appletOE and appletAE (S3c): the applet manager as the one application sees it.
 - `audio.cpp` (643) audren:u (S3c): the audio renderer service.
-- `audio_devices.cpp` (112) Lists the active render endpoints (IMMDeviceEnumerator) for [audio] device and for the start-up log of the XAudio2 sink.
+- `audio_devices.cpp` (113) Lists the active render endpoints (IMMDeviceEnumerator) for [audio] device and for the start-up log of the XAudio2 sink.
 - `audio_gap_fade.h` (76) Fades over gaps in the output ([audio] gap_fades, off by default;
 - `audio_out.cpp` (745) audout:u and audin:u (S3c): the output and capture devices an application opens for PCM streams.
 - `audio_paced.cpp` (129) The paced sink: a simulated output device.
-- `audio_sink.cpp` (285) The active host audio sink (include/nxrt/audio_sink.h): a NullSink until replaced.
-- `audio_spatial.cpp` (524) Spatial audio sink ([audio] spatial = true, off by default): plays the game's mix through the Windows spatial audio API (ISpatialAudioClient), so the spatial sound format the pl...
-- `audio_wav.cpp` (292) 16-bit PCM WAV writer (WavWriter) and the tee sink behind [audio] wav_dump (include/nxrt/audio_sink.h).
-- `audio_xaudio2.cpp` (612) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
+- `audio_post.cpp` (251) Player output processing on the final mix: night mode, headphone crossfeed, balance, speaker levels and the speaker test (see include/nxrt/audio_post.h).
+- `audio_sink.cpp` (314) The active host audio sink (include/nxrt/audio_sink.h): a NullSink until replaced.
+- `audio_spatial.cpp` (581) Spatial audio sink ([audio] spatial = true, off by default): plays the game's mix through the Windows spatial audio API (ISpatialAudioClient), so the spatial sound format the pl...
+- `audio_wav.cpp` (293) 16-bit PCM WAV writer (WavWriter) and the tee sink behind [audio] wav_dump (include/nxrt/audio_sink.h).
+- `audio_xaudio2.cpp` (657) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
 - `common.cpp` (615) Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
 - `fs.cpp` (1181) fsp-srv (S3c): the file system service of the application.
 - `fs_romfs.cpp` (1201) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
@@ -575,7 +583,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `generator.h` (713) Our own command generator. It walks our session's state (state.h) and builds one frame's records (cmd.h) directly, in the order the Ryujinx.Audio port's CommandGenerator builds ...
 - `graph.h` (279) Our own update of the mix graph. It reads the splitter part of the game's update (splitter states and their destination lists), updates each mix's volumes, destination and effec...
 - `limiter.h` (75) Our own audio renderer: the limiter (peak detector and gain smoother with attack/release coefficients, plus a look-ahead delay) for 1, 2, 4 or 6 channels.
-- `manager.h` (200) Our audio renderer manager ([audio] renderer = native or shadow): hands out the session ids, opens one output device per session slot through the host driver (6 channels when it...
+- `manager.h` (206) Our audio renderer manager ([audio] renderer = native or shadow): hands out the session ids, opens one output device per session slot through the host driver (6 channels when it...
 - `mix.h` (171) Our own audio renderer: the per-buffer mixing steps of the console DSP.
 - `port_bridge.h` (399) The Ryujinx.Audio port's command lists on our DSP: each port command becomes one of our records (cmd.h) and our DSP (bridge.h) runs it, or, with `shadow`, runs it on private cop...
 - `port_shadow.h` (236) [audio] renderer = shadow: each game session gets one of our sessions and one of the Ryujinx.Audio port's, fed the same updates and rendered in step on our audio thread (manager...
@@ -675,7 +683,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `Census.cpp` (115) Implementation of the [audio] census (see Census.h).
 - `Census.h` (21) [audio] census: a log of which renderer features the title uses, counted from the DSP command lists the renderer runs.
-- `HostAudioDevice.cpp` (132) Implementation of HostAudioDevice / HostAudioDeviceDriver (see HostAudioDevice.h).
+- `HostAudioDevice.cpp` (156) Implementation of HostAudioDevice / HostAudioDeviceDriver (see HostAudioDevice.h).
 - `HostAudioDevice.h` (65) Host output for the audio renderer: an IHardwareDevice that plays the renderer's PCM16 on the host audio sink (nxrt::audio::sink()).
 - `IHardwareDevice.h` (37) Port of Ryujinx.Audio/Integration/IHardwareDevice.cs (Ryubing fork, MIT): the output device a DeviceSinkCommand writes PCM16 to.
 - `IHardwareDeviceDriver.h` (30) Port of the output side of Ryujinx.Audio/Integration/IHardwareDeviceDriver.cs (Ryubing fork, MIT).

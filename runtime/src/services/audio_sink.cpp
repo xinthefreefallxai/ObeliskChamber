@@ -49,6 +49,26 @@ SinkStats current_stats() {
     return s ? s->stats() : SinkStats{};
 }
 
+}  // namespace
+
+OutputLive output_live() {
+    std::shared_ptr<AudioSink> s;
+    {
+        std::unique_lock<std::mutex> lk(g_mu, std::try_to_lock);   // sink() holds it while it opens the start-up device: don't wait
+        if (!lk.owns_lock()) return {};
+        s = g_sink;
+    }
+    OutputLive o;
+    if (!s) return o;
+    o.stats = s->stats();
+    o.name = s->name();
+    if (s->has_device_clock() && s->device_playing() && o.stats.sample_rate)
+        o.queued_ms = static_cast<int>(static_cast<uint64_t>(s->queued_frames()) * 1000u / o.stats.sample_rate);
+    return o;
+}
+
+namespace {
+
 // ---- gauges (include/nxrt/gauge.h): the sink's own counters, same numbers as stats_report() ----
 // Removes its gauge when this file's statics are torn down (declared after g_sink, so it goes first).
 struct GaugeHook {
@@ -85,22 +105,33 @@ std::shared_ptr<AudioSink> sink() {
         if (want == "paced") {
             chosen = make_paced_sink(config_get_double("audio", "paced_ppm", 0.0));
         } else if (want == "xaudio2" || want == "auto") {
-            // The real open comes with the first frames; the probe below only finds out whether a device is there. With gap_fades it
-            // asks for the channel count the renderer will use (audio.cpp configured_channels), so a 5.1 start keeps the probe too.
-            const bool fades = config_get_bool("audio", "gap_fades", false);
+            // The real open comes with the first frames; the probe below finds out whether a device is there. It asks for the channel
+            // count the renderer will use (audio.cpp configured_channels) and stays open, so the first real open at that format keeps
+            // it: one device open at start (two opens can be heard as a click). This was part of [audio] gap_fades (PR 352) before.
             const bool spatial = config_get_bool("audio", "spatial", false);
-            const uint32_t probe_channels = fades && !spatial && config_get_int("audio", "channels", 2) == 6 ? 6u : 2u;
+            const bool keep = !spatial;
+            const uint32_t probe_channels = keep && config_get_int("audio", "channels", 2) == 6 ? 6u : 2u;
             chosen = make_xaudio2_sink();
             if (!chosen) {
                 NXLOG_W("audio", "XAudio2 is not available: using the null sink (no sound)");
             } else if (!chosen->open(48000, probe_channels) && (probe_channels == 2 || !chosen->open(48000, 2))) {
-                // (a 6-channel probe that fails is tried again at 2, as without gap_fades, before giving up on the device)
-                NXLOG_W("audio", "XAudio2 cannot open an output device: using the null sink (no sound)");
-                chosen.reset();
-            } else if (!fades || spatial) {
+                // (a 6-channel probe that fails is tried again at 2 before giving up)
+                // No output endpoint at all yet (e.g. a headset not connected at start): keep the XAudio2 sink, so a device plugged in
+                // later plays; until then the renderer's device tries to open it once a second (quietly) and paces by the host clock.
+                // A device that is there but won't open (held exclusively, a broken driver), or a wav_dump run (the WAV tee records only
+                // what a sink accepts), gets the null sink as before.
+                const bool none_yet = list_output_devices().empty() && default_output_id().empty();
+                if (none_yet && config_get_str("audio", "wav_dump", "").empty()) {
+                    NXLOG_W("audio", "XAudio2 found no output device yet: no sound until one is connected");
+                    chosen->close();
+                } else {
+                    NXLOG_W("audio", "XAudio2 cannot open an output device: using the null sink (no sound)");
+                    chosen.reset();
+                }
+            } else if (!keep) {
                 chosen->close();
-            }  // with gap_fades the probe stays open and the first real open at the same format keeps it (one device open at start);
-               // with spatial on it is closed: the XAudio2 sink is then only the fallback, opened when spatial can't play
+            }  // the probe stays open and the first real open at the same format keeps it; with spatial on it is closed: the XAudio2
+               // sink is then only the fallback, opened when spatial can't play
             // [audio] spatial = on (off by default): Windows spatial audio, with the XAudio2 sink as its fallback.
             if (chosen && spatial) chosen = make_spatial_sink(chosen);
         } else if (want != "null") {

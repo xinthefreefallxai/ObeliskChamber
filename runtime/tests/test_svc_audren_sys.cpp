@@ -470,3 +470,63 @@ NXTEST(session_plays_pcm16_voice_to_device_sink) {
     // Restore the default sink for later tests in the same process.
     nxrt::audio::set_sink(std::make_shared<nxrt::audio::NullSink>());
 }
+
+// ---- Host device with no output device: a failed open is tried again once a second, and the renderer gets no device clock ----
+
+namespace {
+
+// A sink with a device clock whose open and "device playing" state the test sets.
+class ClockSink : public nxrt::audio::AudioSink {
+  public:
+    std::atomic<int> opens{0};
+    std::atomic<bool> open_ok{false}, playing{true};
+    uint32_t written = 0;
+
+    bool open(uint32_t, uint32_t) override {
+        opens++;
+        return open_ok.load();
+    }
+    void close() override {}
+    uint32_t write(const int16_t*, uint32_t frames) override {
+        written += frames;
+        return frames;
+    }
+    uint32_t queued_frames() override { return written; }   // nothing drains: the queue is what was written
+    bool has_device_clock() const override { return true; }
+    bool device_playing() override { return playing.load(); }
+    const char* name() const override { return "clock-test"; }
+};
+
+}  // namespace
+
+NXTEST(host_device_retries_failed_open_each_second_and_paces_by_host_clock) {
+    auto sink = std::make_shared<ClockSink>();
+    nxrt::audio::set_sink(sink);
+    HostAudioDevice device(48000, 2);
+    std::vector<int16_t> pcm(240 * 2, 0);
+    const Span<const int16_t> frame(pcm.data(), pcm.size());
+
+    // No device: the first frame tries to open, the next ones within the second don't; no clock for the renderer meanwhile.
+    device.AppendBuffer(frame, 2);
+    device.AppendBuffer(frame, 2);
+    device.AppendBuffer(frame, 2);
+    CHECK_EQ(sink->opens.load(), 1);
+    CHECK_EQ(sink->written, 0u);
+    CHECK_EQ(device.GetQueuedNanoseconds(), -1ll);
+
+    // A device appears: the next try (a second later) opens it and the frames play; the queue is the device clock again.
+    sink->open_ok.store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    device.AppendBuffer(frame, 2);
+    CHECK_EQ(sink->opens.load(), 2);
+    CHECK_EQ(sink->written, 240u);
+    CHECK_EQ(device.GetQueuedNanoseconds(), 5000000ll);   // 240 frames at 48 kHz
+
+    // The device goes away while open: no clock (host pacing) until it plays again.
+    sink->playing.store(false);
+    CHECK_EQ(device.GetQueuedNanoseconds(), -1ll);
+    sink->playing.store(true);
+    CHECK_EQ(device.GetQueuedNanoseconds(), 5000000ll);
+
+    nxrt::audio::set_sink(std::make_shared<nxrt::audio::NullSink>());
+}

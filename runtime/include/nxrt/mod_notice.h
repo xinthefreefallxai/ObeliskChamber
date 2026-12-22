@@ -44,7 +44,11 @@ struct View {
     double elapsed = 0.0;
     double duration = 0.0;
     std::string text;
+    std::string owner;   // who posted it (filled with text); the runtime's own notices use kHostOwner
 };
+
+// The owner name of the runtime's own notices (the screenshot key's "saved"), which the overlay leaves out of screenshots.
+inline constexpr const char* kHostOwner = "ObeliskChamber";
 bool poll(double dt_seconds, View& view);
 
 // A mod declined or unloaded: drop everything it queued and anything of its

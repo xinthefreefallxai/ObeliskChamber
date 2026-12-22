@@ -40,6 +40,7 @@ still here: see [what Goldoire's fefw-recomp gives players](CREDITS.md#the-origi
   shape, and the world map's dots and routes staying on the map.
 - **DLSS writes straight into the game's output**, a DLSS model choice that applies live, and dynamic resolution that lowers the
   render size only where it gains frame rate.
+- A **screenshot key** (F12; on or off in F1 > Display, another key in `controls.ini`): pictures go to the `screenshots` folder next to the game.
 - A **Handheld** quality choice beside Docked, stereo or 5.1 sound, and fixes for **Intel GPUs**, and for **Steam Deck** and
   other integrated GPUs (from metrist38's fefw-recomp; not tested on our side).
 

@@ -128,6 +128,7 @@ bool same_settings(const Settings& a, const Settings& b) {
     const FpsSettings &fa = a.fps, &fb = b.fps;
     if (!(fa.show == fb.show && fa.key == fb.key && fa.corner == fb.corner && fa.detail == fb.detail && fa.in_screenshots == fb.in_screenshots))
         return false;
+    if (!(a.shot.key == b.shot.key)) return false;
     for (int i = 0; i < kPadSrcCount; ++i) {
         if (a.pad.remap[i] != b.pad.remap[i]) return false;
     }
@@ -1505,6 +1506,41 @@ NXTEST(fps_and_padmap_file_round_trip) {
     REQUIRE_MSG(parse_settings(text, &r, &err), err);
     CHECK(same_settings(s, r));
     CHECK_EQ(format_settings(r), text);
+}
+
+// ---- screenshot key ---------------------------------------------------------------------------------------------------------------
+
+NXTEST(screenshot_key_defaults_to_f12) {
+    const Settings s = default_settings();
+    CHECK(s.shot.key == key_id(kScancodeF12));
+    CHECK_EQ(s.shot.key.code, 69);   // SDL_SCANCODE_F12
+    CHECK(format_settings(s).find("\n[screenshot]\nkey = F12\n") != std::string::npos);
+}
+
+NXTEST(screenshot_key_none_and_round_trip) {
+    Settings s;
+    std::string err;
+    REQUIRE_MSG(parse_settings("[screenshot]\nkey = none\n", &s, &err), err);
+    CHECK(s.shot.key.kind == InKind::None);
+    const std::string text = format_settings(s);
+    CHECK(text.find("\n[screenshot]\nkey = none\n") != std::string::npos);
+    Settings r;
+    REQUIRE_MSG(parse_settings(text, &r, &err), err);
+    CHECK(r.shot.key.kind == InKind::None);
+    CHECK_EQ(format_settings(r), text);
+
+    REQUIRE_MSG(parse_settings("[screenshot]\nkey = print screen\n", &s, &err), err);
+    CHECK(s.shot.key == key_id(SDL_SCANCODE_PRINTSCREEN));
+    REQUIRE_MSG(parse_settings(format_settings(s), &r, &err), err);
+    CHECK(same_settings(s, r));
+}
+
+NXTEST(screenshot_key_refuses_mouse_and_unknown) {
+    Settings s;
+    std::string err;
+    CHECK(!parse_settings("[screenshot]\nkey = Mouse1\n", &s, &err));
+    CHECK(err.find("key must be a keyboard key name") != std::string::npos);
+    CHECK(!parse_settings("[screenshot]\nkey = NotAKey\n", &s, &err));
 }
 
 NXTEST(fps_key_and_corner_spellings) {

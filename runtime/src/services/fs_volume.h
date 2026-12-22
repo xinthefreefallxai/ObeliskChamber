@@ -7,7 +7,8 @@
 //     changed files are flushed and the list of changes is written to <root>.journal.<pid>, flushed and renamed to <root>.commit -- from
 //     the rename on the commit is decided; (2) the changes are applied (deletions, folders, files moved over the committed ones) and the
 //     marker is removed. A process killed in phase 1 leaves the committed state untouched; one killed in phase 2 leaves the marker and
-//     the next open of the save finishes the apply (roll forward). Work folders and journals of dead processes are discarded.
+//     the next open of the save finishes the apply (roll forward), where the save folder is then (it may have been moved with its
+//     marker); a step that fails keeps the marker for the next try. Work folders and journals of dead processes are discarded.
 // The idea (committed folder + copy-on-write work folder + tombstones + a decided-by-rename two-phase commit) is from smo-recomp
 // runtime/fs/nnfs.c (GPL-3.0); the code is new.
 #pragma once

@@ -152,7 +152,7 @@ Settings builtin_settings() {
     return s;
 }
 
-enum class Sec { None, Unknown, Meta, Mouse, Pad, PadMap, Timing, Display, Audio, Hdr, Upscale, Latency, Picture, Prompts, Fps, Switch, Aim, Camera, Tweaks, Bindings };
+enum class Sec { None, Unknown, Meta, Mouse, Pad, PadMap, Timing, Display, Audio, Hdr, Upscale, Latency, Picture, Prompts, Fps, Screenshot, Switch, Aim, Camera, Tweaks, Bindings };
 
 // The factory-defaults revision this build writes ([meta] defaults_rev) and the factory bindings an older controls.ini does not have: the
 // game's (play_types.h GameDefaults).
@@ -176,6 +176,7 @@ const char* sec_label(Sec s) {
         case Sec::Picture: return "[picture]";
         case Sec::Prompts: return "[prompts]";
         case Sec::Fps: return "[fps]";
+        case Sec::Screenshot: return "[screenshot]";
         case Sec::Switch: return "[switch]";
         case Sec::Aim: return "[aim]";
         case Sec::Camera: return "[camera]";
@@ -391,6 +392,21 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
             }
             if (k == "detail") return set_int(0, 2, &s->fps.detail);
             if (k == "in_screenshots") return set_bool(&s->fps.in_screenshots);
+            break;
+        case Sec::Screenshot:
+            if (k == "key") {
+                InputId id;
+                if (trim(v).empty() || lower(trim(v)) == "none") {
+                    s->shot.key = InputId{};   // no screenshot key
+                    return true;
+                }
+                if (!parse_input(v, &id) || id.kind != InKind::Key) {
+                    *msg = "key must be a keyboard key name (F12, F11 ...) or none, got '" + v + "'";
+                    return false;
+                }
+                s->shot.key = id;
+                return true;
+            }
             break;
         case Sec::PadMap: {
             PadSrc src;
@@ -659,6 +675,7 @@ Sec fixed_sec(const std::string& key) {
     if (key == "picture") return Sec::Picture;
     if (key == "prompts") return Sec::Prompts;
     if (key == "fps") return Sec::Fps;
+    if (key == "screenshot") return Sec::Screenshot;
     if (key == "aim") return Sec::Aim;
     if (key == "camera") return Sec::Camera;
     if (key == "tweaks") return Sec::Tweaks;
@@ -1060,6 +1077,9 @@ std::string format_settings(const Settings& s) {
     kv("corner", corner_name(s.fps.corner));
     kv("detail", std::to_string(s.fps.detail));
     kv("in_screenshots", flag(s.fps.in_screenshots));
+
+    o += "\n[screenshot]\n";
+    kv("key", s.shot.key.kind == InKind::Key ? input_name(s.shot.key) : std::string("none"));
 
     o += "\n[switch]\n";
     for (int a = 1; a < kActCount; ++a) {   // every action except none

@@ -1,0 +1,26 @@
+# One mod.ini line per case and the switches it gives: <romfs><TAB><exefs><TAB><line>. A missing file or line means on.
+# Read by all three readers of a mod's switches, so that the game, the launcher's Mods page and Set up agree:
+#   runtime/src/services/common.cpp read_mod_state (runtime/tests/test_svc_fs.cpp mod_ini_switches_shared_cases)
+#   launcher/src-tauri/src/mods.rs read_state (its test mod_ini_switches_shared_cases)
+#   game-build/release/fefw_build.py mod_exefs_on (game-build/release/tests/test_exefs_patches.py; exefs only, Set up reads no other)
+# Lines starting with # here are comments of this file, not cases. Keep the cases plain ASCII.
+on	off	exefs = off
+on	off	exefs=0
+on	off	EXEFS = False
+on	off	exefs = no # turned off in the game's menu
+on	off	exefs = "off"
+on	off	exefs = 'off'
+on	off	exefs = " off "
+on	off	exefs = o ff
+on	on	exefs = on
+on	on	exefs = "on"
+on	on	exefs = "off
+on	on	exefs = off"
+on	on	exefs = maybe
+on	on	exefs =
+on	on	exefs ; = off
+off	on	romfs = off
+off	on	romfs = "no"
+off	on	romfs = '0' ; a comment
+on	on	romfs = yes
+on	on	patch_rules = recomp

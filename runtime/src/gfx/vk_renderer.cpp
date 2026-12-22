@@ -405,14 +405,18 @@ struct Renderer::Impl {
     bool cap_req = false;
     std::atomic<bool> cap_pending{false};
     std::string cap_path;
+    bool cap_hdr_extras = true;   // the request in the slot also writes the HDR map and PFM (false: the player's screenshot key)
     std::vector<uint8_t>* cap_out = nullptr;
     uint32_t* cap_w = nullptr;
     uint32_t* cap_h = nullptr;
     std::function<void(bool, const std::string&)> cap_done;   // nxp.capture completion, called on the PNG writer thread; under cap_done_mu
+    std::function<void(bool, const std::string&)> cap_done_player;   // the player's screenshot key (play mode); under cap_done_mu
     std::mutex cap_done_mu;
     std::function<void(bool, const std::string&)> done_hook() {
         std::lock_guard<std::mutex> lk(cap_done_mu);
-        return cap_done;
+        if (!cap_done_player) return cap_done;
+        if (!cap_done) return cap_done_player;
+        return [a = cap_done, b = cap_done_player](bool ok, const std::string& path) { a(ok, path); b(ok, path); };
     }
 
     RendererStats st;
@@ -1038,6 +1042,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     // waiting at exit. The hook runs last so its caller can queue the next capture. (From EmblemWeave by XiØN, commit 2edf96c, GPL-3.0.)
     // This frame takes the request out of the slot (under cap_mu); a request made meanwhile waits in the slot for the next frame.
     std::string shot_path;
+    bool shot_hdr_extras = true;
     std::vector<uint8_t>* shot_out = nullptr;
     uint32_t* shot_w = nullptr;
     uint32_t* shot_h = nullptr;
@@ -1047,6 +1052,8 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
         if (s.cap_req) {
             shot_path = std::move(s.cap_path);
             s.cap_path.clear();
+            shot_hdr_extras = s.cap_hdr_extras;
+            s.cap_hdr_extras = true;
             shot_out = s.cap_out;
             shot_w = s.cap_w;
             shot_h = s.cap_h;
@@ -1256,7 +1263,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             std::vector<uint8_t> map;
             extras::HdrCaptureStats cs;
             if (extras::decode_hdr_capture(cf, raw.data(), w, h, hs.paper_white_nits, &lin, &px, &map, &cs)) {
-                if (!shot_path.empty()) {
+                if (!shot_path.empty() && shot_hdr_extras) {
                     std::string base = shot_path;
                     if (base.size() > 4 && base.compare(base.size() - 4, 4, ".png") == 0) base.resize(base.size() - 4);
                     save_png_rgba(base + ".hdrmap.png", map.data(), w, h);
@@ -1345,6 +1352,7 @@ void Renderer::request_screenshot(const std::string& png_path) {
         if (s.cap_req && !s.cap_path.empty()) replaced = s.cap_path;
         else g_png_writes.fetch_add(1);
         s.cap_path = png_path;
+        s.cap_hdr_extras = true;
         s.cap_req = true;
         s.cap_pending.store(true, std::memory_order_release);
     }
@@ -1353,12 +1361,13 @@ void Renderer::request_screenshot(const std::string& png_path) {
     if (auto hook = s.done_hook()) hook(false, replaced);
 }
 
-bool Renderer::request_screenshot_if_idle(const std::string& png_path) {
+bool Renderer::request_screenshot_if_idle(const std::string& png_path, bool hdr_extras) {
     Impl& s = *impl_;
     std::lock_guard<std::mutex> lk(s.cap_mu);
     if (s.cap_pending.load(std::memory_order_relaxed)) return false;   // a request waits or a capture is in progress
     g_png_writes.fetch_add(1);
     s.cap_path = png_path;
+    s.cap_hdr_extras = hdr_extras;
     s.cap_req = true;
     s.cap_pending.store(true, std::memory_order_release);
     return true;
@@ -1377,6 +1386,10 @@ bool Renderer::capture_pending() const { return impl_->cap_pending.load(std::mem
 void Renderer::set_capture_done_hook(std::function<void(bool, const std::string&)> hook) {
     std::lock_guard<std::mutex> lk(impl_->cap_done_mu);
     impl_->cap_done = std::move(hook);
+}
+void Renderer::set_player_capture_done_hook(std::function<void(bool, const std::string&)> hook) {
+    std::lock_guard<std::mutex> lk(impl_->cap_done_mu);
+    impl_->cap_done_player = std::move(hook);
 }
 
 RendererStats Renderer::stats() const { return impl_->st; }

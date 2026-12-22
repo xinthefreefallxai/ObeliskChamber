@@ -6,6 +6,8 @@
 #include "nxrt/config.h"
 #include "nxrt/experimental.h"
 
+#include <windows.h>
+
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -70,6 +72,43 @@ NXTEST(config_remove_takes_the_key_out_of_the_file_and_the_values) {
     config_load_file(before.c_str());   // "" or the old file; then cleared as the other tests expect
     config_clear();
     std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+// An ini that is there but cannot be read (another program holds it without read sharing) is left as it is: the write and the removal fail
+// instead of replacing every setting in it with the one key written (outside review, Dec 2026). A file not there yet is still created.
+NXTEST(config_write_and_remove_leave_an_unreadable_ini_alone) {
+    const std::string path = (std::filesystem::temp_directory_path() / "nxrt_config_locked.ini").string();
+    const std::string before = config_file_path();
+    const std::string text = "[a]\nx = 1\n[b]\ny = 2\n";
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << text;
+    }
+    CHECK(config_load_file(path.c_str()));
+    std::string err;
+    {
+        // held without read sharing, but with delete sharing: a rename over it would still go through, as it did before this fix
+        HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        CHECK(!config_write("fefw", "save_slot", "003", &err));
+        CHECK(!err.empty());
+        err.clear();
+        CHECK(!config_remove("a", "x", &err));
+        CHECK(!err.empty());
+        CloseHandle(h);
+    }
+    CHECK_EQ(read_all(path), text);
+    CHECK(config_write("fefw", "save_slot", "003", &err));   // readable again: merged into the settings already there
+    const std::string merged = read_all(path);
+    CHECK(merged.find("x = 1") != std::string::npos && merged.find("y = 2") != std::string::npos);
+    CHECK(merged.find("save_slot = 003") != std::string::npos);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    CHECK(config_write("fefw", "save_slot", "004", &err));   // no file yet: created with the one key
+    CHECK(read_all(path).find("save_slot = 004") != std::string::npos);
+    config_load_file(before.c_str());
+    config_clear();
     std::filesystem::remove(path, ec);
 }
 

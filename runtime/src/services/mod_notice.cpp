@@ -390,6 +390,7 @@ bool poll(double dt_seconds, View& view) {
     if (view.id != s.active.id) {
         view.id = s.active.id;
         view.text = s.active.text;
+        view.owner = s.active.owner;
     }
     view.level = s.active.level;
     view.duplicates = s.active.duplicates;

@@ -163,15 +163,27 @@ SaveMeta read_meta(const std::string& key) {
     }
     return m;
 }
-void write_meta(const std::string& key, const SaveMeta& m) {
+// True when the .meta file holds `m` (written to a temp file and renamed over it); false, logged, with the old file left as it was.
+bool write_meta(const std::string& key, const SaveMeta& m) {
     std::error_code ec;
     stdfs::create_directories(meta_of(key).parent_path(), ec);
     const stdfs::path tmp(meta_of(key).string() + ".tmp");
+    bool written = false;
     {
         std::ofstream out(tmp, std::ios::trunc);
         out << "size=" << m.size << "\njournal=" << m.journal << "\nowner=" << std::hex << m.owner << std::dec << "\nattr=" << m.attr_hex << "\n";
+        out.flush();
+        written = static_cast<bool>(out);
     }
-    stdfs::rename(tmp, meta_of(key), ec);
+    ec.clear();
+    if (written) stdfs::rename(tmp, meta_of(key), ec);
+    if (!written || ec) {
+        NXLOG_E("fs", "save data %s: cannot write %s (%s)", key.c_str(), meta_of(key).string().c_str(), written ? ec.message().c_str() : "write failed");
+        std::error_code rm;
+        stdfs::remove(tmp, rm);
+        return false;
+    }
+    return true;
 }
 
 bool save_exists(const std::string& key) {
@@ -190,7 +202,8 @@ uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t 
     m.journal = journal;
     m.owner = owner ? owner : profile().save_data_owner_id;
     m.attr_hex = hex_of(a.raw, 0x40);
-    write_meta(key, m);
+    // Without its .meta the save does not exist (save_exists): the game is told it failed, not that it was made (outside review, Dec 2026)
+    if (!write_meta(key, m)) return fs::rc::kGenericFailure;
     std::lock_guard<std::mutex> lk(st().mu);
     st().ids[save_id_of(key)] = key;
     NXLOG_I("fs", "save data created: %s (%lld bytes, journal %lld)", key.c_str(), static_cast<long long>(size), static_cast<long long>(journal));
@@ -943,8 +956,7 @@ std::shared_ptr<Service> make_fsp() {
         SaveMeta m = read_meta(key);
         m.size = std::max<int64_t>(m.size, req.arg<int64_t>(16));
         m.journal = std::max<int64_t>(m.journal, req.arg<int64_t>(24));
-        write_meta(key, m);
-        return 0;
+        return write_meta(key, m) ? 0 : fs::rc::kGenericFailure;
     });
     s->add_cmd(33, "DeleteCacheStorage", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(34, "GetCacheStorageSize", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });

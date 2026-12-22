@@ -26,6 +26,8 @@
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
 
+#include "nxrt/audio_post.h"
+#include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
 #include "nxrt/gpu_capture.h"
 #include "nxrt/input_source.h"
@@ -509,6 +511,23 @@ void Overlay::Impl::build_ui_inner() {
         const ValidationStats vs = ctx.device->validation_stats();
         ImGui::Text("validation: %llu errors, %llu warnings", static_cast<unsigned long long>(vs.errors), static_cast<unsigned long long>(vs.warnings));
 
+        ImGui::SeparatorText("Audio");
+        {
+            const audio::OutputLive al = audio::output_live();
+            const std::string st = audio::output_status();
+            ImGui::Text("Output: %s", st.empty() ? (al.name.empty() ? "not open yet" : al.name.c_str()) : st.c_str());
+            if (al.queued_ms >= 0) ImGui::Text("queued %d ms", al.queued_ms);
+            else ImGui::TextDisabled("queued: no device clock (no device playing, or the null sink)");
+            ImGui::SameLine();
+            ImGui::Text("  underruns %llu, dropped %llu frames", static_cast<unsigned long long>(al.stats.underruns),
+                        static_cast<unsigned long long>(al.stats.frames_dropped));
+            const audio::PostSettings ps = audio::post_settings();
+            static const char* const kNight[] = {"off", "reduced", "night"};
+            static const char* const kCross[] = {"off", "light", "strong"};
+            ImGui::TextDisabled("night mode %s, crossfeed %s, balance %+.0f%%%s", kNight[std::clamp(ps.night, 0, 2)], kCross[std::clamp(ps.crossfeed, 0, 2)],
+                                ps.balance * 100.0f, ps.test >= 0 ? ", speaker test on" : "");
+        }
+
         ImGui::SeparatorText("NVN front end");
         ImGui::Text("%zu entry points, %zu implemented; stub calls %llu (%zu distinct)", nvn::entry_count(), nvn::implemented_count(),
                     static_cast<unsigned long long>(nvn::stub_calls_total()), nvn::stubs_called_distinct());
@@ -737,6 +756,7 @@ bool Overlay::visible() const { return impl_->visible; }
 void Overlay::toggle() { set_visible(!impl_->visible); }
 int Overlay::toggle_scancode() const { return impl_->toggle_sc; }
 int Overlay::mods_scancode() const { return impl_->mods_sc; }
+int Overlay::capture_scancode() const { return impl_->capture_sc; }
 void Overlay::set_toggle_scancode(int sc) { impl_->toggle_sc = sc; }
 uint64_t Overlay::frames_drawn() const { return impl_->drawn; }
 
@@ -1507,14 +1527,15 @@ void Overlay::draw(const FrameInfo& f) {
     const bool ptr_on = s.ptr_show.load(std::memory_order_relaxed) && (s.ptr_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool kb_on = s.kb_poll();
     // Code mods' notices: the menu or the keyboard pauses expiry so a notice is not lost unseen. Notices stay in screenshots (a
-    // screenshot shows what the player saw).
+    // screenshot shows what the player saw), except the runtime's own (the screenshot key's "saved" would land in the next shot).
     const bool notice_paused = s.visible || kb_on;
     double notice_dt = 0.0;
     if (s.notice_clock_valid && !notice_paused) notice_dt = std::clamp(std::chrono::duration<double>(now - s.notice_clock).count(), 0.0, 0.25);
     s.notice_clock = now;
     s.notice_clock_valid = true;
     s.notice_active = modnotice::poll(notice_paused ? 0.0 : notice_dt, s.notice_view);
-    const bool notice_on = s.notice_active && !notice_paused;
+    const bool notice_on = s.notice_active && !notice_paused &&
+                           !(s.notice_view.owner == modnotice::kHostOwner && s.ctx.renderer->capture_pending());
     if (!s.visible && !counter_on && !note_on && !mods_on && !ptr_on && !kb_on && !notice_on) {
         s.last_frame = now;
         s.counter_was_on = false;

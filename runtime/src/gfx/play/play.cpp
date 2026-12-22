@@ -30,6 +30,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -51,6 +53,7 @@
 #include "nxrt/haptic.h"
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
+#include "nxrt/mod_notice.h"
 #include "nxrt/mod_nxp.h"
 #include "nxrt/nvn_backend.h"
 #include "nxrt/overlay.h"
@@ -580,6 +583,93 @@ bool jc2_owns_clicks() {
 // nxp.input hold), or a mod holds the input with no overlay made (headless, overlay off).
 bool game_input_blocked(const G& st) { return st.overlay ? st.overlay->blocks_game() : ::nxrt::nxmod::nxp::input_captured(); }
 
+// ---- the screenshot key ([screenshot] key in controls.ini, F1 > Display) --------------------------------------------------------
+// The next presented frame is written as a PNG into the screenshots folder beside the exe (with HDR output: the picture clipped to SDR, no
+// HDR map or PFM beside it). The renderer takes one capture per frame: while a screenshot of the game, a test script or a mod waits to be
+// taken, a press takes none and the log says so. The PNG is encoded on a worker after the frame, so presses can follow each other; at most
+// kMaxShotsWriting wait for their files. A notice tells the player when a file is written; the overlay keeps the runtime's own notices out
+// of screenshots (overlay.cpp), so it is in neither this picture nor the next.
+constexpr size_t kMaxShotsWriting = 4;
+struct ShotState {
+    std::mutex mu;
+    std::vector<std::string> writing;   // the screenshot key's paths (UTF-8) whose files are not written yet
+};
+// On the heap and never freed: the PNG worker calls shot_done after wait_screenshot_writes may have returned, so this outlives static
+// destructors (as mod_notice.cpp does with its state).
+ShotState& shots() {
+    static ShotState* s = new ShotState;
+    return *s;
+}
+
+std::filesystem::path screenshots_dir() {
+    wchar_t buf[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    const std::filesystem::path exe = (n == 0 || n >= MAX_PATH) ? std::filesystem::current_path() : std::filesystem::path(buf).parent_path();
+    return exe / "screenshots";
+}
+
+void shot_done(bool ok, const std::string& path) {   // the renderer's completion hook: every capture path comes here, ours are kept
+    {
+        ShotState& st = shots();
+        std::lock_guard<std::mutex> lk(st.mu);
+        const auto it = std::find(st.writing.begin(), st.writing.end(), path);
+        if (it == st.writing.end()) return;
+        st.writing.erase(it);
+    }
+    const std::filesystem::path f(std::u8string(path.begin(), path.end()));
+    const std::u8string name = f.filename().u8string();
+    const std::string shown = "screenshots\\" + std::string(name.begin(), name.end());
+    if (ok) nxrt::modnotice::post(nxrt::modnotice::kHostOwner, nxrt::modnotice::kLevelSuccess, ("Screenshot saved: " + shown).c_str());
+    else nxrt::modnotice::post(nxrt::modnotice::kHostOwner, nxrt::modnotice::kLevelWarning, "The screenshot could not be saved (the log says why).");
+}
+
+void take_screenshot() {
+    G& st = g();
+    if (!st.renderer) return;
+    std::error_code ec;
+    const std::filesystem::path dir = screenshots_dir();
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        NXLOG_W(kTag, "screenshot key: cannot make the screenshots folder: %s", ec.message().c_str());
+        nxrt::modnotice::post(nxrt::modnotice::kHostOwner, nxrt::modnotice::kLevelWarning, "The screenshots folder could not be made (the log says why).");
+        return;
+    }
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char name[64];
+    std::snprintf(name, sizeof name, "ObeliskChamber_%04u-%02u-%02u_%02u-%02u-%02u-%03u.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+                  t.wSecond, t.wMilliseconds);
+    const std::u8string u8 = (dir / name).u8string();
+    const std::string path(u8.begin(), u8.end());
+    ShotState& ss = shots();
+    {
+        std::lock_guard<std::mutex> lk(ss.mu);
+        if (ss.writing.size() >= kMaxShotsWriting) {
+            NXLOG_I(kTag, "screenshot key: %zu screenshots are still being written; none taken", ss.writing.size());
+            return;
+        }
+        ss.writing.push_back(path);   // before the request: the hook may run as soon as the frame is taken
+    }
+    if (!st.renderer->request_screenshot_if_idle(path, false)) {
+        {
+            std::lock_guard<std::mutex> lk(ss.mu);
+            const auto it = std::find(ss.writing.begin(), ss.writing.end(), path);
+            if (it != ss.writing.end()) ss.writing.erase(it);
+        }
+        NXLOG_I(kTag, "screenshot key: another screenshot is waiting to be taken; none taken");
+        return;
+    }
+    NXLOG_I(kTag, "screenshot key: %s", path.c_str());
+}
+
+// The screenshot key, when it is not the menu's, the Mods window's or RenderDoc's key (those keep it).
+bool is_screenshot_key(const G& st, int32_t sc) {
+    const InputId& k = st.settings.shot.key;
+    if (k.kind != InKind::Key || sc != k.code || sc <= 0) return false;
+    if (!st.overlay) return true;
+    return sc != st.overlay->toggle_scancode() && sc != st.overlay->mods_scancode() && sc != st.overlay->capture_scancode();
+}
+
 void handle_event(const input::Event& e, uint64_t now) {
     G& st = g();
     using input::EventType;
@@ -615,6 +705,11 @@ void handle_event(const input::Event& e, uint64_t now) {
     if (st.overlay && (e.type == EventType::KeyDown || e.type == EventType::KeyUp) && st.settings.fps.key.kind == InKind::Key &&
         e.u.key.scancode == st.settings.fps.key.code) {
         if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) toggle_fps_counter();
+        return;
+    }
+    // The screenshot key: takes a screenshot and never reaches the game (press, repeat and release).
+    if ((e.type == EventType::KeyDown || e.type == EventType::KeyUp) && is_screenshot_key(st, e.u.key.scancode)) {
+        if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) take_screenshot();
         return;
     }
     if (st.overlay && st.overlay->handle_event(e)) return;
@@ -1257,7 +1352,8 @@ public:
         G& st = g();
         if (!st.overlay || id.kind != InKind::Key) return false;
         const int mods = st.overlay->mods_scancode();   // the Mods window's key (0 = SDL_SCANCODE_UNKNOWN: none)
-        return id.code == st.overlay->toggle_scancode() || (mods != 0 && id.code == mods);
+        const int rdoc = st.overlay->capture_scancode();   // RenderDoc's capture key while [gfx] renderdoc is on (0: none)
+        return id.code == st.overlay->toggle_scancode() || (mods != 0 && id.code == mods) || (rdoc != 0 && id.code == rdoc);
     }
 };
 Host g_host;
@@ -1461,6 +1557,17 @@ void attach_graphics_now(G& st, bool overlay) {
     if (st.renderer) {
         gfx::nxp_capture_bind_renderer(st.renderer);   // nxp.capture: the presented frame as a PNG, with a request id and a status
         gfx::nxp_render_bind_renderer(st.renderer);    // nxp.graphics: output size and kind
+        st.renderer->set_player_capture_done_hook(&shot_done);   // the screenshot key's notice
+        const InputId& sk = st.settings.shot.key;   // the frame rate hotkey is handled first; bindings on the same key never fire
+        if (sk.kind == InKind::Key) {
+            const std::string name = input_name(sk);
+            if (st.settings.fps.key == sk) NXLOG_W(kTag, "[screenshot] key %s is also the [fps] key: it flips the counter and takes no screenshot", name.c_str());
+            for (const Binding& b : st.settings.bindings)
+                if (b.in == sk) {
+                    NXLOG_W(kTag, "[screenshot] key %s is also bound to a game action in controls.ini: it takes screenshots, the action never fires", name.c_str());
+                    break;
+                }
+        }
     }
     if (st.renderer) {
         st.limiter.set_pre_frame_hook(&pre_frame, nullptr);
@@ -1593,6 +1700,11 @@ void stop() {
     }
     st.limiter.set_pre_frame_hook(nullptr, nullptr);
     if (st.renderer) gfx::nxp_capture_unbind_renderer(st.renderer);   // fails queued captures, stops offering nxp.capture
+    if (st.renderer) st.renderer->set_player_capture_done_hook(nullptr);
+    {
+        std::lock_guard<std::mutex> lk(shots().mu);
+        shots().writing.clear();   // a press whose file is still being written gets no notice; the next play mode starts with none in flight
+    }
     ::nxrt::nxmod::nxp::graphics_bind(nullptr);                        // nxp.graphics no longer reads the renderer
     ::nxrt::nxmod::nxp::input_release_all();                           // a mod's input hold does not outlive play mode
     ::nxrt::services::modapi::input_snapshot_clear();

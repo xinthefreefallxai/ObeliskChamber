@@ -43,6 +43,7 @@
 #include <mutex>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -174,11 +175,12 @@ const std::vector<std::string>& slots() {
     }
     return g_cache;
 }
-// The lowest folder number that holds no save.
-std::string next_free() {
+// The lowest folder number that holds no save, other than the ones in `skip`.
+std::string next_free(std::initializer_list<std::string_view> skip = {}) {
     for (int i = 0; i < 1000; ++i) {
         char b[8];
         std::snprintf(b, sizeof b, "%03d", i);
+        if (std::find(skip.begin(), skip.end(), std::string_view(b)) != skip.end()) continue;
         if (!has_save(b)) return b;
     }
     return std::string();   // every folder holds a save
@@ -604,8 +606,10 @@ void apply_pending() {
     }
     if (!slot_name(target) || target == g_active || g_root.empty()) return;
     if (move_save_to(target)) return;
-    const std::string kept = g_active, spare = next_free();
-    if (!spare.empty() && spare != g_active && spare != target && move_save_to(spare)) {
+    // The slot picked was often the New Slot row, the lowest free folder, which still looks free after the failed move: it is skipped,
+    // or the save stayed in the slot in use, saving over it (outside review, Dec 2026).
+    const std::string kept = g_active, spare = next_free({target, g_active});
+    if (!spare.empty() && move_save_to(spare)) {
         NXLOG_W(kTag, "Save: slot %s could not take this save: it went to the new slot %s instead, and slot %s is as it was", target.c_str(),
                 spare.c_str(), kept.c_str());
         return;
@@ -1395,6 +1399,24 @@ bool saveslot_dir(std::string* out) {
 }
 std::string saveslot_route_name(const std::string& code) { return route_name(code); }
 uint64_t saveslot_writes() { return g_writes.load(std::memory_order_relaxed); }
+std::string saveslot_save_to_for_tests(const std::string& root, const std::string& active, const std::string& target) {
+    if (!config_file_path().empty()) return {};   // set_active writes [fefw] save_slot: never into an ini a test left loaded
+    std::lock_guard<std::mutex> lk(g_mu);
+    const Pending pending0 = g_pending;
+    const std::string root0 = g_root, active0 = g_active, target0 = g_target;
+    const Clock::time_point deadline0 = g_deadline;
+    const bool close0 = g_close_list, stale0 = g_global_stale.load(), had0 = g_had_save;
+    g_root = root;
+    g_active = active;
+    g_target = target;
+    g_pending = kPendSave;
+    g_deadline = Clock::now() + std::chrono::minutes(1);
+    apply_pending();
+    const std::string landed = g_active;
+    g_root = root0, g_active = active0, g_target = target0, g_deadline = deadline0, g_pending = pending0;
+    g_close_list = close0, g_global_stale = stale0, g_had_save = had0, g_cache_ok = false;
+    return landed;
+}
 bool saveslot_header(const std::string& file, SaveHeader* out) {
     const SaveInfo v = read_info(stdfs::path(std::u8string(file.begin(), file.end())));
     if (!v.ok) return false;

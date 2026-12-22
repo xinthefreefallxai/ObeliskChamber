@@ -431,11 +431,15 @@ public:
     bool capture_pending() const;
     // As request_screenshot, but only when no screenshot or frame capture is requested or in progress (checked and set under one
     // lock); false leaves the slot alone. nxp.capture uses it so it never replaces the player's or the game's screenshot.
-    bool request_screenshot_if_idle(const std::string& png_path);
+    // hdr_extras false: with HDR output only the PNG is written (no .hdrmap.png and .pfm beside it; the player's screenshot key).
+    bool request_screenshot_if_idle(const std::string& png_path, bool hdr_extras = true);
     // Called once per request_screenshot() path: on the PNG writer thread when the write finished (ok: the PNG exists) or failed,
     // on the render thread when the frame could not be captured, or on the requester's thread when a later request replaced it
     // before it was taken (not ok). From EmblemWeave by XiØN (commit 2edf96c, GPL-3.0-or-later), extended here.
     void set_capture_done_hook(std::function<void(bool ok, const std::string& path)> hook);
+    // A second completion hook, called the same way after the first one: the player's screenshot key (play mode). Each hook is called
+    // for every path and keeps only its own.
+    void set_player_capture_done_hook(std::function<void(bool ok, const std::string& path)> hook);
 
     RendererStats stats() const;
     void wait_idle();

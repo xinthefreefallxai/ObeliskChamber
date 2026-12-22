@@ -181,7 +181,13 @@ class Manager {
                 frame.unlock();
                 return now_ns() - start;
             },
-            [this] { return queued(); });
+            [&] {
+                // No session built a frame (all stopped, or none started yet): nothing goes to the devices, so their queue only drains
+                // and the device-clock wait would never sleep. Pace by the host clock (one frame per 5 ms) until a session runs again.
+                for (size_t i = 0; i < kSlots; i++)
+                    if (built[i]) return queued();
+                return int64_t{-1};
+            });
         ar::TimerResolutionScope::Release();
     }
 

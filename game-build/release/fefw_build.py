@@ -1019,9 +1019,10 @@ def parse_pchtxt(text, where, build_id, rules='recomp', notes=None):
 
 def mod_exefs_on(d):
     """The exefs switch of the mod's mod.ini (the game's mod menu writes it; runtime/src/services/common.cpp read_mod_state): a line
-    "exefs = off" (or 0, false, no) leaves the mod's exefs patches out. A missing file or line means on."""
+    "exefs = off" (or 0, false, no) leaves the mod's exefs patches out. A missing file or line means on. Spaces inside the value are
+    ignored as the game and the launcher ignore them (runtime/tests/data/mod_ini_switches.txt holds the cases all three share)."""
     v = mod_ini_value(d, 'exefs')
-    return v is None or v not in ('off', '0', 'false', 'no')
+    return v is None or ''.join(v.split()) not in ('off', '0', 'false', 'no')
 
 
 def exefs_files(ex):

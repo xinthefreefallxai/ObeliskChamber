@@ -40,6 +40,9 @@ public:
     // paces itself by the queue level (it keeps about 40 ms queued) instead of by the host clock, so a device that runs a little fast
     // or slow never overflows or starves the queue. The null sink has no clock.
     virtual bool has_device_clock() const { return false; }
+    // False while a sink with a device clock has no device playing (the device was lost, or none was found yet): its queue then never
+    // drains, so the renderer paces itself by the host clock until the device is back instead of rendering frames back to back.
+    virtual bool device_playing() { return true; }
     virtual const char* name() const = 0;
     // The counters above. The base class has no write path of its own, so by default it reports zeros.
     virtual SinkStats stats() { return {}; }
@@ -162,12 +165,22 @@ void start_periodic_stats();
 
 // One line with the counters of the active sink, e.g. "sink xaudio2: written 4800, accepted 4800, ...".
 std::string stats_report();
+// The output now, for the overlay: queued milliseconds (-1: the sink has no clock or no sink yet) and the sink's counters. Never
+// creates the sink.
+struct OutputLive {
+    int queued_ms = -1;
+    SinkStats stats;
+    std::string name;
+};
+OutputLive output_live();
+
 // The same line for one sink, given its name and counters. Each sink's close() logs this.
 std::string format_stats(const char* sink_name, const SinkStats& s);
 
 // An active render endpoint. `id` is the endpoint id (what [audio] device accepts as an exact value); `name` is the friendly name.
 struct OutputDevice {
     std::wstring id;
+    std::string id_utf8;   // the same id in UTF-8 (what Recomp Options stores in [audio] device)
     std::string name;   // UTF-8
     bool is_default = false;
 };

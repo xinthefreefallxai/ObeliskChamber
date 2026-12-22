@@ -150,8 +150,8 @@ key and they show keys, touch the controller and they show its buttons. The keyb
 | 1 2 3 4, or numpad 8 2 4 6 | D-pad up, down, left, right | |
 | V / B | Left / right stick click | |
 
-The movement keys push the stick all the way. **F1** (settings), **F2** (frame rate counter) and **Alt+Enter** (full screen) are
-the runtime's own keys. **F1 > Controls** lists the keys as they are now. To leave the game cleanly, use **Quit game** at the
+The movement keys push the stick all the way. **F1** (settings), **F2** (frame rate counter), **F12** (screenshot, saved in the
+`screenshots` folder next to the game) and **Alt+Enter** (full screen) are the runtime's own keys. **F1 > Controls** lists the keys as they are now. To leave the game cleanly, use **Quit game** at the
 bottom of the F1 menu (click it twice), **Quit Game** under **+ > System**, or close the window (**Alt+F4**): each saves the settings
 and ends the game normally.
 

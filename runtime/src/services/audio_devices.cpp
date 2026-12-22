@@ -84,6 +84,7 @@ std::vector<OutputDevice> list_output_devices() {
                 LPWSTR id = nullptr;
                 if (SUCCEEDED(dev->GetId(&id)) && id) {
                     d.id = id;
+                    d.id_utf8 = wide_to_utf8(id);
                     CoTaskMemFree(id);
                 }
                 IPropertyStore* props = nullptr;

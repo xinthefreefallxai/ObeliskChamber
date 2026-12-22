@@ -2,6 +2,7 @@
 // Implementation of HostAudioDevice / HostAudioDeviceDriver (see HostAudioDevice.h).
 #include "HostAudioDevice.h"
 
+#include <chrono>
 #include <mutex>
 #include <vector>
 
@@ -20,6 +21,12 @@ std::mutex gSinkMutex;
 std::shared_ptr<::nxrt::audio::AudioSink> gOpenSink;
 uint32_t gOpenRate = 0;
 uint32_t gOpenChannels = 0;
+// After a failed open: the next try of that same sink waits a second (no output device yet, or it was unplugged: each try enumerates
+// the endpoints, too much for every 5 ms frame); another sink (set_sink) is tried at once. The frames in between are dropped;
+// GetQueuedNanoseconds then reports no clock, so the renderer paces itself by the host clock. Also guarded by gSinkMutex.
+std::chrono::steady_clock::time_point gNextOpenTry{};
+const ::nxrt::audio::AudioSink* gFailedSink = nullptr;   // compared only, never dereferenced
+bool gOpenFailLogged = false;
 
 }  // namespace
 
@@ -71,11 +78,28 @@ void HostAudioDevice::AppendBuffer(Span<const int16_t> data, uint32_t channelCou
             gOpenSink->close();
         }
 
-        if (!sink->open(_sampleRate, _channelCount)) {
-            NXLOG_W("AudioRenderer", "host audio sink %s failed to open (%u Hz, %u channels)", sink->name(), _sampleRate, _channelCount);
-            gOpenSink.reset();
+        const auto now = std::chrono::steady_clock::now();
+        if (gOpenSink == nullptr && sink.get() == gFailedSink && now < gNextOpenTry) {
             return;
         }
+
+        if (!sink->open(_sampleRate, _channelCount)) {
+            if (!gOpenFailLogged) {
+                NXLOG_W("AudioRenderer", "host audio sink %s failed to open (%u Hz, %u channels); trying again every second", sink->name(),
+                        _sampleRate, _channelCount);
+            }
+            gOpenFailLogged = true;
+            gOpenSink.reset();
+            gFailedSink = sink.get();
+            gNextOpenTry = now + std::chrono::seconds(1);
+            return;
+        }
+
+        if (gOpenFailLogged) {
+            NXLOG_I("AudioRenderer", "host audio sink %s opened (%u Hz, %u channels)", sink->name(), _sampleRate, _channelCount);
+        }
+        gOpenFailLogged = false;
+        gFailedSink = nullptr;
 
         gOpenSink = sink;
         gOpenRate = _sampleRate;
@@ -113,8 +137,8 @@ int64_t HostAudioDevice::GetQueuedNanoseconds() {
     // Under the mutex AppendBuffer holds while it opens, closes and writes the sink: the sink cannot be reopened under this call.
     std::lock_guard<std::mutex> guard(gSinkMutex);
 
-    if (gOpenSink == nullptr || !gOpenSink->has_device_clock() || _sampleRate == 0) {
-        return -1;   // nothing written yet, or a sink without a clock (the renderer paces itself by the host clock)
+    if (gOpenSink == nullptr || !gOpenSink->has_device_clock() || !gOpenSink->device_playing() || _sampleRate == 0) {
+        return -1;   // nothing written yet, a sink without a clock, or no device playing: the renderer paces itself by the host clock
     }
 
     return static_cast<int64_t>(gOpenSink->queued_frames()) * 1000000000ll / static_cast<int64_t>(_sampleRate);
