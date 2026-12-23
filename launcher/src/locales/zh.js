@@ -100,7 +100,7 @@ export const zh = {
     'mods.openFolder': '打开模组文件夹',
     'mods.refresh': '刷新',
     'mods.gameRunning': '游戏正在运行：请先关闭游戏再更改模组。更改在下次启动时生效。',
-    'mods.recovered': '{count} 个在之前排序中途中断的模组文件夹已恢复原名。',
+    'mods.recovered': '{count} 个在之前排序或安装中途中断的模组文件夹已恢复原名。',
     'mods.patchesNote': '含代码补丁（.ips、.pchtxt）或代码挂钩（.sites）的模组由“设置”编入游戏：添加、删除或切换后，请重新运行“设置”。',
     'mods.dllOff': '代码模组（.dll）已在“设置”中关闭（[fs] dll_mods）：不会加载。',
     'mods.offByName': '已关闭（文件夹名）',

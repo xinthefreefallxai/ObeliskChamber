@@ -442,7 +442,9 @@ def check(game, variant, want_bid=None):
         return False, str(e)
     want = tool_stamp(variant, patch_stamp, sites_stamp)
     changed = [k for k in sorted(set(want) | set(done['tools'])) if done['tools'].get(k) != want.get(k)]
-    if changed == ['mod_sites'] and mod_sites_lifted(game, mod_sites, bid):
+    here = {addr for _, _, addr in mod_sites}
+    freed = [a for a in done.get('patch_blockers') or () if a not in here]     # a hook that kept a mod's patch out is gone
+    if changed == ['mod_sites'] and not freed and mod_sites_lifted(game, mod_sites, bid):
         changed = []                     # mods only took sites away: the build still has every site the installed mods need
     if not swap_in_place(game, done.get('swap')):
         return False, 'the code of the installed mods is missing or damaged (mod_swap)'
@@ -1359,6 +1361,9 @@ def address_targets(text, ts, pc):
     return out
 
 
+PATCH_BLOCKERS = set()   # guest addresses of the mods' hook sites that kept another patch out (apply_exefs_patches)
+
+
 def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=None, bss=False, module=0, written=None):
     """Write the patches into the plain main NSO (uncompressed segments) and fix its header. Mod by mod: a mod with a patch that
     cannot be applied (outside main, on a main.sites site or one a mod adds, or in padding another mod already wrote) is left out whole
@@ -1418,6 +1423,7 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
                 if a is not None:
                     if isinstance(sites[a], tuple):      # a mod's own site
                         kind, at = sites[a]
+                        PATCH_BLOCKERS.add(MODULES[0][2] + a)
                         other = site_mod(at)
                         problem = '%s patches 0x%x, where %s has a hook (%s): the two cannot be combined.' % (
                             where, a, 'the same mod' if other == name else 'the mod %s' % other, '%s, %s' % (kind, at))
@@ -1642,7 +1648,7 @@ def one_mods_sites(name, d, build_id):
             bid, recs, skipped = None, [], []
             problem = no_bid = None      # the first bad line; it counts only once the build ID says the file is for this main
             text = open(os.path.join(ex, f), encoding='utf-8-sig', errors='replace').read()
-            for ln, line in enumerate(text.splitlines(), 1):
+            for ln, line in enumerate(text.split('\n'), 1):
                 t = line.split('#', 1)[0].split()
                 if not t:
                     continue
@@ -1658,7 +1664,7 @@ def one_mods_sites(name, d, build_id):
                     skipped.append((ln, t[0]))
                     continue
                 try:
-                    if len(t) != 2:
+                    if len(t) != 2 or not re.fullmatch('(0[xX])?[0-9a-fA-F]{1,16}', t[1]):
                         raise ValueError
                     addr = int(t[1], 16)
                 except ValueError:
@@ -3276,6 +3282,8 @@ def main():
                  'tools': tool_stamp(variant, exefs_patch_stamp(stamp_patches, stamp_left, stamp_rules, bss_patches(game),
                                                                 cross_file_jumps_on(game)),
                                      mod_sites_stamp(mod_sites))}
+        if PATCH_BLOCKERS:               # check(): once one of these hooks is gone, the patch can go in
+            stamp['patch_blockers'] = sorted(PATCH_BLOCKERS)
         if unshelve(game, shelf, stamp):
             progress('finish', 1, 1, 'ObeliskChamber.exe for %s is ready: the earlier build with these tools was kept' % want['version'])
             return 0

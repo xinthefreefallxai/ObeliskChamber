@@ -250,7 +250,7 @@ fn one_mods_sites(name: &str, exefs: &Path, header: Option<&(String, u64, u64)>)
         .map_err(unreadable)?
         .flatten()
         .map(|e| e.path())
-        .filter(|f| f.is_file() && f.extension().map_or(false, |x| x.eq_ignore_ascii_case("sites")))
+        .filter(|f| f.is_file() && f.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().ends_with(".sites")))
         .collect();
     files.sort_by_key(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase()));
     let mut out = Vec::new();
@@ -258,12 +258,13 @@ fn one_mods_sites(name: &str, exefs: &Path, header: Option<&(String, u64, u64)>)
         let file = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let where_ = format!("{name}/exefs/{file}");
         let text = fs::read(&f).map_err(unreadable)?;
-        let text = String::from_utf8_lossy(&text); // a comment in another encoding is no problem
+        // a comment in another encoding is no problem; line ends as Python reads them
+        let text = String::from_utf8_lossy(&text).replace("\r\n", "\n").replace('\r', "\n");
         let mut mbid: Option<String> = None;
         let mut recs = Vec::new();
         // the first bad line: it counts only once the build ID says the file is for this main
         let (mut problem, mut no_bid) = (None, None);
-        for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        for (i, line) in text.trim_start_matches('\u{feff}').split('\n').enumerate() {
             let ln = i + 1;
             let t: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
             if t.is_empty() {
@@ -282,8 +283,9 @@ fn one_mods_sites(name: &str, exefs: &Path, header: Option<&(String, u64, u64)>)
                 continue;
             }
             let addr = (t.len() == 2)
-                .then(|| u64::from_str_radix(t[1].trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
-                .flatten();
+                .then(|| t[1].strip_prefix("0x").or(t[1].strip_prefix("0X")).unwrap_or(t[1]))
+                .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit())) // from_str_radix takes a sign too
+                .and_then(|h| u64::from_str_radix(h, 16).ok());
             match addr {
                 Some(a) => recs.push((ln, t[0].to_string(), a)),
                 None if problem.is_none() => problem = Some(format!("{where_}:{ln}: expected \"<kind> <guest address in hex>\"")),

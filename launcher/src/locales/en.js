@@ -102,7 +102,7 @@ export const en = {
     'mods.openFolder': 'Open mods folder',
     'mods.refresh': 'Refresh',
     'mods.gameRunning': 'The game is running: close it to change the mods. Changes take effect at the next start.',
-    'mods.recovered': '{count} mod folder(s) left half-renamed by an earlier reorder got their names back.',
+    'mods.recovered': '{count} mod folder(s) left half-renamed by an earlier reorder or install got their names back.',
     'mods.patchesNote': 'Mods with code patches (.ips, .pchtxt) or code hooks (.sites) are built into the game by Setup: after adding, removing or switching one, run Setup again.',
     'mods.dllOff': 'Code mods (.dll) are switched off in Settings ([fs] dll_mods): they are not loaded.',
     'mods.offByName': 'Off (folder name)',

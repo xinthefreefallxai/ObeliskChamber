@@ -424,6 +424,8 @@ breaks this rule. Inline hooks, and midhooks that return 0 or return "handled" w
 For speed, some of the game's hottest functions run as native code (the `inline_replace` list in `recomp/games/fefw/config.py`).
 - A function a mod hooks (a site of any kind anywhere in it) or patches keeps the game's own code, so the mod works as usual. The
   same goes for a function that one of the native ones does the work of itself (`native_absorbs` in the same file).
+- One gap: main's zstd decompression (`ZSTD_decompressMultiFrame`) runs as native code with everything it calls, so a hook on one of
+  zstd's inner functions runs only when that one falls back. Hook the outer function instead.
 - That costs every player of your mod the speed-up for that function, even while your hook does nothing. Check the list before
   choosing a site, and pick another place when you can.
 - Obelisk Chamber's own sites don't do this.

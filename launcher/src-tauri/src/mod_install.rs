@@ -532,8 +532,17 @@ fn removed_dir(mods_dir: &Path) -> PathBuf {
 }
 
 /// Moves the folder `old` (the mod `name` before it was replaced) into `removed` as <name>-<seconds since 1970>. When it cannot be
-/// moved or copied there it stays where it is: a replaced mod is never deleted.
+/// moved or copied there it stays in the mods folder, hidden, as `.oc-install-kept-...` (so clean_stale does not take it for a mod whose
+/// replacement was cut short), and the next install tries again: a replaced mod is never deleted. The error says where it is.
 fn keep_removed(old: &Path, name: &str, removed: &Path) -> Result<(), String> {
+    move_removed(old, name, removed).map_err(|e| {
+        let kept = old.with_file_name(format!("{STAGE_PREFIX}kept-{}-{}-{name}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let at = if fs::rename(old, &kept).is_ok() { kept } else { old.to_path_buf() };
+        format!("{e}. It is still in {}", at.display())
+    })
+}
+
+fn move_removed(old: &Path, name: &str, removed: &Path) -> Result<(), String> {
     fs::create_dir_all(removed).map_err(|e| format!("cannot create {}: {e}", removed.display()))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut to = removed.join(format!("{name}-{now}"));
@@ -545,12 +554,29 @@ fn keep_removed(old: &Path, name: &str, removed: &Path) -> Result<(), String> {
     if fs::rename(old, &to).is_ok() {
         return Ok(());
     }
-    // a mods folder linked to another drive: copied, and removed only once every file is there
-    if let Err(e) = copy_all(old, &to) {
-        let _ = fs::remove_dir_all(&to);
+    // a mods folder linked to another drive: copied under a hidden name first, so a copy cut short is not taken for the whole mod, and
+    // removed only once every file is there
+    let part = removed.join(format!(".copying-{name}-{now}-{n}"));
+    if let Err(e) = copy_all(old, &part).and_then(|_| fs::rename(&part, &to).map_err(|e| e.to_string())) {
+        let _ = fs::remove_dir_all(&part);
         return Err(format!("cannot copy it to {}: {e}", removed.display()));
     }
-    fs::remove_dir_all(old).map_err(|e| format!("it was copied to {}, but the old folder could not be removed: {e}", removed.display()))
+    // what cannot be removed now (a file held open) goes with the next clean_stale: the copy is whole
+    let rest = old.with_file_name(format!("{STAGE_PREFIX}copied-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let _ = fs::remove_dir_all(if fs::rename(old, &rest).is_ok() { &rest } else { old });
+    Ok(())
+}
+
+/// Gives the mods whose replacement was cut short their names back (`.oc-install-old-<pid>-<n>-<name>` with no folder of that name);
+/// the count. Called under the write lock.
+pub(crate) fn recover_old(mods_dir: &Path) -> u32 {
+    let mut n = 0;
+    for e in fs::read_dir(mods_dir).into_iter().flatten().flatten() {
+        let file = e.file_name().to_string_lossy().into_owned();
+        let Some(name) = file.strip_prefix(STAGE_PREFIX).and_then(|r| r.strip_prefix("old-")).and_then(|t| t.splitn(3, '-').nth(2)) else { continue };
+        n += (!name.is_empty() && !mods_dir.join(name).exists() && fs::rename(e.path(), mods_dir.join(name)).is_ok()) as u32;
+    }
+    n
 }
 
 /// A copy of a folder with everything in it, or an error (a link inside is one too: it would be lost).
@@ -572,10 +598,11 @@ fn copy_all(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// The installed folder a mod installed into `dir` as `name` would replace: the one of that name, else the one with the same plain name
-/// (off or numbered: `03-Name` for `Name`), as the names suggested by the preview find it.
+/// (off or numbered: `03-Name` for `Name`), as the names suggested by the preview find it. A name typed with a number of its own is only
+/// that folder: `32-9 UI` does not replace `21-9 UI`.
 fn taken_by(dir: &Path, name: &str) -> Option<String> {
     let same = installed_in(dir);
-    let plain = crate::mods::strip_order_prefix(name.trim_start_matches(['-', '_'])).to_lowercase();
+    let plain = name.trim_start_matches(['-', '_']).to_lowercase();
     same.iter()
         .find(|(_, n)| n == name)
         .or_else(|| same.iter().find(|(_, n)| n.to_lowercase() == name.to_lowercase()))
@@ -603,6 +630,7 @@ pub fn install_replaces(mods_dir: &Path, picks: &[Pick]) -> Vec<Option<String>> 
 }
 
 fn clean_stale_in(mods_dir: &Path, removed: &Path) {
+    recover_old(mods_dir);
     let open: Vec<PathBuf> = with_sessions(|s| s.values().filter_map(|x| x.staging.clone()).collect());
     let Ok(rd) = fs::read_dir(mods_dir) else { return };
     for e in rd.flatten() {
@@ -611,11 +639,13 @@ fn clean_stale_in(mods_dir: &Path, removed: &Path) {
         if open.contains(&e.path()) {
             continue;
         }
-        if let Some(tail) = rest.strip_prefix("old-") {
-            // old-<pid>-<n>-<name>
-            let name = tail.splitn(3, '-').nth(2).unwrap_or("");
-            if name.is_empty() || mods_dir.join(name).exists() || fs::rename(e.path(), mods_dir.join(name)).is_err() {
-                let _ = keep_removed(&e.path(), if name.is_empty() { "mod" } else { name }, removed);
+        let old = rest.strip_prefix("old-");
+        if let Some(tail) = old.or(rest.strip_prefix("kept-")) {
+            // <pid>-<n>-<name>
+            let name = tail.splitn(3, '-').nth(2).filter(|n| !n.is_empty()).unwrap_or("mod");
+            // an old- one with no folder of its name could not be given it back just now (recover_old): left for the next time
+            if old.is_none() || mods_dir.join(name).exists() {
+                let _ = keep_removed(&e.path(), name, removed);
             }
             continue;
         }
@@ -1048,7 +1078,7 @@ fn install_one(mods_dir: &Path, plan: &Plan, name: &str, meta: Option<&Meta>, re
                 return Err(format!("Could not replace {name}: {e}"));
             }
             if let Err(e) = keep_removed(&old, name, removed) {
-                note = Some(format!("{name} is installed, but the version it replaced could not be moved to mods-removed: {e}. It is still in {}.", old.display()));
+                note = Some(format!("{name} is installed, but the version it replaced could not be moved to mods-removed: {e}."));
             }
         } else {
             fs::rename(&tmp, &target).map_err(|e| format!("Could not install {name}: {e}"))?;
@@ -1263,14 +1293,15 @@ mod tests {
         let pick = |name: &str, replace| [Pick { rel: String::new(), name: name.into(), replace }];
         let go = |name: &str, replace| install(&mods, &inspect(&mods, &src).unwrap().session, &pick(name, replace));
         // a name typed over the suggested one that is another mod's: refused, and nothing changed
-        for (typed, folder) in [("Other", "03-Other"), ("other", "03-Other"), ("03-Other", "03-Other"), ("07-Other", "03-Other"), ("Off", "_Off"), ("exact", "Exact")] {
+        for (typed, folder) in [("Other", "03-Other"), ("other", "03-Other"), ("03-Other", "03-Other"), ("Off", "_Off"), ("exact", "Exact")] {
             assert_eq!(install_replaces(&mods, &pick(typed, false)), vec![Some(folder.to_string())], "{typed}");
             let e = go(typed, false).unwrap_err();
             assert!(e.contains(folder), "{e}");
         }
         assert_eq!(names_in(&mods).iter().filter(|n| !n.starts_with('.')).count(), 3);
         assert!(mods.join("03-Other/romfs/sub/old.bin").is_file());
-        assert_eq!(install_replaces(&mods, &[pick("New", false), pick("a/b", false)].concat()), vec![None, None]);
+        // a number of its own makes it another mod
+        assert_eq!(install_replaces(&mods, &[pick("New", false), pick("a/b", false), pick("32-Other", false)].concat()), vec![None, None, None]);
         assert!(!go("New", false).unwrap().replaced);
         // confirmed: it takes the folder's place in the order, and the old one is in mods-removed, twice when done twice
         for n in 1..=2 {
@@ -1283,7 +1314,7 @@ mod tests {
         assert!(kept.iter().all(|k| k.file_name().unwrap().to_string_lossy().starts_with("03-Other-")));
         assert_eq!(kept.iter().filter(|k| fs::read_to_string(k.join("romfs/sub/old.bin")).is_ok_and(|t| t == "03-Other")).count(), 1);
         // two picks for one installed mod
-        let two = [pick("Exact", true), pick("05-Exact", true)].concat();
+        let two = [pick("Other", true), pick("03-Other", true)].concat();
         assert!(install(&mods, &inspect(&mods, &src).unwrap().session, &two).unwrap_err().contains("both be named"));
         let _ = fs::remove_dir_all(&g);
     }
@@ -1299,8 +1330,13 @@ mod tests {
         fs::write(g.join("mods-removed"), b"a file is in the way").unwrap();
         let r = install(&mods, &inspect(&mods, &src).unwrap().session, &[Pick { rel: String::new(), name: "A".into(), replace: true }]).unwrap();
         assert!(r.note.unwrap().contains("mods-removed"));
-        let left = names_in(&mods).into_iter().find(|n| n.starts_with(".oc-install-old-")).unwrap();
+        let left = names_in(&mods).into_iter().find(|n| n.starts_with(".oc-install-kept-")).unwrap();
         assert!(mods.join(left).join("romfs/old.bin").is_file());
+        // renamed or deleted since, the new one does not bring the old one back
+        fs::rename(mods.join("A"), mods.join("01-A")).unwrap();
+        clean_stale(&mods);
+        assert_eq!(mods_in(&mods), vec!["01-A"]);
+        fs::rename(mods.join("01-A"), mods.join("A")).unwrap();
         // the next install moves it there once it can
         fs::remove_file(g.join("mods-removed")).unwrap();
         clean_stale(&mods);

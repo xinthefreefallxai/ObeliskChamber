@@ -227,8 +227,9 @@ left out with a note naming it, and the other mods are still applied; the launch
 game's log says at each start which mods' patches are in the build and which were left out. Each game version reads its own mods folder (`mods\` for 1.2.0, `mods-131072\` for 131072), so
 install a mod in each folder you play. A patch may also add code in the padding right after main's code or rodata (a "code cave", up
 to the next 4 KiB page): Set up then grows that segment so the code is built in. Details for mod makers: [MODDING.md](MODDING.md).
-Removing a mod that only adds hook sites (`.sites`) builds the game again; switching it off (in the Mods menu, or with a `-` or `_`
-at the start of its folder name) does not: the build keeps its sites.
+Removing a mod that only adds hook sites (`.sites`) does not build the game again (unless one of its hooks had kept another mod's
+patch out), and any speed the hooks cost comes back with the next build. Switching it off (in the Mods menu, or with a `-` or `_` at the start of
+its folder name) does not either: the build keeps its sites.
 
 #### DLL mods
 

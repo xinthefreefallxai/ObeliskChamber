@@ -7,6 +7,7 @@ after text, mods left out instead of failing Set up, and the pchtxt rules. No ga
 import hashlib
 import io
 import importlib.util
+import json
 import os
 import shutil
 import sys
@@ -347,7 +348,7 @@ class ModSites(unittest.TestCase):
 
     def test_a_bad_file_leaves_only_its_own_mod_out(self):
         us, other = '@nsobid %s\n' % BID, '@nsobid %s\n' % ('CD' * 20)
-        for text, why in ((us + 'inline zz\n', ':2: expected "<kind>'), (us + 'inline\n', ':2: expected'), ('inline zz\n' + us, ':1: expected'),
+        for text, why in ((us + 'inline zz\n', ':2: expected "<kind>'), (us + 'inline\n', ':2: expected'), (us + 'inline 0x71_0000_1000\n', ':2: expected'), ('inline zz\n' + us, ':1: expected'),
                           ('inline 0x7100001000\n', 'has no @nsobid line'), ('@nsobid\n', ':1: @nsobid takes one build ID'),
                           (us + 'inline 0x7100001002\n', 'is not an instruction address'), (us + 'inline 0x10\n', 'is not an instruction address'),
                           (us + 'inline 0x7100005000\n', "outside main's code")):
@@ -408,6 +409,31 @@ class HookNotes(Base):
         _, left, _ = self.apply([('own', 'own/exefs/a.ips', [(0x10, b'\xAA')])], [('own/exefs/h.sites:2', 'inline', 0x7100000010)])
         self.assertIn('the same mod has a hook', left['own'])
         self.assertNotIn('delete', left['own'])
+
+
+    def test_removing_the_hook_that_kept_a_patch_out_needs_a_build(self):
+        """A build is current when hook sites were only taken away, but not when one of them had kept a mod's patch out."""
+        from unittest import mock
+        game = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, game, True)
+        for f in ('ObeliskChamber.exe', os.path.join('build', 'done.json')):
+            os.makedirs(os.path.dirname(os.path.join(game, f)), exist_ok=True)
+            open(os.path.join(game, f), 'w').close()
+        tools = {'mod_sites': 'sites of before'}
+        done = {'format': fb.FORMAT, 'main_build_id': BID, 'tools': tools}
+        stale = 'the hook sites of mods changed (Set up lifts the game with them)'
+        for blockers, sites, want in (([], [], False), ([0x7100000010], [], True),
+                                      ([0x7100000010], [('h/exefs/h.sites:2', 'inline', 0x7100000010)], False)):
+            with open(os.path.join(game, 'build', 'done.json'), 'w') as f:
+                json.dump(dict(done, patch_blockers=blockers), f)
+            with mock.patch.object(fb, 'collect_mod_sites', lambda *a: sites), mock.patch.object(fb, 'mod_sites_lifted', lambda *a: True), \
+                    mock.patch.object(fb, 'hash_build', lambda b: {'version': 'x'}), mock.patch.object(fb, 'select_build', lambda b: None), \
+                    mock.patch.object(fb, 'tool_stamp', lambda v, p, s: {'mod_sites': s}):
+                reason = fb.check(game, 'fma')[1]
+                self.assertEqual(reason == stale, want, (blockers, sites, reason))
+        fb.PATCH_BLOCKERS.clear()
+        self.apply([('good', 'good/exefs/a.ips', [(0x10, b'\xAA')])], [('h/exefs/h.sites:2', 'inline', 0x7100000010)])
+        self.assertEqual(fb.PATCH_BLOCKERS, {0x7100000010})
 
 
 class ExefsOrder(Base):

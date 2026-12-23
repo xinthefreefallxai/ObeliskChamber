@@ -101,7 +101,7 @@ pub struct Snapshot {
     /// `[mods] exefs_order` as Set up reads it: `case_sensitive` (name bytes) or `ignore_case` (name ignoring case, the default); the
     /// values from before, `eden` and `lower`, read as those two.
     pub exefs_order: String,
-    /// Folders left over from a reorder that did not finish, given their names back when the page was read.
+    /// Folders left over from a reorder or an install over a mod that did not finish, given their names back when the page was read.
     pub recovered: u32,
     /// What became of the code mods the last time the game ran (ObeliskChamber_mods.json), if it ran with any.
     pub last_run: Option<LastRun>,
@@ -556,7 +556,7 @@ pub fn mods_root(game_dir: &Path) -> PathBuf {
 pub fn list(game_dir: &Path) -> Snapshot {
     let root = mods_root(game_dir);
     let _g = write_lock();
-    let recovered = recover_reorder(&root);
+    let recovered = recover_reorder(&root) + crate::mod_install::recover_old(&root);
     // compared exactly, as fs.cpp does (anything but "last" is first)
     let priority = match game_setting(game_dir, "fs", "mod_priority") {
         Some(ref s) if s == "last" => "last",
@@ -612,7 +612,7 @@ pub fn list(game_dir: &Path) -> Snapshot {
             patches,
             dlls,
             sites,
-            left_out: if patches > 0 { left_out.get(&f.folder).cloned() } else { None },
+            left_out: if has_exefs { left_out.get(&f.folder).cloned() } else { None },
             hooks_left_out: hooks_left.get(&f.folder).cloned(),
             romfs_files,
             bytes,
