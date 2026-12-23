@@ -125,6 +125,7 @@ void defer_destroy_vk(std::function<void()> fn);
 void reap_vk(std::function<void()> fn);
 uint64_t completed_serial();      // cached timeline value; call poll_completed() for a fresh read
 uint64_t poll_completed();
+uint64_t flushed_serial();        // the last serial handed to the GPU; any thread
 uint64_t current_serial();        // the serial of the submission being recorded (or the last one)
 
 // ---- GPU pass profiler ([prof] gpu_passes = true, needs the frame trace) --------------------------------------------------------------

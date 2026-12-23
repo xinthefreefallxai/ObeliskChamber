@@ -104,6 +104,21 @@ originals as the mod says, and set `frame_gen_any_gpu = 1` under `[dlss]` in `Ob
 variable `NXRT_DLSS_FRAME_GEN_ANY_GPU=1`). The game then no longer turns frame generation off just because Streamline says the GPU
 is too old, and the mod's own answer decides. `ObeliskChamber.log` shows the outcome on its `framegen` and `dlss` lines.
 
+#### DLSS 5 (experimental, RTX 50 only)
+
+DLSS 5 is NVIDIA's neural rendering: a model adds detail and light to the 3D scene after DLSS. The HUD and menus are not touched. It
+changes how the game looks, costs about half the frame rate, and is off until you turn it on.
+
+NVIDIA has not released DLSS 5 for other games yet, so support here is unofficial. You need:
+
+- a GeForce RTX 50 card with a recent NVIDIA driver;
+- DLSS set up as above and chosen as the Upscaler;
+- NVIDIA's `nvngx_dlssnr.dll` in the same `upscalers\streamline` folder. NVIDIA does not offer it as a download, and we don't include it or
+  link to it. The game only uses the file if NVIDIA's signature on it is intact, so changed copies are refused. Not tried on Linux.
+
+Start the game and open **F1 > Graphics > DLSS 5 (experimental)**. The rows are only there when all three are in place, so if you see none, check
+the file's name and folder first. If it still cannot run, the line below the rows says why, and `ObeliskChamber.log` has more on its `dlss5` lines.
+
 ### FSR 3 (any GPU)
 
 FSR 3 needs AMD's signed FidelityFX files, which you download from AMD's

@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <string>
 
@@ -28,6 +29,8 @@ namespace {
 using namespace kernel;
 
 uint64_t& X(::Ctx* c, int n) { return c->x[n]; }
+
+std::atomic<void (*)()> g_before_exit{nullptr};   // set_before_exit_process
 
 void svc_exit_process(::Ctx* c) {
     NXLOG_I("svc", "svcExitProcess from thread %s", current_thread() ? current_thread()->name.c_str() : "?");
@@ -53,6 +56,7 @@ void svc_exit_process(::Ctx* c) {
     prof_sampler_stop();                             // the sampling profiler's last samples (ExitProcess would end its thread mid-tick)
     log_flush();
     profile_flush();                                 // profile-guided builds: ExitProcess skips the profile runtime's atexit
+    if (auto* fn = g_before_exit.load()) fn();
     ExitProcess(0);
 }
 
@@ -276,5 +280,7 @@ void svc_register_thread_group() {
     svc_register(0x36, svc_nop_void);        // SynchronizePreemptionState
     svc_register(0x45, svc_create_event);
 }
+
+void set_before_exit_process(void (*fn)()) { g_before_exit.store(fn); }
 
 }  // namespace nxrt

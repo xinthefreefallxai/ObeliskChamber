@@ -503,6 +503,7 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
         st.dirty = false;
     }
     nvn::backend_flush_caches();                    // the pipeline cache; this path does not shut the back end down
+    nvn::backend_dlss5_exit();                      // [dlss] dlss5: no frame of NVIDIA's model left on the GPU
     nxrt::load_log_flush();                         // a load still open: its breakdown line
     nxrt::session_log("session at exit");          // the whole session's frame times (fps, 1% and 0.1% lows)
     nxrt::prof_sampler_stop();                     // the sampling profiler's last samples (TerminateProcess skips the runtime's shutdown)

@@ -18,6 +18,7 @@
 #include <string>
 
 #include "extras/framegen.h"
+#include "extras/ngx_dlss_nr.h"
 #include "extras/temporal.h"
 #include "nxrt/boot_timeline.h"
 #include "nxrt/config.h"
@@ -465,6 +466,49 @@ bool streamline_framegen_files() {
     for (const wchar_t* f : kRequiredFg)
         if (!exists(dir + f)) return false;
     return true;
+}
+
+// DLSS 5's own file (ngx_dlss_nr.h): the player puts it beside the others, the folder NGX looks in first.
+constexpr const wchar_t* kNrFile = L"nvngx_dlssnr.dll";
+bool dlss_nr_file(std::wstring* path) {
+    std::wstring p = sl_dir() + kNrFile;
+    if (!exists(p)) return false;
+    wchar_t full[1024];   // [upscale] dlss_dll may be a relative path
+    const DWORD n = GetFullPathNameW(p.c_str(), 1024, full, nullptr);
+    if (path) *path = n && n < 1024 ? std::wstring(full, n) : p;
+    return true;
+}
+// Not Streamline's own check (sl_security.h): that one wants the second signature Streamline's DLLs carry, and NVIDIA's nvngx_*.dll have one.
+// So: Windows finds the signature valid and the file unchanged, and the signer is NVIDIA.
+bool dlss_nr_file_signed(const std::wstring& path) {
+    WINTRUST_FILE_INFO file = {};
+    file.cbStruct = sizeof file;
+    file.pcwszFilePath = path.c_str();
+    WINTRUST_DATA d = {};
+    d.cbStruct = sizeof d;
+    d.dwUIChoice = WTD_UI_NONE;
+    d.fdwRevocationChecks = WTD_REVOKE_NONE;
+    d.dwUnionChoice = WTD_CHOICE_FILE;
+    d.pFile = &file;
+    d.dwStateAction = WTD_STATEACTION_VERIFY;
+    d.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;   // no network
+    GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    const LONG status = WinVerifyTrust(nullptr, &policy, &d);
+    std::wstring who;
+    if (status == ERROR_SUCCESS)
+        if (CRYPT_PROVIDER_DATA* prov = WTHelperProvDataFromStateData(d.hWVTStateData))
+            if (CRYPT_PROVIDER_SGNR* signer = WTHelperGetProvSignerFromChain(prov, 0, FALSE, 0))
+                if (CRYPT_PROVIDER_CERT* cert = WTHelperGetProvCertFromChain(signer, 0)) {
+                    wchar_t name[256] = {};
+                    CertGetNameStringW(cert->pCert, CERT_NAME_ATTR_TYPE, 0, const_cast<char*>(szOID_ORGANIZATION_NAME), name, 256);
+                    who = name;
+                }
+    d.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(nullptr, &policy, &d);
+    const bool ok = who == L"NVIDIA Corporation";
+    if (ok) NXLOG_I(kTag, "%s: signed by NVIDIA, unchanged", narrow(path).c_str());
+    else NXLOG_W(kTag, "%s is not used: signature check %#lx, signed by \"%s\"", narrow(path).c_str(), static_cast<unsigned long>(status), narrow(who).c_str());
+    return ok;
 }
 
 // The NVN2 DLSS API's host upscaler (src/gfx/nvn/api_dlss_replay.cpp) wants Streamline with [dlss] upscaler = dlss, and with auto when the

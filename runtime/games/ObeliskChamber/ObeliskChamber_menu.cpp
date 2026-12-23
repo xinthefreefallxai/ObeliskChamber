@@ -119,6 +119,7 @@ void live_upscaler() { nxrt::nvn::backend_set_upscaler(config_get_str("dlss", "u
 void live_tuning() {
     nxrt::nvn::backend_upscale_tuning(config_get_double("dlss", "history_weight", 12.0), config_get_double("dlss", "sharpness", 0.0));
 }
+void live_dlss5() { nxrt::nvn::backend_dlss5_reload(); }
 void live_hitch() {   // the summary period is the thread's argument: start it again
     hitch_stop();
     hitch_start();
@@ -147,6 +148,15 @@ constexpr IniKey kIni[] = {
     {"fefw", "camera_speed_mouse", "1", Norm::Number, false, "camera speed (mouse)", camera_live},
     {"dlss", "upscaler", "taau", Norm::Text, false, "upscaler", live_upscaler},
     {"dlss", "preset", "default", Norm::Text, false, "DLSS model"},
+    {"dlss", "dlss5", "0", Norm::Bool, false, "DLSS 5", live_dlss5},
+    {"dlss", "dlss5_scale", "65", Norm::Number, false, "DLSS 5 resolution", live_dlss5},
+    {"dlss", "dlss5_style", "cinematic", Norm::Text, false, "DLSS 5 style", live_dlss5},
+    {"dlss", "dlss5_detail", "1.64", Norm::Number, false, "DLSS 5 detail strength", live_dlss5},
+    {"dlss", "dlss5_color", "1.26", Norm::Number, false, "DLSS 5 colour strength", live_dlss5},
+    {"dlss", "dlss5_intensity", "1.62", Norm::Number, false, "DLSS 5 model intensity", live_dlss5},
+    {"dlss", "dlss5_structure", "1.22", Norm::Number, false, "DLSS 5 fine structure", live_dlss5},
+    {"dlss", "dlss5_tone", "1.14", Norm::Number, false, "DLSS 5 light and shade", live_dlss5},
+    {"dlss", "dlss5_skin", "0.74", Norm::Number, false, "DLSS 5 skin detail", live_dlss5},
     {"nvn", "shading_rate", "off", Norm::Text, false, "scene shading rate"},
     {"nvn", "dynres", "0", Norm::Bool, false, "dynamic resolution", live_dynres},
     {"nvn", "dynres_target", "0", Norm::Number, false, "dynamic resolution target"},
@@ -887,6 +897,59 @@ void resolution_group(Menu& m) {
                             static_cast<double>(wi.k), static_cast<int>(std::lround(wi.out_h * 16.0 / 9.0)), wi.out_h);
 }
 
+// A number of ObeliskChamber.ini as a slider: written and applied when it is let go or stepped with left / right, as ini_percent_row does.
+void ini_slider_row(Menu& m, const IniKey& k, const char* label, const char* help, double lo, double hi, double step, const char* fmt) {
+    row(m, label, When::Live, help);
+    if (env_locked(k)) return;
+    static std::map<std::string, double> held;   // the slider's value while it is dragged
+    auto it = held.find(k.key);
+    double v = std::clamp(it != held.end() ? it->second : std::atof(ini_now(k).c_str()), lo, hi);
+    ImGui::PushID(k.key);
+    const bool commit = slider(m, "##v", &v, lo, hi, step, fmt);
+    if (ImGui::IsItemActive() && !commit) held[k.key] = v;
+    else held.erase(k.key);
+    ImGui::PopID();
+    if (commit) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%g", std::round(v / step) * step);
+        ini_put(m, k, buf);
+    }
+}
+
+// [dlss] dlss5: shown only with NVIDIA's file in the DLSS folder, an RTX 50 card and DLSS as the upscaler.
+void dlss5_group(Menu& m) {
+    const std::string u = lower(ini_now(*ini_key("dlss", "upscaler")));
+    if ((u != "dlss" && u != "auto") || !nxrt::nvn::backend_dlss5_offered()) return;
+    section("DLSS 5 (experimental)");
+    const IniKey& on = *ini_key("dlss", "dlss5");
+    if (begin_rows("dlss5")) {
+        ini_combo_row(m, on, "DLSS 5",
+                      "NVIDIA's neural rendering: after DLSS, a model adds detail and light to the 3D scene; the HUD and menus are not touched. It changes how the "
+                      "game looks and costs about half the frame rate. NVIDIA has not released it for other games yet, so expect problems.",
+                      std::array<const char*, 2>{"Off", "On"}.data(), std::array<const char*, 2>{"0", "1"}.data(), 2);
+        if (normalized(on, ini_now(on)) == "1") {
+            ini_slider_row(m, *ini_key("dlss", "dlss5_scale"), "DLSS 5 resolution",
+                           "The size the model works at, as a share of the picture per side. Lower is much faster; the picture itself stays at full size.", 25, 100, 5,
+                           "%.0f%%");
+            ini_combo_row(m, *ini_key("dlss", "dlss5_style"), "DLSS 5 style",
+                          "Standard is the strongest, Natural is gentler on skin, Cinematic has less shine and a film-like look.",
+                          std::array<const char*, 3>{"Standard", "Natural", "Cinematic"}.data(), std::array<const char*, 3>{"standard", "natural", "cinematic"}.data(), 3);
+            ini_slider_row(m, *ini_key("dlss", "dlss5_detail"), "Detail strength",
+                           "How far the picture moves toward the model's: 0 is DLSS's picture alone, 1 the model's, above 1 further still.", 0, 2, 0.02, "%.2f");
+            ini_slider_row(m, *ini_key("dlss", "dlss5_color"), "Colour strength",
+                           "0 keeps the game's own colours with the model's light, 1 takes the model's colours, above 1 is more saturated.", 0, 2, 0.02, "%.2f");
+            ini_slider_row(m, *ini_key("dlss", "dlss5_intensity"), "Model intensity",
+                           "The model's own strength (NVIDIA's default is 1). This, the next three, the resolution and the style load the model again: a short pause.", 0, 2, 0.02, "%.2f");
+            ini_slider_row(m, *ini_key("dlss", "dlss5_structure"), "Fine structure", "How much fine structure the model adds (NVIDIA's default is 1).", 0, 2, 0.02, "%.2f");
+            ini_slider_row(m, *ini_key("dlss", "dlss5_tone"), "Light and shade", "How much local contrast and shading the model adds (NVIDIA's default is 1).", 0, 2, 0.02,
+                           "%.2f");
+            ini_slider_row(m, *ini_key("dlss", "dlss5_skin"), "Skin detail", "The structure the model adds to skin (NVIDIA's default is 1).", 0, 2, 0.02, "%.2f");
+        }
+        end_rows();
+    }
+    ImGui::TextDisabled("%s", tr(nxrt::nvn::backend_dlss5_status()));
+}
+
 void upscaler_group(Menu& m) {
     section("Upscaler and frame generation");
     if (begin_rows("ups")) {
@@ -1155,6 +1218,7 @@ void live_status_group() {
 void graphics_page(UiHost& host, Menu& m) {
     resolution_group(m);
     upscaler_group(m);
+    dlss5_group(m);
     live_status_group();
     hdr_group(host, m);
     picture_group(host, m);
