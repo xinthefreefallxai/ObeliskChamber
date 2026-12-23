@@ -223,8 +223,8 @@ compiled ahead of time, they are applied when the game is built, not when it sta
 **Set up** again (the Play page says the build is out of date). Patches are read as Eden reads them, so a mod made for Eden works
 as it does there; a mod made for fefw-recomp or EmblemWeave may need the line `patch_rules = recomp` in its `mod.ini` (Set up's
 note says when). A mod whose patches cannot be applied (a patch on an instruction this port hooks, or a file Set up cannot read) is
-left out with a note naming it, and the other mods are still applied; the game's log says at each start which mods' patches are in
-the build and which were left out. Each game version reads its own mods folder (`mods\` for 1.2.0, `mods-131072\` for 131072), so
+left out with a note naming it, and the other mods are still applied; the launcher's **Mods** page shows why ("Left out"), and the
+game's log says at each start which mods' patches are in the build and which were left out. Each game version reads its own mods folder (`mods\` for 1.2.0, `mods-131072\` for 131072), so
 install a mod in each folder you play. A patch may also add code in the padding right after main's code or rodata (a "code cave", up
 to the next 4 KiB page): Set up then grows that segment so the code is built in. Details for mod makers: [MODDING.md](MODDING.md).
 Removing a mod that only adds hook sites (`.sites`) builds the game again; switching it off (in the Mods menu, or with a `-` or `_`
@@ -237,11 +237,17 @@ carry an emulator's patches and this port's DLL side by side. They load when the
 built with. A DLL mod that needs hook sites of its own lists them in a `.sites` file beside it (see
 [mod_api.h](../runtime/include/nxrt/mod_api.h)); like exefs patches, they are added when the game is built, so press **Set up** after
 installing, updating or removing such a mod (switching it on or off in the Mods menu needs only a restart; a mod whose sites
-the current build lacks is named on screen at start and marked "needs Set up" in the menu). From interface version 2 a mod can also give the game functions of its own to call, which is what adding an entry to one
+the current build lacks is named on screen at start and marked "needs Set up" in the menu). When a `.sites` file has a mistake, Set up
+leaves that mod's hook sites out and goes on; the **Mods** page shows the reason, and only a corrected version of the mod helps. From interface version 2 a mod can also give the game functions of its own to call, which is what adding an entry to one
 of the game's menus needs, and from version 3 a mod can change the game's data files as they are loaded (add rows to a table,
 for example), so two mods that add to the same file no longer overwrite each other. From version 4 a mod can show a list screen in the game's own style, with a value per row that left and right change. A DLL runs with the same rights as the game: only install mods you trust. `[fs] dll_mods = false` in `ObeliskChamber.ini` turns them
 off. Writing one: [runtime/include/nxrt/mod_api.h](../runtime/include/nxrt/mod_api.h), and [MODDING.md](MODDING.md) for how mods
 work here and their limits.
+
+#### Installing over a mod
+
+When the **Mods** page installs a mod over one you have (an update, or another mod with the same folder name), it says so first. The old
+one is moved to the `mods-removed\` folder next to the launcher, not deleted: delete it there when you no longer need it.
 
 #### Switching mods on and off
 

@@ -17,7 +17,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## game-build/release
 
-- `fefw_build.py` (3380) First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
+- `fefw_build.py` (3445) First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
 - `object_cache_test.py` (195) Ported from fefw-recomp #208 (metrist38).
 
 ## game-build/release/tests
@@ -25,7 +25,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `lift_stall_test.py` (60) Runner.run(idle=...): a silent process and what it started are killed and reported STALLED;
 - `mod_swap_test.py` (383) Mod swap (build_options.json "mod_swap"): what Set up builds when mods come, change and go.
 - `test_dump_versions.py` (311) Tests of Set up's handling of more than one supported version (fefw_build.py): the dump check of a complete dump and of a patch dump (the update's main and main.npdm, the other ...
-- `test_exefs_patches.py` (1324) Tests of Set up's exefs patch handling (fefw_build.py) on a synthetic NSO: patches inside a segment, code caves in the padding after text, mods left out instead of failing Set u...
+- `test_exefs_patches.py` (1397) Tests of Set up's exefs patch handling (fefw_build.py) on a synthetic NSO: patches inside a segment, code caves in the padding after text, mods left out instead of failing Set u...
 - `zig_cache_test.py` (123) Zig's kept libraries (build/zig-cache): when a build may use an earlier build's, and the link's second try when one of them is damaged.
 
 ## game-build/scripts
@@ -68,30 +68,30 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `ini.rs` (281) A careful line editor for the runtime's ini files (ObeliskChamber.ini, controls.ini).
 - `layout.rs` (216) Each supported update of the game keeps its own saves, save backups and mods: the newest update (1.2.0) uses the plain folders (`save`, `save-backups`, `mods`), an older one the...
 - `locale.rs` (112) Language packs: plain data files next to the launcher, `<launcher folder>/locales/<code>.json`.
-- `main.rs` (1529) Launcher for the fefw recomp (ObeliskChamber.exe).
+- `main.rs` (1537) Launcher for the fefw recomp (ObeliskChamber.exe).
 - `mod_browse.rs` (872) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
-- `mod_install.rs` (1681) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
-- `mods.rs` (1046) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
+- `mod_install.rs` (1845) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
+- `mods.rs` (1101) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
 - `nup.rs` (361) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
 - `pipelines.rs` (403) The pipeline build before play (S1). `ObeliskChamber.exe --build-pipelines` builds every pipeline the player's own earlier sessions recorded (pipeline_keys.bin in the run folder...
 - `play.rs` (487) Starts ObeliskChamber.exe in the run folder, watches it, and reports how it ended.
 - `prepare.rs` (366) `ObeliskChamber-launcher.exe --prepare --game <dump folder or .nup>`: Set up without a window, for RecompLauncher (recomplauncher.json at the top of the release;
 - `saves.rs` (996) Save backups: copies of the game's save folder in `save-backups/` of the run folder, made by the launcher before Play when something changed (the first Play, a new launcher vers...
 - `settings.rs` (493) Reads and edits the runtime's ini files in the run folder: ObeliskChamber.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the play-mode file the game writes on its fir...
-- `setup.rs` (1734) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
+- `setup.rs` (1804) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
 - `steam.rs` (534) Linux: adds ObeliskChamber.exe to Steam as a non-Steam game (userdata/<account>/config/shortcuts.vdf), so it can be started from Steam and from the Steam Deck's Game Mode.
 - `trinity.rs` (707) Trinity Core (XiØN's shared plugin layer, github.com/XiONDiGiTaL/Trinity) as a bundled code mod with updates.
 - `update.rs` (772) Updates of the release package from inside the launcher: asks GitHub for the latest release, downloads its package for this platform (the -win64.zip, or the -linux-x64.tar.gz) w...
 
 ## launcher/src/locales
 
-- `en.js` (758) English: the source text. Every key here is the fallback for the other packs.
-- `zh.js` (756) 简体中文。键与 en.js 一一对应；缺的键回退英文，不会显示原始 key。
+- `en.js` (764) English: the source text. Every key here is the fallback for the other packs.
+- `zh.js` (762) 简体中文。键与 en.js 一一对应；缺的键回退英文，不会显示原始 key。
 
 ## launcher/src/pages
 
 - `about.js` (161)
-- `mods.js` (770)
+- `mods.js` (810)
 - `play.js` (210)
 - `settings.js` (707)
 - `setup.js` (304)
@@ -117,8 +117,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `__init__.py` (0)
 - `__main__.py` (108) python -m nxrecomp <command> ...   (see README.md) lift   <input> <outdir> [--game NAME] [--kind nso/nx_elf/static_elf] [--base 0x..] [--name N] [--jobs J] [--shards S] [--patch...
-- `config.py` (97) The per-game configuration seam. Everything game-specific that the generic lifter must not know lives in a `GameConfig` subclass under recomp/games/<name>/config.py (and is sele...
-- `delta.py` (327) Lift only what a mod changes, from what the lift of the unmodded module learned.
+- `config.py` (101) The per-game configuration seam. Everything game-specific that the generic lifter must not know lives in a `GameConfig` subclass under recomp/games/<name>/config.py (and is sele...
+- `delta.py` (329) Lift only what a mod changes, from what the lift of the unmodded module learned.
 - `eh.py` (455) Unwind data of a module: .eh_frame CIEs and FDEs, the CFA programs run to rows, and the C++ LSDA (call sites, landing pads, action and type tables).
 - `ehtables.py` (73) Emit the NxEh unwind tables (nxrecomp/ctx.h) of a module: CFI rows and saved-register lists of every FDE, plus the C++ LSDA call sites, action records and type tables.
 - `funcs.py` (185) The list of every function of a loaded module (a Switch NSO, or a static AArch64 ELF), with start and end offsets, the evidence for each boundary, and the names the module's own...
@@ -126,7 +126,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `jumptables.py` (287) Jump-table resolution for `br xN`. recomp/THIRD_PARTY.md): the backward search for the `add anchor, entry << shift` that computes the target, the table read, and the bound from ...
 - `nso.py` (104) Switch NSO reading (LZ4 segments) and NSO->ELF conversion;
 - `opt.py` (577) Function-level optimisation of the lifter's C++ (program.lift_function output): guest registers and NZCV in locals.
-- `program.py` (1353) The program level of the lifter: function discovery -> one C++ function per guest function -> sharded sources.
+- `program.py` (1363) The program level of the lifter: function discovery -> one C++ function per guest function -> sharded sources.
 
 ## recomp/nxrecomp/lift
 
@@ -565,7 +565,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `mod_nxp_host.cpp` (103) nxp.host version 1: this runtime's identity as a versioned interface (NxModApi get_interface).
 - `mod_nxp_input.cpp` (160) nxp.input v1: exclusive, idempotent, recoverable ownership of player input.
 - `mod_nxp_render.cpp` (162) nxp.render v1: host-owned frame effects. A plugin sets parameters;
-- `mods_dll.cpp` (843) Code mods as DLLs (nxrt/mod_api.h): every *.dll in the exefs/ folder of an installed mod (installed_mods(), common.cpp) is loaded when play mode starts;
+- `mods_dll.cpp` (844) Code mods as DLLs (nxrt/mod_api.h): every *.dll in the exefs/ folder of an installed mod (installed_mods(), common.cpp) is loaded when play mode starts;
 - `network.cpp` (1312) Offline network services (S3c): nifm, bsd, bsdcfg, ssl, nim:eca, friend, prepo, pctl, bcat, ldn, nsd, sfdnsres, ntc, ngct, ngc, notif.
 - `pl.cpp` (324) nn::pl:u and pl:s (S3c): the six shared system fonts in the 0x1100000-byte shared memory.
 - `power.cpp` (255) Power services (S3c): apm (IManager), apm:am (IManager, 8.0+), apm:p (IManagerPrivileged, 1.0-7.0.1), apm:sys (ISystemManager), psm (IPsmServer) with its IPsmSession, and the ap...

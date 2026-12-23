@@ -1138,6 +1138,13 @@ async fn mods_inspect(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path
     tauri::async_runtime::spawn_blocking(move || mod_install::inspect(&mods_dir, Path::new(&path))).await.map_err(|e| e.to_string())?
 }
 
+/// The installed folder each pick would replace, for the page to ask first.
+#[tauri::command]
+async fn mods_install_replaces(app: AppHandle, picks: Vec<mod_install::Pick>) -> Result<Vec<Option<String>>, String> {
+    let mods_dir = mods::mods_root(&mods_game_dir(&app)?);
+    tauri::async_runtime::spawn_blocking(move || mod_install::install_replaces(&mods_dir, &picks)).await.map_err(|e| e.to_string())
+}
+
 /// Installs the picked mods of an inspected source; `win`: the new mods are moved to the top of the order (they win clashes).
 #[tauri::command]
 async fn mods_install(app: AppHandle, state: State<'_, Arc<setup::Shared>>, session: String, picks: Vec<mod_install::Pick>, win: bool) -> Result<mod_install::Installed, String> {
@@ -1151,7 +1158,7 @@ async fn mods_install(app: AppHandle, state: State<'_, Arc<setup::Shared>>, sess
             order.extend(tops.into_iter().filter(|f| !done.names.contains(f)));
             // installed either way: a reorder that cannot be done is said, not an error of the install
             if let Err(e) = mods::reorder(&game_dir, &order) {
-                done.note = Some(e);
+                done.note = Some(done.note.map_or(e.clone(), |n| format!("{n} {e}")));
             }
         }
         Ok(done)
@@ -1479,6 +1486,7 @@ fn main() {
             mods_pick_folder,
             mods_inspect,
             mods_install,
+            mods_install_replaces,
             mods_cancel_install,
             mods_progress,
             mods_browse,

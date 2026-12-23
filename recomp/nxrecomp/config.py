@@ -46,6 +46,10 @@ class GameConfig:
     # against the module, so another build of it is lifted as usual (and reported).
     inline_replace = {}
 
+    # inline_replace entry -> the other guest functions whose work its native routine does itself instead of calling them. A mod that
+    # patches or hooks one of those keeps the lifted original of the entry too (program.py Env.mod_touches), or it would never run.
+    native_absorbs = {}
+
     # file (relative to recomp/games/<name>/) listing guest function entries, hottest first: each listed function goes into its own
     # `.text$nxh<rank>` section, which the linker places together in rank order (hot code packed for the instruction cache and TLB)
     hot_order = None

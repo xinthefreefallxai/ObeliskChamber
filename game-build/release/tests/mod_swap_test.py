@@ -64,7 +64,7 @@ class SetUp:
     def collect_module_patches(self, game, exefs, notes=None):
         return {}
 
-    def collect_mod_sites(self, game, bid):
+    def collect_mod_sites(self, game, bid, code=None, left_out=None):
         return []
 
     def layered_exefs(self, game):

@@ -244,8 +244,24 @@ def one_game(seed):
                 cfg = load(name, lift)
                 cfg.inline_replace = {hot: ('x(c);', ())}
                 return cfg
+
+            absorbs = {}
+
+            def with_native(cfg, a):
+                cfg.inline_replace, cfg.native_absorbs = {a: ('x(c);', ())}, absorbs
+                return cfg
             config.load_game = native
             try:
+                refuses('has a native version', spec_of(plain=[(p, p + 4)]), facts)
+                sites = os.path.join(tmp, 'native.sites')
+                with open(sites, 'w', encoding='utf-8') as f:
+                    f.write('%s\nentryhook 0x%x\n' % (program.MOD_SITES_MARK, hot))
+                refuses('has a native version', spec_of(sites), facts)
+                # a function another file's native routine does the work of
+                unit = next(k for k, fs in delta.load_facts(facts)['units'].items() if hot in fs)
+                far = next(BASE + a for a, _ in listed if BASE + a not in delta.load_facts(facts)['units'][unit])
+                absorbs[far] = (hot,)
+                config.load_game = lambda name, lift=None: with_native(load(name, lift), far)
                 refuses('has a native version', spec_of(plain=[(p, p + 4)]), facts)
             finally:
                 config.load_game = load

@@ -159,15 +159,20 @@ pub struct Preview {
     pub candidates: Vec<Candidate>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct Pick {
     pub rel: String,
     pub name: String,
+    /// The player knows that this one takes the place of an installed folder (install_replaces). Without it, install refuses.
+    #[serde(default)]
+    pub replace: bool,
 }
 
 #[derive(Serialize, Debug)]
 pub struct Installed {
     pub names: Vec<String>,
+    /// Some of them replaced an installed folder, which is in mods-removed now.
+    pub replaced: bool,
     /// One of them has exefs patches or hooks: Setup has to build the game again.
     pub needs_setup: bool,
     /// Something that did not work after the mods were installed (moving them to the top), for the page to show.
@@ -507,20 +512,97 @@ fn suggest(dir: &Path, rel: &str, stem: &str) -> String {
 
 /// Left over by a launcher that closed half way (called under the write lock, so no install of this launcher is running): staging
 /// folders of sessions that are not open any more and half-copied new mods are removed; a mod that was being replaced
-/// (`.oc-install-old-<pid>-<n>-<name>`) gets its name back if no folder took it, else is removed.
+/// (`.oc-install-old-<pid>-<n>-<name>`) gets its name back if no folder took it, else goes to mods-removed.
 fn clean_stale(mods_dir: &Path) {
-    clean_stale_in(mods_dir);
+    let removed = removed_dir(mods_dir);
+    clean_stale_in(mods_dir, &removed);
     // a DLC's mods are installed in mods/<data id>/ (install), with their staging folders there
     let Ok(rd) = fs::read_dir(mods_dir) else { return };
     for e in rd.flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
         if n.len() == 16 && u64::from_str_radix(&n, 16).is_ok_and(crate::setup::is_dlc_id) && e.path().is_dir() {
-            clean_stale_in(&e.path());
+            clean_stale_in(&e.path(), &removed);
         }
     }
 }
 
-fn clean_stale_in(mods_dir: &Path) {
+/// Where a replaced mod goes: mods-removed next to the mods folder, as the Trinity page keeps an old Trinity (trinity.rs swap_in).
+fn removed_dir(mods_dir: &Path) -> PathBuf {
+    mods_dir.parent().unwrap_or(mods_dir).join("mods-removed")
+}
+
+/// Moves the folder `old` (the mod `name` before it was replaced) into `removed` as <name>-<seconds since 1970>. When it cannot be
+/// moved or copied there it stays where it is: a replaced mod is never deleted.
+fn keep_removed(old: &Path, name: &str, removed: &Path) -> Result<(), String> {
+    fs::create_dir_all(removed).map_err(|e| format!("cannot create {}: {e}", removed.display()))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut to = removed.join(format!("{name}-{now}"));
+    let mut n = 2;
+    while to.exists() {
+        to = removed.join(format!("{name}-{now}-{n}"));
+        n += 1;
+    }
+    if fs::rename(old, &to).is_ok() {
+        return Ok(());
+    }
+    // a mods folder linked to another drive: copied, and removed only once every file is there
+    if let Err(e) = copy_all(old, &to) {
+        let _ = fs::remove_dir_all(&to);
+        return Err(format!("cannot copy it to {}: {e}", removed.display()));
+    }
+    fs::remove_dir_all(old).map_err(|e| format!("it was copied to {}, but the old folder could not be removed: {e}", removed.display()))
+}
+
+/// A copy of a folder with everything in it, or an error (a link inside is one too: it would be lost).
+fn copy_all(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for e in fs::read_dir(from).map_err(|e| e.to_string())? {
+        let e = e.map_err(|e| e.to_string())?;
+        let t = e.file_type().map_err(|e| e.to_string())?;
+        let dst = to.join(e.file_name());
+        if t.is_dir() {
+            copy_all(&e.path(), &dst)?;
+        } else if t.is_file() {
+            fs::copy(e.path(), &dst).map_err(|err| format!("{}: {err}", e.path().display()))?;
+        } else {
+            return Err(format!("{} is a link", e.path().display()));
+        }
+    }
+    Ok(())
+}
+
+/// The installed folder a mod installed into `dir` as `name` would replace: the one of that name, else the one with the same plain name
+/// (off or numbered: `03-Name` for `Name`), as the names suggested by the preview find it.
+fn taken_by(dir: &Path, name: &str) -> Option<String> {
+    let same = installed_in(dir);
+    let plain = crate::mods::strip_order_prefix(name.trim_start_matches(['-', '_'])).to_lowercase();
+    same.iter()
+        .find(|(_, n)| n == name)
+        .or_else(|| same.iter().find(|(_, n)| n.to_lowercase() == name.to_lowercase()))
+        .or_else(|| same.iter().find(|(p, _)| p.to_lowercase() == plain))
+        .map(|(_, n)| n.clone())
+        .or_else(|| dir.join(name).exists().then(|| name.to_string()))
+}
+
+/// For each pick, the installed folder it would replace under the name given (None: it is new, or the name is not one install takes).
+/// The page asks the player before it installs over one.
+pub fn install_replaces(mods_dir: &Path, picks: &[Pick]) -> Vec<Option<String>> {
+    picks
+        .iter()
+        .map(|p| {
+            let name = clean_name(&p.name);
+            if name != p.name.trim() {
+                return None;
+            }
+            match dlc_dir_of(&p.rel) {
+                Some(d) => taken_by(&dlc_folder(mods_dir, &d), &name),
+                None => taken_by(mods_dir, &name),
+            }
+        })
+        .collect()
+}
+
+fn clean_stale_in(mods_dir: &Path, removed: &Path) {
     let open: Vec<PathBuf> = with_sessions(|s| s.values().filter_map(|x| x.staging.clone()).collect());
     let Ok(rd) = fs::read_dir(mods_dir) else { return };
     for e in rd.flatten() {
@@ -532,9 +614,10 @@ fn clean_stale_in(mods_dir: &Path) {
         if let Some(tail) = rest.strip_prefix("old-") {
             // old-<pid>-<n>-<name>
             let name = tail.splitn(3, '-').nth(2).unwrap_or("");
-            if !name.is_empty() && !mods_dir.join(name).exists() && fs::rename(e.path(), mods_dir.join(name)).is_ok() {
-                continue;
+            if name.is_empty() || mods_dir.join(name).exists() || fs::rename(e.path(), mods_dir.join(name)).is_err() {
+                let _ = keep_removed(&e.path(), if name.is_empty() { "mod" } else { name }, removed);
             }
+            continue;
         }
         let _ = fs::remove_dir_all(e.path());
     }
@@ -921,9 +1004,11 @@ impl Plan {
 type Meta = (serde_json::Value, serde_json::Value, Option<PathBuf>);
 
 /// Copies one mod in, as planned (see plan), plus what the Browse tab knows (meta), into a new folder first; then a mod already there of
-/// that name is swapped out (its mod.ini kept), and the new one takes its place. Whatever fails before the swap leaves mods/ as it was.
-fn install_one(mods_dir: &Path, plan: &Plan, name: &str, meta: Option<&Meta>) -> Result<(), String> {
+/// that name is swapped out (its mod.ini kept) and goes to `removed`, and the new one takes its place. Whatever fails before the swap
+/// leaves mods/ as it was. Returns a note when the old one could not be moved to `removed`.
+fn install_one(mods_dir: &Path, plan: &Plan, name: &str, meta: Option<&Meta>, removed: &Path) -> Result<Option<String>, String> {
     let target = mods_dir.join(name);
+    let mut note = None;
     let tmp = mods_dir.join(format!("{STAGE_PREFIX}new-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let r = (|| {
         fs::create_dir_all(&tmp).map_err(|e| format!("Could not create a folder: {e}"))?;
@@ -962,11 +1047,13 @@ fn install_one(mods_dir: &Path, plan: &Plan, name: &str, meta: Option<&Meta>) ->
                 let _ = fs::rename(&old, &target);
                 return Err(format!("Could not replace {name}: {e}"));
             }
-            let _ = fs::remove_dir_all(&old);
+            if let Err(e) = keep_removed(&old, name, removed) {
+                note = Some(format!("{name} is installed, but the version it replaced could not be moved to mods-removed: {e}. It is still in {}.", old.display()));
+            }
         } else {
             fs::rename(&tmp, &target).map_err(|e| format!("Could not install {name}: {e}"))?;
         }
-        Ok(())
+        Ok(note)
     })();
     if r.is_err() {
         let _ = fs::remove_dir_all(&tmp);
@@ -974,7 +1061,8 @@ fn install_one(mods_dir: &Path, plan: &Plan, name: &str, meta: Option<&Meta>) ->
     r
 }
 
-/// Installs the picked mods of a session under the names given, then ends the session.
+/// Installs the picked mods of a session under the names given, then ends the session. A mod that would take the place of an installed
+/// folder is refused unless its pick says `replace`; it then keeps that folder's name (its place in the order and its on / off).
 pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Installed, String> {
     let _g = crate::mods::write_lock();
     let (root, meta, clashes) = with_sessions(|m| {
@@ -991,13 +1079,23 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
     })
     .ok_or("That install was cancelled or has finished: look into the source again.")?;
     let mut names = Vec::new();
+    let mut replaced = false;
     let mut seen = std::collections::HashSet::new();
     for p in picks {
-        let name = clean_name(&p.name);
+        let mut name = clean_name(&p.name);
         if name != p.name.trim() {
             return Err(format!("\"{}\" cannot be a folder name: try \"{name}\".", p.name));
         }
         let dlc = dlc_dir_of(&p.rel);
+        let dir = dlc.as_ref().map_or_else(|| mods_dir.to_path_buf(), |d| dlc_folder(mods_dir, d));
+        let old = taken_by(&dir, &name);
+        if let Some(old) = &old {
+            if !p.replace {
+                return Err(format!("{old} is already installed: give the new mod another folder name, or confirm that it replaces {old}."));
+            }
+            name = old.clone();
+        }
+        replaced |= old.is_some();
         if !seen.insert((dlc.clone(), name.to_ascii_lowercase())) {
             return Err(format!("Two mods would both be named {name}."));
         }
@@ -1008,6 +1106,8 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
         names.push((name, root.join(rel), key, inner, dlc));
     }
     let mut done = Vec::new();
+    let mut notes = Vec::new();
+    let removed = removed_dir(mods_dir);
     let mut needs_setup = false;
     let _p = ProgressScope;
     // before anything is installed: every mod is still in the source, can be installed and its extra content is within the budget (so
@@ -1036,11 +1136,12 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
             }
             None => mods_dir.to_path_buf(),
         };
-        install_one(&dir, p, name, if *inner { None } else { meta.as_ref() }).map_err(|e| if done.is_empty() { e } else { format!("{e} ({} installed before it)", done.len()) })?;
+        let note = install_one(&dir, p, name, if *inner { None } else { meta.as_ref() }, &removed).map_err(|e| if done.is_empty() { e } else { format!("{e} ({} installed before it)", done.len()) })?;
+        notes.extend(note);
         done.push(name.clone());
     }
     cancel_locked(session);
-    Ok(Installed { names: done, needs_setup, note: None })
+    Ok(Installed { names: done, replaced, needs_setup, note: (!notes.is_empty()).then(|| notes.join(" ")) })
 }
 
 #[cfg(test)]
@@ -1095,7 +1196,7 @@ mod tests {
         // an installed Alpha with a part switched off: replacing it keeps that
         fs::create_dir_all(mods.join("Alpha/romfs")).unwrap();
         fs::write(mods.join("Alpha/mod.ini"), "romfs = off\n").unwrap();
-        let picks: Vec<Pick> = pv.candidates.iter().map(|c| Pick { rel: c.rel.clone(), name: c.name.clone() }).collect();
+        let picks: Vec<Pick> = pv.candidates.iter().map(|c| Pick { rel: c.rel.clone(), name: c.name.clone(), replace: true }).collect();
         let r = install(&mods, &pv.session, &picks).unwrap();
         assert_eq!(r.names, vec!["Alpha", "B"]);
         assert!(r.needs_setup);
@@ -1133,7 +1234,7 @@ mod tests {
         );
         let pv = inspect(&mods, &arc).unwrap();
         assert_eq!(pv.candidates.len(), 1);
-        let picks = vec![Pick { rel: pv.candidates[0].rel.clone(), name: "Chars".into() }];
+        let picks = vec![Pick { rel: pv.candidates[0].rel.clone(), name: "Chars".into(), replace: true }];
         install(&mods, &pv.session, &picks).unwrap();
         let m = mods.join("Chars");
         for f in ["romfs/data/x.bin", "exefs/loader.dll", "charloader/delta.jsonl", "charloader/data/t.bin", "emblemweave.json", "LICENSE", "readme.md", "source/gen.py"] {
@@ -1148,9 +1249,72 @@ mod tests {
         let _ = fs::remove_dir_all(&g);
     }
 
+    #[test]
+    fn a_mod_is_replaced_only_when_the_player_says_so_and_the_old_one_is_kept() {
+        let g = tmp("replace");
+        let mods = g.join("mods-131072");
+        let src = g.join("src");
+        fs::create_dir_all(src.join("romfs")).unwrap();
+        fs::write(src.join("romfs/new.bin"), b"new").unwrap();
+        for old in ["03-Other", "_Off", "Exact"] {
+            fs::create_dir_all(mods.join(old).join("romfs/sub")).unwrap();
+            fs::write(mods.join(old).join("romfs/sub/old.bin"), old).unwrap();
+        }
+        let pick = |name: &str, replace| [Pick { rel: String::new(), name: name.into(), replace }];
+        let go = |name: &str, replace| install(&mods, &inspect(&mods, &src).unwrap().session, &pick(name, replace));
+        // a name typed over the suggested one that is another mod's: refused, and nothing changed
+        for (typed, folder) in [("Other", "03-Other"), ("other", "03-Other"), ("03-Other", "03-Other"), ("07-Other", "03-Other"), ("Off", "_Off"), ("exact", "Exact")] {
+            assert_eq!(install_replaces(&mods, &pick(typed, false)), vec![Some(folder.to_string())], "{typed}");
+            let e = go(typed, false).unwrap_err();
+            assert!(e.contains(folder), "{e}");
+        }
+        assert_eq!(names_in(&mods).iter().filter(|n| !n.starts_with('.')).count(), 3);
+        assert!(mods.join("03-Other/romfs/sub/old.bin").is_file());
+        assert_eq!(install_replaces(&mods, &[pick("New", false), pick("a/b", false)].concat()), vec![None, None]);
+        assert!(!go("New", false).unwrap().replaced);
+        // confirmed: it takes the folder's place in the order, and the old one is in mods-removed, twice when done twice
+        for n in 1..=2 {
+            let r = go("Other", true).unwrap();
+            assert_eq!((r.names, r.replaced, r.note), (vec!["03-Other".to_string()], true, None));
+            assert_eq!(names_in(&mods.join("03-Other/romfs")), vec!["new.bin"]);
+            assert_eq!(names_in(&g.join("mods-removed")).len(), n);
+        }
+        let kept = names_in(&g.join("mods-removed")).into_iter().map(|n| g.join("mods-removed").join(n)).collect::<Vec<_>>();
+        assert!(kept.iter().all(|k| k.file_name().unwrap().to_string_lossy().starts_with("03-Other-")));
+        assert_eq!(kept.iter().filter(|k| fs::read_to_string(k.join("romfs/sub/old.bin")).is_ok_and(|t| t == "03-Other")).count(), 1);
+        // two picks for one installed mod
+        let two = [pick("Exact", true), pick("05-Exact", true)].concat();
+        assert!(install(&mods, &inspect(&mods, &src).unwrap().session, &two).unwrap_err().contains("both be named"));
+        let _ = fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn a_replaced_mod_that_cannot_be_moved_away_is_not_deleted() {
+        let g = tmp("removed");
+        let mods = g.join("mods");
+        let src = g.join("src");
+        fs::create_dir_all(src.join("romfs")).unwrap();
+        fs::create_dir_all(mods.join("A/romfs")).unwrap();
+        fs::write(mods.join("A/romfs/old.bin"), b"old").unwrap();
+        fs::write(g.join("mods-removed"), b"a file is in the way").unwrap();
+        let r = install(&mods, &inspect(&mods, &src).unwrap().session, &[Pick { rel: String::new(), name: "A".into(), replace: true }]).unwrap();
+        assert!(r.note.unwrap().contains("mods-removed"));
+        let left = names_in(&mods).into_iter().find(|n| n.starts_with(".oc-install-old-")).unwrap();
+        assert!(mods.join(left).join("romfs/old.bin").is_file());
+        // the next install moves it there once it can
+        fs::remove_file(g.join("mods-removed")).unwrap();
+        clean_stale(&mods);
+        assert_eq!(names_in(&mods), vec!["A"]);
+        assert!(g.join("mods-removed").join(&names_in(&g.join("mods-removed"))[0]).join("romfs/old.bin").is_file());
+        // a copy, as to another drive
+        copy_all(&g.join("mods-removed"), &g.join("copy")).unwrap();
+        assert!(g.join("copy").join(&names_in(&g.join("copy"))[0]).join("romfs/old.bin").is_file());
+        let _ = fs::remove_dir_all(&g);
+    }
+
     fn install_folder(mods: &Path, src: &Path, name: &str) -> Result<Installed, String> {
         let pv = inspect(mods, src)?;
-        install(mods, &pv.session, &[Pick { rel: pv.candidates[0].rel.clone(), name: name.into() }])
+        install(mods, &pv.session, &[Pick { rel: pv.candidates[0].rel.clone(), name: name.into(), replace: true }])
     }
 
     fn names_in(d: &Path) -> Vec<String> {
@@ -1172,7 +1336,7 @@ mod tests {
         fs::write(src.join(other).join("Else/romfs/b.bin"), b"2").unwrap();
         let pv = inspect(&mods, &src).unwrap();
         assert_eq!(pv.candidates.len(), 1, "only the DLC's mod is offered");
-        let r = install(&mods, &pv.session, &[Pick { rel: pv.candidates[0].rel.clone(), name: "Outfit".into() }]).unwrap();
+        let r = install(&mods, &pv.session, &[Pick { rel: pv.candidates[0].rel.clone(), name: "Outfit".into(), replace: true }]).unwrap();
         assert!(!r.needs_setup);
         assert!(mods.join(dlc.to_ascii_uppercase()).join("Outfit/romfs/Data/a.bin").is_file());
         assert!(!mods.join("Outfit").exists(), "not at the top of mods/");
@@ -1239,7 +1403,7 @@ mod tests {
             let arc = dl.join("m.zip");
             zip_of(&arc, files);
             let pv = inspect_remote(&mods, &arc, remote(&dl)).unwrap();
-            install(&mods, &pv.session, &[Pick { rel: pv.candidates[0].rel.clone(), name: "Mm".into() }]).unwrap();
+            install(&mods, &pv.session, &[Pick { rel: pv.candidates[0].rel.clone(), name: "Mm".into(), replace: true }]).unwrap();
         };
         go("dl", &[("M/romfs/a.bin", b"1"), ("M/settings.ini", b"shipped"), ("M/old.txt", b"stale")]);
         assert!(fs::read_to_string(mods.join("Mm/source.json")).unwrap().contains('7'));
@@ -1277,7 +1441,7 @@ mod tests {
     }
 
     fn pick_all(pv: &Preview) -> Vec<Pick> {
-        pv.candidates.iter().map(|c| Pick { rel: c.rel.clone(), name: c.name.clone() }).collect()
+        pv.candidates.iter().map(|c| Pick { rel: c.rel.clone(), name: c.name.clone(), replace: true }).collect()
     }
 
     /// The installed mods (hidden staging folders left out).
@@ -1359,7 +1523,7 @@ mod tests {
         let _ = fs::remove_dir_all(&mods);
         zip_of(&arc, &[("A/romfs/x.bin", b"1"), ("A/README.MD", b"r"), ("A/Mod.JSON", b"{}"), ("A/Thumb.PNG", b"p"), ("A/License", b"l")]);
         let pv = inspect(&mods, &arc).unwrap();
-        install(&mods, &pv.session, &[Pick { rel: pv.candidates[0].rel.clone(), name: "A".into() }]).unwrap();
+        install(&mods, &pv.session, &[Pick { rel: pv.candidates[0].rel.clone(), name: "A".into(), replace: true }]).unwrap();
         assert_eq!(names_in(&mods.join("A")), vec!["License", "mod.json", "readme.md", "romfs", "thumb.png"]);
         let _ = fs::remove_dir_all(&g);
     }
@@ -1447,7 +1611,7 @@ mod tests {
         assert_eq!(listed, vec![("", None), ("Optional", Some(0)), ("extras/Variant", Some(0)), ("extras/deeper/a/b", Some(0))]);
         assert_eq!((pv.candidates[0].files, pv.candidates[0].patches), (8, 0));
         assert_eq!((pv.candidates[2].files, pv.candidates[2].patches), (2, 1), "its own exefs counts when it is the mod");
-        install(&mods, &pv.session, &[Pick { rel: String::new(), name: "V".into() }]).unwrap();
+        install(&mods, &pv.session, &[Pick { rel: String::new(), name: "V".into(), replace: true }]).unwrap();
         let m = mods.join("V");
         assert_eq!(names_in(&m), vec!["Optional", "data", "extras", "romfs"]);
         assert!(m.join("Optional/romfs/y.bin").is_file() && m.join("extras/Variant/exefs/p.ips").is_file());
@@ -1460,7 +1624,7 @@ mod tests {
         let pv = inspect(&mods, &src).unwrap();
         assert_eq!(pv.candidates[1].name, "Pack - Optional");
         assert!(!pv.candidates[1].exists);
-        install(&mods, &pv.session, &[Pick { rel: "Optional".into(), name: pv.candidates[1].name.clone() }]).unwrap();
+        install(&mods, &pv.session, &[Pick { rel: "Optional".into(), name: pv.candidates[1].name.clone(), replace: true }]).unwrap();
         assert_eq!(names_in(&mods.join("Pack - Optional")), vec!["mod.json", "readme.txt", "romfs"]);
         assert_eq!(mods_in(&mods), vec!["Pack - Optional", "V"]);
         assert!(mods.join("V/romfs/x.bin").is_file());
@@ -1478,10 +1642,10 @@ mod tests {
             arc_of(&arc, &[("A/romfs/a.bin", b"1"), ("B/ROMFS", b"2"), ("B/romfs/b.bin", b"3")]);
             let pv = inspect(&mods, &arc).unwrap();
             assert_eq!(pv.candidates.iter().map(|c| c.rel.as_str()).collect::<Vec<_>>(), vec!["A", "B"], "{ext}");
-            let e = install(&mods, &pv.session, &[Pick { rel: "B".into(), name: "B".into() }]).unwrap_err();
+            let e = install(&mods, &pv.session, &[Pick { rel: "B".into(), name: "B".into(), replace: true }]).unwrap_err();
             assert!(e.contains("same path, ignoring case"), "{ext}: {e}");
             let pv = inspect(&mods, &arc).unwrap();
-            install(&mods, &pv.session, &[Pick { rel: "A".into(), name: "A".into() }]).unwrap();
+            install(&mods, &pv.session, &[Pick { rel: "A".into(), name: "A".into(), replace: true }]).unwrap();
             assert_eq!(mods_in(&mods), vec!["A"], "{ext}");
         }
         let _ = fs::remove_dir_all(&g);
@@ -1534,7 +1698,7 @@ mod tests {
         }
         fs::create_dir_all(pack.join("Small/romfs")).unwrap();
         let pv = inspect(&mods, &pack).unwrap();
-        let picks: Vec<Pick> = pv.candidates.iter().map(|c| Pick { rel: c.rel.clone(), name: c.name.clone() }).collect();
+        let picks: Vec<Pick> = pv.candidates.iter().map(|c| Pick { rel: c.rel.clone(), name: c.name.clone(), replace: true }).collect();
         assert_eq!(picks.len(), 2);
         let e = install(&mods, &pv.session, &picks).unwrap_err();
         assert!(e.contains("Big") && e.contains("not installed"), "{e}");
@@ -1605,7 +1769,7 @@ mod tests {
         let arc = g.join("Plain.zip");
         zip_of(&arc, &[("RomFS/a/b.bin", b"1"), ("ExeFS/p.pchtxt", b"@nsobid 00"), ("mod.json", br#"{"name":"Plain"}"#), ("thumb.png", b"p")]);
         let pv = inspect(&mods, &arc).unwrap();
-        install(&mods, &pv.session, &[Pick { rel: String::new(), name: pv.candidates[0].name.clone() }]).unwrap();
+        install(&mods, &pv.session, &[Pick { rel: String::new(), name: pv.candidates[0].name.clone(), replace: true }]).unwrap();
         let mut seen: Vec<String> = fs::read_dir(mods.join("Plain")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         seen.sort();
         assert_eq!(seen, vec!["exefs", "mod.json", "romfs", "thumb.png"]);
