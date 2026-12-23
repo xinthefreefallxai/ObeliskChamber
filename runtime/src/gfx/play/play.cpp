@@ -313,7 +313,7 @@ G& g() {
     return inst;
 }
 
-std::string settings_file_name() { return std::filesystem::u8path(g().path).filename().string(); }
+std::string settings_file_name() { return std::filesystem::path(g().path).filename().string(); }
 
 void notify_settings(const std::string& text) { modnotice::post(modnotice::kHostOwner, modnotice::kLevelWarning, text.c_str()); }
 
@@ -1501,7 +1501,7 @@ bool load() {
         const std::string bad = keep_bad_copy(st.path);
         st.no_save = bad.empty();
         const std::string kept = bad.empty() ? "No copy could be made, so nothing will be saved."
-                                             : "Your file is kept as " + std::filesystem::u8path(bad).filename().string() + ".";
+                                             : "Your file is kept as " + std::filesystem::path(bad).filename().string() + ".";
         notify_settings(settings_file_name() + ": skipped what could not be read. " + kept + "\n" + lines);
     } else {
         NXLOG_I(kTag, "settings loaded from %s (%zu bindings)", st.path.c_str(), st.settings.bindings.size());

@@ -821,7 +821,8 @@ NXTEST(load_skips_only_the_bad_lines) {
     const std::string path = (dir / "settings.ini").string();
     const std::string text =
         "[mouse]\nyaw = nope\ninvert_y = 1\n[pad]\ndeadzone = 0,15\n"
-        "[bindings.all]\nG = not_an_action\nH = confirm\nNoSuchKey = back\n";
+        "[bindings.all]\nG = not_an_action\nH = confirm\nNoSuchKey = back\n"
+        "[meta]\ndefaults_rev = 999\n";   // current, so no newer factory bindings are added
     write_file(dir / "settings.ini", text);
     Settings s;
     std::string err;
@@ -838,7 +839,7 @@ NXTEST(load_skips_only_the_bad_lines) {
 NXTEST(header_without_a_bracket_keeps_its_lines_and_is_closed_on_save) {
     const std::filesystem::path dir = fresh_test_dir("header");
     const std::string path = (dir / "settings.ini").string();
-    write_file(dir / "settings.ini", "[mouse\ninvert_y = 1\n[bindings.all\nH = confirm\n");
+    write_file(dir / "settings.ini", "[mouse\ninvert_y = 1\n[bindings.all\nH = confirm\n[meta]\ndefaults_rev = 999\n");
     Settings s;
     std::string err;
     std::vector<std::string> skipped;
@@ -864,6 +865,21 @@ NXTEST(a_misspelled_bindings_header_alone_leaves_the_factory_keys) {
     REQUIRE(parse_settings("[bindings.al]\nH = confirm\n", &s, &err, nullptr, &skipped));
     CHECK_EQ(skipped.size(), size_t(1));
     CHECK_EQ(s.bindings.size(), default_settings().bindings.size());
+}
+
+NXTEST(a_misspelled_bindings_header_among_others_gets_that_context_back) {
+    nxtest_play::SampleGame game;
+    Settings d = default_settings();
+    std::string text = format_settings(d);
+    const size_t at = text.find("[bindings.all]");
+    REQUIRE(at != std::string::npos);
+    text.replace(at, 14, "[bindings.al]");
+    Settings s;
+    std::string err;
+    std::vector<std::string> skipped;
+    REQUIRE(parse_settings(text, &s, &err, nullptr, &skipped));
+    CHECK_EQ(skipped.size(), size_t(1));
+    CHECK_EQ(s.bindings.size(), d.bindings.size());
 }
 
 NXTEST(bad_copy_does_not_replace_an_earlier_one) {

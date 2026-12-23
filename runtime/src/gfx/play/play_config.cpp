@@ -735,7 +735,7 @@ void apply_default_additions(Settings* s, int file_rev, std::string* added) {
 // A line that cannot be read is left out, the rest still applies, and it is listed in *skipped ("line 4: ..."); the caller decides
 // whether such a file is good enough.
 bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vector<std::string>* warnings,
-                std::vector<std::string>* skipped, bool with_default_bindings) {
+                std::vector<std::string>* skipped, bool with_default_bindings, bool report_unknown_bindings = false) {
     const std::vector<std::string> lines = split_lines(text);
 
     // Any [bindings.*] section means the file is the whole truth about bindings, so the defaults never apply.
@@ -745,7 +745,7 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
         // a header with a context this build knows (a misspelled one must not leave the player with no keys at all)
         if (l.empty() || l[0] != '[' || lower(l).compare(0, 10, "[bindings.") != 0) continue;
         std::string name = trim(strip_inline_comment(l));
-        if (name.back() == ']') name.pop_back();
+        name = name.substr(0, name.find(']'));
         Ctx c;
         if (name.size() > 10 && parse_ctx(trim(name.substr(10)), &c)) has_bindings = true;
     }
@@ -773,6 +773,8 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
 
     Sec sec = Sec::None;
     Ctx ctx = Ctx::All;
+    bool ctx_seen[kCtxCount] = {};
+    bool misspelled_bindings = false;
     // Which of the two dead-zone keys the [pad] section has, for the rule after the loop (right_deadzone takes deadzone's value when only deadzone is there).
     bool pad_has_deadzone = false, pad_has_right_deadzone = false;
     for (size_t i = 0; i < lines.size(); ++i) {
@@ -802,14 +804,21 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
             bracket_binding = eq != kNpos && parse_input(trim(line.substr(0, eq)), &probe);
         }
         if (line[0] == '[' && !bracket_binding) {
-            // A header without ']' still names its section when the name is one we know, so the lines under it are not lost.
-            const bool closed = line.back() == ']';
-            const std::string name = trim(line.substr(1, line.size() - (closed ? 2 : 1)));
+            // The name ends at the first ']', as ini_merge reads it. A header without one still names its section when the name is one
+            // we know, so the lines under it are not lost.
+            const size_t close = line.find(']');
+            const bool closed = close != kNpos;
+            const std::string name = trim(line.substr(1, closed ? close - 1 : kNpos));
             const std::string key = lower(name);
+            if (closed && close + 1 != line.size()) warn(i, "text after the section header");
             if (!closed) skip(i, "section header without ']'");
-            if (key.compare(0, 9, "bindings.") == 0 && parse_ctx(name.substr(9), &ctx)) sec = Sec::Bindings;
-            else if ((sec = fixed_sec(key)) == Sec::Unknown) {
-                if (closed && key.compare(0, 9, "bindings.") == 0) skip(i, "unknown section '[" + name + "]'");
+            if (key.compare(0, 9, "bindings.") == 0 && parse_ctx(name.substr(9), &ctx)) {
+                sec = Sec::Bindings;
+                ctx_seen[static_cast<int>(ctx)] = true;
+            } else if ((sec = fixed_sec(key)) == Sec::Unknown) {
+                const bool bindings = key.compare(0, 9, "bindings.") == 0;
+                misspelled_bindings = misspelled_bindings || bindings;
+                if (bindings && report_unknown_bindings) skip(i, "unknown section '[" + name + "]'");
                 else warn(i, "unknown section '[" + name + "]'");
             }
             continue;
@@ -882,6 +891,18 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
 
     // A file written before right_deadzone existed has one dead zone (deadzone), so the right stick takes its value.
     if (pad_has_deadzone && !pad_has_right_deadzone) s->pad.right_deadzone = s->pad.stick_deadzone;
+
+    // A misspelled bindings header must not leave the player without the keys that section was for: each context the file has no
+    // readable header for gets its factory bindings.
+    if (has_bindings && misspelled_bindings && report_unknown_bindings) {
+        Settings factory = builtin_settings();
+        std::string ferr;
+        std::vector<std::string> fskipped;
+        if (parse_onto(default_settings_text(), &factory, &ferr, nullptr, &fskipped, false)) {
+            for (const Binding& b : factory.bindings)
+                if (!ctx_seen[static_cast<int>(b.ctx)]) s->bindings.push_back(b);
+        }
+    }
 
     if (has_bindings) {
         // A file with bindings written by an older revision gets the newer factory bindings it lacks (see GameDefaults).
@@ -962,7 +983,7 @@ bool parse_settings(const std::string& text, Settings* out, std::string* err, st
     Settings s = builtin_settings();
     std::string perr;
     std::vector<std::string> bad;
-    if (!parse_onto(text, &s, &perr, warnings, &bad, true)) {
+    if (!parse_onto(text, &s, &perr, warnings, &bad, true, skipped != nullptr)) {
         if (err) *err = perr;
         return false;
     }
