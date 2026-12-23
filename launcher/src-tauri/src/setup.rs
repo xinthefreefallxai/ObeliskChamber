@@ -370,7 +370,8 @@ fn lift_sites_file(p: &Paths) -> Result<PathBuf, String> {
 /// The mods' exefs files (also those in folders inside exefs/, where Set up finds patches too) and mod.ini files (names, sizes,
 /// times), in mod folders up to four levels below mods/ as Set up finds them
 /// (packs too): part of the release package's check key, so installing, updating or removing a code mod, or changing its mod.ini
-/// (exefs on / off, patch_rules: Set up reads both), while the launcher runs asks fefw_build.py --check again.
+/// (exefs on / off, patch_rules: Set up reads both), while the launcher runs asks fefw_build.py --check again. With them, for the same
+/// reason, build_options.json and the files of a mod swap.
 fn mods_exefs_stamp(p: &Paths) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -393,6 +394,13 @@ fn mods_exefs_stamp(p: &Paths) -> u64 {
             }
         }
     }
+    // the build options, and what the mods' code was built into with mod swap (fefw_build.py swap_in_place)
+    for f in [p.in_game(&["build_options.json"]), p.in_game(&["ObeliskChamber.swap"]), p.in_game(&["exefs", "mod_swap.txt"])] {
+        if let Ok(m) = fs::metadata(&f) {
+            files.push((f, m.len(), m.modified().ok()));
+        }
+    }
+    exefs_files_stamped(&p.in_game(&["mod_swap"]), &mut files);
     files.sort();
     files.hash(&mut h);
     h.finish()
@@ -559,6 +567,11 @@ const LOG_LINES: usize = 600;
 
 fn mtime(p: &Path) -> Option<std::time::SystemTime> {
     fs::metadata(p).ok().and_then(|m| m.modified().ok())
+}
+
+/// When Set up last finished: the newer of `exe` (ObeliskChamber.exe) and its record, since a mod swap leaves the exe as it was.
+pub fn built_at(game_dir: &Path, exe: &Path) -> Option<std::time::SystemTime> {
+    mtime(exe).max(mtime(&game_dir.join("build").join("done.json")))
 }
 
 /// NSO flags (0x0C) of a file, None when it is not a readable NSO.

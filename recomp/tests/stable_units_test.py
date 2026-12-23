@@ -32,7 +32,7 @@ def scan_check():
     env.starts = sorted(env.ends)
     env.site_boxes = [(c, BASE + 0x120)]
     program._worker_env = env
-    _, _, wanted, _, by = program._worker_scan([(h, None), (c, None)])
+    _, _, wanted, _, by, _ = program._worker_scan([(h, None), (c, None)])
     assert wanted == [BASE + 0x104] and by == [(BASE + 0x104, h)], (wanted, by)
     env.site_boxes = []
     assert program._worker_scan([(h, None)])[4] == []

@@ -117,6 +117,7 @@ struct ByHost {
 };
 std::mutex g_byhost_lock;
 ByHost g_byhost;
+std::vector<std::pair<uint64_t, uint64_t>> g_added_hosts;   // fn_add_host, as ByHost.v; under g_byhost_lock
 
 // ---- HLE thunks
 struct Thunk {
@@ -201,6 +202,16 @@ void fn_clear() {
     g_fn_count = 0;
     std::lock_guard<std::mutex> l2(g_byhost_lock);
     g_byhost = {};
+    g_added_hosts.clear();
+}
+
+void fn_add_host(uint64_t guest_addr, GuestFn fn) {
+    {
+        std::lock_guard<std::mutex> lk(g_byhost_lock);
+        g_added_hosts.emplace_back(reinterpret_cast<uint64_t>(fn), guest_addr);
+        g_byhost.built_for = ~size_t(0);
+    }
+    g_fn_epoch.fetch_add(1, std::memory_order_release);              // fn_generation: snapshots of host_function_starts are out of date
 }
 
 uint64_t fn_generation() {
@@ -216,7 +227,8 @@ std::vector<uint64_t> host_function_starts() {
     std::lock_guard<std::mutex> lk(g_byhost_lock);
     std::vector<uint64_t> out;
     out.reserve(g_byhost.v.size());
-    for (const auto& e : g_byhost.v) out.push_back(e.first);
+    for (const auto& e : g_byhost.v)
+        if (e.second) out.push_back(e.first);     // 0: where another module's code begins (fn_add_host)
     return out;
 }
 
@@ -232,6 +244,7 @@ uint64_t guest_function_of(uint64_t host_rip) {
                 GuestFn f = a ? t->slots[i].fn.load(std::memory_order_acquire) : nullptr;
                 if (f) g_byhost.v.emplace_back(reinterpret_cast<uint64_t>(f), a);
             }
+        g_byhost.v.insert(g_byhost.v.end(), g_added_hosts.begin(), g_added_hosts.end());
         std::sort(g_byhost.v.begin(), g_byhost.v.end());
         g_byhost.built_for = n;
     }

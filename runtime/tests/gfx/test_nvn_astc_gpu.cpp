@@ -5,6 +5,7 @@
 //   * an RGBA8 image ([gfx] astc_quality = uncompressed): the decode alone, compared byte for byte (mip levels, odd sizes, two footprints)
 //   * a BC7 image: the blocks read back, decoded with the reference decoder and held to a PSNR bound; opaque 4x4 blocks stay opaque
 //   * a texture over the budget: queued, shown as the CPU stand-in, then transcoded in bands by astc_gpu_pump over the next presents
+//   * [nvn] gpu_standin_rows: a queued texture's compact stand-in puts the same blocks in the image as the whole-level one
 //   * [gfx] astc_gpu_cache = on: the blocks reach the cache folder, and a second texture with the same storage is served from that entry
 //     with the same blocks
 // Each case checks the validation layer (when it is installed) and the allocation count after the back end is shut down.
@@ -31,6 +32,7 @@
 #include "nvn_gpu.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_texdata.h"
+#include "nvn_texprep.h"
 #include "nvn_texture_layout.h"
 #include "nxrt/gfx.h"
 #include "tegra_tiling.h"
@@ -676,6 +678,76 @@ NXTEST(queued_texture_demoted_before_pump_is_dropped) {
                 gpu::run_frame_sync([&](Frame& f) { gpu::astc_gpu_pump(f); });
                 CHECK(!t->cpu_dirty.load());
             }
+        } else {
+            CHECK(false);
+        }
+    }
+    teardown(r);
+}
+
+// ---- [nvn] gpu_standin_rows: the stand-in of a queued transcode, laid out compact (its big solid levels as their distinct block rows,
+// copied in row by row), puts the same blocks in the image as the whole-level stand-in. Two textures with the same storage content, one
+// queued with the switch off and one with it on; every level is read back before the pump runs, and the compact one's upload buffer
+// must be the smaller. The validation layer checks the ~250 row copies.
+NXTEST(queued_texture_compact_standin_matches_whole) {
+    struct Restore {
+        ~Restore() { config_set("nvn", "gpu_standin_rows", ""); }
+    } restore;
+    Rig r;
+    if (!bring_up(r, false, "0.5", "400")) {
+        CHECK(false);
+        return;
+    }
+    if (gpu_path(r)) {
+        Tex whole, compact, plain;
+        std::vector<std::vector<uint8_t>> expect_w, expect_c, got_w, got_c;
+        const std::vector<uint8_t> blocks = valid_blocks(8, 8, false, 123, false);
+        if (make_tex(whole, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8) && fill_and_decode(whole, blocks, expect_w) &&
+            make_tex(compact, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8) && fill_and_decode(compact, blocks, expect_c)) {
+            CHECK(expect_w == expect_c);   // the same storage content
+            // the upload-buffer bytes of each stand-in: the compact one must be the smaller (proves the compact layout ran; the 512, 256,
+            // 128, 64 and 32 levels are solid blocks, kept as their distinct rows)
+            const auto upload_bytes = [] { return gpu::counters().texture_upload_bytes.load(); };
+            // both as a texture whose blocks came from a background job: its first prepare asks for no stand-in, so the switch alone decides
+            for (Texture* t : {whole.t.get(), compact.t.get()}) t->prep_prov.store(t->prep_gen.load() | 0x80000000u);
+            config_set("nvn", "gpu_standin_rows", "false");
+            const uint64_t b0 = upload_bytes();
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(whole.t.get(), f); });
+            const uint64_t bytes_w = upload_bytes() - b0;
+            CHECK(gpu::astc_gpu_work());   // queued
+            CHECK(read_image(*r.dev, whole.t.get(), whole.L, true, got_w));
+            config_set("nvn", "gpu_standin_rows", "true");
+            const uint64_t b1 = upload_bytes();
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(compact.t.get(), f); });
+            const uint64_t bytes_c = upload_bytes() - b1;
+            CHECK(read_image(*r.dev, compact.t.get(), compact.L, true, got_c));
+            std::printf("    stand-in upload bytes: whole %llu, compact %llu\n", static_cast<unsigned long long>(bytes_w), static_cast<unsigned long long>(bytes_c));
+            // off, for a texture with no background result: its first prepare asks for a compact stand-in, and the switch must not undo that
+            std::vector<std::vector<uint8_t>> expect_p;
+            if (make_tex(plain, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8) && fill_and_decode(plain, blocks, expect_p)) {
+                if (be::texprep::wants_provisional(plain.t.get()) && be::texprep::async_standin()) {
+                    config_set("nvn", "gpu_standin_rows", "false");
+                    const uint64_t b2 = upload_bytes();
+                    gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(plain.t.get(), f); });
+                    CHECK_EQ(upload_bytes() - b2, bytes_c);
+                } else {
+                    std::printf("    (background preparation is off here: the case without a background result is not checked)\n");
+                }
+            } else {
+                CHECK(false);
+            }
+            CHECK(bytes_w > 0);
+            CHECK(bytes_c > 0);
+            CHECK(bytes_c < bytes_w);   // about 0.6 of it here (a 64-row source); a 2048 texture is about a fifth
+            CHECK_EQ(got_w.size(), got_c.size());
+            CHECK_EQ(got_w.size(), static_cast<size_t>(10));
+            size_t same = 0;
+            for (size_t i = 0; i < got_w.size() && i < got_c.size(); ++i) {
+                if (got_w[i] == got_c[i]) ++same;
+                else std::printf("    level %zu differs (%zu bytes)\n", i, got_w[i].size());
+            }
+            CHECK_EQ(same, got_w.size());
+            std::printf("    512x512, 10 levels: %zu of %zu stand-in levels identical, compact and whole\n", same, got_w.size());
         } else {
             CHECK(false);
         }

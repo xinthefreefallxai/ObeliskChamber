@@ -53,6 +53,7 @@
 #include "nxrt/runlog.h"
 #include "nxrt/memguard.h"
 #include "nxrt/memory.h"
+#include "nxrt/mod_swap.h"
 #include "nxrt/module.h"
 #include "nxrt/nvn.h"
 #include "nxrt/nvn_backend.h"
@@ -910,13 +911,13 @@ int fefw_run(int argc, char** argv) {
             if (gpu_thread && !headless && (disp.window_mode != "windowed" || disp.monitor > 0)) {
                 // [fefw] output = window takes the game's output size from the window at play start. With gpu_thread the switch to
                 // borderless or exclusive and the move to another display only happen once the device exists (play::attach_graphics),
-                // so that size would be the windowed one: keep the old order there.
+                // so that size would be the windowed one: keep the old order there. output = screen only minds the move to another display.
                 std::string out = nxrt::config_get_str("fefw", "output", "console");
                 for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                if (out == "window") {
+                if (out == "window" || (out == "screen" && disp.monitor > 0)) {
                     gpu_thread = false;
-                    NXLOG_I("boot", "gpu_thread: off for this start ([fefw] output = window with a %s window%s: the output size needs the placed window)",
-                            disp.window_mode.c_str(), disp.monitor > 0 ? " on another display" : "");
+                    NXLOG_I("boot", "gpu_thread: off for this start ([fefw] output = %s with a %s window%s: the output size needs the placed window)",
+                            out.c_str(), disp.window_mode.c_str(), disp.monitor > 0 ? " on another display" : "");
                 }
             }
             if (gpu_thread) {
@@ -989,6 +990,12 @@ int fefw_run(int argc, char** argv) {
         if (!r.ok()) die("lifted module %s refused: %s", g.file, r.message.c_str());
         NXLOG_I("boot", "module %s at 0x%llx (%s)", g.file, static_cast<unsigned long long>(m->base()), path.c_str());
     }
+
+    // The functions the installed mods change, from the DLL Set up built for them (nxrt/mod_swap.h); nothing without one. The patched
+    // main is mapped by now, so the game can't go on without its code.
+    if (std::string why; !nxrt::mod_swap_load(exefs, &why))
+        die("The code of the installed mods can't be used: %s.\n\nPress Set up in the launcher to build it again. If that doesn't help, an antivirus "
+            "may be holding the file back, or set \"mod_swap\" to false in build_options.json and press Set up: the mods are then built into the game.", why.c_str());
 
     // The game reaches NVN only through `nvnBootstrapLoader` (an import the sdk defines): forced to the runtime's NVN front end, and the
     // sdk's own definition replaced in the call table for indirect calls (pkp_main.cpp, debug note 120).

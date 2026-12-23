@@ -29,7 +29,10 @@
 //                segment (0x13834b0) get x moved toward the centre by 1/k for their compares (#156).
 //   2D effects   the effect draw (0xb76680) builds its own ortho from the effect's screen size: a 16:9 one gets 1/k, and the two full-
 //                target scissors of the call are cut to the centred 16:9 part (particles off the 16:9 screen stay hidden, as on the
-//                console); the scissor is put back to the whole target at its end.
+//                console); the scissor is put back to the whole target at its end. The draw has three callers: the 3D pass's
+//                (gfxa::MainPassEffect::Setup3DPass, its return address at sp + 0xf8 is kFxWorldRet) draws effects that belong to the
+//                world, over units and map spots, and they keep the whole target so they show in the side bands too; the 2D pass's two
+//                (gfxa::MainPass2D::SetupEffectPass, the UI's effects) stay cut to the centred 16:9 area with the UI they decorate.
 //   stat chart   the unit screen's radar polygons (0x17d8e80) are built by the game from the layout's Locator panes in 1920x1080 layout pixels
 //                and drawn in its own 2D primitive buffer over the whole output, not through a pane: their x gets 960 + (x - 960) / k.
 //   map routes   the world / quest map's location dots (0x16bb860) and route lines (0x16bd660) are pushed into the same buffer in
@@ -59,6 +62,7 @@
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/tex_block_edit.h"
 
 namespace nxrt::games::ObeliskChamber {
 
@@ -129,10 +133,12 @@ constexpr uint32_t kInv960 = 0x3a888889;          // 1/960: a 1920 wide ortho
 constexpr uint32_t kInv540 = 0x3af2b9d6;          // 1/540: 1080 high
 constexpr uint32_t kOne = 0x3f800000;
 
-enum Counter { kCCamera, kCUi, kCBackdrop, kCScissor, kCMarker, kCEdge, kCFxOrtho, kCFxScissor, kCMovie, kCStatGraph, kCMapRoutes, kCSpot, kCCount };
+enum Counter { kCCamera, kCUi, kCBackdrop, kCScissor, kCMarker, kCEdge, kCFxOrtho, kCFxScissor, kCMovie, kCStatGraph, kCMapRoutes, kCSpot,
+               kCMinimap, kCGmapFx, kCUnitInfo, kCCull, kCHud, kCPopup, kCSpotInfo, kCFxWorld, kCStillPan, kCZoom, kCCount };
 constexpr const char* kCounterNames[kCCount] = {"camera",     "UI projection", "full-width pane",   "list scissor", "world marker",
                                                "off-screen marker", "2D effect", "2D effect scissor", "movie", "stat chart",
-                                               "map batch", "map spot"};
+                                               "map batch", "map spot", "minimap icon", "world map effect", "unit info",
+                                               "small-object cull", "HUD layout", "battle popup", "spot info", "world 2D effect", "panned still", "zoomed layout"};
 static_assert(kCCount == WideInfo::kCounters, "ObeliskChamber_game.h WideInfo::kCounters");
 
 struct Wide {
@@ -181,6 +187,10 @@ uint64_t vfn(uint64_t obj, uint64_t slot) {
     return rdv<uint64_t>(vt + slot);
 }
 
+bool guest_ptr(uint64_t v);   // below
+bool hud_zoomed(uint64_t pane);   // a pane under a layout zoomed as one piece (the HUD section)
+bool root_is_backdrop_layout(uint64_t root);   // the root pane of a layout whose 1920x1080 Bg is a backdrop (the HUD section)
+
 // Calls fn(x0..x4) on the guest thread's context and puts every register back: the site's code goes on as if nothing ran.
 void call_keep(::Ctx* c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     const ::Ctx saved = *c;
@@ -218,6 +228,11 @@ void hook_projection(::Ctx* c, uint64_t, void*) {
 }
 
 // The pane's name (nn::ui2d keeps it inline, at most 24 characters), compared with a C string.
+void pane_name(uint64_t pane, char (&nm)[25]) {
+    std::memset(nm, 0, sizeof nm);
+    if (guest_ptr(pane)) std::memcpy(nm, reinterpret_cast<const char*>(pane + kPaneName), 24);
+}
+
 bool pane_named(uint64_t pane, const char* name) {
     if (!pane) return false;
     const char* n = reinterpret_cast<const char*>(pane + kPaneName);
@@ -229,11 +244,14 @@ bool pane_named(uint64_t pane, const char* name) {
 //   Img00, 1480x1080   the world map's image (RootPane/Right/L_Img/Img00), on the right edge
 //   Bg, 1920x1080      the Stats / roster screen's frame, painted into the texture, directly under the root (RootPane or, while the layout
 //                      is built, __NewRoot__); the header bar Bg under the same root is 1920x200 and stays widened
+//   (not the adventure journal's: Common_GuideTopMenu's Bg under RootPane is a backdrop, a teal field with a large circle, and fills like
+//   any full-screen picture; the layout is known by its root pane, noted at Build)
 bool keep_16_9(uint64_t pane, float w, float h) {
     if (pane_named(pane, "Img00")) return w == 1480.0f && h == 1080.0f;
     if (pane_named(pane, "Bg") && w == 1920.0f && h == 1080.0f) {
         const uint64_t parent = rdv<uint64_t>(pane + kPaneParent);
-        return pane_named(parent, "RootPane") || pane_named(parent, "__NewRoot__");
+        if (!pane_named(parent, "RootPane") && !pane_named(parent, "__NewRoot__")) return false;
+        return !root_is_backdrop_layout(parent);
     }
     return false;
 }
@@ -275,6 +293,42 @@ void log_edge_pane(uint64_t pane, float pw, float ph, float left, float right, c
             what);
 }
 
+// One log line per distinct full-screen picture (its name and its parent's; at most 32), so overlays drawn under other panes (issue #357:
+// the Perch quiz's frame, zoomed by `fill` away from its orbs) can be found and kept at 16:9 in keep_16_9.
+void log_full_screen(uint64_t pane, float pw, float ph) {
+    thread_local uint64_t recent[8] = {};         // the pictures this thread just logged or looked up: no lock, no string, every frame
+    thread_local unsigned next = 0;
+    for (uint64_t r : recent)
+        if (r == pane) return;
+    recent[next++ & 7] = pane;
+    static std::mutex mu;
+    static std::vector<std::string> seen;
+    char name[25] = {}, parent[25] = {};
+    std::memcpy(name, reinterpret_cast<const char*>(pane + kPaneName), 24);
+    const uint64_t p = rdv<uint64_t>(pane + kPaneParent);
+    if (p && mem::is_mapped(p + kPaneName, 24)) std::memcpy(parent, reinterpret_cast<const char*>(p + kPaneName), 24);
+    const std::string key = std::string(parent) + "/" + name;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (seen.size() >= 32 || std::find(seen.begin(), seen.end(), key) != seen.end()) return;
+        seen.push_back(key);
+    }
+    NXLOG_I(kTag, "ultrawide: full-screen picture '%s' under '%s' (%.0fx%.0f, vtable 0x%llx)", name, parent, pw, ph,
+            static_cast<unsigned long long>(rdv<uint64_t>(pane) - ws().base));
+}
+
+// A full-screen picture panned or zoomed past the screen (an event still that moves) is still one: a 16:9-shaped picture, scaled the
+// same in x and y, that covers the whole layout wherever its centre is. Without this a still panned more than 20 units was stretched
+// sideways instead, and popped between the two as the pan crossed 20 (idea from the Super Ultrawide 32:9 mod's notes on panned stills;
+// no code taken). [fefw] ultrawide_skip = stillpan leaves it out.
+bool g_still_pan = false;
+bool panned_full_screen(float pw, float ph, float m00, float m11, float m03, float m13) {
+    if (!g_still_pan) return false;
+    const float sy = std::fabs(m11), w = pw * m00, h = ph * sy;
+    if (std::fabs(pw * 9.0f - ph * 16.0f) > 0.01f * pw * 9.0f || std::fabs(m00 - sy) > 0.01f * m00) return false;
+    return h >= 1070.0f && std::fabs(m03) <= (w - 1920.0f) * 0.5f + 20.0f && std::fabs(m13) <= (h - 1080.0f) * 0.5f + 20.0f;
+}
+
 void widen_pane(uint64_t pane, uint64_t info) {
     Wide& w = ws();
     if (rdv<uint32_t>(info + 0x10) != w.ui_scale) return;
@@ -289,17 +343,22 @@ void widen_pane(uint64_t pane, uint64_t info) {
     const bool at_left = covers_width || std::fabs(left + 960.0f) <= 2.0f;
     const bool at_right = covers_width || std::fabs(right - 960.0f) <= 2.0f;
     if (!at_left && !at_right) return;
-    if (keep_16_9(pane, pw, rdv<float>(pane + kPaneSize + 4))) return;
+    if (keep_16_9(pane, pw, rdv<float>(pane + kPaneSize + 4)) || hud_zoomed(pane)) return;
     const uint64_t mv = info + kDrawModelView;
     // A picture covering the whole layout in both directions and centred (an illustration, a loading or title screen) keeps its shape
     // instead of being stretched sideways by k ([fefw] ultrawide_images; technique from EmblemWeave cd38152, moistman7).
     const float ph = rdv<float>(pane + kPaneSize + 4), m11 = rdv<float>(m + 0x14), m13 = rdv<float>(m + 0x1c);
-    const bool full_screen = covers_width && std::fabs(ph * m11) >= 1070.0f && std::fabs(m13) <= 20.0f && std::fabs(m03) <= 20.0f;
+    const bool centred = std::fabs(ph * m11) >= 1070.0f && std::fabs(m13) <= 20.0f && std::fabs(m03) <= 20.0f;
+    const bool panned = !centred && hpos == 0 && (rdv<uint8_t>(pane + kPaneBase) & 0xc) == 0 && panned_full_screen(pw, ph, m00, m11, m03, m13);
+    const bool full_screen = covers_width && (centred || panned);
+    if (panned && first(kCStillPan))
+        NXLOG_I(kTag, "ultrawide: panned full-screen picture (%.0fx%.0f at %.0f,%.0f, scale %.2f) kept at its shape", pw, ph, m03, m13, m00);
     if (full_screen && image_mode() != ImageMode::Stretch) {
         if (image_mode() == ImageMode::Fill) {
             for (int i = 0; i < 4; ++i) wrv<float>(mv + 4 * i, rdv<float>(mv + 4 * i) * w.k);                 // x row
             for (int i = 0; i < 4; ++i) wrv<float>(mv + 0x10 + 4 * i, rdv<float>(mv + 0x10 + 4 * i) * w.k);   // y row
         }
+        log_full_screen(pane, pw, ph);
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true))
             NXLOG_I(kTag, "ultrawide: full-screen picture (vtable 0x%llx, %.0fx%.0f) %s", static_cast<unsigned long long>(rdv<uint64_t>(pane) - w.base), pw,
@@ -329,7 +388,11 @@ void widen_pane(uint64_t pane, uint64_t info) {
         NXLOG_I(kTag, "ultrawide: full-width / edge pane (vtable 0x%llx, %.0fx%.0f, x %.0f..%.0f) drawn x %.0f..%.0f",
                 static_cast<unsigned long long>(rdv<uint64_t>(pane) - w.base), pw, rdv<float>(pane + kPaneSize + 4), left, right, a * left + b, a * right + b);
 }
-void hook_picture_calc(::Ctx* c, uint64_t, void*) { widen_pane(c->x[19], c->x[20]); }
+void slice_before_calc(uint64_t pane);   // the Perch quiz frame (below)
+void hook_picture_calc(::Ctx* c, uint64_t, void*) {
+    slice_before_calc(c->x[19]);
+    widen_pane(c->x[19], c->x[20]);
+}
 // Window::Calculate (kWindowCalc, still a site in main.sites) is no longer hooked: every full-width Window seen is a framed panel
 // (RootPane/Alpha/N_Menu/Wdw 1920x568, the world map's Right/L_Map/N_Top/Map_Base) that looked stretched when widened.
 
@@ -513,14 +576,979 @@ void hook_route_bounds(::Ctx* c, uint64_t, void*) {
     if (first(kCSpot)) NXLOG_I(kTag, "ultrawide: world map route bounds x %.0f..%.0f -> %.0f..%.0f", lo, hi, lo - d, hi + d);
 }
 
+// ---- gaps found by the Dec 2026 audit (this port's own code; cross-checked against the Super Ultrawide 32:9 mod's list of hook points, ideas only) ----------------------------------------------------------------------------------
+// minimap  the world map's minimap (L_MiniMap, 0x178f340 calibration from two named spots and the panes N_Marker00/01, 0x1790c00 placement
+//          of IconUnit%02d / IconSpot) projects world points through the draw info of the layout that owns it (projection at Layout + 0x110),
+//          which hook_projection widened, and takes sx = (ndc.x * 0.5 + 0.5) * 1920: the ndc.x came out k times too small, so the icons
+//          drifted off their places on the map. Before each `fmadd s3, s0, s2, s2` (s2 = 0.5) s0 is that ndc.x: x k gives the console value.
+//          Only with the ui group on (otherwise the projection is not widened and the ndc is right).
+void hook_minimap_ndc(::Ctx* c, uint64_t, void*) {
+    c->v[0].f[0] *= ws().k;
+    if (first(kCMinimap)) NXLOG_I(kTag, "ultrawide: world map minimap icon x scaled back by %.4f", ws().k);
+}
+// world map effects  five functions take a spot's screen position from the world-to-screen helper 0xa7f080 (x already widened by the
+//          marker hook) and act only for 0 <= x <= 1920 (`fcmp s0, #0.0`, then `fcmp s0, s1` with s1 = 1920): the spot start / crash
+//          splash / warp in / warp out effects (0x13501e0, 0x14fce60, 0x1555780, 0x1556790) and the encounter marker's position
+//          (0x15754c0), so spots in the side bands got none. Before the first compare x is moved toward the centre by 1/k for the two
+//          compares; s0 is overwritten with y right after (`mov s0, v0.s[1]`), and either branch target is also reached with y in s0, so
+//          it does not read x. The encounter marker reads x again (0x157565c, the pane's x): it is put back before `mov s1, v0.s[1]`.
+thread_local float t_fx_x = 0.0f, t_fx_squeezed = 0.0f;
+void hook_gmap_fx_test(::Ctx* c, uint64_t, void*) {
+    const float x = c->v[0].f[0];
+    t_fx_x = x;
+    t_fx_squeezed = c->v[0].f[0] = 960.0f + (x - 960.0f) * ws().inv_k;
+    if (first(kCGmapFx)) NXLOG_I(kTag, "ultrawide: world map spot effects and the encounter marker tested against the output's width");
+}
+void hook_gmap_fx_restore(::Ctx* c, uint64_t, void*) {
+    if (c->v[0].f[0] == t_fx_squeezed) c->v[0].f[0] = t_fx_x;
+}
+// unit info  the battle map drawer's per-unit lambda (0x80ecf0, from MapDrawer::DrawMap 0x80d6e0) refreshes a unit's on-map info box
+//          (MapOnMapInfo 0x1634600) only for |x - 960| < 960 after the widened projection: `fccmp s2, s1` with s2 = |x - 960| and
+//          s1 = 960 just loaded; the bound becomes 960k.
+void hook_unit_info_gate(::Ctx* c, uint64_t, void*) {
+    c->v[1].f[0] *= ws().k;
+    if (first(kCUnitInfo)) NXLOG_I(kTag, "ultrawide: battle map unit info refreshed out to the output's edges");
+}
+// small-object cull  the screen-area culler (made in 0xb962a0, tested in 0x1978d50, natively in fefw_hle.cpp cull_screen_area) hides a
+//          box whose projected size on a virtual 1000 x 1000 screen (s32 w, h at +0xd0, +0xd4) is under 1024 or 256 units; with the
+//          wider camera a box covers 1/k of the ndc width it did, so small objects went k times sooner. Right after the setup stores
+//          1000, 1000 (`str x8, [x0, #0xd0]`, three places: the setup makes a screen-area culler for three of its five passes) the width becomes 1000k, which both the lifted and native tests read.
+void hook_cull_area(::Ctx* c, uint64_t, void*) {
+    const uint64_t o = c->x[0];
+    if (!mem::is_mapped(o + 0xd0, 8) || rdv<int32_t>(o + 0xd0) != 1000 || rdv<int32_t>(o + 0xd4) != 1000) return;
+    wrv<int32_t>(o + 0xd0, static_cast<int32_t>(std::lround(1000.0 * ws().k)));
+    if (first(kCCull)) NXLOG_I(kTag, "ultrawide: small-object cull screen 1000 x 1000 -> %d x 1000", rdv<int32_t>(o + 0xd0));
+}
+
+// battle popups  the damage / heal / blaze popups over units (0x18f3760; the off-screen indicator above is the same function) are clamped
+//          into a box (1920 - w) / 2 either side of the centre and hidden past (w + 1920) / 2, both from s13 = 1920; their x is widened
+//          (kEdgeMarker), so popups over units in the side bands were pinned to the 16:9 edge or hidden: s13 becomes 1920k.
+void hook_popup_box(::Ctx* c, uint64_t, void*) {
+    c->v[13].f[0] *= ws().k;
+    if (first(kCPopup)) NXLOG_I(kTag, "ultrawide: battle popups clamped to the output's width (%.0f layout units)", c->v[13].f[0]);
+}
+// spot info  the world map's spot info (0x16924a0: pins, HP, cost) is hidden outside x -300..2220 and faded by min(|x - 960| / 960, 1), x
+//          from the widened 0xa7f080: the bounds move out by 960 (k - 1), the fade's 960 becomes 960k.
+void hook_spot_info_lo(::Ctx* c, uint64_t, void*) { c->v[1].f[0] -= 960.0f * (ws().k - 1.0f); }
+void hook_spot_info_hi(::Ctx* c, uint64_t, void*) { c->v[1].f[0] += 960.0f * (ws().k - 1.0f); }
+void hook_spot_info_fade(::Ctx* c, uint64_t, void*) {
+    c->v[1].f[0] *= ws().k;
+    if (first(kCSpotInfo)) NXLOG_I(kTag, "ultrawide: world map spot info shown and faded across the output's width");
+}
+
+// ---- HUD at the output's edges: [fefw] ultrawide_hud = centre (default) | edges | 21:9 ------------------------------------------------------
+// The UI projection keeps every layout in the centred 16:9 area. With `edges` the HUD's pieces on the left and right of its layouts move out
+// to the output's edges, d = 960 (kh - 1) layout units (kh = k; with `21:9` kh = min(k, 4/3), the edges of a centred 21:9 area); menus,
+// dialogs and talk stay centred. Ideas (where to look, moving a HUD's side pieces by half the extra width) from the Super Ultrawide 32:9 mod;
+// it has no licence, so no code or tables are taken: the layout list, the side rule and the hooks here are this port's own.
+//   names      every game layout is set up by 0x1389280 (x0 = the ui::Layout, x2 = its name, a C string); a layout whose name is on the
+//              HUD list is noted there, before its pane tree exists.
+//   sides      after Build (0x1389ba8: x19 = the ui::Layout, its root pane at +0xb0) the root's children are noted; then, every 15 frames
+//              until decided, each gets a side from where its visible subtree was really drawn last frame (the panes' global matrices,
+//              since the game and its animations place many pieces at run time): see hud_classify. Children the game adds to the root
+//              later join; panes added deeper (the battle HUD's damage popups) move with their parent or stay.
+//   shift      once a frame per layout, in nn::ui2d::Layout::Calculate (0x57c5f4, before the root's Calculate; x19 = the nn::ui2d::Layout,
+//              the ui::Layout's + 0x98) each moved pane's translate x becomes the game's value -/+ d and the pane is marked for a new
+//              matrix (+0x58 bit 4). The game's value is taken again whenever the pane holds another than ours (an animation or the game
+//              wrote it), so nothing is compounded. Children, the scissor pane, hit tests and help mode read the global matrix and follow.
+//              (A hook in the matrix build itself, 0x58ea40, would run for every pane every frame.)
+//   help       the help balloon's clamp (0x18d9860: its left edge against -960, its right against 960, in layout units) and the help
+//              cursor's (0x18e2ea0: x between the bounds at +0x10c / +0x114) reach the moved pieces while a HUD layout is up.
+//   end        the ui::Layout's destructor (0x1388fc0) forgets its panes.
+// [fefw] ultrawide_hud_layouts replaces the built-in list (comma separated, for tests); [fefw] ultrawide_hud_log = N logs N census lines
+// (each layout built, each root child's name, rect, origin bits and side).
+const char* const kHudLayouts[] = {"Battle_UnitInfoSimple", "Battle_TerrainInfo", "Common_MiniMap",  "Battle_MiniMap_Base",
+                                   "Battle_BlazeGaugeInfo", "Common_MouseGuide",  "Common_Footer",   "Hub_MiniMap",
+                                   "Common_Schedule",       "Common_FirstSpotInfo", "Hub_UI",          "Battle_CmdBtl_UI",
+                                   "Battle_CmdBtl_Footer",  "Common_UnitCommand",   "Title",           "Title_TopMenu"};
+// Root children never moved nor opened, whatever their side: Hub_UI's N_AccessPoint holds the access point and name popups over people
+// and objects, placed by the widened world-to-screen (moving them pulled them off their owners); the hub's party panel and quest tracker
+// are its other root children.
+const char* const kHudKeep[] = {"N_AccessPoint"};
+// Root children held in place in one layout only: exploration's Battle_CmdBtl_UI keeps its destination bar (and the quest tracker by it)
+// with the 3D view (Kai) and the clash's enemy panel (N_Enemy, its leader line points at the enemy in the 3D view), while the party panel
+// and the other clash pieces move; its footer (Battle_CmdBtl_Footer) moves its key help buttons (L_KeyHelp*, Auto-Battle and Skip to
+// Conclusion) and keeps its backdrop, wider than the screen. The title menu (Title_TopMenu) moves its menu, cursor and help (IO) and
+// keeps its backdrop part (L_Bg: the dark panel, already widened to the left edge, and its circles); the title screen (Title) moves its
+// version text (T_Version, right-aligned at 920) to the right edge, its centred logo and prompts stay: Title's one root child (N_IO) is
+// opened by name and its centred pieces held by name, so whichever of them is drawn first (an In animation) cannot carry the rest along.
+// An entry names a root child, or with `deep` a pane at any depth; `open` opens it (its children decide) instead of holding it, and the
+// pieces under an opened entry are judged only at rest (they and their parents at scale 1 and full alpha, so not mid-way through an In
+// animation; a piece never at rest stays centred).
+struct HudHold {
+    const char* layout;
+    const char* pane;
+    bool open = false;
+    bool deep = false;
+};
+constexpr HudHold kHudHold[] = {{"Battle_CmdBtl_UI", "N_DestinationBar"}, {"Battle_CmdBtl_UI", "N_Enemy"}, {"Battle_CmdBtl_Footer", "L_Bg"},
+                                {"Title_TopMenu", "L_Bg"},
+                                {"Title", "N_IO", true},          {"Title", "N_TitleLogo", false, true},
+                                {"Title", "N_KeyHelp", false, true}, {"Title", "T_Previlefe", false, true}};
+// HUD layouts moved as one piece (their root pane) once any of their pieces has a side: a minimap's map art is a large picture under a
+// scissor that reaches across the centre, so its pieces must not be judged one by one.
+const char* const kWholeLayouts[] = {"Hub_MiniMap", "Common_MiniMap", "Battle_MiniMap_Base"};
+// Layouts whose 1920x1080 Bg under the root is a backdrop that fills, not the Stats / roster frame (keep_16_9).
+const char* const kBackdropBgLayouts[] = {"Common_GuideTopMenu"};
+// Layouts zoomed as one piece with `[fefw] ultrawide_images = fill` (their root pane scaled by k about the centre, so a full-screen frame
+// and the pieces placed in it stay together; the frame is not zoomed again by the full-screen picture rule): the Perch quiz (#357).
+const char* const kZoomLayouts[] = {"Hub_PerchQuestion"};
+constexpr uint64_t kLayoutRoot = 0xb0;            // ui::Layout: the root pane, after Build
+constexpr uint64_t kUiToNnLayout = 0x98;          // ui::Layout: its nn::ui2d::Layout
+constexpr uint64_t kPaneChildHead = 0x20;         // nn::ui2d::Pane: the child list's sentinel node; [+0x28] the first node, a node = child + 8
+constexpr uint64_t kPaneTranslate = 0x30;         // f32 x, y, z
+constexpr uint64_t kPaneScale = 0x48;             // f32 x, y
+constexpr uint64_t kPaneFlags = 0x58;             // u8: bit 0 visible, bit 4 the global matrix is to be rebuilt
+
+struct Hud {
+    float d = 0.0f;                               // layout units a side (0: the HUD option is off)
+    float zoom = 0.0f;                            // the zoom of kZoomLayouts (0: off)
+    std::vector<std::string> names;
+    std::atomic<int> log_left{0};
+    std::atomic<int> live{0};                     // HUD layouts with moved panes
+    std::atomic<int> tracked{0};                  // layouts this code looks at in Calculate
+    std::atomic<uint64_t> zoom_roots[4] = {};     // root panes of zoomed layouts (for widen_pane)
+    bool slice = false;                           // kZoomLayouts drawn in three slices instead of zoomed (hud_slice_layout)
+    std::mutex mu;
+    struct Cand {
+        uint64_t pane;
+        int depth;
+        uint64_t parent = 0;                      // to tell a pane the game destroyed (it leaves its parent's child list)
+        int side = 0;                             // -1 left, 1 right, 0 not yet known, 2 stays (opened or centred)
+        float game = 0.0f, ours = 0.0f;           // the translate x the game set, and ours
+        bool set = false;
+        bool settle = false;                      // under a kHudHold `open` entry: judged only at rest
+    };
+    struct Owned {
+        uint64_t layout;                          // the ui::Layout
+        uint64_t root = 0;
+        bool zoom = false;
+        bool whole = false;                       // moved as one piece (kWholeLayouts)
+        const char* only = nullptr;               // kHudHold: the layout's name there (some panes are held or opened)
+        float root_game = 0.0f, root_ours = 0.0f; // its root's translate x, the game's and ours
+        bool root_set = false;
+        bool census = false;                      // not on a list: logged once, then dropped
+        uint32_t frames = 0;
+        float game_sx = 0.0f, game_sy = 0.0f, ours_sx = 0.0f, ours_sy = 0.0f;
+        bool zoom_set = false;
+        std::vector<Cand> cands;
+        bool sided() const {
+            for (const auto& c : cands)
+                if (c.side == -1 || c.side == 1) return true;
+            return false;
+        }
+    };
+    std::vector<Owned> owned;
+    struct Pending {
+        uint64_t layout;
+        bool zoom, census, whole, backdrop;
+        const char* only;
+    };
+    std::vector<Pending> pending;                 // layouts noted at setup, before their Build
+    std::atomic<uint64_t> backdrop_roots[4] = {}; // root panes of kBackdropBgLayouts
+};
+Hud& hd() {
+    static Hud h;
+    return h;
+}
+bool hud_log() { return hd().log_left.load(std::memory_order_relaxed) > 0 && hd().log_left.fetch_sub(1) > 0; }
+void hud_counts(Hud& H) {                         // under mu
+    int live = 0;
+    for (const auto& o : H.owned) live += o.sided() ? 1 : 0;
+    H.live.store(live, std::memory_order_relaxed);
+    H.tracked.store(static_cast<int>(H.owned.size()), std::memory_order_relaxed);
+}
+// a pane under a zoomed layout's root (walks up at most 16 parents; only asked for full-screen and edge pictures)
+bool root_is_backdrop_layout(uint64_t root) {
+    for (const auto& r : hd().backdrop_roots)
+        if (r.load(std::memory_order_relaxed) == root) return true;
+    return false;
+}
+bool hud_zoomed(uint64_t pane) {
+    Hud& H = hd();
+    if (H.zoom <= 0.0f) return false;
+    for (int i = 0; i < 16 && guest_ptr(pane); ++i, pane = rdv<uint64_t>(pane + kPaneParent))
+        for (const auto& r : H.zoom_roots)
+            if (r.load(std::memory_order_relaxed) == pane) return true;
+    return false;
+}
+
+void hook_hud_setup(::Ctx* c, uint64_t, void*) {
+    Hud& H = hd();
+    const uint64_t layout = c->x[0], name = c->x[2];
+    if (!guest_ptr(layout) || !name || !mem::is_mapped(name, 1)) return;
+    char buf[48] = {};
+    for (size_t i = 0; i + 1 < sizeof buf && mem::is_mapped(name + i, 1); ++i) {
+        buf[i] = rdv<char>(name + i);
+        if (!buf[i]) break;
+    }
+    const bool listed = H.d > 0.0f && std::find(H.names.begin(), H.names.end(), std::string(buf)) != H.names.end();
+    bool zoom = false;
+    if (H.zoom > 0.0f)
+        for (const char* z : kZoomLayouts) zoom = zoom || std::strcmp(z, buf) == 0;
+    bool whole = false, backdrop = false;
+    for (const char* n : kWholeLayouts) whole = whole || (listed && std::strcmp(n, buf) == 0);
+    for (const char* n : kBackdropBgLayouts) backdrop = backdrop || std::strcmp(n, buf) == 0;
+    const bool census = !listed && !zoom && H.log_left.load(std::memory_order_relaxed) > 0;
+    if (hud_log())
+        NXLOG_I(kTag, "ultrawide_hud: layout '%s' (0x%llx) %s", buf, static_cast<unsigned long long>(layout),
+                listed ? (whole ? "is HUD (one piece)" : "is HUD") : zoom ? "zoomed as one piece" : "stays");
+    if (!listed && !zoom && !census && !backdrop) return;
+    std::lock_guard<std::mutex> lk(H.mu);
+    for (const auto& p : H.pending)
+        if (p.layout == layout) return;
+    const char* only = nullptr;
+    for (const auto& h : kHudHold)
+        if (listed && std::strcmp(h.layout, buf) == 0) only = h.layout;
+    H.pending.push_back(Hud::Pending{layout, zoom, census, whole, backdrop, only});
+}
+
+// The pane is still in the parent's child list (a moved pane the game destroyed, its memory perhaps reused, is not written to).
+bool hud_still_child(uint64_t parent, uint64_t pane) {
+    if (!guest_ptr(parent) || rdv<uint64_t>(pane + kPaneParent) != parent) return false;
+    const uint64_t head = parent + kPaneChildHead;
+    uint64_t node = rdv<uint64_t>(head + 8);
+    for (int n = 0; node && node != head && n < 256; ++n, node = rdv<uint64_t>(node + 8))
+        if (node - 8 == pane) return true;
+    return false;
+}
+
+// The game's UI fade (0x159dca0 with no pane name, used by the exploration UI and its footer) puts every root child of a layout under a
+// pane named "__NewRoot__" it adds to the root (the loop at 0x159e6cc), drives that pane's translate, scale and alpha every frame
+// (0x159da88), and at the end moves the children back to the root (0x159db40), leaving "__NewRoot__" there empty.
+constexpr char kFadeRoot[] = "__NewRoot__";
+bool hud_fade_root(const Hud::Owned& o, uint64_t pane) { return rdv<uint64_t>(pane + kPaneParent) == o.root && pane_named(pane, kFadeRoot); }
+
+void hud_add_children(Hud::Owned& o, uint64_t parent, int depth, bool settle = false) {
+    const uint64_t head = parent + kPaneChildHead;
+    if (!mem::is_mapped(head, 0x10)) return;
+    uint64_t node = rdv<uint64_t>(head + 8);
+    for (int n = 0; node && node != head && n < 256; ++n, node = rdv<uint64_t>(node + 8)) {
+        const uint64_t pane = node - 8;
+        if (!guest_ptr(pane) || !mem::is_mapped(pane, 0xd0)) return;
+        if (depth == 0 && parent == o.root && hud_fade_root(o, pane)) {   // the fade's pane: never moved nor opened; its children are root pieces
+            bool held = false;
+            for (auto& c : o.cands)
+                if (c.pane == pane) held = true, c.side = 3;   // also an entry left by a destroyed piece at the same address
+            if (!held) {
+                Hud::Cand c{pane, 0};
+                c.parent = parent;
+                c.side = 3;
+                o.cands.push_back(c);
+            }
+            hud_add_children(o, pane, 0, false);
+            continue;
+        }
+        bool known = false;
+        for (const auto& c : o.cands) known = known || c.pane == pane;
+        if (!known) {
+            Hud::Cand c{pane, depth};
+            c.parent = parent;
+            c.settle = settle;
+            bool open = false;
+            if (depth == 0)
+                for (const char* k : kHudKeep)
+                    if (pane_named(pane, k)) c.side = 3;
+            if (o.only)
+                for (const auto& h : kHudHold)
+                    if ((depth == 0 || h.deep) && std::strcmp(h.layout, o.only) == 0 && pane_named(pane, h.pane))
+                        c.side = h.open ? 2 : 3, open = h.open;
+            if (depth == 0 && hud_log()) {
+                char nm[25];
+                pane_name(pane, nm);
+                NXLOG_I(kTag, "ultrawide_hud: root child '%s' of layout 0x%llx %s", nm, static_cast<unsigned long long>(o.layout),
+                        c.side == 3 ? "held in place" : open ? "opened by name" : "to be judged");
+            }
+            o.cands.push_back(c);
+            if (open && depth < 3) hud_add_children(o, pane, depth + 1, true);
+        }
+    }
+}
+
+void hook_hud_built(::Ctx* c, uint64_t, void*) {
+    Hud& H = hd();
+    const uint64_t layout = c->x[19];
+    std::lock_guard<std::mutex> lk(H.mu);
+    auto it = H.pending.begin();
+    while (it != H.pending.end() && it->layout != layout) ++it;
+    if (it == H.pending.end()) return;
+    const Hud::Pending p = *it;
+    H.pending.erase(it);
+    const uint64_t root = rdv<uint64_t>(layout + kLayoutRoot);
+    if (!guest_ptr(root)) return;
+    if (p.backdrop) {
+        for (auto& r : H.backdrop_roots) {
+            uint64_t z = 0;
+            if (r.compare_exchange_strong(z, root)) break;
+        }
+        if (!p.zoom && !p.census) return;         // only noted for keep_16_9; forgotten at its destructor
+    }
+    Hud::Owned own{layout, root, p.zoom, p.whole};
+    own.census = p.census;
+    own.only = p.only;
+    if (!p.zoom) hud_add_children(own, root, 0);
+    if (p.zoom)
+        for (auto& r : H.zoom_roots) {
+            uint64_t z = 0;
+            if (r.compare_exchange_strong(z, root)) break;
+        }
+    H.owned.push_back(std::move(own));
+    hud_counts(H);
+}
+
+void slice_forget(uint64_t layout);   // the Perch quiz frame (below): its layout is going
+void hook_hud_layout_dtor(::Ctx* c, uint64_t, void*) {
+    Hud& H = hd();
+    const uint64_t layout = c->x[0];
+    std::lock_guard<std::mutex> lk(H.mu);
+    if (guest_ptr(layout))
+        if (const uint64_t root = rdv<uint64_t>(layout + kLayoutRoot))
+            for (auto& r : H.backdrop_roots) {
+                uint64_t z = root;
+                r.compare_exchange_strong(z, 0);
+            }
+    H.pending.erase(std::remove_if(H.pending.begin(), H.pending.end(), [&](const Hud::Pending& p) { return p.layout == layout; }), H.pending.end());
+    for (const auto& o : H.owned)
+        if (o.layout == layout && o.zoom) {
+            for (auto& r : H.zoom_roots) {
+                uint64_t z = o.root;
+                r.compare_exchange_strong(z, 0);
+            }
+            slice_forget(layout);
+        }
+    H.owned.erase(std::remove_if(H.owned.begin(), H.owned.end(), [&](const Hud::Owned& o) { return o.layout == layout; }), H.owned.end());
+    hud_counts(H);
+}
+
+// The box, in layout units, that a pane's visible subtree was drawn in last frame (from the global matrices the game built), less dx.
+// Leaves of at most 30 x 30 (null panes) are left out. Returns false when nothing visible was drawn.
+struct Box {
+    float l = 1e9f, r = -1e9f;
+    int n = 0;
+};
+void hud_box(uint64_t pane, int depth, Box& b, int& budget) {
+    if (--budget < 0 || !guest_ptr(pane) || !mem::is_mapped(pane, 0xd0) || !(rdv<uint8_t>(pane + kPaneFlags) & 1)) return;
+    const uint64_t head = pane + kPaneChildHead;
+    uint64_t node = rdv<uint64_t>(head + 8);
+    const bool leaf = !node || node == head;
+    const float pw = rdv<float>(pane + kPaneSize), ph = rdv<float>(pane + kPaneSize + 4);
+    if (leaf && pw > 0.0f && (pw > 30.5f || ph > 30.5f)) {
+        const float m00 = std::fabs(rdv<float>(pane + kPaneGlbMtx)), m03 = rdv<float>(pane + kPaneGlbMtx + 0xc);
+        const int o = rdv<uint8_t>(pane + kPaneBase) & 3;
+        const float left = m03 + m00 * (o == 1 ? 0.0f : o == 2 ? -pw : -0.5f * pw);
+        if (std::isfinite(left) && m00 > 0.0f) {
+            b.l = std::min(b.l, left);
+            b.r = std::max(b.r, left + m00 * pw);
+            ++b.n;
+        }
+    }
+    if (depth > 12) return;
+    for (int n = 0; node && node != head && n < 256; ++n, node = rdv<uint64_t>(node + 8)) hud_box(node - 8, depth + 1, b, budget);
+}
+
+// Sides are decided where the pieces really are on screen, not from the authored tree: the game and its animations place many of them
+// at run time (the hub minimap's root children are all at x 0 after Build). Every 15 frames each root child not yet decided gets the box
+// its visible subtree was drawn in: wholly left of the centre and reaching past -480 is left, the mirror right; a box across the centre
+// opens the pane (its children decide, three levels); anything else stays; nothing drawn waits. Children added to the root later join;
+// a moved pane that leaves its parent (destroyed) is dropped, except a root piece the game's fade moves into its "__NewRoot__" and
+// back, which is followed (hook_hud_calc). A piece under that pane waits while the fade has it moved or scaled.
+// The pane and its parents up to the layout's root at scale 1 and full alpha (u8 at +0x59): not mid-way through an In animation.
+bool hud_at_rest(const Hud::Owned& o, uint64_t pane) {
+    for (int i = 0; i < 8 && guest_ptr(pane) && pane != o.root; ++i, pane = rdv<uint64_t>(pane + kPaneParent))
+        if (!mem::is_mapped(pane, 0xd0) || rdv<float>(pane + kPaneScale) != 1.0f || rdv<float>(pane + kPaneScale + 4) != 1.0f ||
+            rdv<uint8_t>(pane + 0x59) != 255)
+            return false;
+    return true;
+}
+
+void hud_classify(Hud& H, Hud::Owned& o) {
+    hud_add_children(o, o.root, 0);
+    const size_t count = o.cands.size();
+    for (size_t i = 0; i < count; ++i) {
+        if (o.cands[i].side != 0) continue;
+        const Hud::Cand c0 = o.cands[i];          // a copy: hud_add_children may grow the vector
+        if (c0.depth == 0 && guest_ptr(c0.pane)) {   // under the fade's "__NewRoot__" while it is moved or scaled: not where it rests
+            const uint64_t up = rdv<uint64_t>(c0.pane + kPaneParent);
+            if (up != o.root && guest_ptr(up) && hud_fade_root(o, up) &&
+                (rdv<float>(up + kPaneTranslate) != 0.0f || rdv<float>(up + kPaneScale) != 1.0f))
+                continue;
+        }
+        if (c0.settle && !hud_at_rest(o, c0.pane)) continue;
+        Box b;
+        int budget = 512;
+        hud_box(c0.pane, 0, b, budget);
+        if (!b.n) {
+            if (c0.depth == 0 && o.frames % 600 == 2 && hud_log()) {   // a root child still waiting: why (hidden, or nothing drawable)
+                char nm[25];
+                pane_name(c0.pane, nm);
+                NXLOG_I(kTag, "ultrawide_hud: '%s' (layout 0x%llx) not drawn yet (visible %d)", nm, static_cast<unsigned long long>(o.layout),
+                        rdv<uint8_t>(c0.pane + kPaneFlags) & 1);
+            }
+            continue;
+        }
+        const float shift = (c0.set ? c0.ours - c0.game : 0.0f) + (o.root_set ? o.root_ours - o.root_game : 0.0f);
+        b.l -= shift;
+        b.r -= shift;
+        int side = 2;
+        if (b.r <= 10.0f && b.l < -480.0f) side = -1;
+        else if (b.l >= -10.0f && b.r > 480.0f) side = 1;
+        const bool opened = side == 2 && b.l < 0.0f && b.r > 0.0f && c0.depth < 3;   // across the centre: its children decide
+        o.cands[i].side = side;
+        if (opened) hud_add_children(o, c0.pane, c0.depth + 1, c0.settle);
+        const Hud::Cand& c = o.cands[i];
+        if (hud_log()) {
+            char nm[25];
+            pane_name(c.pane, nm);
+            NXLOG_I(kTag, "ultrawide_hud: %*s'%s' drawn x %.0f..%.0f (%d panes): %s", c.depth * 2, "", nm, b.l, b.r, b.n,
+                    c.side < 0 ? "to the left edge" : c.side == 1 ? "to the right edge" : opened ? "opened" : "stays");
+        }
+        if ((c.side == -1 || c.side == 1) && first(kCHud))
+            NXLOG_I(kTag, "ultrawide_hud: HUD pieces moved %.0f layout units out to the edges", H.d);
+    }
+}
+
+// census (with ultrawide_hud_log): one line per root child of a layout on no list, once it has drawn, and every picture at least 1500
+// layout units wide under it (name, parent, size, vtable): which layout a piece of the screen belongs to, for the lists above.
+void hud_census_walk(uint64_t pane, int depth, int& budget) {
+    if (--budget < 0 || !guest_ptr(pane) || !mem::is_mapped(pane, 0xd0)) return;
+    const float pw = rdv<float>(pane + kPaneSize), m00 = std::fabs(rdv<float>(pane + kPaneGlbMtx));
+    if (pw * m00 >= 1500.0f && hud_log()) {
+        char nm[25], pn[25];
+        pane_name(pane, nm);
+        pane_name(rdv<uint64_t>(pane + kPaneParent), pn);
+        NXLOG_I(kTag, "ultrawide_hud:   wide pane '%s' under '%s' %.0fx%.0f scale %.2f at %.0f,%.0f vtable 0x%llx visible %d", nm, pn, pw,
+                rdv<float>(pane + kPaneSize + 4), m00, rdv<float>(pane + kPaneGlbMtx + 0xc), rdv<float>(pane + kPaneGlbMtx + 0x1c),
+                static_cast<unsigned long long>(rdv<uint64_t>(pane) - ws().base), rdv<uint8_t>(pane + kPaneFlags) & 1);
+    }
+    if (depth > 12) return;
+    const uint64_t head = pane + kPaneChildHead;
+    uint64_t node = rdv<uint64_t>(head + 8);
+    for (int n = 0; node && node != head && n < 256; ++n, node = rdv<uint64_t>(node + 8)) hud_census_walk(node - 8, depth + 1, budget);
+}
+bool hud_census(Hud::Owned& o) {                  // true: done (logged at its 30th frame and again at its 600th: pieces come later)
+    if (o.frames != 30 && o.frames != 600) return false;
+    const uint64_t head = o.root + kPaneChildHead;
+    uint64_t node = rdv<uint64_t>(head + 8);
+    for (int n = 0; node && node != head && n < 64; ++n, node = rdv<uint64_t>(node + 8)) {
+        Box b;
+        int budget = 512;
+        hud_box(node - 8, 0, b, budget);
+        if (b.n && hud_log()) {
+            char nm[25];
+            pane_name(node - 8, nm);
+            NXLOG_I(kTag, "ultrawide_hud: census layout 0x%llx: '%s' drawn x %.0f..%.0f (%d panes)", static_cast<unsigned long long>(o.layout), nm,
+                    b.l, b.r, b.n);
+        }
+    }
+    int budget = 1024;
+    hud_census_walk(o.root, 0, budget);
+    return o.frames >= 600;
+}
+
+// ---- the Perch quiz frame in three slices ---------------------------------------------------------------------------------------------------
+// With `fill` the quiz layout (kZoomLayouts) was zoomed by k as one piece, so its frame (one 2560x1440 picture 'Bg' at scale 0.75, the
+// ornaments on its sides) covered the screen but lost its top and bottom (#357 follow-up: "stretched vertically"). Instead the frame is
+// drawn at its own height in three slices: its left and right kSliceSide of the texture unscaled at the output's edges, the middle (open,
+// the scene shows through) stretched between them; the orbs on the left ornament (N_Icon) and the key guide (L_Key) move out with the left
+// slice. nn::ui2d draws a picture from a per-frame constant block (model-view at +0x40, the first texture's corner UVs at +0xe0, four
+// vec4: top-left, top-right, bottom-left, bottom-right) the material's offset (+0x30) names in the draw info's ring (Calculate's 0x58bda0
+// allocates it): at Calculate's end two more blocks are taken from the same ring and edited, and the pane's DrawSelf is called once more
+// for each with the material pointing at it. This port's own.
+constexpr float kSliceSide = 0.30f;               // of the frame's width, each side kept unscaled (the ornaments)
+constexpr uint64_t kPaneMaterial = 0xd8;          // nn::ui2d::Picture: its material
+constexpr uint64_t kMatBlock = 0x30;              // nn::ui2d::Material: u32, this frame's constant block offset in the ring
+constexpr uint64_t kMatExtra = 0x38;              // ... the user shader's block sizes ([+0] extra bytes after 0x230), or null
+constexpr uint64_t kInfoRes = 0xc8;               // the draw info's graphics resource (ring at +0x38 / +0x40 / +0x48 / +0x18)
+constexpr uint64_t kInfoAlign = 0xb8;             // ... its device ([+0x68] the constant buffer alignment)
+constexpr const char* kSliceMove[] = {"N_Icon", "L_Key"};
+constexpr uint32_t kSliceMark = 0xffffffffu;     // put in the material's block offset before Calculate: still there after it, no block was taken
+constexpr int kSliceGiveUp = 20;                  // layout Calculates without the frame found, or the Calculate-end hook never run, before zooming
+constexpr int kSliceFailUp = 240;                 // frame Calculates in a row that took a block and made no slices (not 16:9 on screen, ring full)
+struct Slice {
+    std::mutex mu;
+    std::atomic<uint64_t> hot{0};                 // = pane, read without the lock by the hooks every picture runs through
+    std::atomic<bool> end_seen{false};            // the Calculate-end hook has run for some picture (it is in the lifted game code)
+    uint64_t layout = 0;                          // the quiz layout this follows (one at a time; another one is zoomed)
+    uint64_t pane = 0;                            // the frame ('Bg' under its root)
+    uint32_t pre = 0;                             // the material's block offset before this Calculate
+    bool marked = false;                          // ... and kSliceMark put there
+    uint32_t mid = 0, side[2] = {};               // this frame's blocks: the game's (now the middle) and the left and right slices
+    bool ready = false;                           // this frame is drawn in slices
+    bool shown = false;                           // the last Calculate made slices: the orbs and key guide go out with the left one
+    int misses = 0;                               // layout Calculates in a row with no frame, or before the end hook has ever run
+    int fails = 0;                                // frame Calculates in a row that took a block and made no slices
+    bool zoomed = false;                          // given up: the quiz zoomed as one piece (hud_apply_zoom)
+    float game[2] = {}, ours[2] = {};             // kSliceMove: the translate x the game set, and ours
+    uint64_t moved[2] = {};
+    bool logged = false, dumped = false;
+};
+Slice& slc() {
+    static Slice s;
+    return s;
+}
+
+void slice_forget(uint64_t layout) {
+    Slice& S = slc();
+    std::lock_guard<std::mutex> lk(S.mu);
+    if (S.layout != layout) return;
+    S.hot.store(0, std::memory_order_relaxed);
+    S.layout = S.pane = 0, S.marked = S.ready = S.shown = S.zoomed = false, S.misses = S.fails = 0, S.moved[0] = S.moved[1] = 0;
+}
+
+void hud_apply_zoom(Hud& H, Hud::Owned& o);   // below
+// The quiz layout's Calculate (under H.mu, before its root pane's): finds the frame, and moves the orbs and key guide out with the left
+// slice while the frame is drawn in slices; puts them back otherwise. Another quiz layout at the same time, a frame not found, or one
+// that makes no slices for kSliceGiveUp Calculates (hooks not in the lifted game code, another layout from a mod) is zoomed as before.
+// The orbs and key guide out with the left slice (out) or where the game put them, following the game's own writes (under S.mu).
+void slice_place(Slice& S, bool out) {
+    const float d = 960.0f * (ws().k - 1.0f);
+    for (int i = 0; i < 2; ++i) {
+        const uint64_t pane = S.moved[i];
+        if (!guest_ptr(pane) || !mem::is_mapped(pane, 0xd0) || !pane_named(pane, kSliceMove[i])) continue;
+        const float cur = rdv<float>(pane + kPaneTranslate);
+        if (cur != S.ours[i]) S.game[i] = cur;
+        S.ours[i] = out ? S.game[i] - d : S.game[i];
+        if (cur != S.ours[i]) {
+            wrv<float>(pane + kPaneTranslate, S.ours[i]);
+            wrv<uint8_t>(pane + kPaneFlags, rdv<uint8_t>(pane + kPaneFlags) | 0x10);
+        }
+    }
+}
+
+void slice_give_up(Slice& S, const char* why) {   // under S.mu: this layout zoomed from now on, the orbs back where the game put them
+    slice_place(S, false);
+    S.zoomed = true, S.pane = 0, S.shown = S.ready = false;
+    S.hot.store(0, std::memory_order_relaxed);
+    NXLOG_W(kTag, "ultrawide: the Perch quiz's frame %s: the quiz zoomed as one piece instead", why);
+}
+
+// The quiz layout's Calculate (under H.mu, before its root pane's): finds the frame (a root child, or under the game's UI fade pane), and
+// keeps the orbs and key guide where the last frame put them (the frame's Calculate end, which runs before theirs, decides each frame).
+// Another quiz layout at the same time, or a frame that is not found or makes no slices (hooks not in the lifted game code, a mod's
+// layout), is zoomed as before.
+void hud_slice_layout(Hud& H, Hud::Owned& o) {
+    Slice& S = slc();
+    std::unique_lock<std::mutex> lk(S.mu);
+    if (!S.layout) S.layout = o.layout;
+    if (S.layout != o.layout || S.zoomed) {
+        lk.unlock();
+        hud_apply_zoom(H, o);
+        return;
+    }
+    if (o.zoom_set) {                             // zoomed while another quiz layout had the slices: the game's scale back
+        wrv<float>(o.root + kPaneScale, o.game_sx);
+        wrv<float>(o.root + kPaneScale + 4, o.game_sy);
+        wrv<uint8_t>(o.root + kPaneFlags, rdv<uint8_t>(o.root + kPaneFlags) | 0x10);
+        o.zoom_set = false;
+    }
+    uint64_t bg = 0;
+    auto scan = [&](uint64_t parent, auto& self, int depth) -> void {
+        const uint64_t head = parent + kPaneChildHead;
+        uint64_t node = rdv<uint64_t>(head + 8);
+        for (int n = 0; node && node != head && n < 64; ++n, node = rdv<uint64_t>(node + 8)) {
+            const uint64_t pane = node - 8;
+            if (!guest_ptr(pane) || !mem::is_mapped(pane, 0xd0)) break;
+            if (depth == 0 && hud_fade_root(o, pane)) self(pane, self, 1);
+            if (pane_named(pane, "Bg")) bg = pane;
+            for (int i = 0; i < 2; ++i)
+                if (pane_named(pane, kSliceMove[i]) && S.moved[i] != pane) {
+                    S.moved[i] = pane;
+                    S.game[i] = S.ours[i] = rdv<float>(pane + kPaneTranslate);
+                }
+        }
+    };
+    scan(o.root, scan, 0);
+    slice_place(S, S.shown);
+    if (bg != S.pane) S.pane = bg, S.ready = false, S.hot.store(bg, std::memory_order_relaxed);
+    // the end hook never runs (not in the lifted game code), or the frame is not found
+    S.misses = S.end_seen.load(std::memory_order_relaxed) && bg ? 0 : S.misses + 1;
+    if (S.misses >= kSliceGiveUp) slice_give_up(S, bg ? "is never calculated by the hooked code" : "is not found");
+    else if (S.fails >= kSliceFailUp) slice_give_up(S, "made no slices for a while");
+}
+
+// A constant block of `size` bytes from the draw info's ring, as 0x58bda0 takes one; false when the ring is full.
+bool slice_take(uint64_t res, uint64_t size, uint32_t* off) {
+    const uint8_t fl = rdv<uint8_t>(res);
+    uint64_t old, now, base;
+    if (fl & 1) {                                 // shared by threads: the cursor and its base are behind pointers, the add atomic
+        const uint64_t pc = rdv<uint64_t>(res + 0x40), pb = rdv<uint64_t>(res + 0x48);
+        if (!guest_ptr(pc) || !guest_ptr(pb)) return false;
+        old = __atomic_fetch_add(reinterpret_cast<uint64_t*>(pc), size, __ATOMIC_SEQ_CST);
+        now = __atomic_load_n(reinterpret_cast<uint64_t*>(pc), __ATOMIC_ACQUIRE);
+        base = __atomic_load_n(reinterpret_cast<uint64_t*>(pb), __ATOMIC_ACQUIRE);
+    } else {
+        old = rdv<uint64_t>(res + 0x40);
+        now = old + size;
+        wrv<uint64_t>(res + 0x40, now);
+        base = rdv<uint64_t>(res + 0x48);
+        if (fl & 2) {
+            *off = static_cast<uint32_t>(old);
+            return true;
+        }
+    }
+    if (base + now > rdv<uint64_t>(res + 0x18)) return false;   // the game would wrap to 0 here; the slices are left out instead
+    *off = static_cast<uint32_t>(old);
+    return true;
+}
+
+// Picture::Calculate after its LoadMtx (hook_picture_calc): the frame's block offset before Calculate takes this frame's.
+// Calculate writes the offset of the block it takes (0x58bda0); when it takes none (0x58fd20: not drawn), the mark is still there after it.
+void slice_before_calc(uint64_t pane) {
+    Slice& S = slc();
+    // the mark only once the end hook is known to run: never left for DrawSelf to bind
+    if (!hd().slice || !pane || pane != S.hot.load(std::memory_order_relaxed) || !S.end_seen.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lk(S.mu);
+    if (pane != S.pane) return;
+    const uint64_t mat = rdv<uint64_t>(pane + kPaneMaterial);
+    if (!guest_ptr(mat)) return;
+    S.pre = rdv<uint32_t>(mat + kMatBlock);
+    wrv<uint32_t>(mat + kMatBlock, kSliceMark);
+    S.marked = true;
+    S.ready = false;
+}
+
+void hook_slice_calc_end(::Ctx* c, uint64_t, void*) {
+    Slice& S = slc();
+    const uint64_t pane = c->x[19], info = c->x[20];
+    if (!S.end_seen.load(std::memory_order_relaxed)) S.end_seen.store(true, std::memory_order_relaxed);
+    if (!hd().slice || !pane || pane != S.hot.load(std::memory_order_relaxed) || !guest_ptr(info)) return;
+    std::lock_guard<std::mutex> lk(S.mu);
+    if (pane != S.pane || !S.marked) return;
+    S.marked = false;
+    const uint64_t mat = rdv<uint64_t>(pane + kPaneMaterial), res = rdv<uint64_t>(info + kInfoRes);
+    if (!guest_ptr(mat)) return;
+    const uint32_t mid = rdv<uint32_t>(mat + kMatBlock);
+    if (mid == kSliceMark) {                      // no block this frame (not drawn): the game's offset back
+        wrv<uint32_t>(mat + kMatBlock, S.pre);
+        return;
+    }
+    // from here every return but the last makes no slices: the orbs go back before their own Calculate (they come after the frame)
+    struct Fail {
+        Slice& s;
+        bool ok = false;
+        ~Fail() {
+            if (ok) return;
+            s.shown = false, ++s.fails;
+            slice_place(s, false);
+        }
+    } fail{S};
+    const uint64_t ring = guest_ptr(res) ? rdv<uint64_t>(res + 0x38) : 0;
+    if (!guest_ptr(ring)) return;
+    const uint64_t ext = rdv<uint64_t>(mat + kMatExtra), dev = rdv<uint64_t>(info + kInfoAlign);
+    const uint64_t bytes = 0x230 + (guest_ptr(ext) ? rdv<uint32_t>(ext) : 0);
+    const uint64_t align = guest_ptr(dev) ? rdv<uint64_t>(dev + 0x68) : 0;
+    if (!align || (align & (align - 1)) || align > 0x10000 || bytes > 0x4000) return;
+    const uint64_t size = (bytes + align - 1) & ~(align - 1);
+    const uint64_t blk = ring + mid;
+    // the model-view's x row maps the quad's local x; a picture turned or sheared, or not 16:9-wide on screen, is left alone
+    const float m00 = rdv<float>(blk + 0x40), m01 = rdv<float>(blk + 0x44), m03 = rdv<float>(blk + 0x4c);
+    const float pw = rdv<float>(pane + kPaneSize);
+    const int hpos = rdv<uint8_t>(pane + kPaneBase) & 3;
+    const float lx = hpos == 1 ? 0.0f : hpos == 2 ? -pw : -0.5f * pw;   // the quad's left edge, local
+    const float xl = m03 + m00 * lx, xr = xl + m00 * pw;
+    if (!S.dumped) {
+        S.dumped = true;
+        float uv[16];
+        for (int i = 0; i < 16; ++i) uv[i] = rdv<float>(blk + 0xe0 + 4 * i);
+        NXLOG_I(kTag, "ultrawide: Perch frame block: x row %.3f %.3f %.3f %.3f, size %.0f (base %d), drawn x %.1f..%.1f; uv0 %.3f,%.3f,%.3f,%.3f | "
+                      "%.3f,%.3f,%.3f,%.3f | %.3f,%.3f,%.3f,%.3f | %.3f,%.3f,%.3f,%.3f; half size %.1f,%.1f at %.1f,%.1f",
+                m00, m01, rdv<float>(blk + 0x48), m03, pw, hpos, xl, xr, uv[0], uv[1], uv[2], uv[3], uv[4], uv[5], uv[6], uv[7], uv[8], uv[9],
+                uv[10], uv[11], uv[12], uv[13], uv[14], uv[15], rdv<float>(blk + 0x210), rdv<float>(blk + 0x214), rdv<float>(blk + 0x218),
+                rdv<float>(blk + 0x21c));
+    }
+    if (!(m00 > 0.0f) || m01 != 0.0f || !(pw > 0.0f) || std::fabs(xl + 960.0f) > 4.0f || std::fabs(xr - 960.0f) > 4.0f) return;
+    uint32_t off[2];
+    if (!slice_take(res, size, &off[0]) || !slice_take(res, size, &off[1])) return;
+    const float d = 960.0f * (ws().k - 1.0f), ws_ = xr - xl, f = kSliceSide;
+    // slice: the texture's [u0, u1] drawn over [x0, x1]
+    auto put = [&](uint64_t b, float u0, float u1, float x0, float x1) {
+        const float a = (x1 - x0) / pw;
+        wrv<float>(b + 0x40, a);
+        wrv<float>(b + 0x4c, x0 - a * lx);
+        float q[16];
+        for (int i = 0; i < 16; ++i) q[i] = rdv<float>(blk + 0xe0 + 4 * i);   // the game's corners (the middle block is edited last)
+        for (int i = 0; i < 4; ++i) {
+            wrv<float>(b + 0xe0 + 4 * i, q[i] + (q[4 + i] - q[i]) * u0);                 // top-left
+            wrv<float>(b + 0xf0 + 4 * i, q[i] + (q[4 + i] - q[i]) * u1);                 // top-right
+            wrv<float>(b + 0x100 + 4 * i, q[8 + i] + (q[12 + i] - q[8 + i]) * u0);       // bottom-left
+            wrv<float>(b + 0x110 + 4 * i, q[8 + i] + (q[12 + i] - q[8 + i]) * u1);       // bottom-right
+        }
+    };
+    for (int i = 0; i < 2; ++i) std::memcpy(reinterpret_cast<void*>(ring + off[i]), reinterpret_cast<const void*>(blk), bytes);
+    put(ring + off[0], 0.0f, f, xl - d, xl - d + f * ws_);
+    put(ring + off[1], 1.0f - f, 1.0f, xr + d - f * ws_, xr + d);
+    put(blk, f, 1.0f - f, xl - d + f * ws_, xr + d - f * ws_);
+    S.mid = mid, S.side[0] = off[0], S.side[1] = off[1], S.ready = true, S.shown = true, S.fails = 0;
+    fail.ok = true;
+    slice_place(S, true);
+    if (!S.logged) {
+        S.logged = true;
+        NXLOG_I(kTag, "ultrawide: Perch quiz frame drawn in three slices: sides %.0f%% of it unscaled at x %.0f and %.0f, the middle stretched "
+                      "(ultrawide_images = fill)", 100.0 * f, xl - d, xr + d);
+    }
+}
+
+// Pane::Draw's call to DrawSelf: the frame drawn once more for each side slice, then (the game's call) the middle.
+void hook_slice_draw(::Ctx* c, uint64_t, void*) {
+    Slice& S = slc();
+    const uint64_t pane = c->x[0];
+    if (!hd().slice || !pane || pane != S.hot.load(std::memory_order_relaxed)) return;
+    uint32_t side[2], mid;
+    uint64_t mat;
+    {
+        std::lock_guard<std::mutex> lk(S.mu);
+        if (pane != S.pane) return;
+        mat = rdv<uint64_t>(pane + kPaneMaterial);
+        if (S.marked && guest_ptr(mat) && rdv<uint32_t>(mat + kMatBlock) == kSliceMark) {   // a Calculate that never reached its end
+            wrv<uint32_t>(mat + kMatBlock, S.pre);
+            S.marked = false;
+            return;
+        }
+        if (!S.ready || !guest_ptr(mat) || rdv<uint32_t>(mat + kMatBlock) != S.mid) return;
+        side[0] = S.side[0], side[1] = S.side[1], mid = S.mid;
+    }
+    const uint64_t fn = c->x[8], info = c->x[1], cmd = c->x[2];
+    for (uint32_t off : side) {
+        wrv<uint32_t>(mat + kMatBlock, off);
+        call_keep(c, fn, pane, info, cmd, c->x[3], c->x[4]);
+    }
+    wrv<uint32_t>(mat + kMatBlock, mid);
+}
+
+// ---- the world map art's soft edge -----------------------------------------------------------------------------------------------------
+// The world map's art (Common_Map's Img00, kept at 16:9 by keep_16_9 at the right edge) ended in a hard line against the side band: the
+// picture is drawn through a mask texture (Map_MaskImg00..02, BC3, swapped by the map's animations) whose alpha gives its cloudy edges,
+// and the mask is opaque up to its edge where the art ran off the 16:9 screen. Those opaque outer columns are faded here, in the mask's
+// blocks as they are uploaded (nxrt/tex_block_edit.h): alpha falls to 0 over the last kFadeShare of the texture's width at an edge whose
+// outermost column is opaque, on the right only (the side the art meets the band; an opaque left edge would sit inside the screen). The art then fades out however the game draws it (its masked material does not take the Pane::Draw path
+// the Perch slices use). This port's own.
+constexpr float kFadeShare = 120.0f / 1480.0f;    // 120 layout units of the 1480-wide art
+constexpr int kBc3Unorm = 137, kBc3Srgb = 138;    // VkFormat
+constexpr struct { uint32_t w, h; } kFadeMasks[] = {{1194, 672}, {894, 738}, {1700, 1080}};   // Map_MaskImg00, 01, 02
+bool fade_on = false;                             // [fefw] ultrawide_map_edge = soft and no skip of `fade`
+// Masks are known by format and size, and only one whose left edge is see-through and right edge opaque is faded (an opaque picture of
+// the same size is left alone).
+
+void bc3_alpha_get(const uint8_t* b, uint8_t a[16]) {
+    uint8_t pal[8] = {b[0], b[1]};
+    if (b[0] > b[1])
+        for (int i = 1; i < 7; ++i) pal[i + 1] = static_cast<uint8_t>(((7 - i) * b[0] + i * b[1] + 3) / 7);
+    else {
+        for (int i = 1; i < 5; ++i) pal[i + 1] = static_cast<uint8_t>(((5 - i) * b[0] + i * b[1] + 2) / 5);
+        pal[6] = 0, pal[7] = 255;
+    }
+    uint64_t bits = 0;
+    for (int i = 0; i < 6; ++i) bits |= static_cast<uint64_t>(b[2 + i]) << (8 * i);
+    for (int i = 0; i < 16; ++i) a[i] = pal[(bits >> (3 * i)) & 7];
+}
+void bc3_alpha_put(uint8_t* b, const uint8_t a[16]) {   // 8-value mode between the block's own lowest and highest alpha
+    uint8_t lo = 255, hi = 0;
+    for (int i = 0; i < 16; ++i) lo = std::min(lo, a[i]), hi = std::max(hi, a[i]);
+    uint64_t bits = 0;
+    if (hi == lo) {
+        b[0] = hi, b[1] = lo;
+    } else {
+        uint8_t pal[8] = {hi, lo};
+        for (int i = 1; i < 7; ++i) pal[i + 1] = static_cast<uint8_t>(((7 - i) * hi + i * lo + 3) / 7);
+        for (int i = 0; i < 16; ++i) {
+            int best = 0;
+            for (int k = 1; k < 8; ++k)
+                if (std::abs(pal[k] - a[i]) < std::abs(pal[best] - a[i])) best = k;
+            bits |= static_cast<uint64_t>(best) << (3 * i);
+        }
+        b[0] = hi, b[1] = lo;
+    }
+    for (int i = 0; i < 6; ++i) b[2 + i] = static_cast<uint8_t>(bits >> (8 * i));
+}
+
+bool fade_match(const nxrt::gfx::TexBlockReq& r, void*) {
+    if (r.vk_format != kBc3Unorm && r.vk_format != kBc3Srgb) return false;
+    for (const auto& m : kFadeMasks)
+        if (r.width == m.w && r.height == m.h) return true;
+    return false;
+}
+bool fade_edit(const nxrt::gfx::TexBlockReq& r, uint8_t* blk, size_t size, void*) {
+    const uint32_t bw = (r.width + 3) / 4, bh = (r.height + 3) / 4;
+    if (size < static_cast<size_t>(bw) * bh * 16 || r.width < 64) return false;
+    const uint32_t fw = std::max<uint32_t>(4, static_cast<uint32_t>(r.width * kFadeShare + 0.5f));
+    {   // a mask, not an opaque picture: its left edge column has see-through texels (the clouds)
+        uint8_t a[16];
+        bool clear = false;
+        for (uint32_t by = 0; by < bh && !clear; ++by) {
+            bc3_alpha_get(blk + static_cast<size_t>(by) * bw * 16, a);
+            for (uint32_t y = 0; y < 4; ++y) clear = clear || (by * 4 + y < r.height && a[y * 4] < 128);
+        }
+        if (!clear) return false;
+    }
+    bool any = false;
+    for (int side = 1; side < 2; ++side) {        // the right edge only (0 would be the left)
+        const uint32_t edge_x = side ? r.width - 1 : 0;
+        bool opaque = true;
+        uint8_t a[16];
+        for (uint32_t by = 0; by < bh && opaque; ++by) {
+            bc3_alpha_get(blk + (static_cast<size_t>(by) * bw + edge_x / 4) * 16, a);
+            for (uint32_t y = 0; y < 4; ++y)
+                if (by * 4 + y < r.height && a[y * 4 + edge_x % 4] < 250) opaque = false;
+        }
+        if (!opaque) continue;
+        const uint32_t x0 = side ? r.width - fw : 0, x1 = side ? r.width : fw;
+        for (uint32_t by = 0; by < bh; ++by)
+            for (uint32_t bx = x0 / 4; bx <= (x1 - 1) / 4; ++bx) {
+                uint8_t* b = blk + (static_cast<size_t>(by) * bw + bx) * 16;
+                bc3_alpha_get(b, a);
+                bool changed = false;
+                for (uint32_t i = 0; i < 16; ++i) {
+                    const uint32_t x = bx * 4 + i % 4;
+                    if (x < x0 || x >= x1) continue;
+                    const float e = (static_cast<float>(side ? r.width - 1 - x : x) + 0.5f) / static_cast<float>(fw);   // 0 at the edge
+                    const float t = std::clamp(e, 0.0f, 1.0f), f = t * t * (3.0f - 2.0f * t);
+                    const uint8_t v = static_cast<uint8_t>(a[i] * f + 0.5f);
+                    changed = changed || v != a[i];
+                    a[i] = v;
+                }
+                if (changed) bc3_alpha_put(b, a);   // blocks left as they are keep the game's own encoding
+            }
+        any = true;
+        NXLOG_I(kTag, "ultrawide: world map art mask %ux%u: its opaque %s edge fades out over %u texels", r.width, r.height, side ? "right" : "left", fw);
+    }
+    return any;
+}
+
+void hud_apply_zoom(Hud& H, Hud::Owned& o) {
+    const float sx = rdv<float>(o.root + kPaneScale), sy = rdv<float>(o.root + kPaneScale + 4);
+    if (!(o.zoom_set && sx == o.ours_sx && sy == o.ours_sy)) o.game_sx = sx, o.game_sy = sy;
+    o.ours_sx = o.game_sx * H.zoom;
+    o.ours_sy = o.game_sy * H.zoom;
+    o.zoom_set = true;
+    if (sx != o.ours_sx || sy != o.ours_sy) {
+        wrv<float>(o.root + kPaneScale, o.ours_sx);
+        wrv<float>(o.root + kPaneScale + 4, o.ours_sy);
+        wrv<uint8_t>(o.root + kPaneFlags, rdv<uint8_t>(o.root + kPaneFlags) | 0x10);
+    }
+    if (first(kCZoom)) NXLOG_I(kTag, "ultrawide: a layout zoomed as one piece by %.4f (its full-screen frame and the pieces in it together)", H.zoom);
+}
+
+void hook_hud_calc(::Ctx* c, uint64_t, void*) {
+    Hud& H = hd();
+    if (H.tracked.load(std::memory_order_relaxed) <= 0) return;
+    const uint64_t layout = c->x[19] - kUiToNnLayout;
+    std::lock_guard<std::mutex> lk(H.mu);
+    for (size_t i = 0; i < H.owned.size(); ++i) {
+        Hud::Owned& o = H.owned[i];
+        if (o.layout != layout) continue;
+        ++o.frames;
+        if (o.census) {
+            if (hud_census(o)) {
+                H.owned.erase(H.owned.begin() + static_cast<std::ptrdiff_t>(i));
+                hud_counts(H);
+            }
+            return;
+        }
+        if (o.zoom) {
+            if (H.slice) hud_slice_layout(H, o);
+            else hud_apply_zoom(H, o);
+            return;
+        }
+        if (o.frames % 15 == 2) {                 // from the second frame: the first Calculate after Build has no matrices yet
+            const bool was = o.sided();
+            hud_classify(H, o);
+            if (o.sided() != was) hud_counts(H);
+        }
+        if (o.whole) {
+            int side = 0;
+            for (const auto& m : o.cands)
+                if (m.side == -1 || m.side == 1) side = side ? side : m.side;
+            if (!side) return;
+            const float cur = rdv<float>(o.root + kPaneTranslate);
+            if (!(o.root_set && cur == o.root_ours)) o.root_game = cur;
+            o.root_ours = o.root_game + static_cast<float>(side) * H.d;
+            o.root_set = true;
+            if (cur != o.root_ours) {
+                wrv<float>(o.root + kPaneTranslate, o.root_ours);
+                wrv<uint8_t>(o.root + kPaneFlags, rdv<uint8_t>(o.root + kPaneFlags) | 0x10);
+            }
+            return;
+        }
+        for (auto& m : o.cands) {
+            if (m.side != -1 && m.side != 1) continue;
+            if (!hud_still_child(m.parent, m.pane)) {
+                // A root piece the fade moved between the root and its "__NewRoot__" is followed; anything else the game destroyed or
+                // moved elsewhere is never written again.
+                const uint64_t now = guest_ptr(m.pane) && mem::is_mapped(m.pane, 0xd0) ? rdv<uint64_t>(m.pane + kPaneParent) : 0;
+                const bool followed = m.depth == 0 && guest_ptr(now) && mem::is_mapped(now, 0xd0) &&
+                                      (now == o.root || hud_fade_root(o, now)) && hud_still_child(now, m.pane);
+                if (!followed) {
+                    m.side = 3;
+                    continue;
+                }
+                m.parent = now;
+            }
+            const float cur = rdv<float>(m.pane + kPaneTranslate);
+            if (!(m.set && cur == m.ours)) m.game = cur;
+            m.ours = m.game + static_cast<float>(m.side) * H.d;
+            m.set = true;
+            if (cur != m.ours) {
+                wrv<float>(m.pane + kPaneTranslate, m.ours);
+                wrv<uint8_t>(m.pane + kPaneFlags, rdv<uint8_t>(m.pane + kPaneFlags) | 0x10);
+            }
+        }
+        return;
+    }
+}
+
+// Only while a HUD layout with moved pieces is up (menus alone keep the 16:9 bounds).
+// help balloon (0x18d9860): s5 = -960 before the left test, s1 = 960 for the left push, s2 = 960 before the right test, s2 = -960 for the right push
+void hook_help_lo(::Ctx* c, uint64_t, void*) {
+    if (hd().live.load(std::memory_order_relaxed) > 0) c->v[5].f[0] -= hd().d;
+}
+void hook_help_lo_push(::Ctx* c, uint64_t, void*) {
+    if (hd().live.load(std::memory_order_relaxed) > 0) c->v[1].f[0] += hd().d;
+}
+void hook_help_hi(::Ctx* c, uint64_t, void*) {
+    if (hd().live.load(std::memory_order_relaxed) > 0) c->v[2].f[0] += hd().d;
+}
+void hook_help_hi_push(::Ctx* c, uint64_t, void*) {
+    if (hd().live.load(std::memory_order_relaxed) > 0) c->v[2].f[0] -= hd().d;
+}
+// help cursor (0x18e2ea0): before `fcmp s2, s0`, s1 / s2 = its x bounds (+0x10c / +0x114)
+// The game pointer (0x19c6ea0: x += the mouse's move, clamped to 0..1920 UI units, stored at +0xdc of the pointer manager) reaches d past
+// each 16:9 edge, where the moved HUD pieces are, while a HUD layout with moved pieces is up (menus alone keep the game's clamp). The sum
+// is kept before the clamp and stored, clamped to -d..1920 + d, after it.
+thread_local int32_t t_ptr_x = 0;
+void hook_ptr_sum(::Ctx* c, uint64_t, void*) { t_ptr_x = static_cast<int32_t>(c->x[9]) + static_cast<int32_t>(c->x[8]); }
+void hook_ptr_store(::Ctx* c, uint64_t, void*) {
+    if (hd().live.load(std::memory_order_relaxed) <= 0) return;
+    const int32_t d = static_cast<int32_t>(hd().d);
+    wrv<int32_t>(c->x[19] + 0xdc, std::clamp(t_ptr_x, -d, 1920 + d));
+}
+
+void hook_help_cursor(::Ctx* c, uint64_t, void*) {
+    if (hd().live.load(std::memory_order_relaxed) <= 0 || !(c->v[1].f[0] < 0.0f && c->v[2].f[0] > 0.0f)) return;
+    c->v[1].f[0] -= hd().d;
+    c->v[2].f[0] += hd().d;
+}
+
+// [fefw] ultrawide_hud: 0 centre, else the HUD's kh
+float hud_kh(float k) {
+    std::string m = config_get_str("fefw", "ultrawide_hud", "centre");
+    for (char& ch : m) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (m == "edges" || m == "edge") return k;
+    if (m == "21:9" || m == "21x9") return std::min(k, 4.0f / 3.0f);
+    if (m != "centre" && m != "center" && m != "off" && m != "0")
+        NXLOG_W(kTag, "[fefw] ultrawide_hud = %s is not known: centre", m.c_str());
+    return 0.0f;
+}
+
 // ---- 2D effects -----------------------------------------------------------------------------------------------------------------------------
 struct FxCall {
     uint64_t sp = 0;        // the effect draw's frame (0: none of ours)
     uint64_t cmd = 0;       // the command wrapper the scissor went to
     int32_t w = 0, h = 0;   // its target, for the scissor at the end
     bool clipped = false;
+    bool world = false;     // the 3D pass's call: its effects reach the output's edges
 };
 thread_local FxCall t_fx;
+bool g_fx_world = false;    // [fefw] ultrawide_skip without fxworld, and the build knows the 3D pass's call
 
 void hook_fx_ortho(::Ctx* c, uint64_t, void*) {
     Wide& w = ws();
@@ -531,6 +1559,7 @@ void hook_fx_ortho(::Ctx* c, uint64_t, void*) {
     if (rdv<float>(m) != 2.0f / static_cast<float>(sw) || (rdv<uint32_t>(m + 0xc) & 0x7fffffff) != 0 || rdv<uint32_t>(m + 0x3c) != kOne) return;
     wrv<float>(m, rdv<float>(m) * w.inv_k);
     t_fx.sp = sp;
+    t_fx.world = g_fx_world && rdv<uint64_t>(sp + 0xf8) == w.base + g_build.wide.kFxWorldRet;
     if (first(kCFxOrtho)) NXLOG_I(kTag, "ultrawide: 2D effect screen %dx%d: x scale /%.4f", sw, sh, w.k);
 }
 
@@ -539,6 +1568,10 @@ void hook_fx_scissor(::Ctx* c, uint64_t, void*) {
     const int32_t x = static_cast<int32_t>(c->x[1]), y = static_cast<int32_t>(c->x[2]), tw = static_cast<int32_t>(c->x[3]),
                   th = static_cast<int32_t>(c->x[4]);
     if (x != 0 || y != 0 || tw <= 0 || th <= 0) return;
+    if (t_fx.world) {
+        if (first(kCFxWorld)) NXLOG_I(kTag, "ultrawide: 2D effects of the 3D pass drawn to the output's edges (%dx%d target)", tw, th);
+        return;
+    }
     int32_t cx = 0, cw = tw;
     centred(tw, ws().inv_k, &cx, &cw);
     c->x[1] = static_cast<uint32_t>(cx);
@@ -949,7 +1982,7 @@ void wide_install(uint64_t base, int out_w, int out_h) {
     w.cam_aspect_num = static_cast<float>(9.0 * out_w / out_h);
     w.active = true;
     // [fefw] ultrawide_skip (debug): a comma-separated list of hook groups to leave out: camera, ui, backdrop, scissor, markers, fx, fxclip,
-    // movie, statgraph, maproutes
+    // fxworld, stillpan, zoomlayouts, slice, fade, movie, statgraph, maproutes, minimap, gmapfx, unitinfo, cull, popup, spotinfo, hud
     std::string skip = "," + config_get_str("fefw", "ultrawide_skip", "") + ",";
     skip.erase(std::remove(skip.begin(), skip.end(), ' '), skip.end());
     auto on = [&](const char* g) { return skip.find(std::string(",") + g + ",") == std::string::npos; };
@@ -978,6 +2011,8 @@ void wide_install(uint64_t base, int out_w, int out_h) {
         add(kLinesEnd, &hook_lines_end);
     }
     if (on("fx")) add(kFxOrtho, &hook_fx_ortho);
+    g_still_pan = on("stillpan");
+    g_fx_world = on("fxworld") && g_build.wide.kFxWorldRet != 0;
     if (on("fx") && on("fxclip")) {
         add(kFxScissor1, &hook_fx_scissor);
         add(kFxScissor2, &hook_fx_scissor);
@@ -986,6 +2021,108 @@ void wide_install(uint64_t base, int out_w, int out_h) {
     if (on("movie")) {
         add(kMovieTarget, &hook_movie_target);
         w.hooks.push_back(hook_add_mid(base + kMovieDraw, &hook_movie_draw));
+    }
+    // the Dec 2026 audit's groups: left out on a build whose table has no address for them
+    auto mapped = [&](const char* g, std::initializer_list<uint64_t> offs) {
+        for (uint64_t o : offs)
+            if (!o) {
+                NXLOG_I(kTag, "ultrawide: the %s hooks are not mapped for this build of main: left out", g);
+                return false;
+            }
+        return true;
+    };
+    const auto& gw = g_build.wide;
+    if (on("minimap") && on("ui") &&
+        mapped("minimap", {gw.kMinimapNdc[0], gw.kMinimapNdc[1], gw.kMinimapNdc[2], gw.kMinimapNdc[3], gw.kMinimapNdc[4], gw.kMinimapNdc[5]}))
+        for (uint64_t off : gw.kMinimapNdc) add(off, &hook_minimap_ndc);
+    if (on("gmapfx") && on("markers") &&
+        mapped("gmapfx", {gw.kGmapFxTests[0], gw.kGmapFxTests[1], gw.kGmapFxTests[2], gw.kGmapFxTests[3], gw.kGmapFxTests[4], gw.kGmapFxRestore})) {
+        for (uint64_t off : gw.kGmapFxTests) add(off, &hook_gmap_fx_test);
+        add(gw.kGmapFxRestore, &hook_gmap_fx_restore);
+    }
+    if (on("unitinfo") && on("markers") && mapped("unitinfo", {gw.kUnitInfoGate})) add(gw.kUnitInfoGate, &hook_unit_info_gate);
+    if (on("cull") && on("camera") && mapped("cull", {gw.kCullArea[0], gw.kCullArea[1], gw.kCullArea[2]}))
+        for (uint64_t off : gw.kCullArea) add(off, &hook_cull_area);
+    if (on("popup") && on("markers") && mapped("popup", {gw.kPopupBox})) add(gw.kPopupBox, &hook_popup_box);
+    if (on("spotinfo") && on("markers") && mapped("spotinfo", {gw.kSpotInfoBounds[0], gw.kSpotInfoBounds[1], gw.kSpotInfoFade})) {
+        add(gw.kSpotInfoBounds[0], &hook_spot_info_lo);
+        add(gw.kSpotInfoBounds[1], &hook_spot_info_hi);
+        add(gw.kSpotInfoFade, &hook_spot_info_fade);
+    }
+    {
+        Hud& H = hd();
+        const bool layouts = mapped("hud", {gw.kHudSetup, gw.kHudBuilt, gw.kHudCalc, gw.kHudLayoutDtor});
+        const float kh = hud_kh(w.k);
+        const bool hud = layouts && kh > 1.01f && on("hud") && on("ui") &&
+                         mapped("hud", {gw.kHelpBalloon[0], gw.kHelpBalloon[1], gw.kHelpBalloon[2], gw.kHelpBalloon[3], gw.kHelpCursor,
+                                        gw.kMouseClamp[0], gw.kMouseClamp[1]});
+        // [fefw] ultrawide_skip = zoomlayouts: the Perch quiz's frame is zoomed alone by the full-screen picture rule, as before
+        const bool zoom = layouts && on("zoomlayouts") && on("ui") && on("backdrop") && image_mode() == ImageMode::Fill;
+        H.log_left = static_cast<int>(config_get_int("fefw", "ultrawide_hud_log", 0));
+        if (hud) {
+            H.d = 960.0f * (kh - 1.0f);
+            const std::string list = config_get_str("fefw", "ultrawide_hud_layouts", "");
+            if (list.empty()) {
+                H.names.assign(std::begin(kHudLayouts), std::end(kHudLayouts));
+            } else {
+                size_t a = 0;
+                while (a <= list.size()) {
+                    size_t b = list.find(',', a);
+                    if (b == std::string::npos) b = list.size();
+                    std::string n = list.substr(a, b - a);
+                    n.erase(std::remove(n.begin(), n.end(), ' '), n.end());
+                    if (!n.empty()) H.names.push_back(n);
+                    a = b + 1;
+                }
+            }
+        }
+        if (zoom) H.zoom = w.k;
+        // [fefw] ultrawide_skip = slice: the Perch quiz zoomed whole (frame and orbs together, top and bottom cropped), as before
+        // [fefw] ultrawide_perch: slice (default) or zoom (the quiz zoomed whole, as before)
+        std::string perch = config_get_str("fefw", "ultrawide_perch", "slice");
+        for (char& ch : perch) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (perch != "slice" && perch != "zoom") {
+            NXLOG_W(kTag, "[fefw] ultrawide_perch = %s is not known: slice", perch.c_str());
+            perch = "slice";
+        }
+        if (zoom && perch == "slice" && on("slice") && mapped("slice", {gw.kSliceCalcEnd, gw.kSliceDraw})) H.slice = true;
+        // [fefw] ultrawide_skip = fade: the world map art ends in a hard line at the 16:9 edge, as before
+        // [fefw] ultrawide_map_edge: soft (default) or hard (as before)
+        std::string edge = config_get_str("fefw", "ultrawide_map_edge", "soft");
+        for (char& ch : edge) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (edge != "soft" && edge != "hard") {
+            NXLOG_W(kTag, "[fefw] ultrawide_map_edge = %s is not known: soft", edge.c_str());
+            edge = "soft";
+        }
+        fade_on = edge == "soft" && on("fade") && on("backdrop");
+        if (H.slice) {
+            add(gw.kSliceCalcEnd, &hook_slice_calc_end);
+            add(gw.kSliceDraw, &hook_slice_draw);
+        }
+        if (fade_on) {
+            static const nxrt::gfx::TexBlockEditHooks hooks{&fade_match, &fade_edit, nullptr};
+            nxrt::gfx::set_texture_block_edit(&hooks);
+            NXLOG_I(kTag, "ultrawide: the world map art's mask fades out over its last %.0f%% at an opaque edge", 100.0 * kFadeShare);
+        }
+        if (layouts && (hud || zoom || on("backdrop"))) {   // also for kBackdropBgLayouts (keep_16_9), whatever the HUD and zoom options
+            add(gw.kHudSetup, &hook_hud_setup);
+            add(gw.kHudBuilt, &hook_hud_built);
+            add(gw.kHudCalc, &hook_hud_calc);
+            add(gw.kHudLayoutDtor, &hook_hud_layout_dtor);
+        }
+        if (hud) {
+            add(gw.kHelpBalloon[0], &hook_help_lo);
+            add(gw.kHelpBalloon[1], &hook_help_lo_push);
+            add(gw.kHelpBalloon[2], &hook_help_hi);
+            add(gw.kHelpBalloon[3], &hook_help_hi_push);
+            add(gw.kHelpCursor, &hook_help_cursor);
+            add(gw.kMouseClamp[0], &hook_ptr_sum);
+            add(gw.kMouseClamp[1], &hook_ptr_store);
+            NXLOG_I(kTag, "[fefw] ultrawide_hud: the HUD of %zu layouts at the edges of a %.3f:9 area (%.0f layout units out a side)", H.names.size(),
+                    static_cast<double>(16.0f * kh), static_cast<double>(H.d));
+        }
+        if (zoom && !H.slice) NXLOG_I(kTag, "ultrawide: %zu layout(s) zoomed as one piece by %.4f (ultrawide_images = fill)", std::size(kZoomLayouts), w.k);
+        if (H.slice) NXLOG_I(kTag, "ultrawide: the Perch quiz's frame in three slices at the output's edges (ultrawide_images = fill)");
     }
     NXLOG_I(kTag, "ultrawide: output %dx%d (%.3f:1, %.4fx 16:9): wider camera, UI / movies / 2D effects in the centred %dx%d, %zu hooks "
                   "(sites after Kompas9's ultrawide patch)",
@@ -1033,6 +2170,7 @@ void wide_remove() {
         if (id) hook_remove(id);
     w.hooks.clear();
     w.active = false;
+    if (fade_on) nxrt::gfx::set_texture_block_edit(nullptr), fade_on = false;   // textures already faded stay so until uploaded again
     Full& F = fl();   // [fefw] portrait_full
     if (F.hook) hook_remove(F.hook), F.hook = 0;
     if (F.wrapped) fn_register(w.base + kRegionGetRtti, F.rtti_orig), F.wrapped = false;   // rtti_orig stays for a call already in the wrap
@@ -1046,6 +2184,7 @@ WideInfo wide_info() {
     i.out_w = w.out_w;
     i.out_h = w.out_h;
     i.k = w.k;
+    i.ptr_reach = w.active && hd().live.load(std::memory_order_relaxed) > 0 ? hd().d : 0.0f;
     for (int n = 0; n < kCCount; ++n) {
         i.counts[n] = w.count[n].load(std::memory_order_relaxed);
         i.names[n] = kCounterNames[n];

@@ -3,6 +3,10 @@
 
   lift   <input> <outdir> [--game NAME] [--kind nso|nx_elf|static_elf] [--base 0x..] [--name N] [--jobs J] [--shards S]
          [--patches FILE]            lift every function of one module
+         [--facts FILE]              ... and save what the lift learned, for delta
+  delta  <input> <outdir> --facts FILE ...
+                                     only what patches (--plain) and hook sites (--sites) change since the lift that saved FILE:
+                                     the sources of a DLL (delta.py). Exit 3 and `refused: <why>` when that is not possible
   cover  <input> [--game NAME] ...   per-instruction-word translation coverage of .text
   funcs  -> python -m nxrecomp.funcs
 """
@@ -57,13 +61,17 @@ def spec_from(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='nxrecomp')
     sub = ap.add_subparsers(dest='cmd', required=True)
-    for name in ('lift', 'cover'):
+    for name in ('lift', 'delta', 'cover'):
         p = sub.add_parser(name)
         p.add_argument('input')
         if name == 'lift':
             p.add_argument('outdir')
             p.add_argument('--jobs', type=int, default=8)
             p.add_argument('--shards', type=int, default=0)
+        if name == 'delta':
+            p.add_argument('outdir')
+        if name != 'cover':
+            p.add_argument('--facts', required=name == 'delta')
         p.add_argument('--game', default='generic')
         p.add_argument('--kind', choices=['nso', 'nx_elf', 'static_elf'])
         p.add_argument('--base', default='0x7100000000')
@@ -80,7 +88,15 @@ def main(argv=None):
     spec = spec_from(a)
     from . import program
     if a.cmd == 'lift':
-        program.lift_module(spec, a.outdir, a.jobs, a.shards)
+        program.lift_module(spec, a.outdir, a.jobs, a.shards, facts=a.facts)
+        return 0
+    if a.cmd == 'delta':
+        from . import delta
+        try:
+            delta.lift_delta(spec, a.facts, a.outdir)
+        except delta.Refused as e:
+            print('refused: %s' % e, flush=True)
+            return 3
         return 0
     from .config import load_game
     img = program.open_image(spec)

@@ -223,11 +223,28 @@ pub fn install_locales(dir: &Path, p: &Paths) {
 
 /// Writes ObeliskChamber.ini's paths (kept: every other key, and a save folder the player chose). Used by setup and before every Play.
 pub fn ensure_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
+    ensure_play_paths_on(dir, p, crate::handheld::is_handheld)
+}
+
+/// The Handheld graphics preset: the same values as runtime/games/ObeliskChamber/ObeliskChamber_presets.h and src/pages/settings.js PRESETS.
+const HANDHELD_PRESET: [(&str, &str); 7] = [
+    ("render_ratio", "handheld"),
+    ("shadow_size", "0"),
+    ("quality", "handheld"),
+    ("reflections", "reduced"),
+    ("ambient_occlusion", "0"),
+    ("crowd_detail", "full"),
+    ("scenery_detail", "reduced"),
+];
+
+fn ensure_play_paths_on(dir: &Path, p: &Paths, is_handheld: impl Fn() -> bool) -> Result<(), String> {
     let path = game_ini(dir);
     let new = !path.exists();
     let mut ini = load_for_write(&path)?.unwrap_or_else(|| {
         Ini::parse("; ObeliskChamber.ini: settings of ObeliskChamber.exe. Every key is described in runtime/docs/CONFIG.md. The launcher writes [fs], [aoc] and [nvn] paths.\n")
     });
+    // never set up: no file, or one that Settings (or a language change) made before the first Set up
+    let first = ini.get("fs", "exefs").is_none();
     let mut changed = new;
     let _ = fs::create_dir_all(p.mods());
     install_locales(dir, p);
@@ -249,7 +266,24 @@ pub fn ensure_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
         ini.set("boot", "gfx", "window");
         ini.set("dlss", "upscaler", "taau");
         ini.set("fefw", "fps60", "0");
-        ini.set("fefw", "output", "console");
+    }
+    if first && ini.get("fefw", "output").is_none() {
+        // the picture at the size of the display the game starts on, read by the runtime at each start (a docked handheld gets the
+        // big screen's). A smaller default on a small screen is the idea of fefw-recomp #159 (metrist38)
+        ini.set("fefw", "output", "screen");
+        changed = true;
+    }
+    // a handheld PC starts on the Handheld preset, unless the player already chose any of its settings. [host] handheld decides as in the runtime
+    let forced = match ini.get("host", "handheld").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    };
+    if first && HANDHELD_PRESET.iter().all(|(k, _)| ini.get("fefw", k).is_none()) && forced.unwrap_or_else(&is_handheld) {
+        for (k, v) in HANDHELD_PRESET {
+            ini.set("fefw", k, v);
+        }
+        changed = true;
     }
     if changed {
         write_atomic(&path, &ini.to_text())?;
@@ -287,6 +321,58 @@ fn gpu_status_in(game_dir: &Path) -> Option<GpuStatus> {
 mod tests {
 
     #[test]
+    fn only_a_first_set_up_picks_the_screen_as_output() {
+        let root = std::env::temp_dir().join(format!("oc_firstoutput_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (name, before, want) in [
+            ("fresh", None, Some("screen")),
+            ("language_first", Some("[boot]\nlanguage = en\n"), Some("screen")),
+            ("chosen_first", Some("[fefw]\noutput = 1080p\n"), Some("1080p")),
+            ("installed", Some("[fs]\nexefs = exefs\n[fefw]\noutput = console\n"), Some("console")),
+            ("installed_no_key", Some("[fs]\nexefs = exefs\n"), None),
+        ] {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            if let Some(text) = before {
+                fs::write(game_ini(&dir), text).unwrap();
+            }
+            ensure_play_paths(&dir, &paths_with(&dir, &dir)).unwrap();
+            assert_eq!(load(&game_ini(&dir)).unwrap().get("fefw", "output").as_deref(), want, "{name}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_first_set_up_on_a_handheld_picks_the_handheld_preset() {
+        let root = std::env::temp_dir().join(format!("oc_handheld_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (name, before, handheld, want) in [
+            ("fresh", None, true, Some("handheld")),
+            ("desktop", None, false, None),
+            ("language_first", Some("[boot]\nlanguage = en\n"), true, Some("handheld")),
+            ("chosen_first", Some("[fefw]\nshadow_size = 2048\n"), true, None),
+            ("installed", Some("[fs]\nexefs = exefs\n"), true, None),
+            ("forced_off", Some("[host]\nhandheld = off\n"), true, None),
+            ("forced_on", Some("[host]\nhandheld = on\n"), false, Some("handheld")),
+        ] {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            if let Some(text) = before {
+                fs::write(game_ini(&dir), text).unwrap();
+            }
+            ensure_play_paths_on(&dir, &paths_with(&dir, &dir), || handheld).unwrap();
+            let ini = load(&game_ini(&dir)).unwrap();
+            assert_eq!(ini.get("fefw", "render_ratio").as_deref(), want, "{name}");
+            if want.is_some() {
+                for (k, v) in HANDHELD_PRESET {
+                    assert_eq!(ini.get("fefw", k).as_deref(), Some(v), "{name}: {k}");
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn prepare_writes_the_paths_inside_the_game_folder_relative() {
         let dir = std::env::temp_dir().join(format!("oc_relpaths_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -308,6 +394,7 @@ mod tests {
         relative_play_paths(&dir, &p).unwrap();
         let ini = load(&game_ini(&dir)).unwrap();
         assert_eq!(ini.get("fs", "exefs").unwrap_or_default(), "exefs");
+        assert_eq!(ini.get("fefw", "output").unwrap_or_default(), "screen");
         assert_eq!(ini.get("fs", "romfs").unwrap_or_default(), "nup_dump/base/romfs");
         assert_eq!(ini.get("fs", "mods").unwrap_or_default(), "mods");
         assert_eq!(ini.get("nvn", "shader_cache").unwrap_or_default(), "shader_cache/spirv");

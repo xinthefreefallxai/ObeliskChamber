@@ -981,6 +981,10 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
         if (fmt.vk == VK_FORMAT_BC7_SRGB_BLOCK && L.levels == 1 && L.layers == 1 && geo[0].d == 1 && geo[0].w <= 128 &&
             geo[0].h <= 128 && texture_override_active() && texture_override_apply(t, geo[0].w, geo[0].h, lin))
             NXLOG_I(kTag, "texture %u: content replaced by the host (%ux%u BC7)", t.id, geo[0].w, geo[0].h);
+        // the host may edit the blocks of a single-level 2D texture uploaded as stored (nxrt/tex_block_edit.h; the GPU untile leaves these to us)
+        if (fmt.block_w > 1 && L.levels == 1 && L.layers == 1 && geo[0].d == 1 && texture_block_edit_active() &&
+            texture_block_edit_apply(fmt.vk, geo[0].w, geo[0].h, lin))
+            NXLOG_I(kTag, "texture %u: blocks edited by the host (%ux%u, format %d)", t.id, geo[0].w, geo[0].h, static_cast<int>(fmt.vk));
         if (&lin != &out.data) out.data = std::move(lin);
         return true;
     }

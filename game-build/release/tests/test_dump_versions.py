@@ -188,6 +188,50 @@ class Versions(unittest.TestCase):
         self.assertFalse(os.path.exists(shelf))
         self.assertTrue(os.path.isfile(os.path.join(new_shelf, 'ObeliskChamber.exe')))
 
+    def test_the_mods_dll_goes_with_its_exe(self):
+        game = os.path.join(self.tmp, 'game')
+        swap, note, done_p = (os.path.join(game, *n) for n in (('ObeliskChamber.swap',), ('exefs', 'mod_swap.txt'), ('build', 'done.json')))
+        shelf = fb.build_paths(game, OLD)[1]
+
+        def swapped(exe):
+            """A finished build of OLD whose mods are in a DLL -> its stamp and the DLL's name."""
+            stamp = self.finished(game, OLD, exe)
+            os.makedirs(os.path.join(game, 'mod_swap'), exist_ok=True)
+            dll = os.path.join(game, 'mod_swap', 'new')
+            with open(dll, 'wb') as f:
+                f.write(exe)
+            name = 'key.%s.dll' % fb.sha256(dll)[:12]
+            os.replace(dll, os.path.join(game, 'mod_swap', name))
+            for path in (swap, note):
+                fb.write_swap(path, name)
+            fb.write_json(done_p, dict(fb.read_json(done_p), swap={'dll': name, 'exe': [1, 2, 3]}))
+            return stamp, name
+        exe_header = fb.exe_header
+        fb.exe_header = lambda exe: (1, 2, 3)
+        try:
+            stamp, name = swapped(b'exe-old')
+            fb.shelve_other(game, NEW)
+            self.assertFalse(os.path.exists(swap) or os.path.exists(os.path.join(game, 'mod_swap')))
+            self.finished(game, NEW, b'exe-new')
+            os.makedirs(os.path.join(game, 'mod_swap'))                # the new version's folder is shelved with it, not mixed in
+            self.assertTrue(fb.unshelve(game, shelf, stamp))
+            self.assertEqual((fb.read_swap(swap), fb.read_swap(note)), (name, name))
+            self.assertEqual(os.listdir(os.path.join(game, 'mod_swap')), [name])
+            # one that Set up was stopped in the middle of changing is built again, not put back
+            fb.write_swap(swap, None)
+            fb.shelve_other(game, NEW)
+            self.assertFalse(fb.unshelve(game, shelf, stamp))
+            # a later build of the same version leaves its .swap when the shelved one, without mods, comes back over it
+            self.finished(game, OLD, b'exe-old')
+            fb.write_swap(note, None)
+            fb.shelve_other(game, NEW)
+            swapped(b'exe-mods')
+            self.assertTrue(fb.unshelve(game, shelf, stamp))
+            self.assertEqual(read(os.path.join(game, 'ObeliskChamber.exe')), b'exe-old')
+            self.assertFalse(os.path.exists(swap) or os.path.exists(note))
+        finally:
+            fb.exe_header = exe_header
+
     def test_unshelve_sets_the_other_build_aside_itself(self):
         game = os.path.join(self.tmp, 'game')
         stamp_old = self.finished(game, OLD, b'exe-old')

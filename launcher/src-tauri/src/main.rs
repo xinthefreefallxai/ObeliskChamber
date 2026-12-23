@@ -7,6 +7,7 @@ mod cpu;
 mod diag;
 mod diskspace;
 mod dump;
+mod handheld;
 mod ini;
 mod layout;
 mod locale;

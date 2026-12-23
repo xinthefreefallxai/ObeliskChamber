@@ -108,6 +108,11 @@ void set_entry_format_hook(EntryFormatHook fn, void* ctx);
 // linear BC7 blocks of the w x h texture) with the encoded answer.
 bool texture_override_active();
 bool texture_override_apply(const Texture& t, uint32_t w, uint32_t h, std::vector<uint8_t>& bc7);
+// Texture block edit (nxrt/tex_block_edit.h). match: the host wants to edit the blocks of this w x h texture uploaded in `format` as stored.
+// apply: asks match, then lets the host edit the tight linear blocks in place; true when it changed them.
+bool texture_block_edit_active();
+bool texture_block_edit_match(VkFormat format, uint32_t w, uint32_t h);
+bool texture_block_edit_apply(VkFormat format, uint32_t w, uint32_t h, std::vector<uint8_t>& blocks);
 
 // Texture pixel edit (nxrt/tex_edit.h; nvn_tex_edit.cpp). prepare_texture asks match for 2D ASTC textures it transcodes or decodes; for a
 // non-zero id it serves the kept data of (id, generation, format) or makes it (decode, the host's edit per level, encode at tex_edit_quality)

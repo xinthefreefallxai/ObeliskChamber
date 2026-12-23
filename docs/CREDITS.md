@@ -143,6 +143,11 @@ The idea and its findings; our own code, written here.
 - **sigmabeta** (Eder Bastos, their #384, brought in as #409): the FSR 4 device features on RDNA 4 and the residency feedback barrier.
 - **Ryujinx** TextureScaling: the idea behind host-side dynamic resolution (`[nvn] dynres_host`).
 - **TCMalloc**: the design idea behind the small-allocation slots (no code).
+- **xc2-recomp** (PR 215): lifting only the functions a mod changes into a DLL that is swapped in at game start; **N64: Recompiled**
+  (N64ModernRuntime): jumping over a compiled function's start; **MinHook**: jump blocks near the code. The ideas behind mod swap
+  (`"mod_swap"` in `build_options.json`), no code.
+- The **Super Ultrawide 32:9** mod for this game (no licence stated, so ideas only): moving the HUD's panes where their global matrix is
+  built (`[fefw] ultrawide_hud`), and a checklist of ultrawide places to look at. No code or tables taken.
 - The Intel players on issue #81, whose logs and test runs made the Intel fixes possible.
 - **Mi-Kel** ([EmblemWeave #71](https://github.com/XiONDiGiTaL/EmblemWeave/pull/71)): the code mods' panels (the Mods window on
   F8 and the menu's Mods tab, `add_panel`, `panel_visible`, the `NxModUi` widgets). Ported from that pull request (GPL-3.0, as here)

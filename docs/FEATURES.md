@@ -32,7 +32,7 @@ still here: see [what Goldoire's fefw-recomp gives players](CREDITS.md#the-origi
   and the render thread's Vulkan calls run on a worker (much of it from Stephen Jayakar's fork, see [CREDITS.md](CREDITS.md)).
 
 ### Picture
-- **Graphics presets** (Low / Medium / High / Ultra) in the launcher, the F1 menu and Recomp Options, including the game's own
+- **Graphics presets** (Low / Handheld / Medium / High / Ultra) in the launcher, the F1 menu and Recomp Options, including the game's own
   reflections, ambient occlusion, crowd and scenery detail.
 - **The game's own HDR picture** (`[hdr] mode = native`): its 10-bit frames go to an HDR display unchanged. In the runtime's own
   HDR mode (`on` / `auto`), the game's tone curve can be extended to your display's peak instead (`[hdr] gt_tonemap`).
@@ -82,7 +82,7 @@ Release by release: [docs/releases](releases) (0.3.0 onwards; earlier notes are 
 - **DLC / Mods** on the title screen: every mod listed on a RomFS tab and an ExeFS tab, switched on or off there
 
 **Picture and performance**
-- **Graphics presets** (Low / Medium / High / Ultra) in the launcher, the F1 menu and Recomp Options. Low also turns down the game's
+- **Graphics presets** (Low / Handheld / Medium / High / Ultra) in the launcher, the F1 menu and Recomp Options. Low also turns down the game's
   own reflections, ambient occlusion, crowd and scenery detail (`[fefw] reflections`, `ambient_occlusion`, `crowd_detail`,
   `scenery_detail`), which edit the game's graphics settings files as they load
 - **Frame-rate fixes** (`[fefw] frame_fixes`): at 60 and 120 fps, capes, hair, physics, cutscene camera shake, animation eases, map
@@ -127,6 +127,8 @@ Release by release: [docs/releases](releases) (0.3.0 onwards; earlier notes are 
 **For people who build it themselves**
 - Profile-guided optimisation and ThinLTO for the game code, a profile-guided runtime, and per-PC build tuning
   (`build_options.json`); see [docs/PGO.md](PGO.md)
+- Mod swap (`"mod_swap": true` in `build_options.json`, off by default): what mods change in the game's code is built into a small DLL
+  that is put in place when the game starts, so Set up after a mod change builds that DLL instead of the game
 - A release runtime (`fefw_rt.dll`) built with a profile and ThinLTO; the game code itself stays a general build
 - Repeatable performance runs: scripted routes, an A/B runner and a report ([docs/PERF_ROUTES.md](PERF_ROUTES.md))
 - A CI build of the runtime on every change, and a runtime test suite that passes in full

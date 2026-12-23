@@ -3401,6 +3401,8 @@ bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why, bool may
         return *why = "image format or usage", false;
     const TexLayout L = compute_texture_layout(t->b);
     if (!L.valid || !L.fmt || L.fmt->astc || L.levels != 1 || L.layers != 1) return *why = "layout", false;
+    if (texture_block_edit_active() && texture_block_edit_match(L.fmt->vk, static_cast<uint32_t>(t->b.width), static_cast<uint32_t>(t->b.height)))
+        return *why = "the host edits its blocks", false;   // nxrt/tex_block_edit.h: on the CPU
     if (!L.block_linear) return gpu_pitch_copy(t, g, f, L, may_import) || (*why = "pitch", false);
     if (!t->block_linear || L.layout.levels.size() != 1) return *why = "layout levels", false;
     const tegra::LevelLayout& lv = L.layout.levels[0];
@@ -3501,6 +3503,16 @@ void tex_ensure_exact(Texture* t, Frame& f) {
     }
     tex_ensure_current(t, f);
     texprep::set_exact_thread(was);
+}
+
+// [nvn] gpu_standin_rows (default on; tex_ensure_current): queued GPU transcodes get a compact stand-in. Read at each such stand-in (a
+// few per area, so the lookup costs nothing that matters, and a test can switch it); the first one with it on logs that it is on.
+static bool gpu_standin_rows_on() {
+    const bool on = nxrt::config_get_bool("nvn", "gpu_standin_rows", true);
+    static std::atomic<bool> logged{false};
+    if (on && !logged.exchange(true))
+        NXLOG_I(kTag, "[nvn] gpu_standin_rows on: stand-ins of queued GPU transcodes are compact (distinct block rows of their big levels)");
+    return on;
 }
 
 void tex_ensure_current(Texture* t, Frame& f) {
@@ -3732,7 +3744,19 @@ void tex_ensure_current(Texture* t, Frame& f) {
         caps.gpu_astc = false;
         caps.skip_entries = caps.skip_entries && gpu_queued;   // the stand-in of a queued transcode, as with no cache; Failed: the CPU path reads entries again
         caps.provisional = gpu_queued || texprep::wants_provisional(t);
+        // [nvn] gpu_standin_rows (default on, needs standin_rows): the stand-in of every queued GPU transcode is laid out compact (its big
+        // solid levels as their distinct block rows, copied in row by row), as the render thread's other stand-ins are. Off, compact_standin
+        // stays as the prepare above left it: set when the texture had no background result, not when its ASTC blocks came from a background
+        // job. The latter then gets whole levels: a 2048x2048 12-level texture is 5.6 MB allocated, zeroed and copied to staging on the
+        // render thread instead of about 1 MB. The image content is the same. The prep's buffer went to the queued work (build_work moves
+        // it), so this one is always a fresh allocation.
+        static const bool standin_rows = nxrt::config_get_bool("nvn", "standin_rows", true);
+        if (gpu_queued && standin_rows && !g->sparse && gpu_standin_rows_on()) caps.compact_standin = true;
         ok = prepare_texture(*t, caps, prep);
+        if (gpu_queued) {
+            g_rt_prep_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
+            if (prep.provisional) g_rt_standin_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
+        }
     }
     be::tx_mark("tx.use", t);
     {

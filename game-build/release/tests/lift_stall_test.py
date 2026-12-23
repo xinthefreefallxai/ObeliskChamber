@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Runner.run(idle=...): a silent process and what it started are killed and reported STALLED; one that keeps printing runs to
-the end. Run: python game-build/release/tests/lift_stall_test.py"""
+the end; and the Windows priority class a tool is started with. Run: python game-build/release/tests/lift_stall_test.py"""
 import os
 import sys
 import tempfile
@@ -28,7 +28,20 @@ def alive(pid):
         return True
 
 
+def check_priority():
+    seen = []
+    windows, real = f.WINDOWS, f.subprocess.Popen
+    f.WINDOWS, f.subprocess.Popen = True, lambda cmd, **kw: seen.append(kw['creationflags'])
+    try:
+        f.popen(['compiler'])
+        f.popen(['lifter'], f.NORMAL)
+    finally:
+        f.WINDOWS, f.subprocess.Popen = windows, real
+    assert seen == [f.CREATE_NO_WINDOW | 0x4000, f.CREATE_NO_WINDOW | 0x20], seen
+
+
 def main():
+    check_priority()
     with tempfile.TemporaryDirectory() as d:
         r = f.Runner(os.path.join(d, 'cancel'))
         pidfile = os.path.join(d, 'pid')

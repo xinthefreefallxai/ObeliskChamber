@@ -24,6 +24,9 @@ void fn_clear();                                  // tests only: no thread may b
 // The guest function whose host code contains `host_rip` (nearest registered function at or below it, within 4 MiB), or 0.
 // Used by the crash handler and the watchdog to turn a host address into the lifted function it belongs to.
 uint64_t guest_function_of(uint64_t host_rip);
+// Names host code that runs in place of the function registered at guest_addr (a mod swap's copy, mod_swap.h) for the lookups below and
+// above by host address; calls are unchanged. guest_addr 0: code from `fn` on is no lifted function (the end of a mod swap's DLL).
+void fn_add_host(uint64_t guest_addr, GuestFn fn);
 // The host addresses of every registered lifted function, sorted (a snapshot; takes the same lock as guest_function_of).
 std::vector<uint64_t> host_function_starts();
 uint64_t fn_generation();   // changes whenever a function is registered or replaced

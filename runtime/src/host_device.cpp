@@ -46,21 +46,26 @@ bool detect(std::string* why) {
     char env[16] = {};
     const DWORD n = GetEnvironmentVariableA("SteamDeck", env, sizeof env);
     if (n > 0 && n < sizeof env && lower_trimmed(std::string(env, n)) == "1") return *why = "Steam's SteamDeck=1", true;
-    const std::string product = smbios("SystemProductName", "product_name"), family = smbios("SystemFamily", "product_family");
-    if (host_board_is_handheld(product.c_str(), family.c_str())) return *why = "board " + product + " / " + family, true;
-    *why = "not a known handheld (board '" + product + "' / '" + family + "')";
+    const std::string product = smbios("SystemProductName", "product_name"), family = smbios("SystemFamily", "product_family"),
+                      version = smbios("SystemVersion", "product_version");
+    if (host_board_is_handheld(product.c_str(), family.c_str(), version.c_str())) return *why = "board " + product + " / " + family + " / " + version, true;
+    *why = "not a known handheld (board '" + product + "' / '" + family + "' / '" + version + "')";
     return false;
 }
 
 }  // namespace
 
 // Steam Deck LCD / OLED; Lenovo Legion Go S (its product names are SKU codes such as 83N6, its family names the model: "Legion Go S
-// 8APU1"); ASUS ROG Ally / Ally X (product "ROG Ally X RC72LA_RC72LA", family "ROG Ally"; from fefw-recomp #325, metrist38).
-bool host_board_is_handheld(const char* product_in, const char* family_in) {
+// 8APU1"); the Legion Go (version "Legion Go 8APU1", the Linux kernel's panel orientation quirk) and Go 2 (8ASP2, 8AHP2: assumed to be named
+// the same way); ASUS ROG Ally / Ally X (product "ROG Ally X RC72LA_RC72LA", family "ROG Ally"; from fefw-recomp #325, metrist38) and ROG Xbox
+// Ally (product "ROG Xbox Ally X RC73XA_RC73XA"); MSI Claw (product "Claw 8 AI+ A2VM", "Claw A8 BZ2EM").
+bool host_board_is_handheld(const char* product_in, const char* family_in, const char* version_in) {
     const std::string product = lower_trimmed(product_in ? product_in : "");
     const std::string family = lower_trimmed(family_in ? family_in : "");
-    return product == "jupiter" || product == "galileo" || family.rfind("legion go s", 0) == 0 || product.rfind("rog ally", 0) == 0 ||
-           family.rfind("rog ally", 0) == 0;
+    const std::string version = lower_trimmed(version_in ? version_in : "");
+    const auto starts = [](const std::string& s, const char* with) { return s.rfind(with, 0) == 0; };
+    return product == "jupiter" || product == "galileo" || starts(family, "legion go") || starts(version, "legion go") || starts(product, "rog ally") ||
+           starts(family, "rog ally") || starts(product, "rog xbox ally") || starts(family, "rog xbox ally") || starts(product, "claw ");
 }
 
 bool host_is_wine() {

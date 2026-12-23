@@ -74,6 +74,7 @@ struct BuildTable {
         uint64_t kFxScissor1;
         uint64_t kFxScissor2;
         uint64_t kFxEnd;
+        uint64_t kFxWorldRet;        // the return address of 0xb76680's call from gfxa::MainPassEffect::Setup3DPass (effects drawn with the 3D scene)
         uint64_t kStatGraph;
         uint64_t kDotsStart;
         uint64_t kDotsEnd;
@@ -87,6 +88,24 @@ struct BuildTable {
         uint64_t kWrapperVt;
         uint64_t kTalkCallbackVt;
         uint64_t kCaptureInfoVt;
+        // found by the Dec 2026 audit; 0 where a build has no mapping (that hook group is then left out, with a log line)
+        uint64_t kMinimapNdc[6];
+        uint64_t kGmapFxTests[5];
+        uint64_t kGmapFxRestore;
+        uint64_t kUnitInfoGate;
+        uint64_t kCullArea[3];
+        uint64_t kPopupBox;          // battle popups: s13 = 1920 just loaded
+        uint64_t kSpotInfoBounds[2]; // world map spot info: x against -300, against 2220
+        uint64_t kSpotInfoFade;      // ... its fade: `fdiv s0, s0, s1` with s1 = 960
+        uint64_t kHudSetup;          // [fefw] ultrawide_hud: layout setup, layout built, layout Calculate, layout destructor
+        uint64_t kHudBuilt;
+        uint64_t kHudCalc;
+        uint64_t kHudLayoutDtor;
+        uint64_t kHelpBalloon[4];    // left test, left push, right test, right push
+        uint64_t kHelpCursor;
+        uint64_t kMouseClamp[2];     // the game pointer's x clamp in 0x19c6ea0: before the add, after the store
+        uint64_t kSliceCalcEnd;      // [fefw] ultrawide_images: Picture::Calculate's end (x19 = the pane, x20 = the draw info)
+        uint64_t kSliceDraw;         // ... Pane::Draw's `blr` to DrawSelf (x0 = the pane, x1 = the draw info, x2 = the command buffer, x8 = DrawSelf)
     } wide;
     struct Res {   // ObeliskChamber_res.cpp (main offsets)
         uint64_t kConfigs;

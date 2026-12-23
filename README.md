@@ -21,7 +21,7 @@ the game.
 - **60 or 120 fps**, at any resolution and render scale, with dynamic resolution if you want it.
 - **DLSS, FSR 3 and XeSS** upscaling, and **DLSS or FSR 3 frame generation**.
 - **HDR**, including the game's own HDR picture.
-- **Graphics presets from Low to Ultra**, plus fine control over shadows, reflections, ambient occlusion, crowds and scenery, and
+- **Graphics presets from Low to Ultra**, one for handheld PCs, plus fine control over shadows, reflections, ambient occlusion, crowds and scenery, and
   the console's Docked or Handheld quality.
 - **Shaders built ahead of time** and textures streamed in the background, for smooth play and short loads.
 

@@ -36,6 +36,7 @@ const BUILD_REASONS = {
   'ObeliskChamber.exe was built by an older release': 'setup.reason.olderRelease',
   'the exefs patches in mods changed (Set up applies them)': 'setup.reason.patches',
   'the hook sites of mods changed (Set up lifts the game with them)': 'setup.reason.sites',
+  'the code of the installed mods is missing or damaged (mod_swap)': 'setup.reason.modSwap',
   'build_options.json changed (Set up builds with it)': 'setup.reason.options',
   'ObeliskChamber.exe was built for processors with FMA3; this one needs the compatible build': 'setup.reason.needCompat',
   'ObeliskChamber.exe is the compatible build; this processor runs the faster FMA3 build': 'setup.reason.canFma',

@@ -50,6 +50,13 @@ if(NOT NXRT_BUILD_GAMES OR NOT NXRT_TEST_GAME IN_LIST NXRT_GAMES)
     set(NXRT_TEST_GAME "")      # the test game must be one of the modules built
 endif()
 
+# CMPXCHG16B for the whole runtime. MSVC's <atomic> marks its functions target("cx16") under clang on x64; without the flag clang may not
+# inline them into code that lacks it, and every std::atomic load, store or add is a call. The game code needs the instruction anyway
+# (recomp/cmake/NxRecomp.cmake). From fefw-recomp 039751df (metrist38), who measured +1.4 to +1.9 % mean fps with it.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mcx16>)
+endif()
+
 file(GLOB_RECURSE NXRT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/gfx/")   # the graphics shell is its own library (cmake/gfx.cmake)
 add_library(nxrt STATIC ${NXRT_SOURCES})

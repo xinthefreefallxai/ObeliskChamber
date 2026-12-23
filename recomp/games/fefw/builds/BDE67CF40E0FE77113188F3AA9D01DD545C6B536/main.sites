@@ -162,6 +162,59 @@ inline 0x71016dc65c
 # (vtable + 0x110); the midhook draws, puts the viewport back and returns
 inline 0x710193399c
 midhook 0x7101933a60
+# gaps found by the Dec 2026 ultrawide audit (this port's own code, cross-checked against the Super Ultrawide 32:9 mod's list, ideas only; runtime ObeliskChamber_wide.cpp):
+# world map minimap (0x178f340 / 0x1790c00): before each `fmadd s3, s0, s2, s2` (s2 = 0.5) s0 is the icon's ndc x from the widened layout projection
+inline 0x71017aeb9c
+inline 0x71017aecec
+inline 0x71017aedf8
+inline 0x71017aef48
+inline 0x71017b0434
+inline 0x71017b056c
+# world map spot / crash / warp effects and the encounter marker: `fcmp s0, #0.0` before x (from the widened 0xa7f080) is tested against 0..1920
+inline 0x71013599a0
+inline 0x710151710c
+inline 0x710156f9dc
+inline 0x7101570a30
+inline 0x710158f810
+# ... the encounter marker reads x again: before `mov s1, v0.s[1]` after its tests
+inline 0x710158f828
+# battle map unit info refresh (0x80ecf0): `fccmp s2, s1` with s2 = |x - 960| and s1 = 960
+inline 0x710080ec10
+# small-object cull setup (0xb962a0): right after `str x8, [x0, #0xd0]` stored the virtual screen 1000 x 1000 (three places)
+inline 0x7100b9cd58
+inline 0x7100b9ce84
+inline 0x7100b9cfc0
+# battle popups over units (damage, heal, blaze; 0x18f3760, also the off-screen indicator): before `mov w8, #0x44870000`, s13 = 1920 just
+# loaded for the clamp box (1920 - w) / 2 and the hide test (w + 1920) / 2
+inline 0x710192266c
+# world map spot info (0x16924a0: pins, HP, cost): `fcmp s0, s1` with s1 = -300, then 2220 (x from the widened 0xa7f080); its fade
+# `fdiv s0, s0, s1` (|x - 960| / 960, s1 = 960)
+inline 0x71016b1104
+inline 0x71016b1118
+inline 0x71016b1214
+# HUD at the edges ([fefw] ultrawide_hud; this port's own): the layout setup 0x1389280 after its prologue (x0 = the ui::Layout, x2 = its
+# name); right after Build (x19 = the ui::Layout); nn::ui2d::Layout::Calculate before the root pane's Calculate (x19 = the nn::ui2d::Layout);
+# the ui::Layout destructor after its prologue (x0 = the layout)
+inline 0x7101392df8
+inline 0x71013936e8
+inline 0x710057c5f4
+inline 0x7101392b20
+# ... the help balloon's clamp (0x18d9860): s5 = -960 before the left test, s1 = 960 before the left push, s2 = 960 before the right test,
+# s2 = -960 before the right push; the help cursor's (0x18e2ea0): before `fcmp s2, s0`, s1 / s2 = its x bounds
+inline 0x7101908834
+inline 0x7101908840
+inline 0x710190885c
+inline 0x7101908864
+inline 0x7101911d44
+# the game pointer's x, moved by the mouse and clamped to 0..1920 (0x19c6ea0): before the add (w9 = x, w8 = the move) and after the store
+# (x19 = the pointer manager, x at +0xdc); with the HUD at the edges the pointer reaches the moved pieces
+inline 0x71019f6ce0
+inline 0x71019f6cfc
+# the Perch quiz frame in three slices ([fefw] ultrawide_images = fill; this port's own): nn::ui2d Picture::Calculate's end, `ldp x20, x19`
+# after the constant block is written (x19 = the pane, x20 = the draw info); Pane::Draw's `blr x8` to the pane's DrawSelf (vtable + 0xe0;
+# x0 = the pane, x1 = the draw info, x2 = the command buffer)
+inline 0x7100595b38
+inline 0x710058f4b8
 # hub NPCs (runtime games/ObeliskChamber/ObeliskChamber_crowd.cpp, [fefw] npc_distance; moistman7, fefw-recomp #76): the crowd update
 # (map::zv crowd, 0x1041880). model limit: before `str w8, [x19, #16]`, w8 = the game parameter "hub character model hash limit" (how many
 # distinct NPC models the crowd keeps loaded; at the limit an NPC whose model is not loaded yet is not shown, even close by)

@@ -100,7 +100,8 @@ pub fn game_running_anywhere() -> bool {
     }
     #[cfg(not(windows))]
     {
-        std::process::Command::new("pgrep").args(["-f", "ObeliskChamber.exe"]).output().map(|o| o.status.success()).unwrap_or(false)
+        // [O]: matches the game but not this text, so two checks at once do not find each other's pgrep
+        std::process::Command::new("pgrep").args(["-f", "[O]beliskChamber.exe"]).output().map(|o| o.status.success()).unwrap_or(false)
     }
 }
 
@@ -555,7 +556,7 @@ fn prune(game_dir: &Path) {
 /// Why an automatic backup is due before Play, or None.
 pub fn due(game_dir: &Path, exe: &Path, version: &str) -> Option<&'static str> {
     let last = list(game_dir).into_iter().find(|b| AUTO_REASONS.contains(&b.reason.as_str()))?;
-    let built = fs::metadata(exe).and_then(|m| m.modified()).ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let built = crate::setup::built_at(game_dir, exe).and_then(|m| m.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     if last.version != version {
         Some("update")
     } else if built > last.made_at && built <= now() + 60 {
@@ -749,6 +750,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn checks_at_the_same_time_do_not_find_each_other() {
+        let checks: Vec<_> = (0..4).map(|_| std::thread::spawn(game_running_anywhere)).collect();
+        assert!(checks.into_iter().all(|c| !c.join().unwrap()));
+    }
+
+    #[test]
     fn stamps_are_utc_dates() {
         assert_eq!(stamp(0), "1970-01-01_00-00-00");
         assert_eq!(stamp(1_796_582_420), "2026-12-06_18-40-20");
@@ -914,6 +922,13 @@ mod tests {
         assert_eq!(fs::read_to_string(backups_dir(&g).join(&b.name).join("save/account").join(DEFAULT_USER).join("000/Auto")).unwrap(), "a");
         // nothing changed: none due
         assert_eq!(auto_backup(&g, &exe, "0.3.6").unwrap(), None);
+        // Set up has run since, without a new exe (a mod swap)
+        let done = g.join("build").join("done.json");
+        put(&done, "{}");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::File::options().write(true).open(&done).unwrap().set_modified(later).unwrap();
+        assert_eq!(due(&g, &exe, "0.3.6"), Some("setup"));
+        fs::remove_file(&done).unwrap();
         // a new launcher version
         assert_eq!(auto_backup(&g, &exe, "0.3.7").unwrap().unwrap().reason, "update");
         // pruned to AUTO_KEEP; the player's own stay

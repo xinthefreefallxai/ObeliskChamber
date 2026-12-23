@@ -28,7 +28,7 @@ Most `auto` defaults look at your hardware and write what they chose to `Obelisk
 
 | If you have... | Try | Why |
 |---|---|---|
-| **A slower GPU** (GTX 10 / 16 series, RX 500 / 5000, an integrated GPU, a handheld PC) | The **Low** graphics preset; `[dlss] upscaler` = FSR 3 or DLSS if you have the files; dynamic resolution | Low renders at half size per side, lowers shadows to 1024, uses the handheld quality and turns down reflections, ambient occlusion, crowd and scenery detail |
+| **A slower GPU** (GTX 10 / 16 series, RX 500 / 5000, an integrated GPU) | The **Low** graphics preset; `[dlss] upscaler` = FSR 3 or DLSS if you have the files; dynamic resolution | Low renders at half size per side, lowers shadows to 1024, uses the handheld quality and turns down reflections, ambient occlusion, crowd and scenery detail |
 | **Little video memory** (6 GB or less) | Keep `[gfx] texture_detail`, `astc_bc` and `residency` at `auto`; lower `[fefw] shadow_size` | The `auto` values already halve the largest textures and store opaque ones at half size on small cards |
 | **A 4-core CPU, or an older one without FMA3** | Leave the CPU keys at `auto`. If loading still stutters, try `[nvn] compile_pace_ms = 12` | `replay_threads`, `gpl_cold` and the compile thread counts already scale down on small CPUs (`wait_spin` is now on with 4 cores and SMT: it measured faster there). Set up builds the compatible game code for CPUs without FMA3 by itself |
 | **A fast CPU with 8 or more cores** | Nothing: `wait_spin` and `replay_threads = 2` are on for you | |
@@ -38,7 +38,7 @@ Most `auto` defaults look at your hardware and write what they chose to `Obelisk
 | **An ultrawide monitor** | Pick your output in the 21:9 or 32:9 group; `[fefw] ultrawide_images` = `fill` or `fit` | `fill` crops full-screen pictures to cover the screen, `fit` keeps them whole with bars |
 | **An HDR TV or monitor** | `[hdr] mode = native` | The game's own HDR picture, as on a Switch 2 on an HDR TV |
 | **A 120 Hz or faster display** | `[fefw] fps120 = 1` (F1 > Frame rate) | `frame_fixes` keeps capes, hair, physics, dialogue typing and the map at their real speed at 60 and 120 fps |
-| **Linux / Steam Deck** | The **Low** preset, or **Medium** with a lower render scale | The Deck's GPU is in the integrated-GPU group above |
+| **A handheld PC** (Steam Deck, ROG Ally, Legion Go, MSI Claw) | The **Handheld** graphics preset; a new install picks it by itself on the ones it recognizes. **Low** if it is still too slow. Docked to a 4K TV, or on the first Legion Go's 2560x1600 screen, set `[fefw] output = 1080p` | 3D at 540p, as the console's own handheld mode, with lighter shadows and effects. Outputs above 1080p render at half their size, which is more than 540p. Not measured on a handheld yet, so please tell us how it runs |
 
 ## Mods
 
@@ -73,24 +73,24 @@ Being tested (off by default, for mods that behave differently here than on Eden
 A preset is not a key of its own. Picking one (launcher **Picture** tab, F1 **Graphics**, or Recomp Options **Graphics**) writes
 the seven keys below. If you change one of them yourself, the menus show **Custom**.
 
-| Key (`[fefw]`) | Low | Medium (the console's picture) | High | Ultra |
-|---|---|---|---|---|
-| `render_ratio` | 0.5 | 0 (the game's own, 0.5) | 0.67 | 1.0 (DLAA) |
-| `shadow_size` | 1024 | 0 (2048) | 4096 | 8192 |
-| `quality` | handheld | console | docked | docked |
-| `reflections` | reduced | full | full | full |
-| `ambient_occlusion` | 0 | 1 | 1 | 1 |
-| `crowd_detail` | reduced | full | full | full |
-| `scenery_detail` | reduced | full | full | full |
+| Key (`[fefw]`) | Low | Handheld | Medium (the console's settings) | High | Ultra |
+|---|---|---|---|---|---|
+| `render_ratio` | 0.5 | handheld (0.75 at 720p, 0.5 from 1080p) | 0 (the game's own, 0.5) | 0.67 | 1.0 (DLAA) |
+| `shadow_size` | 1024 | 0 (1536) | 0 (2048) | 2048 | 2048 |
+| `quality` | handheld | handheld | console | docked | docked |
+| `reflections` | reduced | reduced | full | full | full |
+| `ambient_occlusion` | 0 | 0 | 1 | 1 | 1 |
+| `crowd_detail` | reduced | full | full | full | full |
+| `scenery_detail` | reduced | reduced | full | full | full |
 
 ## Picture and graphics detail (`[fefw]`, `ObeliskChamber.ini`)
 
 | Key | Default | What it does | Change it if... |
 |---|---|---|---|
-| `output` | `console` | The game's output size: `console` (2560x1440 docked), `720p` to `2160p`, `window`, or a `WxH` | You want 4K output or an ultrawide size. The size sets the picture's shape, not the window |
-| `render_ratio` | `0` | Render size as a share of the output per side (0.25 to 1.0). `0` is the game's own 0.5 | Lower it on a slow GPU. `1.0` on a fast one: the upscaler then only anti-aliases. `0.98` looks nearly the same; with DLSS it runs DLSS's scaling mode instead of DLAA and was slightly faster at 4K (desktop, 5 runs a side) |
+| `output` | `screen` in a new install, else `console` | The game's output size: `screen` (the display the game starts on, ultrawide too), `console` (2560x1440 docked), `720p` to `2160p`, `window`, or a `WxH` | The game is too heavy at your screen's size (pick a smaller one), or your install is from before `screen` was the default. The size sets the picture's shape, not the window |
+| `render_ratio` | `0` | Render size as a share of the output per side (0.25 to 1.0). `0` is the game's own 0.5; `handheld` renders 540 lines, at least half per side | Lower it on a slow GPU. `1.0` on a fast one: the upscaler then only anti-aliases. `0.98` looks nearly the same; with DLSS it runs DLSS's scaling mode instead of DLAA and was slightly faster at 4K (desktop, 5 runs a side) |
 | `render` | empty | A fixed render size `WxH`; wins over `render_ratio` | You want an exact size |
-| `shadow_size` | `0` | Shadow map size, 512 to 8192. `0` is the game's (2048 docked) | Lower it on a slow GPU or with little video memory; 4096 or 8192 look sharper on a fast one |
+| `shadow_size` | `0` | Shadow map size, 512 to 8192. `0` is the game's (2048 docked) | Lower it on a slow GPU or with little video memory; 4096 or 8192 are a little sharper but very heavy, so no preset uses them |
 | `quality` | `console` | `docked` keeps docked shadows and detail everywhere; `handheld` uses the console's handheld cuts | `handheld` on a slow GPU |
 | `reflections` | `full` | Screen-space reflections: `full`, `reduced` (8 rays instead of 32, a little grainier) or `off`. Next start | Slow GPUs. `off` saved about 0.15 ms of GPU a frame on a 3090 Ti, more on slower cards |
 | `ambient_occlusion` | `1` | `0` turns off the game's SSAO (flatter corners). Next start | Slow GPUs |
@@ -98,7 +98,10 @@ the seven keys below. If you change one of them yourself, the menus show **Custo
 | `scenery_detail` | `full` | `reduced`: scenery detail steps down at 60 % of the distance. Next start | Slow GPUs |
 | `camera_speed_pad` / `camera_speed_mouse` | `1` | How fast the right stick / the mouse turns the camera, on top of the game's own Camera Speed settings. The menus offer 10 % to 300 % (live in F1 > Display and Recomp Options > Display); the ini takes 0.1 to 5.0. The mouse factor applies while the game is in its mouse controls | The camera turns too slowly or too fast even at the ends of the game's own slider |
 | `ultrawide` | `auto` | On an output wider than 16:9, shows more of the world while menus and HUD stay 16:9 in the centre | `off` if you want the 16:9 picture stretched across the screen |
-| `ultrawide_images` | `fill` | Full-screen pictures (illustrations, loading and title screens) on a wide output: `fill` (cover the screen, crop top and bottom), `fit` (whole picture, bars at the sides) or `stretch` (the old look) | You prefer to see the whole picture: `fit` |
+| `ultrawide_images` | `fill` | Full-screen pictures (illustrations, loading and title screens) on a wide output: `fill` (cover the screen, crop top and bottom; the bird time quiz frame's sides go to the screen's edges, orbs with them), `fit` (whole picture, bars at the sides) or `stretch` (the old look) | You prefer to see the whole picture: `fit` |
+| `ultrawide_perch` | `slice` | The bird time quiz on a wide output with `ultrawide_images = fill`: `slice` (frame sides at the screen's edges, orbs with them, the whole frame height) or `zoom` (zoomed whole, top and bottom cropped) | You prefer the old zoomed look: `zoom` |
+| `ultrawide_map_edge` | `soft` | The world map's art on a wide output: `soft` (its edge at the screen's side band fades out) or `hard` (a hard line, as before) | You prefer the hard edge: `hard` |
+| `ultrawide_hud` | `centre` | Where the HUD goes on an output wider than 16:9: `centre` (with the menus), `edges` (the unit and terrain windows, minimaps, button guides and the title menu at the screen's sides) or `21:9` (at the sides of a 21:9 area, for 32:9 screens) | You want the HUD at the sides of an ultrawide screen, as in most PC games |
 | `rt_pool_overflow_mb` | `3072` | Room past the game's render-target pool for large outputs | Leave it. Only lower it if memory is very tight and you play at 1080p |
 
 Texture filtering (anisotropic filtering) is `[display] anisotropy` in `controls.ini`: `0` (the game's own), `2`, `4`, `8` or `16`. Higher makes floors and walls seen at a slant sharper for a little GPU time. It changes live in F1 (Graphics > Picture), Recomp Options (Graphics) and the launcher's Picture tab.
@@ -165,7 +168,7 @@ are tuned; change them only if you know what you're testing.
 | `bound_upload_defer` | `false` | `true` also spreads out the uploads a model on screen needs, which made models show black for a split second after loads | A weak PC with a long single frame after loads, if you don't mind the black flash |
 | `staging_ring_mb` | `256` | One persistent upload buffer instead of a new one per texture | Leave it. Lower it only if RAM is very tight |
 | `tex_prep_mb` | `1024` | Memory that finished background texture results may hold | Lower it on a 16 GB PC that runs short of RAM |
-| `standin_keep`, `standin_copy`, `standin_rows`, `tex_prep_keep_promised` | `true` | Cheaper stand-ins that stay until the real texture is ready | Leave them |
+| `standin_keep`, `standin_copy`, `standin_rows`, `gpu_standin_rows`, `tex_prep_keep_promised` | `true` | Cheaper stand-ins that stay until the real texture is ready | Leave them |
 | `mirror_spare` | `true` | The next 64 MiB GPU memory chunk is made ahead on a worker, not on the render thread at area arrivals | Leave it |
 | `untile_import` | `false` | `true` would import a whole 64 MiB chunk on the render thread for a GPU untile (16 to 90 ms) | Leave it |
 | `pool_mirror` | `on` | GPU copies of memory pools that draws read (launcher / F1 "Faster GPU memory") | `off` only to troubleshoot |

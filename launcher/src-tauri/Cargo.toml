@@ -1,6 +1,6 @@
 [package]
 name = "fefw-launcher"
-version = "0.5.0"
+version = "0.5.1"
 description = "Launcher for the fefw static recompilation: set up from your own dump, build, configure and play"
 edition = "2021"
 authors = ["Goldoire"]
@@ -23,7 +23,7 @@ tauri-plugin-single-instance = "2"
 
 # free disk space before Set up (diskspace.rs), and the job object of --play (prepare.rs); both are already in the dependency tree through Tauri
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Power", "Win32_System_LibraryLoader"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

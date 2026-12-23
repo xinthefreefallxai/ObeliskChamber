@@ -58,13 +58,11 @@ bool wait_sites_on() {
     static const bool on = config_get_bool("diag", "wait_sites", false);
     return on;
 }
-void wait_site_record(::Ctx* c, uint32_t number, uint64_t req, uint64_t t0, uint64_t t1) {
+// The first two return addresses in main of a system call: x30, then a frame-pointer walk from fp (x29) above sp (x31).
+void wait_site_of(uint64_t lr0, uint64_t fp, uint64_t sp, uint64_t site[2]) {
     static Module* main_mod = module_by_name("main");
-    uint64_t site[2] = {0, 0};
     int k = 0;
-    if (main_mod && main_mod->contains(c->x[30])) site[k++] = c->x[30];
-    uint64_t fp = c->x[29];
-    const uint64_t sp = c->x[31];
+    if (main_mod && main_mod->contains(lr0)) site[k++] = lr0;
     for (int depth = 0; depth < 12 && k < 2 && fp && (fp & 7) == 0; ++depth) {
         if (fp < sp || fp - sp > (256u << 10)) break;     // frames live just above sp on the thread's own stack: no VirtualQuery per step
         uint64_t next, lr;
@@ -74,6 +72,10 @@ void wait_site_record(::Ctx* c, uint32_t number, uint64_t req, uint64_t t0, uint
         if (next <= fp) break;
         fp = next;
     }
+}
+void wait_site_record(::Ctx* c, uint32_t number, uint64_t req, uint64_t t0, uint64_t t1) {
+    uint64_t site[2] = {0, 0};
+    wait_site_of(c->x[30], c->x[29], c->x[31], site);
     const kernel::KThread* th = kernel::current_thread();
     std::lock_guard<std::mutex> lk(g_ws_lock);
     WaitSite& w = g_ws[{th ? th->name : std::string("?"), number, site[0], site[1]}];
@@ -171,16 +173,46 @@ namespace {
 std::atomic<void (*)()> g_busy_hook{nullptr};
 
 // The hitch line's split of the game's presenting thread: time in system calls, and of it IPC (services, file reads) and waits.
+// [diag] hitch_waits: its waits of 1 ms or more also go to the hitch line with their call site (registers taken before the call).
 struct GameSvcTimer {
     uint64_t t0;
     uint32_t number;
-    explicit GameSvcTimer(uint32_t n) : t0(hitch_on_game_present_thread() ? hitch_ticks() : 0), number(n) {}
+    uint64_t lr = 0, fp = 0, sp = 0, what = 0, timeout = 0;
+    GameSvcTimer(uint32_t n, const ::Ctx* c) : t0(hitch_on_game_present_thread() ? hitch_ticks() : 0), number(n) {
+        if (!t0 || !is_wait() || !hitch_waits_on()) return;
+        lr = c->x[30]; fp = c->x[29]; sp = c->x[31];
+        // what it waits on: WaitSynchronization the first handle (x1 = handles, w2 = count), ArbitrateLock / WaitProcessWideKeyAtomic /
+        // WaitForAddress the address (x1 / x0 / x0); and its timeout in ns (SleepThread x0, WaitSynchronization and the condvar x3; ~0 none)
+        switch (n) {
+            case 0x0B: timeout = c->x[0]; break;
+            case 0x18: {
+                uint32_t h0 = 0;
+                if (c->x[1] && static_cast<uint32_t>(c->x[2]) > 0) std::memcpy(&h0, reinterpret_cast<const void*>(c->x[1]), 4);
+                what = h0 | static_cast<uint64_t>(static_cast<uint32_t>(c->x[2])) << 32;   // first handle, count in the high half
+                timeout = c->x[3];
+                break;
+            }
+            case 0x1A: what = c->x[1]; timeout = ~0ull; break;
+            case 0x1C: what = c->x[0]; timeout = c->x[3]; break;
+            case 0x34: what = c->x[0]; timeout = c->x[3]; break;
+        }
+    }
+    bool is_wait() const { return number == 0x0B || number == 0x18 || number == 0x1A || number == 0x1C || number == 0x34; }
     ~GameSvcTimer() {
         if (!t0) return;
-        const uint64_t d = hitch_ticks() - t0;
+        const uint64_t t1 = hitch_ticks();
+        const uint64_t d = t1 - t0;
         hitch_phase_add(kHpGameSvc, d);
         if (number >= 0x21 && number <= 0x23) hitch_phase_add(kHpGameIpc, d);   // SendSyncRequest(WithUserBuffer), SendAsyncRequestWithUserBuffer
-        else if (number == 0x0B || number == 0x18 || number == 0x1A || number == 0x1C || number == 0x34) hitch_phase_add(kHpGameWait, d);
+        else if (is_wait()) {
+            hitch_phase_add(kHpGameWait, d);
+            static const uint64_t one_ms = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart / 1000); }();
+            if (sp && d >= one_ms) {
+                uint64_t site[2] = {0, 0};
+                wait_site_of(lr, fp, sp, site);
+                hitch_note_game_wait(number, t0, t1, site[0], site[1], what, timeout);
+            }
+        }
     }
     GameSvcTimer(const GameSvcTimer&) = delete;
     GameSvcTimer& operator=(const GameSvcTimer&) = delete;
@@ -189,7 +221,7 @@ struct GameSvcTimer {
 void svc_set_busy_hook(void (*fn)()) { g_busy_hook.store(fn, std::memory_order_release); }
 
 void svc_dispatch(::Ctx* c, uint32_t number, uint64_t pc) {
-    GameSvcTimer game_timer(number);
+    GameSvcTimer game_timer(number, c);
     if (kernel::KThread* self = kernel::current_thread()) self->last_proc.store(static_cast<int>(GetCurrentProcessorNumber()), std::memory_order_relaxed);   // the starvation line
     if (auto fn = g_busy_hook.load(std::memory_order_relaxed)) fn();
     if (tt::detail::svc_every.load(std::memory_order_relaxed)) tt::detail::on_svc(c);      // test tooling: frame_source = svc:N

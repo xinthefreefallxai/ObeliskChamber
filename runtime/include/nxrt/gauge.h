@@ -108,6 +108,12 @@ bool hitch_on_render_thread();
 void hitch_note_game_present();
 // The calling thread has called hitch_note_game_present at least once: svc_dispatch times its system calls for the hitch line.
 bool hitch_on_game_present_thread();
+// [diag] hitch_waits (diagnostic, default off; svc_dispatch): a wait system call of the game's presenting thread that took at least 1 ms, from
+// QPC t0 to t1, with its first two return addresses in the game (site0, site1; 0 = none), what it waits on (a handle or address) and its
+// timeout in ns (~0 = none). The slow frame's hitch line names the longest one that ended inside the frame and how long before the frame's
+// start it began (a wait counts in the frame it ends in).
+bool hitch_waits_on();
+void hitch_note_game_wait(uint32_t svc, uint64_t t0, uint64_t t1, uint64_t site0, uint64_t site1, uint64_t what, uint64_t timeout_ns);
 // The last `window_s` seconds of frame times as a compact block of text (frames, fps, 1% low, worst, per-second fps and worst ms, the worst
 // frames and the age of the last one). Allocates; never takes a lock another thread could hold: for the crash, freeze and memory reports.
 std::string frame_times_summary(double window_s = 30.0);

@@ -20,7 +20,9 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
+#include "nxrt/module.h"
 #include "nxrt/runlog.h"
+#include "nxrt/svc.h"
 
 namespace nxrt {
 namespace {
@@ -68,6 +70,17 @@ std::atomic<uint64_t> g_phase[kHpCount];
 uint64_t g_prev_phase[kHpCount];                  // at the previous frame; the presenting thread only
 std::atomic<uint64_t> g_game_present_last{0};     // QPC of the game's latest present call
 std::atomic<uint64_t> g_game_gap_max{0};          // longest gap between two game present calls since the last presented frame
+// [diag] hitch_waits: the longest wait of the presenting game thread that ended since the last presented frame (written by that thread,
+// taken by the presenting thread at each frame; a spin flag, as the two rarely meet)
+struct GameWait { uint64_t t0 = 0, t1 = 0, site0 = 0, site1 = 0, what = 0, timeout = 0; uint32_t svc = 0; };
+std::atomic_flag g_gw_lock = ATOMIC_FLAG_INIT;
+void gw_lock() {   // held for a few stores; yields if the holder was preempted (guest threads share cores under the console core model)
+    for (int n = 0; g_gw_lock.test_and_set(std::memory_order_acquire); ++n) {
+        if (n < 64) YieldProcessor();
+        else std::this_thread::yield();
+    }
+}
+GameWait g_gw;
 thread_local bool t_render_thread = false;
 thread_local bool t_game_present_thread = false;  // this thread has called hitch_note_game_present
 // The game's presenting thread (a handle opened at its first present) and the TSC rate, for its CPU time inside a slow frame: a frame where
@@ -97,6 +110,8 @@ struct HitchEvent {
     uint64_t game_gap = 0;                        // ticks: longest gap between the game's present calls
     double game_cpu_ms = -1;                      // CPU time of the game's presenting thread inside the frame (-1: unknown)
     uint64_t faults = 0;                          // page faults of the process inside the frame (soft and hard)
+    GameWait wait;                                // [diag] hitch_waits: the presenting thread's longest wait that ended in the frame (svc 0: none)
+    uint64_t frame_t0 = 0;                        // QPC of the previous frame (the start of this one)
 };
 std::mutex g_ev_mu;                               // taken by the presenting thread only for a frame over the limit
 std::vector<HitchEvent> g_pending;
@@ -110,6 +125,13 @@ void hitch_on_frame(uint64_t t, uint64_t prev_t, uint64_t n) {
     uint64_t curp[kHpCount];
     for (int i = 0; i < kHpCount; i++) curp[i] = g_phase[i].load(std::memory_order_relaxed);
     const uint64_t gap = g_game_gap_max.exchange(0, std::memory_order_relaxed);
+    GameWait gw;
+    if (hitch_waits_on()) {
+        gw_lock();
+        gw = g_gw;
+        g_gw = GameWait{};
+        g_gw_lock.clear(std::memory_order_release);
+    }
     const uint64_t thr = g_hitch_ticks.load(std::memory_order_relaxed);
     const uint64_t gc = game_cycles(), pf = process_faults();
     if (thr && prev_t && t > prev_t && t - prev_t > thr) {
@@ -120,6 +142,8 @@ void hitch_on_frame(uint64_t t, uint64_t prev_t, uint64_t n) {
         for (size_t i = 0; i < ns; i++) ev.val[i] = g_src[i].counter ? (int64_t)(cur[i] - g_prev_val[i]) : (int64_t)cur[i];
         for (int i = 0; i < kHpCount; i++) ev.phase[i] = curp[i] - g_prev_phase[i];
         ev.game_gap = gap;
+        ev.wait = gw;
+        ev.frame_t0 = prev_t;
         if (gc && g_prev_game_cycles && gc >= g_prev_game_cycles && g_tsc0) {   // cycles -> ms at the TSC rate measured since the monitor started
             const double qms = static_cast<double>(t - g_qpc0) * 1000.0 / qpc_freq();
             const double tsc_per_ms = qms > 100 ? static_cast<double>(__rdtsc() - g_tsc0) / qms : 0;
@@ -224,6 +248,24 @@ std::string format_event(const HitchEvent& ev, size_t others) {
     if (ev.faults) {
         snprintf(b, sizeof b, ", page faults +%llu", static_cast<unsigned long long>(ev.faults));
         game += b;
+    }
+    if (ev.wait.svc) {   // [diag] hitch_waits
+        const double wms = (double)(ev.wait.t1 - ev.wait.t0) * 1000.0 / qpc_freq();
+        const double before = ev.wait.t0 < ev.frame_t0 ? (double)(ev.frame_t0 - ev.wait.t0) * 1000.0 / qpc_freq() : 0.0;
+        snprintf(b, sizeof b, ", longest wait %s %.1f ms (on 0x%llx", svc_name(ev.wait.svc), wms, static_cast<unsigned long long>(ev.wait.what));
+        game += b;
+        if (ev.wait.timeout == ~0ull || static_cast<int64_t>(ev.wait.timeout) < 0) game += ", no timeout";
+        else {
+            snprintf(b, sizeof b, ", timeout %.1f ms", static_cast<double>(ev.wait.timeout) / 1e6);
+            game += b;
+        }
+        if (before > 0) {
+            snprintf(b, sizeof b, ", began %.1f ms before the frame", before);
+            game += b;
+        }
+        game += ")";
+        if (ev.wait.site0) game += " at " + module_describe(ev.wait.site0);
+        if (ev.wait.site1) game += " <- " + module_describe(ev.wait.site1);
     }
     out += game;
     std::string any_thr;
@@ -867,6 +909,27 @@ void hitch_phase_add(int phase, uint64_t ticks) {
 void hitch_set_render_thread() { t_render_thread = true; }
 bool hitch_on_render_thread() { return t_render_thread; }
 bool hitch_on_game_present_thread() { return t_game_present_thread; }
+bool hitch_waits_on() {
+    static const bool on = [] {
+        const bool v = config_get_bool("diag", "hitch_waits", false);
+        if (v) NXLOG_I("diag", "[diag] hitch_waits on: a slow frame's hitch line names the presenting game thread's longest wait (1 ms or more) and its call site");
+        return v;
+    }();
+    return on;
+}
+void hitch_note_game_wait(uint32_t svc, uint64_t t0, uint64_t t1, uint64_t site0, uint64_t site1, uint64_t what, uint64_t timeout_ns) {
+    gw_lock();
+    if (t1 - t0 > g_gw.t1 - g_gw.t0) {
+        g_gw.t0 = t0;
+        g_gw.t1 = t1;
+        g_gw.site0 = site0;
+        g_gw.site1 = site1;
+        g_gw.what = what;
+        g_gw.timeout = timeout_ns;
+        g_gw.svc = svc;
+    }
+    g_gw_lock.clear(std::memory_order_release);
+}
 void hitch_note_game_present() {
     if (!t_game_present_thread && !g_game_thread.load(std::memory_order_relaxed)) {
         HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
@@ -921,6 +984,9 @@ void hitch_start() {
     const double summary_s = config_get_double("diag", "hitch_summary_s", 10.0);
     const double hitch_ms = config_get_double("diag", "hitch_ms", 50.0);
     g_t0_ticks.store(qpc());
+    gw_lock();
+    g_gw = GameWait{};   // [diag] hitch_waits: nothing from before the monitor started
+    g_gw_lock.clear(std::memory_order_release);
     g_qpc0 = qpc();
     g_tsc0 = __rdtsc();
     g_hitch_ticks.store(hitch_ms > 0 ? (uint64_t)(hitch_ms / 1000.0 * qpc_freq()) : 0);
