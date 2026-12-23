@@ -237,7 +237,7 @@ void parse_line(const std::string& line, std::string& section, std::unordered_ma
 std::unordered_map<std::string, std::string> parse_ini(const std::string& text) {
     std::unordered_map<std::string, std::string> out;
     std::string section;
-    size_t start = 0;
+    size_t start = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;   // a UTF-8 byte order mark would hide the first section
     while (true) {
         size_t nl = text.find('\n', start);
         size_t end = (nl == std::string::npos) ? text.size() : nl;
@@ -288,32 +288,6 @@ std::string config_file_path() {
     return g_file;
 }
 
-namespace {
-// The ini as it is now, the base a write merges into. A file that is not there yet reads as empty; one that is there but cannot be read
-// (held by another program: antivirus, a sync tool, an editor) fails the write, or the rename below would replace every setting in it
-// with the one key written (outside review, Dec 2026).
-bool read_ini_for_update(const std::string& path, std::string* base, std::string* err) {
-    namespace fs = std::filesystem;
-    base->clear();
-    std::error_code ec;
-    const bool there = fs::exists(fs::path(path), ec);   // the path spelled as the rest of this file opens it
-    if (ec) {
-        if (err) *err = "cannot check " + path + ": " + ec.message();
-        return false;
-    }
-    if (!there) return true;
-    const uintmax_t size = fs::file_size(fs::path(path), ec);
-    std::ifstream in(path, std::ios::binary);
-    if (in) base->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    // a read cut short (a range another program locked) ends the copy above without an error: the size tells
-    if (ec || !in.is_open() || in.bad() || base->size() != size) {
-        if (err) *err = "cannot read " + path + " (left as it is)";
-        return false;
-    }
-    return true;
-}
-}  // namespace
-
 bool config_write(const char* section, const char* key, const std::string& value, std::string* err) {
     namespace fs = std::filesystem;
     const std::string path = config_file_path();
@@ -333,20 +307,11 @@ bool config_write(const char* section, const char* key, const std::string& value
     const std::string upd = (sec.empty() ? std::string() : "[" + sec + "]\n") + S(key) + " = " + v + "\n";
     const std::string text = ini_merge(base, upd);
     const std::string tmp = path + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            if (err) *err = "cannot write " + tmp;
-            return false;
-        }
-        out << text;
-        out.flush();
-        if (!out) {
-            if (err) *err = "cannot write " + tmp;
-            std::error_code ec;
-            fs::remove(tmp, ec);
-            return false;
-        }
+    if (!write_file_flushed(tmp, text)) {
+        if (err) *err = "cannot write " + tmp;
+        std::error_code ec;
+        fs::remove(tmp, ec);
+        return false;
     }
     std::error_code ec;
     fs::rename(tmp, path, ec);
@@ -373,17 +338,11 @@ bool config_remove(const char* section, const char* key, std::string* err) {
     const std::string text = ini_remove(base, section, key);
     if (text != base) {   // nothing to take out: the file is left alone
         const std::string tmp = path + ".tmp";
-        {
-            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-            out << text;
-            out.flush();
-            if (!out) {
-                if (err) *err = "cannot write " + tmp;
-                out.close();
-                std::error_code ec;
-                fs::remove(tmp, ec);
-                return false;
-            }
+        if (!write_file_flushed(tmp, text)) {
+            if (err) *err = "cannot write " + tmp;
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            return false;
         }
         std::error_code ec;
         fs::rename(tmp, path, ec);

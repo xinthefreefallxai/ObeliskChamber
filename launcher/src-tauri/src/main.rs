@@ -87,7 +87,25 @@ fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn load_config(app: &AppHandle) -> Config {
-    config_path(app).ok().and_then(|p| fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    config_path(app).ok().and_then(|p| read_config(&p).ok()).unwrap_or_default()
+}
+
+/// launcher.json, or the defaults when there is none. A file that does not parse is kept as launcher.json.bad before the defaults stand
+/// in for it, since the next save writes over it. An error (the file cannot be read, or not be kept) means: do not write it now.
+fn read_config(path: &Path) -> Result<Config, String> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    match serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)) {
+        Ok(c) => Ok(c),
+        Err(_) => {
+            let bad = path.with_extension("json.bad");
+            fs::write(&bad, &bytes).map_err(|e| format!("cannot keep {}: {e}", bad.display()))?;
+            Ok(Config::default())
+        }
+    }
 }
 
 fn exe_dir() -> PathBuf {
@@ -245,12 +263,14 @@ fn get_config(app: AppHandle) -> Config {
 fn save_config(app: AppHandle, mut config: Config) -> Result<(), String> {
     // The pages send the whole Config as it was when they opened. The pipeline-build fields are written in the background
     // (start_pipeline_build), so the copy on disk wins for them: an older copy would make the next Play build the pipelines again.
-    if let Some(disk) = config_path(&app).ok().and_then(|p| fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Config>(&t).ok()) {
+    let path = config_path(&app)?;
+    let disk = read_config(&path).map_err(|e| format!("cannot save launcher settings: {e}"))?;
+    if path.is_file() {
         config.pipelines_driver = disk.pipelines_driver;
         config.pipelines_cold_log = disk.pipelines_cold_log;
     }
     let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    settings::write_atomic(&config_path(&app)?, &text).map_err(|e| format!("cannot save launcher settings: {e}"))
+    settings::write_atomic(&path, &text).map_err(|e| format!("cannot save launcher settings: {e}"))
 }
 
 /// The layout archives the launcher's "game art" look reads (launcher/src/gameart.js).
@@ -705,6 +725,9 @@ fn start_pipeline_build(app: &AppHandle, p: &setup::Paths, cfg: &Config, driver:
         }
         if (c.pipelines_driver.clone(), c.pipelines_cold_log) != before {
             if let (Ok(text), Ok(path)) = (serde_json::to_string_pretty(&c), config_path(&app2)) {
+                if read_config(&path).is_err() {
+                    return;   // it could not be read just now: c is the defaults, which must not replace it
+                }
                 let _ = settings::write_atomic(&path, &text);
             }
         }
@@ -1501,6 +1524,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::page_url_ok;
+
+    #[test]
+    fn a_broken_launcher_json_is_kept_before_defaults_stand_in() {
+        use super::read_config;
+        use std::fs;
+        let d = std::env::temp_dir().join(format!("oc-launcher-json-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("launcher.json");
+        fs::write(&path, "{ \"game_dir\": ").unwrap();
+        assert!(read_config(&path).is_ok());
+        assert_eq!(fs::read_to_string(d.join("launcher.json.bad")).unwrap(), "{ \"game_dir\": ");
+        // there but unreadable (a folder in its place): an error, so nothing is written over it
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(read_config(&path).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn only_plain_https_pages_open() {

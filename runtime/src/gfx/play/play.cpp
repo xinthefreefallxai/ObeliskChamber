@@ -232,6 +232,7 @@ struct G {
     Settings pending;
     bool have_pending = false;
     bool dirty = false;                  // settings changed in the game (Alt+Enter): written at stop
+    bool no_save = false;                // controls.ini could not be read, or not copied before a write would drop lines (load())
     std::string path;
     bool loaded = false, started = false, load_ok = true;
 
@@ -310,6 +311,19 @@ SelfTestHost* selftest_host();      // defined after the settings page host
 G& g() {
     static G inst;
     return inst;
+}
+
+std::string settings_file_name() { return std::filesystem::u8path(g().path).filename().string(); }
+
+void notify_settings(const std::string& text) { modnotice::post(modnotice::kHostOwner, modnotice::kLevelWarning, text.c_str()); }
+
+// Every write of controls.ini goes through here.
+bool save_player_settings(const Settings& s, std::string* err) {
+    if (g().no_save) {
+        if (err) *err = "it could not be read or copied at start";
+        return false;
+    }
+    return save_settings(g().path, s, err);
 }
 
 uint64_t now_ns() { return FrameLimiter::now_ns(); }
@@ -499,7 +513,7 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
     if (st.dirty) {
         std::string err;
         std::lock_guard<std::mutex> lk(st.mu);
-        if (!save_settings(st.path, st.settings, &err)) NXLOG_W(kTag, "cannot save %s: %s", st.path.c_str(), err.c_str());
+        if (!save_player_settings(st.settings, &err)) NXLOG_W(kTag, "cannot save %s: %s", st.path.c_str(), err.c_str());
         st.dirty = false;
     }
     nvn::backend_flush_caches();                    // the pipeline cache; this path does not shut the back end down
@@ -982,8 +996,10 @@ int update_hook(::Ctx*, uint64_t, void*) {
             if (st.window && (s.display.width != old_w || s.display.height != old_h) && platform::fullscreen_mode() == platform::FullscreenMode::Windowed)
                 platform::set_window_size(s.display.width, s.display.height);
             std::string err;
-            if (!save_settings(st.path, s, &err)) NXLOG_W(kTag, "cannot save %s: %s", st.path.c_str(), err.c_str());
-            else NXLOG_I(kTag, "settings applied and saved to %s", st.path.c_str());
+            if (!save_player_settings(s, &err)) {
+                NXLOG_W(kTag, "cannot save %s: %s", st.path.c_str(), err.c_str());
+                if (st.no_save) notify_settings("This change is not saved: " + settings_file_name() + " could not be read or copied at start.");
+            } else NXLOG_I(kTag, "settings applied and saved to %s", st.path.c_str());
         }
     }
 
@@ -1464,18 +1480,35 @@ bool load() {
     st.path = config_get_str("play", "controls", "controls.ini");
     std::string err;
     const bool existed = GetFileAttributesA(st.path.c_str()) != INVALID_FILE_ATTRIBUTES;
-    st.load_ok = load_settings(st.path, &st.settings, &err);
+    std::vector<std::string> skipped;
+    st.load_ok = load_settings(st.path, &st.settings, &err, &skipped);
     if (!existed) {
         std::string e2;
         if (save_settings(st.path, st.settings, &e2)) NXLOG_I(kTag, "wrote the factory settings to %s", st.path.c_str());
     } else if (!st.load_ok) {
         NXLOG_W(kTag, "%s: %s (the factory settings are in use)", st.path.c_str(), err.c_str());
+        // The file could not be read: nothing is saved over it in this run, even if it can be read later.
+        st.no_save = true;
+        keep_bad_copy(st.path);
+        notify_settings(settings_file_name() + " could not be read. Standard settings are in use and nothing will be saved. Restart the game to try again.");
+    } else if (!skipped.empty()) {
+        std::string lines;
+        for (const std::string& s : skipped) {
+            NXLOG_W(kTag, "%s: %s (skipped)", st.path.c_str(), s.c_str());
+            lines += (lines.empty() ? "" : "; ") + s;
+        }
+        // the next save writes the file without what was skipped, so it is copied first
+        const std::string bad = keep_bad_copy(st.path);
+        st.no_save = bad.empty();
+        const std::string kept = bad.empty() ? "No copy could be made, so nothing will be saved."
+                                             : "Your file is kept as " + std::filesystem::u8path(bad).filename().string() + ".";
+        notify_settings(settings_file_name() + ": skipped what could not be read. " + kept + "\n" + lines);
     } else {
         NXLOG_I(kTag, "settings loaded from %s (%zu bindings)", st.path.c_str(), st.settings.bindings.size());
     }
     // An older controls.ini got the newer factory bindings (play_config.cpp, kDefaultAdditions): keep the old file once as .bak, then
     // write the upgraded one. CopyFileA with bFailIfExists = TRUE leaves an existing .bak alone.
-    if (existed && st.load_ok && st.settings.migrated) {
+    if (existed && st.load_ok && st.settings.migrated && !st.no_save) {
         const std::string bak = st.path + ".bak";
         if (CopyFileA(st.path.c_str(), bak.c_str(), TRUE)) NXLOG_I(kTag, "kept the previous %s as %s", st.path.c_str(), bak.c_str());
         std::string e3;
@@ -1695,7 +1728,7 @@ void stop() {
     if (st.dirty) {
         std::string err;
         std::lock_guard<std::mutex> lk(st.mu);
-        save_settings(st.path, st.settings, &err);
+        save_player_settings(st.settings, &err);
         st.dirty = false;
     }
     st.limiter.set_pre_frame_hook(nullptr, nullptr);
