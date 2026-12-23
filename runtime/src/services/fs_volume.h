@@ -9,6 +9,9 @@
 //     marker is removed. A process killed in phase 1 leaves the committed state untouched; one killed in phase 2 leaves the marker and
 //     the next open of the save finishes the apply (roll forward), where the save folder is then (it may have been moved with its
 //     marker); a step that fails keeps the marker for the next try. Work folders and journals of dead processes are discarded.
+//     Failures: a step another program blocks is tried for about 1 s. A change that Windows refuses all the same (disk full, file held)
+//     makes the next commit() drop everything since the last one and fail, so a half written save never replaces a whole one; the
+//     player is told on screen (nxrt/mod_notice.h). A commit that failed only at the rename is tried once more at unmount.
 // The idea (committed folder + copy-on-write work folder + tombstones + a decided-by-rename two-phase commit) is from smo-recomp
 // runtime/fs/nnfs.c (GPL-3.0); the code is new.
 #pragma once
@@ -60,6 +63,7 @@ public:
     Volume(const std::string& root, bool journal, bool read_only, uint64_t capacity);
     ~Volume();
     bool ok() const;                                    // the root exists (or was created) and recovery finished
+    uint32_t open_error() const;                        // the Windows error behind !ok() on a journalled volume (0: none known)
 
     uint32_t create_file(const std::string& path, int64_t size);
     uint32_t delete_file(const std::string& path);
@@ -99,6 +103,9 @@ private:
     uint64_t capacity_;
     bool journal_, read_only_;
 };
+
+// A Windows error in player words ("the disk is full"), to follow a colon; "Windows error N" for the ones without a known cause.
+std::string host_error_text(uint32_t err);
 
 // Guest path hygiene: "/a/b/c" with single separators and no "." / ".." components, no trailing separator, no backslash or control
 // characters, at most 0x300 bytes. Returns false with *err = a result code for a path that is not acceptable.
