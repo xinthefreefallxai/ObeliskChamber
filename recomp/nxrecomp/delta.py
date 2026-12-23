@@ -188,6 +188,8 @@ class Delta:
         env, old = self.env, self.old
         has = set(old['ends'])
         out = set(self.lifted) | self.classes
+        # a native routine that does the work of a function the mods change: only a full lift can take it out (refused below)
+        out.update(a for a in env.cfg.inline_replace if a in self.ends and env.mod_touches(a))
         for a in self.funcs:
             if a in out:
                 continue

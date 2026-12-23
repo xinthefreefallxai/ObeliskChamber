@@ -436,12 +436,15 @@ def check(game, variant, want_bid=None):
         if layered_exefs(game):          # as main(): the whole files themselves are stamped
             found = found + layered_stamp(layered_picks(game, rules_by_mod), module_patches(game))
         patch_stamp = exefs_patch_stamp(found, left_out, rules_by_mod, bss_patches(game), cross_file_jumps_on(game))
-        sites_stamp = mod_sites_stamp(collect_mod_sites(game, bid))
+        mod_sites = collect_mod_sites(game, bid, code_range(os.path.join(game, 'exefs', 'main')))     # the main of the last Set up
+        sites_stamp = mod_sites_stamp(mod_sites)
     except Fail as e:
         return False, str(e)
     want = tool_stamp(variant, patch_stamp, sites_stamp)
     changed = [k for k in sorted(set(want) | set(done['tools'])) if done['tools'].get(k) != want.get(k)]
-    if changed == ['mod_sites'] and mod_sites_lifted(game, collect_mod_sites(game, bid), bid):
+    here = {addr for _, _, addr in mod_sites}
+    freed = [a for a in done.get('patch_blockers') or () if a not in here]     # a hook that kept a mod's patch out is gone
+    if changed == ['mod_sites'] and not freed and mod_sites_lifted(game, mod_sites, bid):
         changed = []                     # mods only took sites away: the build still has every site the installed mods need
     if not swap_in_place(game, done.get('swap')):
         return False, 'the code of the installed mods is missing or damaged (mod_swap)'
@@ -1358,6 +1361,9 @@ def address_targets(text, ts, pc):
     return out
 
 
+PATCH_BLOCKERS = set()   # guest addresses of the mods' hook sites that kept another patch out (apply_exefs_patches)
+
+
 def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=None, bss=False, module=0, written=None):
     """Write the patches into the plain main NSO (uncompressed segments) and fix its header. Mod by mod: a mod with a patch that
     cannot be applied (outside main, on a main.sites site or one a mod adds, or in padding another mod already wrote) is left out whole
@@ -1380,7 +1386,7 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
     body = [bytearray(data[fo:fo + sz]) for fo, _, sz in segs]
     sites = site_addresses(module)
     for where, kind, addr in mod_sites:
-        sites.setdefault(addr - MODULES[0][2], '%s (%s)' % (kind, where))
+        sites.setdefault(addr - MODULES[0][2], (kind, where))
     owner = {}                           # memory offset -> file, for bytes patched so far
     cave_owner = {}                      # the same for bytes in a segment's padding: two mods there is an error, not "the later wins"
     caves = {}                           # mod name -> [lo, hi) it wrote in the padding after text
@@ -1415,8 +1421,18 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
                     break
                 a = next((a for a in range(off & ~3, end, 4) if a in sites), None)
                 if a is not None:
-                    problem = ('%s patches 0x%x, where this release has a main.sites %s site: the two cannot be combined. '
-                               'Remove the patch or ask for the site to be moved.' % (where, a, sites[a]))
+                    if isinstance(sites[a], tuple):      # a mod's own site
+                        kind, at = sites[a]
+                        PATCH_BLOCKERS.add(MODULES[0][2] + a)
+                        other = site_mod(at)
+                        problem = '%s patches 0x%x, where %s has a hook (%s): the two cannot be combined.' % (
+                            where, a, 'the same mod' if other == name else 'the mod %s' % other, '%s, %s' % (kind, at))
+                        if other != name:
+                            problem += (' To use the patch, delete %s and run Set up again. Switching it off is not enough: Set up keeps '
+                                        'the hooks of switched-off mods.' % other)
+                    else:
+                        problem = ('%s patches 0x%x, where this release has a main.sites %s site: the two cannot be combined. '
+                                   'Remove the patch or ask for the site to be moved.' % (where, a, sites[a]))
                     break
                 seg_end = segs[seg][1] + segs[seg][2]
                 if seg < 2:                  # .bss writes are ordinary bytes (the later mod wins), as on Eden; caves are not shared
@@ -1565,33 +1581,82 @@ def write_exefs_record(exefs, applied, left_out, unused, notes=()):
 # of the build stamp, so installing, updating or removing such a mod lifts again. The sites of a mod with exefs = off in mod.ini,
 # or switched off by a - or _ at the start of its folder name, are kept (as EmblemWeave's sites.rs keeps them): a site no hook is
 # attached to only passes through, so switching the mod on or off (the game's Mods menu, or renaming it) needs no Set up, only the
-# next start, like any DLL mod. The list main was lifted with is written next to ObeliskChamber.exe (ObeliskChamber.sites,
-# write_lifted_sites), so the runtime can tell a mod whose sites are missing from this build.
+# next start, like any DLL mod. A mod whose .sites file cannot be used has its sites left out with a note. The list main was lifted
+# with is written next to ObeliskChamber.exe (ObeliskChamber.sites, write_lifted_sites), so the runtime can tell a mod whose sites are missing from this build.
 MOD_SITE_KINDS = ('inline', 'midhook', 'entryhook')
 WARNED_SITES = set()   # (file:line) of the sites of an unknown kind already reported (collect_mod_sites)
 
 
-def collect_mod_sites(game, build_id):
-    """The hook sites the installed mods add to main: [(file:line, kind, guest address)], in mod order."""
+def code_range(main_path, padding=False):
+    """[lo, hi) of main's code as memory offsets, from the header of the NSO at main_path (compressed or not); None when it cannot be
+    read. padding: up to the end of the last page, where a mod's patch may add code (segment_limit)."""
+    try:
+        with open(main_path, 'rb') as f:
+            head = f.read(0x1C)
+    except OSError:
+        return None
+    if len(head) < 0x1C or head[:4] != b'NSO0':
+        return None
+    lo, size = (int.from_bytes(head[o:o + 4], 'little') for o in (0x14, 0x18))
+    return lo, (lo + size + PAGE - 1) & ~(PAGE - 1) if padding else lo + size
+
+
+def drop_sites_outside(mod_sites, code, left_out=None):
+    """mod_sites without those of the mods that have a site outside main's code (code: code_range; None drops nothing). left_out gets
+    {mod name: why}."""
+    left = {}
+    for where, _, addr in mod_sites if code else ():
+        if not code[0] <= addr - MODULES[0][2] < code[1]:
+            left.setdefault(site_mod(where), "%s: 0x%x is outside main's code" % (where, addr))
+    if left_out is not None:
+        left_out.update(left)
+    return [s for s in mod_sites if site_mod(s[0]) not in left]
+
+
+def site_mod(where):
+    """The mod of a site's '<mod>/exefs/<file>:<line>'."""
+    return where.split('/exefs/')[0]
+
+
+def collect_mod_sites(game, build_id, code=None, left_out=None):
+    """The hook sites the installed mods add to main: [(file:line, kind, guest address)], in mod order. A mod with a .sites file for this
+    main that cannot be used (a line that is no site, an address outside main or outside `code`, a file without @nsobid) adds none
+    of its sites, as a mod with a broken patch is left out (collect_exefs_patches): it never stops Set up. left_out gets {mod name: why}.
+    The launcher has the same rule (launcher/src-tauri/src/setup.rs mod_sites)."""
     found = []
     for name, d in find_mod_dirs(mods_dir(game, build_id), include_off=True):
-        ex = os.path.join(d, 'exefs')
-        if not os.path.isdir(ex):        # exefs = off and a switched-off folder do not count here (see above)
-            continue
+        try:
+            found += one_mods_sites(name, d, build_id)
+        except Fail as e:
+            if left_out is not None:
+                left_out[name] = str(e)
+        except OSError as e:
+            if left_out is not None:
+                left_out[name] = 'cannot read %s/exefs: %s' % (name, e)
+    return drop_sites_outside(found, code, left_out)
+
+
+def one_mods_sites(name, d, build_id):
+    """collect_mod_sites for the mod `name` in folder d. Raises Fail for a file that cannot be used."""
+    found = []
+    ex = os.path.join(d, 'exefs')
+    if os.path.isdir(ex):                # exefs = off and a switched-off folder do not count here (see above)
         for f in sorted(os.listdir(ex), key=str.lower):
             if not f.lower().endswith('.sites') or not os.path.isfile(os.path.join(ex, f)):
                 continue
             where = '%s/exefs/%s' % (name, f)
             bid, recs, skipped = None, [], []
+            problem = no_bid = None      # the first bad line; it counts only once the build ID says the file is for this main
             text = open(os.path.join(ex, f), encoding='utf-8-sig', errors='replace').read()
-            for ln, line in enumerate(text.splitlines(), 1):
+            for ln, line in enumerate(text.split('\n'), 1):
                 t = line.split('#', 1)[0].split()
                 if not t:
                     continue
                 if t[0].lower() == '@nsobid':
-                    if len(t) != 2:
-                        raise Fail('%s:%d: @nsobid takes one build ID' % (where, ln))
-                    bid = t[1]
+                    if len(t) == 2:
+                        bid = t[1]
+                    else:
+                        no_bid = no_bid or '%s:%d: @nsobid takes one build ID' % (where, ln)
                     continue
                 if t[0] not in MOD_SITE_KINDS:
                     # A kind another port defines, or a later one: skipped with a warning (below, once the build ID matches) rather
@@ -1599,16 +1664,19 @@ def collect_mod_sites(game, build_id):
                     skipped.append((ln, t[0]))
                     continue
                 try:
-                    if len(t) != 2:
+                    if len(t) != 2 or not re.fullmatch('(0[xX])?[0-9a-fA-F]{1,16}', t[1]):
                         raise ValueError
                     addr = int(t[1], 16)
                 except ValueError:
-                    raise Fail('%s:%d: expected "<kind> <guest address in hex>"' % (where, ln))
+                    problem = problem or '%s:%d: expected "<kind> <guest address in hex>"' % (where, ln)
+                    continue
                 recs.append((ln, t[0], addr))
             if bid is None:
-                raise Fail('%s has no @nsobid line (the build ID of the main its sites are for)' % where)
+                raise Fail(no_bid or '%s has no @nsobid line (the build ID of the main its sites are for)' % where)
             if not bid_matches(bid, build_id):
                 continue                 # another version of the game
+            if problem:
+                raise Fail(problem)
             for ln, kind in skipped:     # stderr, once per run: --check prints one JSON line on stdout
                 key = (where, ln)
                 if key not in WARNED_SITES:
@@ -1702,7 +1770,7 @@ def flags_warning(word_at, off, lo, hi):
 
 def write_sites(main_path, mod_sites, build):
     """The site list main is lifted with: main.sites itself when no mod adds sites, else build/main.sites = main.sites plus the
-    sites of the mods, each checked to lie in main's code."""
+    sites of the mods (all in main's code: drop_sites_outside)."""
     base = os.path.join(RECOMP, *SITES.split('/'))
     if not mod_sites:
         return base
@@ -1719,8 +1787,6 @@ def write_sites(main_path, mod_sites, build):
     lines = []
     for where, kind, addr in mod_sites:
         off = addr - MODULES[0][2]
-        if not text_off <= off < text_off + text_size:
-            raise Fail("%s: 0x%x is outside main's code" % (where, addr))
         if kind == 'midhook':
             why = flags_warning(word_at, off, text_off, text_off + text_size)
             if why:
@@ -2406,7 +2472,7 @@ def lift(runner, exefs, gen, jobs, sites, plain_ranges=None, layout=None, entrie
         if os.path.isdir(out):
             shutil.rmtree(out)
         os.makedirs(out)
-        cmd = [sys.executable, '-I', os.path.abspath(__file__), '--lift-one', json.dumps(args)]
+        cmd = [sys.executable, '-I', '-X', 'utf8', os.path.abspath(__file__), '--lift-one', json.dumps(args)]
         # the lifter's process pool has been seen to stop making progress at random on one PC (the same input lifts in seconds
         # when started again, and the output does not depend on the run): a lift that prints nothing for LIFT_IDLE seconds
         # is stopped and started again, LIFT_TRIES times in all
@@ -3003,7 +3069,7 @@ def lift_swap(runner, exefs, out, facts, sites, plain_ranges, layout, entries):
         i = args.index(flag)
         del args[i:i + 2]
     args[0] = 'delta'
-    cmd = [sys.executable, '-I', os.path.abspath(__file__), '--lift-one', json.dumps(args)]
+    cmd = [sys.executable, '-I', '-X', 'utf8', os.path.abspath(__file__), '--lift-one', json.dumps(args)]
     rc, tail = runner.run(cmd, cwd=RECOMP, idle=LIFT_IDLE, priority=NORMAL)
     if rc == 0:
         return None
@@ -3167,7 +3233,9 @@ def main():
             progress('verify', 0, 1, 'Note: %s' % n)
         for name in sorted(left_out):
             progress('verify', 0, 1, 'Note: %s left out: %s' % (name, left_out[name]))
-        mod_sites = collect_mod_sites(game, want['main_build_id'])
+        sites_left = {}
+        # a site in the padding after the code counts only once a patch has put code there (below)
+        mod_sites = collect_mod_sites(game, want['main_build_id'], code_range(os.path.join(a.exefs, 'main'), True), sites_left)
         stamp_patches, stamp_left, stamp_rules = list(patches), dict(left_out), dict(rules_by_mod)
         for mname, (mp, mleft, mrules) in modules.items():
             stamp_patches += mp
@@ -3206,11 +3274,16 @@ def main():
                     len(es), 'y' if len(es) == 1 else 'ies', m)
                 progress('verify', 0, 1, 'Note: %s' % n)
                 patch_notes.append(n)
+        mod_sites = drop_sites_outside(mod_sites, code_range(os.path.join(plain, 'main')), sites_left)
+        for name in sorted(sites_left):
+            progress('verify', 0, 1, 'Note: the hooks of %s are left out: %s' % (name, sites_left[name]))
         sites = write_sites(os.path.join(plain, 'main'), mod_sites, build)
         stamp = {'format': FORMAT, 'main_build_id': want['main_build_id'], 'sha256': want['sha256'],   # sha256: every module, borrowed ones too
                  'tools': tool_stamp(variant, exefs_patch_stamp(stamp_patches, stamp_left, stamp_rules, bss_patches(game),
                                                                 cross_file_jumps_on(game)),
                                      mod_sites_stamp(mod_sites))}
+        if PATCH_BLOCKERS:               # check(): once one of these hooks is gone, the patch can go in
+            stamp['patch_blockers'] = sorted(PATCH_BLOCKERS)
         if unshelve(game, shelf, stamp):
             progress('finish', 1, 1, 'ObeliskChamber.exe for %s is ready: the earlier build with these tools was kept' % want['version'])
             return 0

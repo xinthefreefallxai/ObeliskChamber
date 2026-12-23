@@ -22,8 +22,8 @@ export function stepTitle(x) {
 /** A setup step's note (`detail` from setup_status), "" when it has none. */
 export function stepDetail(x) {
   if (!x.detail) return '';
-  const m = /^new hook sites from (.+): Set up lifts the game with them$/.exec(x.detail);
-  if (m) return t('setup.stepDetail.modSites', { mods: m[1] });
+  const m = /^new hook sites from (.+): Set up lifts the game with them(; .+)?$/.exec(x.detail);
+  if (m) return t('setup.stepDetail.modSites', { mods: m[1] }) + (m[2] || '');
   return buildReason(x.detail);
 }
 

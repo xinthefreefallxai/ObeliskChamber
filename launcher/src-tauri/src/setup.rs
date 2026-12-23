@@ -7,7 +7,7 @@
 //!   python   tools/.venv with recomp/requirements.txt (uv)
 //!   exefs    game/dump/exefs: the dump's NSOs, `main` written uncompressed (tools/nso/prepare_exefs.py)
 //!   lift     work/build/fefw/fefw_*.lib: lift and compile the six modules (recomp/scripts/build_game.cmd fefw), main with main.sites
-//!            plus the installed mods' exefs/*.sites (lift_sites_file); not done while a mod has a site the build lacks
+//!            plus the installed mods' exefs/*.sites (lift_sites_file); not done while a mod has a usable site the build lacks
 //!   textures tools/textures/third_party: astc-encoder and bc7enc sources for the ASTC to BC7 transcoder (fetch_third_party.ps1)
 //!   exe      game-build/fefw/build/release/ObeliskChamber.exe (game-build/scripts/build_fefw.ps1)
 //!   harness  the shader translator (tools/shaders: our translator, derived from Ryujinx's; dotnet build)
@@ -202,8 +202,12 @@ fn same_build(mod_bid: &str, main_bid: &str) -> bool {
 /// main's build ID (NSO header +0x40, 32 bytes) as hex and its code (.text memory offset and size, header +0x14 / +0x18); None
 /// when the file cannot be read.
 fn main_header(p: &Paths) -> Option<(String, u64, u64)> {
+    header_of(&p.plain_exefs().join("main"))
+}
+
+fn header_of(main: &Path) -> Option<(String, u64, u64)> {
     let mut head = [0u8; 0x60];
-    fs::File::open(p.plain_exefs().join("main")).and_then(|mut f| f.read_exact(&mut head)).ok()?;
+    fs::File::open(main).and_then(|mut f| f.read_exact(&mut head)).ok()?;
     let word = |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]) as u64;
     Some((head[0x40..0x60].iter().map(|b| format!("{b:02X}")).collect(), word(0x14), word(0x18)))
 }
@@ -214,81 +218,116 @@ type ModSite = (String, String, u64);
 const MAIN_BASE: u64 = 0x71_0000_0000;
 const NEXT_MODULE: u64 = 0x75_0000_0000;
 
-/// The installed mods' sites for this game build, checked as game-build/release/fefw_build.py collect_mod_sites and write_sites
-/// check them, with the same messages: a kind a mod cannot add, a line that is not `<kind> <hex address>`, a file without
-/// @nsobid, an address that is not an instruction in main's code. The first problem is the error. A mod's exefs/ folder counts
-/// whether or not its mod.ini switches exefs off (fefw_build.py keeps those sites too, so switching a mod needs no Set up).
-fn mod_sites(p: &Paths) -> Result<Vec<ModSite>, String> {
-    let header = main_header(p);
-    let bid = header.as_ref().map(|h| h.0.clone()).unwrap_or_default();
+/// The mods whose hook sites are left out, and why: (mod folder, reason).
+type LeftOut = Vec<(String, String)>;
+
+/// The installed mods' sites for this game build, by the rule and with the messages of game-build/release/fefw_build.py
+/// collect_mod_sites (change both together): a mod with a .sites file for this main that cannot be used (a line that is not `<kind>
+/// <hex address>`, a file without @nsobid or that cannot be read, an address that is not an instruction in main's code) adds none of
+/// its sites and is named in the second list, so it never stops Set up. A kind a mod cannot add is skipped. A mod's exefs/ folder
+/// counts whether or not the mod is switched off (so switching it needs no Set up).
+fn mod_sites(p: &Paths) -> (Vec<ModSite>, LeftOut) {
+    sites_below(&p.mods(), main_header(p).as_ref())
+}
+
+fn sites_below(mods: &Path, header: Option<&(String, u64, u64)>) -> (Vec<ModSite>, LeftOut) {
     let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(p.mods()) else { return Ok(out) };
-    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|d| d.join("exefs").is_dir()).collect();
-    dirs.sort_by_key(|d| d.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-    for d in dirs {
-        let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Ok(files) = fs::read_dir(d.join("exefs")) else { continue };
-        let mut files: Vec<PathBuf> = files
-            .flatten()
-            .map(|e| e.path())
-            .filter(|f| f.is_file() && f.extension().map_or(false, |x| x.eq_ignore_ascii_case("sites")))
-            .collect();
-        files.sort_by_key(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-        for f in files {
-            let file = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let where_ = format!("{name}/exefs/{file}");
-            let Ok(text) = fs::read_to_string(&f) else { continue };
-            let mut mbid: Option<String> = None;
-            let mut recs = Vec::new();
-            for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-                let ln = i + 1;
-                let t: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
-                if t.is_empty() {
-                    continue;
-                }
-                if t[0].eq_ignore_ascii_case("@nsobid") {
-                    if t.len() != 2 {
-                        return Err(format!("{where_}:{ln}: @nsobid takes one build ID"));
-                    }
+    let mut left = Vec::new();
+    for (name, dir) in crate::mods::code_mod_dirs(mods) {
+        match one_mods_sites(&name, &dir.join("exefs"), header) {
+            Ok(mut s) => out.append(&mut s),
+            Err(why) => left.push((name, why)),
+        }
+    }
+    (out, left)
+}
+
+/// The sites of the mod `name`, or why they cannot be used.
+fn one_mods_sites(name: &str, exefs: &Path, header: Option<&(String, u64, u64)>) -> Result<Vec<ModSite>, String> {
+    let bid = header.map(|h| h.0.as_str()).unwrap_or_default();
+    let unreadable = |e: std::io::Error| format!("cannot read {name}/exefs: {e}");
+    let mut files: Vec<PathBuf> = fs::read_dir(exefs)
+        .map_err(unreadable)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|f| f.is_file() && f.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().ends_with(".sites")))
+        .collect();
+    files.sort_by_key(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    let mut out = Vec::new();
+    for f in files {
+        let file = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let where_ = format!("{name}/exefs/{file}");
+        let text = fs::read(&f).map_err(unreadable)?;
+        // a comment in another encoding is no problem; line ends as Python reads them
+        let text = String::from_utf8_lossy(&text).replace("\r\n", "\n").replace('\r', "\n");
+        let mut mbid: Option<String> = None;
+        let mut recs = Vec::new();
+        // the first bad line: it counts only once the build ID says the file is for this main
+        let (mut problem, mut no_bid) = (None, None);
+        for (i, line) in text.trim_start_matches('\u{feff}').split('\n').enumerate() {
+            let ln = i + 1;
+            let t: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
+            if t.is_empty() {
+                continue;
+            }
+            if t[0].eq_ignore_ascii_case("@nsobid") {
+                if t.len() == 2 {
                     mbid = Some(t[1].to_string());
-                    continue;
+                } else if no_bid.is_none() {
+                    no_bid = Some(format!("{where_}:{ln}: @nsobid takes one build ID"));
                 }
-                if !MOD_SITE_KINDS.contains(&t[0]) {
-                    // a kind another port defines, or a later one: skipped, as the release script does (fefw-recomp issue #165)
-                    continue;
-                }
-                let addr = (t.len() == 2)
-                    .then(|| u64::from_str_radix(t[1].trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
-                    .flatten()
-                    .ok_or_else(|| format!("{where_}:{ln}: expected \"<kind> <guest address in hex>\""))?;
-                recs.push((ln, t[0].to_string(), addr));
+                continue;
             }
-            let Some(mbid) = mbid else {
-                return Err(format!("{where_} has no @nsobid line (the build ID of the main its sites are for)"));
-            };
-            if !same_build(&mbid, &bid) {
-                continue; // another version of the game
+            if !MOD_SITE_KINDS.contains(&t[0]) {
+                // a kind another port defines, or a later one: skipped, as the release script does (fefw-recomp issue #165)
+                continue;
             }
-            for (ln, kind, addr) in recs {
-                if addr % 4 != 0 || !(MAIN_BASE..NEXT_MODULE).contains(&addr) {
-                    return Err(format!("{where_}:{ln}: 0x{addr:x} is not an instruction address in main (main is at 0x{MAIN_BASE:x})"));
-                }
-                if let Some((_, text_off, text_size)) = &header {
-                    let off = addr - MAIN_BASE;
-                    if !(*text_off..text_off + text_size).contains(&off) {
-                        return Err(format!("{where_}:{ln}: 0x{addr:x} is outside main's code"));
-                    }
-                }
-                out.push((format!("{where_}:{ln}"), kind, addr));
+            let addr = (t.len() == 2)
+                .then(|| t[1].strip_prefix("0x").or(t[1].strip_prefix("0X")).unwrap_or(t[1]))
+                .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit())) // from_str_radix takes a sign too
+                .and_then(|h| u64::from_str_radix(h, 16).ok());
+            match addr {
+                Some(a) => recs.push((ln, t[0].to_string(), a)),
+                None if problem.is_none() => problem = Some(format!("{where_}:{ln}: expected \"<kind> <guest address in hex>\"")),
+                None => {}
             }
+        }
+        let Some(mbid) = mbid else {
+            return Err(no_bid.unwrap_or_else(|| format!("{where_} has no @nsobid line (the build ID of the main its sites are for)")));
+        };
+        if !same_build(&mbid, bid) {
+            continue; // another version of the game
+        }
+        if let Some(e) = problem {
+            return Err(e);
+        }
+        for (ln, kind, addr) in recs {
+            if addr % 4 != 0 || !(MAIN_BASE..NEXT_MODULE).contains(&addr) {
+                return Err(format!("{where_}:{ln}: 0x{addr:x} is not an instruction address in main (main is at 0x{MAIN_BASE:x})"));
+            }
+            if let Some((_, text_off, text_size)) = header {
+                if !(*text_off..text_off + text_size).contains(&(addr - MAIN_BASE)) {
+                    return Err(format!("{where_}:{ln}: 0x{addr:x} is outside main's code"));
+                }
+            }
+            out.push((format!("{where_}:{ln}"), kind, addr));
         }
     }
     Ok(out)
 }
 
+/// For the Mods page: the mods in `mods` whose hooks Set up leaves out, judged against the main of the last Set up (<game>/exefs).
+/// Empty before the first one, and in a source checkout (its lift step says it: missing_sites_detail).
+pub fn hooks_left_out(game_dir: &Path, mods: &Path) -> LeftOut {
+    match header_of(&game_dir.join("exefs").join("main")) {
+        Some(h) => sites_below(mods, Some(&h)).1,
+        None => Vec::new(),
+    }
+}
+
 /// The mod folder of a site's `<mod>/exefs/<file>:<line>`.
 fn site_mod(where_: &str) -> &str {
-    where_.split('/').next().unwrap_or(where_)
+    where_.split("/exefs/").next().unwrap_or(where_)
 }
 
 /// The build of main 131072, whose sites stand in before the dump is prepared (own_sites_file).
@@ -302,7 +341,7 @@ fn own_sites_file(p: &Paths) -> PathBuf {
 }
 
 /// Mods with a hook site that the lifted module libraries lack (work/build/fefw/main.sites). Empty when
-/// all mod sites are present in main.sites, or when a .sites file has an error (reported by mod_sites_problem).
+/// all mod sites are present in main.sites (a mod whose sites are left out lacks none: mod_sites).
 /// When main.sites does not exist yet (before the first lift), compares against the build's own main.sites (own_sites_file).
 pub fn mods_missing_lift_sites(p: &Paths) -> Vec<String> {
     let site_file = p.libs().join("main.sites");
@@ -311,7 +350,7 @@ pub fn mods_missing_lift_sites(p: &Paths) -> Vec<String> {
     let Some((_, lifted)) = read_site_list(check_file) else { return vec![] };
     let lifted: std::collections::HashSet<(String, u64)> = lifted.into_iter().collect();
     let mut names: Vec<String> = Vec::new();
-    for (where_, kind, a) in mod_sites(p).unwrap_or_default() {
+    for (where_, kind, a) in mod_sites(p).0 {
         let name = site_mod(&where_).to_string();
         if !lifted.contains(&(kind, a)) && !names.contains(&name) {
             names.push(name);
@@ -321,13 +360,12 @@ pub fn mods_missing_lift_sites(p: &Paths) -> Vec<String> {
 }
 
 /// Mods with a hook site that the built ObeliskChamber.exe was not lifted with (its ObeliskChamber.sites next to it). Empty when the
-/// exe or its list is not there yet (the lift / exe steps are not done then anyway), or when a .sites file has an error (reported
-/// by mod_sites_problem instead).
+/// exe or its list is not there yet (the lift / exe steps are not done then anyway).
 pub fn mods_missing_sites(p: &Paths) -> Vec<String> {
     let Some((_, lifted)) = read_site_list(&p.exe().with_extension("sites")) else { return vec![] };
     let lifted: std::collections::HashSet<(String, u64)> = lifted.into_iter().collect();
     let mut names: Vec<String> = Vec::new();
-    for (where_, kind, a) in mod_sites(p).unwrap_or_default() {
+    for (where_, kind, a) in mod_sites(p).0 {
         let name = site_mod(&where_).to_string();
         if !lifted.contains(&(kind, a)) && !names.contains(&name) {
             names.push(name);
@@ -336,16 +374,16 @@ pub fn mods_missing_sites(p: &Paths) -> Vec<String> {
     names
 }
 
-/// A problem in the mods' .sites files (the first one), as the release script reports it.
-fn mod_sites_problem(p: &Paths) -> Option<String> {
-    mod_sites(p).err()
+/// One line for each mod whose hooks are left out, worded as the release script's note.
+fn left_out_notes(p: &Paths) -> Vec<String> {
+    mod_sites(p).1.iter().map(|(m, why)| format!("the hooks of {m} are left out: {why}")).collect()
 }
 
 /// Checkout: the site list the lift uses, main.sites plus the mods' sites (written only when it changes, since the lift depends on
-/// the file). Without mod sites it is main.sites itself. A problem in a .sites file stops Set up with its message.
+/// the file). Without mod sites it is main.sites itself.
 fn lift_sites_file(p: &Paths) -> Result<PathBuf, String> {
     let own_path = own_sites_file(p);
-    let extra = mod_sites(p)?;
+    let extra = mod_sites(p).0;
     if extra.is_empty() {
         return Ok(own_path);
     }
@@ -448,8 +486,8 @@ fn package_build_ok(p: &Paths) -> bool {
             return *b;
         }
     }
-    let mut cmd = Command::new(p.python());
-    cmd.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(&p.game_dir);
+    let mut cmd = python_cmd(&p.python());
+    cmd.arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(&p.game_dir);
     cmd.arg("--exefs").arg(&p.exefs);   // the dump's version: an ObeliskChamber.exe built for the other one is not current
     // the build for this processor (cpu.rs): an ObeliskChamber.exe built for the other one is not current, so Set up rebuilds it
     if let Some(v) = crate::cpu::build_variant() {
@@ -525,6 +563,15 @@ pub(crate) fn package_python(tools: &Path) -> PathBuf {
     which("python3").unwrap_or(bundled)
 }
 
+/// A command for one of our Python scripts. -I keeps the player's own Python settings and packages out, PYTHONUTF8 included, so UTF-8
+/// mode is asked for here: without it Python writes to the launcher in the Windows code page, and a mod or folder name it lacks (a
+/// Japanese one on an English PC) stops the script.
+pub(crate) fn python_cmd(python: &Path) -> Command {
+    let mut c = Command::new(python);
+    c.args(["-I", "-X", "utf8"]);
+    c
+}
+
 pub fn exe_path(repo: &Path) -> PathBuf {
     repo.join("game-build").join("fefw").join("build").join("release").join("ObeliskChamber.exe")
 }
@@ -581,8 +628,8 @@ fn python_ok(p: &Paths) -> bool {
     if !p.python().is_file() {
         return false;
     }
-    let mut cmd = Command::new(p.python());
-    cmd.args(["-I", "-c", "import zbic, lz4, capstone, unicorn, elftools, zstandard"]);
+    let mut cmd = python_cmd(&p.python());
+    cmd.args(["-c", "import zbic, lz4, capstone, unicorn, elftools, zstandard"]);
     quiet(&mut cmd);
     cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
 }
@@ -792,8 +839,8 @@ fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
             if removed > 0 { " and the earlier edit was removed" } else { "" }
         )]);
     } else {
-        let mut c = Command::new(p.python());
-        c.arg("-I").arg(p.lighting_tool()).arg("--spirv").arg(p.spirv()).arg("--out").arg(p.edited());
+        let mut c = python_cmd(&p.python());
+        c.arg(p.lighting_tool()).arg("--spirv").arg(p.spirv()).arg("--out").arg(p.edited());
         match r.run("shaders", "Editing the lighting shader", c, cwd) {
             Ok(true) => {}
             Ok(false) => return Ok(false),
@@ -816,7 +863,7 @@ pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
         "build" => package_build_ok(p),
         "python" => python_ok(p),
         "exefs" => exefs_ok(p),
-        "lift" => libs_ok(p) && mod_sites_problem(p).is_none() && mods_missing_lift_sites(p).is_empty(),
+        "lift" => libs_ok(p) && mods_missing_lift_sites(p).is_empty(),
         "exe" => exe_ok(p),
         "textures" => textures_ok(p),
         "harness" => p.harness().is_file() && shaders_ok(p),
@@ -841,17 +888,14 @@ pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
         .collect()
 }
 
-/// The lift step's note: a problem in a mod's .sites file, or the mods with hook sites the build lacks.
+/// The lift step's note: the mods with hook sites the build lacks, and those whose hooks are left out.
 fn missing_sites_detail(p: &Paths) -> String {
-    if let Some(problem) = mod_sites_problem(p) {
-        return problem;
-    }
+    let mut notes = left_out_notes(p);
     let names = mods_missing_lift_sites(p);
-    if names.is_empty() {
-        String::new()
-    } else {
-        format!("new hook sites from {}: Set up lifts the game with them", names.join(", "))
+    if !names.is_empty() {
+        notes.insert(0, format!("new hook sites from {}: Set up lifts the game with them", names.join(", ")));
     }
+    notes.join("; ")
 }
 
 pub fn complete(p: &Paths) -> bool {
@@ -1160,8 +1204,8 @@ fn run_package_steps(r: &Runner, p: &Paths, tools: &Path, jobs: usize) -> Result
         return Err(format!("The bundled Python is missing ({}). Extract the release zip again so tools/ is complete.", crate::dump::fwd(&p.python())));
     }
     if !package_build_ok(p) {
-        let mut c = Command::new(p.python());
-        c.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--exefs").arg(&p.exefs).arg("--game").arg(game);
+        let mut c = python_cmd(&p.python());
+        c.arg(tools.join("build").join("fefw_build.py")).arg("--exefs").arg(&p.exefs).arg("--game").arg(game);
         if let Some(b) = &p.base_exefs {
             c.arg("--base-exefs").arg(b);
         }
@@ -1260,8 +1304,8 @@ fn translate_shaders(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<b
         r.log(vec![format!("Reusing the shaders found earlier in {}", crate::dump::fwd(&p.corpus()))]);
     } else {
         let _ = fs::remove_file(&marker);
-        let mut c = Command::new(p.python());
-        c.arg("-I").arg(p.extractor()).arg("--romfs").arg(&p.romfs).arg("--main").arg(p.plain_exefs().join("main"));
+        let mut c = python_cmd(&p.python());
+        c.arg(p.extractor()).arg("--romfs").arg(&p.romfs).arg("--main").arg(p.plain_exefs().join("main"));
         if let Some(rp) = &p.romfs_patch {
             c.arg("--romfs-patch").arg(rp);   // the update's own shader files, over the base's (a patch dump: dump.rs)
         }
@@ -1342,8 +1386,8 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
         }
     }
     if !exefs_ok(p) {
-        let mut c = Command::new(&py);
-        c.arg("-I").arg("tools/nso/prepare_exefs.py").arg("--exefs").arg(&p.exefs).arg("--out").arg(p.plain_exefs());
+        let mut c = python_cmd(&py);
+        c.arg("tools/nso/prepare_exefs.py").arg("--exefs").arg(&p.exefs).arg("--out").arg(p.plain_exefs());
         if let Some(b) = &p.base_exefs {
             c.arg("--base-exefs").arg(b);
         }
@@ -1351,7 +1395,8 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
             return Ok(false);
         }
     }
-    if !libs_ok(p) || mod_sites_problem(p).is_some() || !mods_missing_lift_sites(p).is_empty() {
+    if !libs_ok(p) || !mods_missing_lift_sites(p).is_empty() {
+        r.log(left_out_notes(p).iter().map(|n| format!("Note: {n}")).collect());
         let sites = lift_sites_file(p)?;
         let mut c = Command::new("cmd.exe");
         c.args(["/d", "/c", "recomp\\scripts\\build_game.cmd", "fefw"]).env("NX_JOBS", jobs.to_string()).env("FEFW_SITES", &sites);
@@ -1648,6 +1693,12 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn python_runs_isolated_and_in_utf8() {
+        let c = python_cmd(Path::new("python"));
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-I", "-X", "utf8"]);
+    }
+
     /// A run folder with one code mod: its sites are reported until the exe's site list has them, and the lift's list adds them.
     #[test]
     fn mod_sites_against_the_build() {
@@ -1688,7 +1739,8 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         fs::write(other.join("old.sites"), "@nsobid 45EAC7636FFC32C7\nmidhook 0x7100001000\n").unwrap();
 
-        assert_eq!(mod_sites(&p).unwrap().len(), 2); // the two midhooks of Some_Mod
+        assert_eq!(mod_sites(&p).0.len(), 2); // the two midhooks of Some_Mod
+        assert!(mod_sites(&p).1.is_empty());
         // no exe list yet: nothing to compare with
         assert!(mods_missing_sites(&p).is_empty());
         // no lift list yet: compared with base main.sites, missing Some_Mod's new site
@@ -1711,24 +1763,44 @@ mod tests {
         fs::write(&list, &text).unwrap();
         assert!(mods_missing_sites(&p).is_empty());
 
-        // problems are reported with the release script's messages, and the lift step is not done meanwhile
+        // a mod whose .sites file cannot be used adds no sites and is named, with the release script's messages; other mods keep theirs
+        let good = game.join("mods").join("Pack").join("_Off_Mod").join("exefs"); // nested and switched off: its sites count too
+        fs::create_dir_all(&good).unwrap();
+        fs::write(good.join("g.sites"), "# caf\u{e9}\n@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\ninline 0x7100000800\n").unwrap();
         let bad = ex.join("bad.sites");
+        let us = "@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\n";
         let check = |text: &str, want: &str| {
             fs::write(&bad, text).unwrap();
-            let e = mod_sites(&p).unwrap_err();
-            assert!(e.contains(want), "{e}");
-            assert_eq!(missing_sites_detail(&p), e);
+            let (sites, left) = mod_sites(&p);
+            assert_eq!(sites, vec![("Pack/_Off_Mod/exefs/g.sites:3".to_string(), "inline".to_string(), 0x71_0000_0800)], "{text}");
+            assert_eq!(left.len(), 1);
+            assert_eq!(left[0].0, "Some_Mod");
+            assert!(left[0].1.contains(want), "{}", left[0].1);
+            assert_eq!(missing_sites_detail(&p), format!("new hook sites from Pack/_Off_Mod: Set up lifts the game with them; the hooks of Some_Mod are left out: {}", left[0].1));
+            // Set up goes on: the lift's list has the good mod's site only
+            let list = fs::read_to_string(lift_sites_file(&p).unwrap()).unwrap();
+            assert!(list.contains("0x7100000800") && !list.contains("0x71016f21f4"));
         };
-        // a kind a mod cannot add here (another port's, or a later one) is skipped, not an error (fefw-recomp issue #165)
-        fs::write(&bad, "@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\npatch 0x7100000000\ndynimm 0x7100000004\n").unwrap();
-        assert!(mod_sites(&p).is_ok());
-        check("@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\nmidhook zz\n", "bad.sites:2: expected \"<kind> <guest address in hex>\"");
+        // a kind a mod cannot add here (another port's, or a later one) is skipped, not a problem (fefw-recomp issue #165), nor is a bad
+        // line in a file for another version of the game
+        for text in [format!("{us}patch 0x7100000000\ndynimm 0x7100000004\n"), "midhook zz\n@nsobid 45EAC7636FFC32C7\n".to_string()] {
+            fs::write(&bad, text).unwrap();
+            assert!(mod_sites(&p).1.is_empty());
+        }
+        check(&format!("{us}midhook zz\n"), "bad.sites:2: expected \"<kind> <guest address in hex>\"");
         check("midhook 0x71016f21f4\n", "Some_Mod/exefs/bad.sites has no @nsobid line");
-        check("@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\nmidhook 0x71016f21f2\n", "is not an instruction address in main");
+        check("@nsobid\n", "bad.sites:1: @nsobid takes one build ID");
+        check(&format!("{us}midhook 0x71016f21f2\n"), "is not an instruction address in main");
         // main's code: .text at memory offset 0 with 0x1000 bytes (NSO header +0x14 / +0x18)
         nso[0x18..0x1C].copy_from_slice(&0x1000u32.to_le_bytes());
         fs::write(p.plain_exefs().join("main"), &nso).unwrap();
-        check("@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\nmidhook 0x7100002000\n", "0x7100002000 is outside main's code");
+        fs::remove_file(ex.join("some.sites")).unwrap();
+        check(&format!("{us}midhook 0x7100002000\n"), "0x7100002000 is outside main's code");
+        // the Mods page judges by the main of the last Set up; without one it says nothing
+        assert!(hooks_left_out(&game, &p.mods()).is_empty());
+        fs::create_dir_all(game.join("exefs")).unwrap();
+        fs::write(game.join("exefs").join("main"), &nso).unwrap();
+        assert_eq!(hooks_left_out(&game, &p.mods()), mod_sites(&p).1);
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -22,7 +22,7 @@ BUILDS = {
 }
 BUILD_BASE = 'DB93B0125F4850601D61C3EDDE012F8EB2ECFE77'      # the build the addresses of main in Config are written for
 
-# For each other build: main's addresses in Config.inline_replace and Config.nvlocal_plain (131072's) -> that build's. Found by matching
+# For each other build: main's addresses in Config.inline_replace, Config.native_absorbs and Config.nvlocal_plain (131072's) -> that build's. Found by matching
 # the two builds' functions (the first instruction words of each inline_replace entry are checked by the lifter as for 131072).
 BUILD_ADDRESSES = {
     'BDE67CF40E0FE77113188F3AA9D01DD545C6B536': {
@@ -46,6 +46,7 @@ BUILD_ADDRESSES = {
         0x710197e6e0: 0x71019adfe0,   # nx_hle_job_drain
         0x710197e800: 0x71019ae100,   # nx_hle_job_wait
         0x7100280a00: 0x7100280a00,   # nx_hle_atk_sound_update
+        0x7100a831a0: 0x7100a89180,   # native_absorbs: the per-object visibility check
         0x71019434a0: 0x7101972720,   # nvlocal_plain: the capture setup
         0x710194acc0: 0x7101979f40,   # nvlocal_plain: the per-frame corner read
     },
@@ -150,6 +151,12 @@ class Config(GameConfig):
         # voices and listener-space position for the renderer (game-build/fefw/src/fefw_hle.cpp; reads guest memory only)
         0x7100280a00: ('nx_hle_atk_sound_update(c, NX_ORIG);', (0xd503237f, 0xd10243ff, 0xa9047bfd, 0xf9002bf9)),
     }
+    # what two of those do themselves (game-build/fefw/src/fefw_hle.cpp): the occlusion test runs the depth tile test, the visibility job
+    # the per-object visibility check
+    native_absorbs = {
+        0x710196c9e0: (0x710196d100,),
+        0x710197ee60: (0x7100a831a0,),
+    }
     # hot code packed together (guest entries from the perf push's profiles, hottest first; see hot.txt's header), per build
     hot_order = 'builds/%s/hot.txt' % BUILD_BASE
     # small hot callees copied into their hot callers' translation units (inline.txt's header), per build
@@ -175,10 +182,12 @@ class Config(GameConfig):
         if bid == BUILD_BASE:
             return
         moves = BUILD_ADDRESSES[bid]
-        main = [a for a in list(self.inline_replace) + list(self.nvlocal_plain) if MAIN_LO <= a < MAIN_HI]
+        absorbed = [f for fs in self.native_absorbs.values() for f in fs]
+        main = [a for a in list(self.inline_replace) + absorbed + list(self.nvlocal_plain) if MAIN_LO <= a < MAIN_HI]
         missing = [a for a in main if a not in moves]
         if missing:
             raise SystemExit('fefw: BUILD_ADDRESSES has no %s address for %s' % (self.version, ', '.join(hex(a) for a in missing)))
         move = lambda a: moves[a] if MAIN_LO <= a < MAIN_HI else a
         self.inline_replace = {move(a): v for a, v in self.inline_replace.items()}
+        self.native_absorbs = {move(a): tuple(move(f) for f in fs) for a, fs in self.native_absorbs.items()}
         self.nvlocal_plain = tuple(move(a) for a in self.nvlocal_plain)

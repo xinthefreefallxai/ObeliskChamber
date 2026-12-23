@@ -7,6 +7,7 @@ after text, mods left out instead of failing Set up, and the pchtxt rules. No ga
 import hashlib
 import io
 import importlib.util
+import json
 import os
 import shutil
 import sys
@@ -335,6 +336,104 @@ class ModSites(unittest.TestCase):
         # as EmblemWeave's sites.rs: a switched-off mod's sites stay, so switching it back on needs no Set up
         self.assertEqual(sorted(a for _, _, a in fb.collect_mod_sites(self.game, BID)), [0x7100002000, 0x7100003000])
         self.assertEqual([n for n, _ in fb.find_mod_dirs(os.path.join(self.game, 'mods'))], ['on'])
+
+    def bad(self, text, name='on'):
+        """The sites left when `name` gets another file with this text, and why it was left out (None: it was not)."""
+        with open(os.path.join(self.game, 'mods', name, 'exefs', 'n.sites'), 'w', encoding='utf-8') as f:
+            f.write(text)
+        left = {}
+        got = sorted(a for _, _, a in fb.collect_mod_sites(self.game, BID, (0, 0x5000), left))
+        self.assertLessEqual(set(left), {name})
+        return got, left.get(name)
+
+    def test_a_bad_file_leaves_only_its_own_mod_out(self):
+        us, other = '@nsobid %s\n' % BID, '@nsobid %s\n' % ('CD' * 20)
+        for text, why in ((us + 'inline zz\n', ':2: expected "<kind>'), (us + 'inline\n', ':2: expected'), (us + 'inline 0x71_0000_1000\n', ':2: expected'), ('inline zz\n' + us, ':1: expected'),
+                          ('inline 0x7100001000\n', 'has no @nsobid line'), ('@nsobid\n', ':1: @nsobid takes one build ID'),
+                          (us + 'inline 0x7100001002\n', 'is not an instruction address'), (us + 'inline 0x10\n', 'is not an instruction address'),
+                          (us + 'inline 0x7100005000\n', "outside main's code")):
+            got, left = self.bad(text)
+            self.assertEqual(got, [0x7100003000], text)
+            self.assertIn('on/exefs/n.sites', left)
+            self.assertIn(why, left)
+            os.remove(os.path.join(self.game, 'mods', 'on', 'exefs', 'n.sites'))
+            got, left = self.bad(text, '_off')               # a switched-off mod too
+            self.assertEqual(got, [0x7100002000], text)
+            os.remove(os.path.join(self.game, 'mods', '_off', 'exefs', 'n.sites'))
+        # a file for another version of the game is not judged, wherever its @nsobid stands; an unknown kind is skipped
+        for text in (other + 'inline zz\n', 'inline zz\n' + other, other + 'inline 0x7100005000\n', us + 'dynimm zz\n'):
+            self.assertEqual(self.bad(text), ([0x7100002000, 0x7100003000], None), text)
+
+    def test_unreadable_file_leaves_its_mod_out(self):
+        from unittest import mock
+        real = open
+
+        def refuse(path, *a, **k):
+            if '_off' in str(path):
+                raise PermissionError(13, 'Permission denied')
+            return real(path, *a, **k)
+        left = {}
+        with mock.patch.object(fb, 'open', refuse, create=True):
+            self.assertEqual([a for _, _, a in fb.collect_mod_sites(self.game, BID, None, left)], [0x7100002000])
+        self.assertIn('cannot read _off/exefs', left['_off'])
+
+    def test_code_range(self):
+        main = os.path.join(self.game, 'main')
+        with open(main, 'wb') as f:
+            f.write(make_nso())
+        self.assertEqual(fb.code_range(main), (TEXT[0], TEXT[0] + TEXT[1]))
+        self.assertEqual(fb.code_range(main, True), (TEXT[0], (TEXT[0] + TEXT[1] + 0xFFF) & ~0xFFF))
+        self.assertIsNone(fb.code_range(main + '.none'))
+        with open(main, 'wb') as f:
+            f.write(b'text')
+        self.assertIsNone(fb.code_range(main))
+
+    def test_the_check_and_set_up_leave_out_the_same_sites(self):
+        """A mod with a site outside main's code: --check must agree with the stamp Set up wrote, or Play never gets past Set up."""
+        self.bad('@nsobid %s\ninline 0x7100005000\n' % BID)
+        main = os.path.join(self.game, 'exefs', 'main')
+        os.makedirs(os.path.dirname(main))
+        with open(main, 'wb') as f:
+            f.write(make_nso())
+        code = fb.code_range(main)
+        first = fb.collect_mod_sites(self.game, BID, fb.code_range(main, True))
+        self.assertEqual(fb.mod_sites_stamp(fb.drop_sites_outside(first, code)), fb.mod_sites_stamp(fb.collect_mod_sites(self.game, BID, code)))
+
+
+class HookNotes(Base):
+    def test_a_patch_on_another_mods_hook_names_that_mod(self):
+        applied, left, _ = self.apply([('good', 'good/exefs/a.ips', [(0x10, b'\xAA')])], [('_hooks/exefs/h.sites:2', 'inline', 0x7100000010)])
+        self.assertEqual(applied, [])
+        self.assertIn('the mod _hooks has a hook (inline, _hooks/exefs/h.sites:2)', left['good'])
+        self.assertIn('delete _hooks and run Set up again', left['good'])
+        _, left, _ = self.apply([('own', 'own/exefs/a.ips', [(0x10, b'\xAA')])], [('own/exefs/h.sites:2', 'inline', 0x7100000010)])
+        self.assertIn('the same mod has a hook', left['own'])
+        self.assertNotIn('delete', left['own'])
+
+
+    def test_removing_the_hook_that_kept_a_patch_out_needs_a_build(self):
+        """A build is current when hook sites were only taken away, but not when one of them had kept a mod's patch out."""
+        from unittest import mock
+        game = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, game, True)
+        for f in ('ObeliskChamber.exe', os.path.join('build', 'done.json')):
+            os.makedirs(os.path.dirname(os.path.join(game, f)), exist_ok=True)
+            open(os.path.join(game, f), 'w').close()
+        tools = {'mod_sites': 'sites of before'}
+        done = {'format': fb.FORMAT, 'main_build_id': BID, 'tools': tools}
+        stale = 'the hook sites of mods changed (Set up lifts the game with them)'
+        for blockers, sites, want in (([], [], False), ([0x7100000010], [], True),
+                                      ([0x7100000010], [('h/exefs/h.sites:2', 'inline', 0x7100000010)], False)):
+            with open(os.path.join(game, 'build', 'done.json'), 'w') as f:
+                json.dump(dict(done, patch_blockers=blockers), f)
+            with mock.patch.object(fb, 'collect_mod_sites', lambda *a: sites), mock.patch.object(fb, 'mod_sites_lifted', lambda *a: True), \
+                    mock.patch.object(fb, 'hash_build', lambda b: {'version': 'x'}), mock.patch.object(fb, 'select_build', lambda b: None), \
+                    mock.patch.object(fb, 'tool_stamp', lambda v, p, s: {'mod_sites': s}):
+                reason = fb.check(game, 'fma')[1]
+                self.assertEqual(reason == stale, want, (blockers, sites, reason))
+        fb.PATCH_BLOCKERS.clear()
+        self.apply([('good', 'good/exefs/a.ips', [(0x10, b'\xAA')])], [('h/exefs/h.sites:2', 'inline', 0x7100000010)])
+        self.assertEqual(fb.PATCH_BLOCKERS, {0x7100000010})
 
 
 class ExefsOrder(Base):

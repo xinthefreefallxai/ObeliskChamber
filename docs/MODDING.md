@@ -396,8 +396,9 @@ entryhook 0x7101234560      # (placeholder address)
 - The `@nsobid` line is required and takes a space, unlike the `@nsobid-` of a pchtxt. Files for another build are skipped, so a
   mod for both versions ships one `.sites` file for each, with that version's addresses (the example above is for 131072).
 - Addresses are absolute guest addresses in main, in hex, on an instruction (a multiple of 4).
-- A file without `@nsobid`, or a line that isn't `<kind> <hex address>`, stops Set up with a message naming the file and line,
-  even in a file for another game version. For this version, an address outside main's code stops Set up too.
+- A file without `@nsobid`, or (in a file for this version) a line that isn't `<kind> <hex address>` or an address outside main's
+  code, leaves out all of your mod's sites: Set up goes on, with a note naming the file and line, and the launcher's Mods page
+  shows the reason. The rest of the mod is still used, so your DLL loads but its hooks don't run.
 - Tell players that Set up must run after installing or updating your mod. The launcher shows "Needs a build", and if they start
   the game without it, your mod is named on screen and marked "needs Set up" in the game's Mods menu.
 
@@ -421,11 +422,13 @@ breaks this rule. Inline hooks, and midhooks that return 0 or return "handled" w
 
 ### Functions you can't hook at their start
 For speed, some of the game's hottest functions run as native code (the `inline_replace` list in `recomp/games/fefw/config.py`).
-- Sites inside one of them are reached only when it falls back to the game's own code, which is not on every call.
-- An `entryhook`, or a `midhook` on the first instruction, on one of them makes Set up fail.
-- Code patches are fine: a function you patch keeps the game's own code, so the patch takes effect.
-
-Check that list before choosing a site.
+- A function a mod hooks (a site of any kind anywhere in it) or patches keeps the game's own code, so the mod works as usual. The
+  same goes for a function that one of the native ones does the work of itself (`native_absorbs` in the same file).
+- One gap: main's zstd decompression (`ZSTD_decompressMultiFrame`) runs as native code with everything it calls, so a hook on one of
+  zstd's inner functions runs only when that one falls back. Hook the outer function instead.
+- That costs every player of your mod the speed-up for that function, even while your hook does nothing. Check the list before
+  choosing a site, and pick another place when you can.
+- Obelisk Chamber's own sites don't do this.
 
 ## 7. Recipes
 
