@@ -17,7 +17,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## game-build/release
 
-- `fefw_build.py` (3435) First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
+- `fefw_build.py` (3442) First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
 - `object_cache_test.py` (195) Ported from fefw-recomp #208 (metrist38).
 
 ## game-build/release/tests
@@ -128,8 +128,6 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `jumptables.py` (287) Jump-table resolution for `br xN`. recomp/THIRD_PARTY.md): the backward search for the `add anchor, entry << shift` that computes the target, the table read, and the bound from ...
 - `nso.py` (104) Switch NSO reading (LZ4 segments) and NSO->ELF conversion;
 - `opt.py` (577) Function-level optimisation of the lifter's C++ (program.lift_function output): guest registers and NZCV in locals.
-- `program.py` (1357) The program level of the lifter: function discovery -> one C++ function per guest function -> sharded sources.
-- `program.py` (1357) The program level of the lifter: function discovery -> one C++ function per guest function -> sharded sources.
 - `program.py` (1357) The program level of the lifter: function discovery -> one C++ function per guest function -> sharded sources.
 
 ## recomp/nxrecomp/lift

@@ -3085,11 +3085,18 @@ def build_swap(runner, src, obj, exe, jobs, env, variant, before_retry=None):
         progress('compile', len(done), len(units), 'Compiling what the mods change: %d of %d' % (len(done), len(units)))
         return None
     with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(units)))) as ex:
-        failed = [u for u, err in zip(units, list(ex.map(one, units))) if err]
-    for u in failed:                     # again one at a time, as compile_all: only a failure here is real
+        failed = [(u, err) for u, err in zip(units, list(ex.map(one, units))) if err]
+    retried = []
+    for u, first in failed:              # again one at a time, as compile_all: only a failure here is real
         err = one(u)
         if err:
             raise Fail(err)
+        retried.append(('mod swap/' + os.path.basename(u), first))
+    lines, warning = retried_note(retried, len(units))
+    for l in lines:
+        print(l, flush=True)
+    if warning:
+        say('warn', warning)
     objects = sorted(done)
     for f in CPU_VARIANTS[variant]['link']:              # the compat build's fma / fmaf, as in the exe
         o = os.path.join(obj, os.path.splitext(f)[0] + '.o')
