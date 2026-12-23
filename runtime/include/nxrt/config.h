@@ -56,6 +56,12 @@ std::string config_file_path();
 // (lower case, e.g. "bindings.play") is replaced whole by the update's lines instead (sections whose keys repeat). An empty base gives
 // `updates` as it is. Section and key names compare case-insensitively.
 std::string ini_merge(const std::string& base, const std::string& updates, const std::vector<std::string>& replace_sections = {});
+// The file as it is now, the base a write merges into. A file that is not there reads as empty (true); one that is there but cannot be
+// read whole (held by another program) is false, so the caller does not write over it.
+bool read_ini_for_update(const std::string& path, std::string* base, std::string* err);
+// Writes `text` as the whole file and flushes it to the disk, for a temp file that is then renamed over a settings file: without the
+// flush, a power cut can leave the renamed file empty.
+bool write_file_flushed(const std::string& path, const std::string& text);
 // Writes `key = value` into config_file_path() (merged as ini_merge does; a temp file renamed over it) and config_set()s it so later reads
 // see it (an environment variable still wins). False, with *err, when there is no ini path or the file cannot be written.
 bool config_write(const char* section, const char* key, const std::string& value, std::string* err = nullptr);

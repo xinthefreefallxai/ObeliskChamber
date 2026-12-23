@@ -175,6 +175,8 @@ switch a key off. An older `controls.ini` gets the keys above added at the next 
 old file is kept as `controls.ini.bak`). To go back to the default keys, delete the `[bindings.*]` sections. Controller options (stick dead zones,
 button mapping, prompts) are under **Settings** and **F1 > Controls**.
 
+If the game cannot read a line, it skips that line, says so on screen and keeps your file as `controls.ini.bad`.
+
 </details>
 
 ### Mouse

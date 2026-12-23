@@ -384,9 +384,15 @@ const char* key_alt_sens();
 // Unknown sections/keys are ignored with a warning in *warnings (not an error); a malformed value of a known key is an error.
 // parse_settings starts from default_settings() and applies the text on top. If the text has any [bindings.*] section, the default
 // bindings are dropped first (the file is then the whole truth); a file without bindings sections keeps the default bindings.
-bool parse_settings(const std::string& text, Settings* out, std::string* err, std::vector<std::string>* warnings = nullptr);
+// With `skipped`, a line that cannot be read is left out and listed there ("line 4: ..."), and the rest of the file applies; without it,
+// such a line fails the call and *out is left as it was.
+bool parse_settings(const std::string& text, Settings* out, std::string* err, std::vector<std::string>* warnings = nullptr,
+                    std::vector<std::string>* skipped = nullptr);
 std::string format_settings(const Settings& s);        // canonical text, parse_settings(format_settings(s)) reproduces s
-bool load_settings(const std::string& path, Settings* out, std::string* err);   // false + defaults in *out when the file is missing (err empty) or invalid (err set)
-bool save_settings(const std::string& path, const Settings& s, std::string* err);   // writes atomically (temp file + rename)
+// false + defaults in *out when the file is missing (err empty), cannot be read, or (without `skipped`) is invalid (err set)
+bool load_settings(const std::string& path, Settings* out, std::string* err, std::vector<std::string>* skipped = nullptr);
+bool save_settings(const std::string& path, const Settings& s, std::string* err);   // writes atomically (temp file + rename); not over a file it cannot read
+// Copies the file to <path>.bad (.bad2 ... when that holds something else) before it is written over. The copy's name, "" when it failed.
+std::string keep_bad_copy(const std::string& path);
 
 }  // namespace nxrt::play

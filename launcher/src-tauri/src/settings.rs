@@ -8,6 +8,7 @@ use crate::setup::Paths;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const GAME_INI: &str = "ObeliskChamber.ini";
@@ -92,7 +93,10 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {}", d.display(), e))?;
     }
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {}", tmp.display(), e))?;
+    // flushed to disk before the rename: without it, a power cut can leave the renamed file empty
+    fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
+        .map_err(|e| format!("cannot write {}: {}", tmp.display(), e))?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("cannot replace {}: {}", path.display(), e)

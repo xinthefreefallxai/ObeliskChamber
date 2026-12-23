@@ -3,7 +3,17 @@
 // Used by the F1 menu for the game's ini (ObeliskChamber.ini) and by play mode's controls.ini writer: values change in place, comments, blank lines, key order and unknown keys stay.
 #include "nxrt/config.h"
 
+#ifdef _WIN32
+#include <io.h>   // _commit
+#else
+#include <unistd.h>
+#endif
+
 #include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -41,9 +51,9 @@ std::vector<std::string> split_lines(const std::string& text) {
     return out;
 }
 
-// "[name]" -> true and the lower-case name.
+// "[name]" -> true and the lower-case name. A UTF-8 byte order mark before it (the first line of some editors' files) is passed over.
 bool header_of(const std::string& line, std::string* name) {
-    const std::string t = trim(line);
+    const std::string t = trim(line.compare(0, 3, "\xEF\xBB\xBF") == 0 ? line.substr(3) : line);
     if (t.empty() || t[0] != '[') return false;
     const size_t close = t.find(']');
     if (close == std::string::npos) return false;
@@ -240,6 +250,42 @@ std::string ini_remove(const std::string& base, const char* section, const char*
         start = end;
     }
     return out;
+}
+
+// The ini as it is now, the base a write merges into. A file that is not there yet reads as empty; one that is there but cannot be read
+// (held by another program: antivirus, a sync tool, an editor) fails the write, or the rename below would replace every setting in it
+// with the one key written (outside review, Dec 2026).
+bool read_ini_for_update(const std::string& path, std::string* base, std::string* err) {
+    namespace fs = std::filesystem;
+    base->clear();
+    std::error_code ec;
+    const bool there = fs::exists(fs::path(path), ec);   // the path spelled as the rest of this file opens it
+    if (ec) {
+        if (err) *err = "cannot check " + path + ": " + ec.message();
+        return false;
+    }
+    if (!there) return true;
+    const uintmax_t size = fs::file_size(fs::path(path), ec);
+    std::ifstream in(path, std::ios::binary);
+    if (in) base->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    // a read cut short (a range another program locked) ends the copy above without an error: the size tells
+    if (ec || !in.is_open() || in.bad() || base->size() != size) {
+        if (err) *err = "cannot read " + path + " (left as it is)";
+        return false;
+    }
+    return true;
+}
+
+bool write_file_flushed(const std::string& path, const std::string& text) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size() && std::fflush(f) == 0;
+#ifdef _WIN32
+    ok = ok && _commit(_fileno(f)) == 0;
+#else
+    ok = ok && fsync(fileno(f)) == 0;
+#endif
+    return std::fclose(f) == 0 && ok;
 }
 
 }  // namespace nxrt
