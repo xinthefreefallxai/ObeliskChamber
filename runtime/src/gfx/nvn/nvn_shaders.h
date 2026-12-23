@@ -323,6 +323,11 @@ public:
     // [nvn] edited_shaders: true when this shader's module comes from the edited folder (any thread; for [nvn] pipeline_stats lines)
     bool edited_used(const std::string& hash);
     const std::string& dir() const;
+    // 16 hex digits naming the SPIR-V this cache gives the runtime, for lists of pipelines built from it (nvn_prewarm.cpp): the first
+    // line of the harness's journal.tsv (translator version, build id and options: it changes exactly when the harness translates
+    // everything again) and the edited modules' names and bytes. results.tsv is left out: its timings differ on every run.
+    // Empty before open(). A cache without a journal uses the size of results.tsv in the journal line's place.
+    const std::string& fingerprint() const;
 
 private:
     // No lock held while it runs: takes the preloaded words (waiting for a worker that is reading this very file) or reads the .spv
@@ -398,6 +403,7 @@ private:
 
     mutable std::mutex lock_;
     std::string dir_;
+    std::string fingerprint_;                                               // fingerprint() (set in open, then read only)
     std::string edited_dir_;                                                // [nvn] edited_shaders: the folder of edited modules (open)
     std::unordered_set<std::string> edited_;                                // hashes that have <edited_dir_>/<hash>.spv (set in open, then read only)
     bool edited_always_ = false;                                            // [nvn] edited_shaders = true (auto: NVIDIA only, edited_wanted)

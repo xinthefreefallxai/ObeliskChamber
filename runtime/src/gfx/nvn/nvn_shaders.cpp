@@ -1459,6 +1459,17 @@ bool ShaderCache::open(const std::string& dir) {
         }
         if (!edited_.empty()) NXLOG_I("nvn", "edited shaders: %zu in %s ([nvn] edited_shaders)", edited_.size(), edited_dir_.c_str());
     }
+    std::string made_from;
+    if (std::ifstream journal(dir + "/journal.tsv", std::ios::binary); !journal || !std::getline(journal, made_from) || made_from.empty())
+        made_from = "results.tsv " + std::to_string(results_.size());
+    std::vector<std::string> edits(edited_.begin(), edited_.end());
+    std::sort(edits.begin(), edits.end());
+    for (const std::string& hash : edits) {
+        std::string module;
+        read_file(edited_dir_ + "/" + hash + ".spv", module);
+        made_from += '\n' + hash + ' ' + sha1_hex(module.data(), module.size());
+    }
+    fingerprint_ = sha1_hex(made_from.data(), made_from.size()).substr(0, 16);
     pack_open();
     start_preload();
     return true;
@@ -1915,6 +1926,7 @@ bool ShaderCache::is_open() const {
 }
 
 const std::string& ShaderCache::dir() const { return dir_; }
+const std::string& ShaderCache::fingerprint() const { return fingerprint_; }
 
 // The folder of the running executable, or "" when it cannot be read.
 static std::string exe_folder() {
