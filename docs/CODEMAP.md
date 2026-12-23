@@ -200,7 +200,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `movie_vdec.h` (20) movie::VideoDecoder of the Switch 2 movie library on the host (src/media/movie_vdec.cpp): AV1 through dav1d into the player's CPU frames, for a title with game::Info::movie_vide...
 - `nup.h` (35) Reader for .nup game packages (https://github.com/a55uka/nup, SPEC.md format 1): one file holding a title's ExeFS and RomFS trees.
 - `nvn.h` (88) NVN front-end shell (S4b). The recompiled game finds NVN through `nvnBootstrapLoader(name)` and `nvnDeviceGetProcAddress(device, name)`;
-- `nvn_backend.h` (136) The NVN-on-Vulkan back end (S4d). install_backend() replaces the logging stubs of the NVN shell (nvn.h) with real implementations and starts the render thread that replays the g...
+- `nvn_backend.h` (142) The NVN-on-Vulkan back end (S4d). install_backend() replaces the logging stubs of the NVN shell (nvn.h) with real implementations and starts the render thread that replays the g...
 - `nxmodule.h` (82) Registry of the lifter's module descriptors (NxModule, recomp/include/nxrecomp/ctx.h, ABI version 3).
 - `overlay.h` (119) Dear ImGui overlay on the Vulkan path (S4b): the settings / developer menu of the PC port.
 - `pgo.h` (14) Profile-guided builds (docs/PGO.md): writes the LLVM profile counters before the process ends.
@@ -343,6 +343,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `hdr_tonemap_patch.cpp` (422) HDR patch of the tone-map fragment shader (hdr_tonemap_patch.h).
 - `hdr_tonemap_patch.h` (44) HDR patch of the game's tone-map fragment shader (S14).
 - `lowlat.cpp` (465) Low-latency modes (include/nxrt/lowlat.h): NVIDIA Reflex (VK_NV_low_latency2) and AMD Anti-Lag 2 (VK_AMD_anti_lag).
+- `ngx_dlss_nr.cpp` (182) DLSS 5 through the driver's NGX core (ngx_dlss_nr.h).
+- `ngx_dlss_nr.h` (62) NVIDIA's DLSS 5 (neural rendering, "DLSSNR") through NGX, the part of NVIDIA's driver that runs DLSS.
 - `nis_spatial.cpp` (196) NVIDIA Image Scaling spatial upscaler (nis_spatial.h).
 - `nis_spatial.h` (48) NVIDIA Image Scaling (NIS v1.0.3, MIT) spatial upscaler: one compute pass (scale + sharpen) into a float16 image the size of the output.
 - `output_pass.cpp` (343) Output pass (output_pass.h).
@@ -354,7 +356,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `taau.h` (84) The built-in temporal upscaler behind the NVN2 DLSS API (src/gfx/nvn/api_dlss_replay.cpp): one compute pass per frame, no SDK and no DLL.
 - `temporal.cpp` (540) Temporal upscaling: the camera from the G-buffer uniform block, the input pass (motion vectors, depth and colour copies) and the backend call (temporal.h).
 - `temporal.h` (107) Temporal upscaling / anti-aliasing on the HDR scene before the game's tone map: AMD FSR 3.1 (FidelityFX API, temporal_ffx.cpp), NVIDIA DLSS / DLAA (Streamline, temporal_dlss.cpp...
-- `temporal_dlss.cpp` (642) NVIDIA DLSS Super Resolution / DLAA through Streamline (temporal.h).
+- `temporal_dlss.cpp` (686) NVIDIA DLSS Super Resolution / DLAA through Streamline (temporal.h).
 - `temporal_ffx.cpp` (272) AMD FSR 3.1 through the FidelityFX API (temporal.h).
 - `temporal_xess.cpp` (588) Intel XeSS Super Resolution (temporal.h).
 - `win_display.cpp` (204) Windows display HDR query (win_display.cpp), see win_display.h.
@@ -371,13 +373,14 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `api_device.cpp` (674) NVNdevice, NVNqueue, NVNsync, NVNevent and NVNwindow (S4d).
 - `api_dlss.cpp` (357) NVN2 DLSS entry points (api_dlss.h): the network builder, the network, the evaluation parameters and nvnCommandBufferEvaluateDlss.
 - `api_dlss.h` (112) NVN2 DLSS on the host (api_dlss.cpp: the entry points;
-- `api_dlss_replay.cpp` (994) The render-thread half of NVN2 DLSS (api_dlss.h): an EvaluateDlss command upscales the input colour region into the output region with the host upscaler of [dlss] upscaler, then...
+- `api_dlss_replay.cpp` (1011) The render-thread half of NVN2 DLSS (api_dlss.h): an EvaluateDlss command upscales the input colour region into the output region with the host upscaler of [dlss] upscaler, then...
 - `api_memory.cpp` (571) NVNmemoryPool, NVNbuffer, NVNtexturePool and NVNsamplerPool (family memory).
 - `api_program.cpp` (271) NVNprogram: the host Program object (nvn_core.h) behind the 0xC0-byte guest object, and the entry points that set its stages.
 - `api_sampler.cpp` (322) NVNsamplerBuilder and NVNsampler through the typed thunks: plain data in the guest objects, no host resource.
 - `api_texture.cpp` (645) NVNtexture entry points (family texture, S4d): initialize and finalize, getters, the storage queries of the builder, and texel access (WriteTexels, ReadTexels, Flush, Invalidate).
 - `api_texture_builder.cpp` (397) NVNtextureBuilder and NVNtextureView: plain data in the guest objects (family texture_builder).
 - `api_vertex.cpp` (72) NVNvertexAttribState and NVNvertexStreamState: plain data in the guest object.
+- `dlss_nr_settings.h` (126) DLSS 5 (NVIDIA's neural rendering, nvn_dlss_nr.h): its settings, when an edit of them reaches the model, and why it does not run.
 - `nvn_a2b_off.cpp` (86) The a2b API (tools/textures/include/astc2bc7.h) without the transcoder: built instead of astc2bc7 when NXRT_ASTC2BC7 is off (cmake/gfx.cmake).
 - `nvn_abi.cpp` (45)
 - `nvn_abi.h` (232) Typed entry points for the NVN back end (S4d).
@@ -393,6 +396,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_cmdq.h` (47)
 - `nvn_core.h` (368) Host objects of the NVN back end (S4d). Design (see docs/S4d.md): * The game allocates every NVN object.
 - `nvn_decoded.h` (204) The "plain data" NVN objects: builders, state objects, samplers and texture views.
+- `nvn_dlss_nr.cpp` (465) DLSS 5 after DLSS (nvn_dlss_nr.h).
+- `nvn_dlss_nr.h` (30) [dlss] dlss5 (experimental, off by default): NVIDIA's DLSS 5, a neural rendering model that adds detail and light to the picture, run on what DLSS has just made and before the g...
 - `nvn_enums.cpp` (399) NVN enum values -> Vulkan enum values (S4d).
 - `nvn_enums.h` (54) NVN enum values -> Vulkan enum values (S4d).
 - `nvn_format.cpp` (414) NVNformat -> FormatInfo table and the vertex-attribute format map (S4d).
@@ -454,7 +459,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `pad_map.h` (45) Play mode: from a gamepad as SDL reports it to the Switch pad the game expects.
 - `pad_orient.cpp` (101) Play mode pad orientation, see pad_orient.h.
 - `pad_orient.h` (20) Play mode: the pad's orientation from its gyro and accelerometer.
-- `play.cpp` (1731) Play mode: the glue. See include/nxrt/play.h for the start-up order and docs/S8.md for the design.
+- `play.cpp` (1732) Play mode: the glue. See include/nxrt/play.h for the start-up order and docs/S8.md for the design.
 - `play_camlook.cpp` (73) Play mode camera look maths, see play_camlook.h.
 - `play_camlook.h` (39) Play mode: mouse look that moves a camera and not the player's body.
 - `play_config.cpp` (1192) Play mode: factory settings and the settings file (reader and writer).

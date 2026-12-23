@@ -61,6 +61,12 @@ void backend_upscale_tuning(double history_weight, double sharpness);
 // falls back to TAAU in a run that did not start with it (backend_upscaler_ready says which). The upscaler's history starts again.
 void backend_set_upscaler(const char* word);
 bool backend_upscaler_ready(const char* word);   // the upscaler can run in this run without a restart
+// [dlss] dlss5 (experimental; src/gfx/nvn/nvn_dlss_nr.h). offered: NVIDIA's file is in the DLSS folder and the GPU in use is an RTX 50.
+// reload: the [dlss] dlss5* keys are read again and apply to the running game. status: one English line for the menu.
+bool backend_dlss5_offered();
+void backend_dlss5_reload();
+const char* backend_dlss5_status();
+void backend_dlss5_exit();   // before the process is ended: waits until the GPU is done with NVIDIA's model (a second at most; at once if it never ran)
 int backend_dynres_scale_percent();
 
 // The size and NVNmemoryPoolFlags of the initialized memory pool behind a guest NVNmemoryPool object. False when `guest_pool` is not a live

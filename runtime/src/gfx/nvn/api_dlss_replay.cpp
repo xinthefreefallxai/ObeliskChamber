@@ -26,6 +26,7 @@
 
 #include "api_dlss.h"
 #include "extras/framegen.h"
+#include "nvn_dlss_nr.h"
 #include "nvn_framegen.h"
 #include "extras/taau.h"
 #include "extras/temporal.h"
@@ -868,7 +869,21 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         const char* why = nullptr;
         bool direct = false;
         const InputRegions regions{c, rd, rm};
-        if (run_sdk(f, u, n, *e, prep, in_img, out_img, tf.jitter, sdk_reset, frame_ms, &why, out, &ro, &direct, &regions)) {
+        // [dlss] dlss5: DLSS's result, depth and motion are kept in the images of n.sdk (no sdk_direct, no sdk_direct_inputs)
+        const bool nr = u == Upscaler::Dlss && dlss_nr_wanted();
+        if (!nr) dlss_nr_idle();
+        if (run_sdk(f, u, n, *e, prep, in_img, out_img, tf.jitter, sdk_reset, frame_ms, &why, out, &ro, nr ? nullptr : &direct, nr ? nullptr : &regions)) {
+            if (nr) {
+                DlssNrFrame nf;
+                nf.net = net.id;
+                nf.picture = &n.sdk[3].img;
+                nf.depth = &n.sdk[1].img;
+                nf.motion = &n.sdk[2].img;
+                nf.depth_inverted = tf.depth_inverted;
+                nf.reset = sdk_reset;
+                nf.frame_ms = frame_ms;
+                dlss_nr_run(f, nf);
+            }
             if (!direct) blit_out(f, n.sdk[3].img, out, ro);
             n.sdk_valid = true;
             n.sdk_u = static_cast<int>(u);
@@ -901,6 +916,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     }
 
     // the built-in upscaler
+    dlss_nr_idle();
     extras::Taau* t = extras::Taau::get(device());
     if (!t) return;
     if (!ensure(h.img[0], out_img, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss history") ||
@@ -950,6 +966,7 @@ const char* dlss_upscaler_in_use() {
 }
 
 void dlss_replay_shutdown() {
+    dlss_nr_shutdown();
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (NetGpu* n : g_nets) {
