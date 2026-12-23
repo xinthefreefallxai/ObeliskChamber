@@ -20,8 +20,9 @@
 // [nvn] cache_rewarm (0.3.2): the keys the budget leaves out are built into the pipeline cache anyway, one at a time on a background thread at
 // the lowest priority once the boot queue is done, and each pipeline is destroyed as soon as it is made: the cache keeps the compiled code,
 // the driver no longer holds the pipeline itself (on NVIDIA the RAM of its arena stays committed and is reused for later pipelines). A key the game later asks for then builds from the cache in a millisecond or two instead
-// of compiling. A side file, <keys>.rewarm, lists the keys known to be in the cache file under this GPU and driver build (the cache's
-// identity); after a driver update the identity changes, the list starts over and the work resumes across sessions until it is done.
+// of compiling. A side file, <keys>.rewarm, lists the keys known to be in the cache file under this GPU, driver build and translated shaders
+// (the list's identity); after a driver update or new shaders the identity changes, the list starts over and the work resumes across sessions
+// until it is done.
 //
 // The VkPipelineCache is also written to disk here: a background thread saves it while new pipelines appear, because a window that is
 // closed ends the process without running the shutdown path. The same thread logs a summary line every 30 s.
@@ -118,7 +119,7 @@ std::string seen_path() { return g_path + ".seen"; }
 constexpr char kRewarmMagic[8] = {'N', 'X', 'P', 'K', 'R', 'W', 'R', 'M'};
 std::thread g_rewarm;
 bool g_rewarm_on = false;
-std::string g_rw_identity;                                    // the cache identity the done list belongs to
+std::string g_rw_identity;                                    // rewarm_identity() the done list belongs to
 std::unordered_set<uint64_t> g_rw_done;                       // keys in the cache file as last saved
 std::vector<uint64_t> g_rw_pending;                           // keys built into the cache since the last save of the file
 bool g_rw_dirty = false;
@@ -128,6 +129,15 @@ std::vector<float> g_boot_ms;
 bool g_boot_ms_logged = false;
 
 std::string rewarm_path() { return g_path + ".rewarm"; }
+
+// What the .rewarm list's keys were built from: the GPU and driver build (the cache's identity, 42 characters) and the shaders, so an
+// update that translates them again starts the list over (the listed keys' old pipelines are in the cache file, the new ones are not).
+// The list's header holds 63 characters; the string is cut to that here (longer vendor and device ids), so it compares equal once read back.
+std::string rewarm_identity() {
+    std::string id = pipeline_cache_identity() + " s=" + shader_cache().fingerprint();
+    if (id.size() > 63) id.resize(63);
+    return id;
+}
 
 void load_rewarm_locked(const std::string& identity) {
     g_rw_done.clear();
@@ -140,7 +150,7 @@ void load_rewarm_locked(const std::string& identity) {
     f.read(id, sizeof id);
     if (!f || std::memcmp(magic, kRewarmMagic, 8) != 0 || ver != 1) return;
     if (identity != std::string(id, strnlen(id, sizeof id))) {
-        NXLOG_I(kTag, "cache rewarm: the GPU or driver build changed since the last list (%s, now %s): it starts over", std::string(id, strnlen(id, sizeof id)).c_str(),
+        NXLOG_I(kTag, "cache rewarm: the GPU, the driver build or the shaders changed since the last list (%s, now %s): it starts over", std::string(id, strnlen(id, sizeof id)).c_str(),
                 identity.c_str());
         return;
     }
@@ -490,7 +500,7 @@ void rewarm_main() {
         if (g_stop) return;
     }
     const PipelineCacheOrigin origin = pipeline_cache_open();
-    const std::string identity = pipeline_cache_identity();
+    const std::string identity = rewarm_identity();
     std::vector<std::shared_ptr<Job>> todo;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -956,15 +966,16 @@ uint64_t runtime_fingerprint() {
     return h;
 }
 
-// The GPU and driver build (the cache's identity and the driver version), the shader cache (the size of its results.tsv: a Set up that
-// translates the shaders again changes it, and keys whose shaders were missing may build now), the runtime and its settings
+// The GPU and driver build (the cache's identity and the driver version), the shader cache (its fingerprint: a Set up that translates
+// the shaders again or edits them anew changes it; and the size of its results.tsv: keys whose shaders were missing may build now),
+// the runtime and its settings
 // (runtime_fingerprint) and the measurement salt.
 std::string build_identity() {
     std::error_code ec;
     const uintmax_t tsv = shader_cache().is_open() ? std::filesystem::file_size(std::filesystem::path(shader_cache().dir()) / "results.tsv", ec) : 0;
     char b[128];
-    std::snprintf(b, sizeof b, " driver=%u shaders=%llu rt=%016llx", device().properties().driverVersion, ec ? 0ull : static_cast<unsigned long long>(tsv),
-                  static_cast<unsigned long long>(runtime_fingerprint()));
+    std::snprintf(b, sizeof b, " driver=%u shaders=%llu:%s rt=%016llx", device().properties().driverVersion, ec ? 0ull : static_cast<unsigned long long>(tsv),
+                  shader_cache().fingerprint().c_str(), static_cast<unsigned long long>(runtime_fingerprint()));
     std::string id = pipeline_cache_identity() + b + " salt=" + config_get_str("nvn", "spirv_salt", "");
     if (id.size() > kBuiltIdBytes - 1) id.resize(kBuiltIdBytes - 1);
     return id;
@@ -1219,7 +1230,7 @@ bool prewarm_build_all(const nxrt::nvn::PipelineBuildOptions& o, nxrt::nvn::Pipe
     if (committed && config_get_str("nvn", "spirv_salt", "").empty()) {
         std::lock_guard<std::mutex> lk(g_mu);
         g_path = keys_path;
-        g_rw_identity = pipeline_cache_identity();
+        g_rw_identity = rewarm_identity();
         load_rewarm_locked(g_rw_identity);
         if (origin != PipelineCacheOrigin::loaded) g_rw_done.clear();   // a new cache file: nothing listed before is in it
         for (size_t i = 0; i < committed; ++i) g_rw_done.insert(fresh[i]);
