@@ -61,8 +61,19 @@ you whether **Set up** has to run again (only when the new release changes the g
 package. Launchers before 0.2.2 (and the original fefw-recomp's) look for updates in the original's repository, so update those by
 hand once; a launcher run from a source checkout says so and is updated with git.
 
-To update by hand instead, extract the new zip (or `.tar.gz`) to a new folder, copy into it your `save\` folder, `ObeliskChamber.ini`
-and `controls.ini`, and `mods\` and `upscalers\` if you use them, and run **Set up** again.
+To update by hand instead, extract the new zip (or `.tar.gz`) to a new folder and, **before you open its launcher for the first time**,
+copy these into it from the old folder, each one that is there:
+
+- `save\` and `save-131072\`, and the small file `save.layout` beside them
+- `mods\` and `mods-131072\`, and `mods.layout`
+- `save-backups\` and `save-backups-131072\`, and `save-backups.layout`
+- `ObeliskChamber.ini` and `controls.ini`
+- `upscalers\`, if you use it
+
+Then open the launcher and run **Set up** again. The `.layout` files tell it which game version each folder belongs to. Without them it
+takes `save\` and `mods\` for update 131072's and renames them to `save-131072\` and `mods-131072\`. If your saves or mods seem to be
+missing after an update by hand, nothing is deleted: close the launcher and look in those folders, and in the old install. (Coming from
+0.4.x there are no `.layout` files or `-131072` folders yet; copy what is there.)
 
 ## Settings
 

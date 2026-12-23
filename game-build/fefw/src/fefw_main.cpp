@@ -721,6 +721,32 @@ bool flip_layout(const std::string& base) {
     return true;
 }
 
+// The one-time copy of the update 131072 saves failed: says so and ends with code 1. Started on the empty folder instead, the game would
+// put its own files there, has_save_files would find them at every later start, and the copy would never be made. Nothing was left in the
+// new folder, so the next start tries again.
+[[noreturn]] void die_saves_copy(const char* version, const std::string& from, const std::string& to, const std::error_code& why) {
+    const int e = why.value();
+    const std::string reason = e == ERROR_DISK_FULL || e == ERROR_HANDLE_DISK_FULL
+                                   ? "the disk is full"
+                               : e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED
+                                   ? "Windows denies access to a file (another program, such as antivirus or a cloud backup, may be holding it)"
+                                   : "Windows error " + std::to_string(e);
+    const std::string msg = std::string("Your saves from update 131072 could not be copied for update ") + version + ": " + reason + ".\n\nThey are safe in:\n  " +
+                            from + "\n\nThe game was not started, so that it doesn't begin without them. Fix this and start the game again: the copy is "
+                            "then tried again. To play update " + version + " without those saves, rename that folder first.";
+    NXLOG_E("boot", "update %s: copying the update 131072 saves from %s to %s failed (Windows error %d): the game is not started", version, from.c_str(),
+            to.c_str(), e);
+    nxrt::log_flush();
+    std::fprintf(stderr, "fefw: %s\n", msg.c_str());
+    if (FILE* f = std::fopen("ObeliskChamber_fatal.txt", "w")) {
+        std::fprintf(f, "fefw could not copy your saves.\n\n%s\n", msg.c_str());
+        std::fclose(f);
+    }
+    MessageBoxW(nullptr, widen_utf8(msg).c_str(), L"fefw: your saves could not be copied", MB_OK | MB_ICONERROR);
+    TerminateProcess(GetCurrentProcess(), 1);
+    for (;;) {}
+}
+
 void version_saves(const MainBuild& b) {
     namespace fsys = std::filesystem;
     std::string base = nxrt::services::save_dir();
@@ -762,13 +788,16 @@ void version_saves(const MainBuild& b) {
     fsys::copy(utf8_path(old), tmp, fsys::copy_options::recursive, ec);
     if (!ec) {
         remove_empty_tree(mine);   // no files in it (has_save_files above); one that still holds a file makes the rename fail
-        fsys::rename(tmp, utf8_path(mine), ec);
+        for (int i = 0; i < 20; ++i) {   // an antivirus scanning the new files blocks the rename for a moment
+            fsys::rename(tmp, utf8_path(mine), ec);
+            if (ec.value() != ERROR_ACCESS_DENIED && ec.value() != ERROR_SHARING_VIOLATION) break;
+            Sleep(100);
+        }
     }
     if (ec) {
-        NXLOG_E("boot", "update %s: copying the update 131072 saves from %s to %s failed (%s): this start uses %s as it is", b.version,
-                old.c_str(), mine.c_str(), ec.message().c_str(), mine.c_str());
+        const std::error_code why = ec;
         fsys::remove_all(tmp, ec);
-        return;
+        die_saves_copy(b.version, old, mine, why);
     }
     size_t n = 0;
     for (fsys::recursive_directory_iterator it(utf8_path(mine), ec), end; !ec && it != end; it.increment(ec)) n += it->is_regular_file(ec) ? 1 : 0;

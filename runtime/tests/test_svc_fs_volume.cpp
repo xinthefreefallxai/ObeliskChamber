@@ -7,8 +7,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 
 #include "../src/services/fs_volume.h"
+#include "nxrt/mod_notice.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(svc_fs_volume)
@@ -497,4 +499,306 @@ NXTEST(journal_move_pending) {
     CHECK(stdfs::exists(t.p / "save" / "001" / "Gone"));
     CHECK(!stdfs::exists(t.p / "save" / "002" / "Gone"));
     CHECK_EQ(v.move_pending("/001", "/001/x"), -1);                               // into itself
+}
+
+// ---- saves that Windows refuses (code review of Dec 22 2026: SYS-01, SYS-02, SYS-03) -------------------------------------------------------
+
+namespace {
+
+// Another program's hold on a host file: `share` is what it lets others do meanwhile.
+struct Hold {
+    HANDLE h;
+    Hold(const stdfs::path& p, DWORD share) : h(CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+    ~Hold() { release(); }
+    void release() {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        h = INVALID_HANDLE_VALUE;
+    }
+    bool ok() const { return h != INVALID_HANDLE_VALUE; }
+};
+constexpr DWORD kShareNoDelete = FILE_SHARE_READ | FILE_SHARE_WRITE;   // can be read and written, not renamed or deleted
+
+std::string on_disk(const stdfs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return "<missing>";
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+stdfs::path beside(const TempDir& t, const char* what) { return t.p / (std::string("save.") + what + "." + std::to_string(GetCurrentProcessId())); }
+size_t notices() { return nxrt::modnotice::entries_for_tests().size(); }
+
+// The save as the game writes it: Global, then the slot's file, then one commit.
+void first_save(Volume& v) {
+    CHECK(put(v, "/Global", "old global"));
+    CHECK(put(v, "/Auto", std::string(64, 'a')));
+    CHECK_EQ(v.commit(), 0u);
+    nxrt::modnotice::reset_for_tests();
+}
+
+}  // namespace
+
+// One file of a save fails half way and the next one works, so the game commits: nothing of that save is committed, the player is told
+// once, and the save after it works, though the half written file could not be deleted yet.
+NXTEST(refused_write_is_not_committed) {
+    TempDir t("badwrite");
+    {
+        Volume v(t.root("save"), true, false, 0);
+        first_save(v);
+        std::shared_ptr<VFile> f;
+        CHECK_EQ(v.open_file("/Auto", kModeWrite | kModeAppend, &f), 0u);
+        Hold hold(beside(t, "work") / "Auto", kShareNoDelete);
+        REQUIRE(hold.ok());
+        const std::string b(32, 'b');
+        CHECK_EQ(f->write(0, b.data(), b.size()), 0u);
+        // stands in for a full disk: Windows can't read this buffer, so the second half can't be written
+        void* none = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(f->write(32, none, b.size()) != 0);
+        VirtualFree(none, 0, MEM_RELEASE);
+        f.reset();
+        CHECK(put(v, "/Global", "new global", false));
+        CHECK(v.commit() != 0);
+        CHECK_EQ(notices(), size_t{1});
+        CHECK_EQ(read_all(v, "/Auto"), std::string(64, 'a'));
+        CHECK_EQ(read_all(v, "/Global"), std::string("old global"));
+        CHECK(put(v, "/Global", "third", false));                   // the next save
+        CHECK_EQ(v.commit(), 0u);
+        CHECK_EQ(on_disk(t.p / "save" / "Global"), std::string("third"));
+        CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string(64, 'a'));
+    }
+    Volume v(t.root("save"), true, false, 0);
+    CHECK_EQ(read_all(v, "/Auto"), std::string(64, 'a'));
+    nxrt::modnotice::reset_for_tests();
+}
+
+// A hold that ends within the second costs nothing.
+NXTEST(write_waits_for_a_short_hold) {
+    TempDir t("shortwrite");
+    Volume v(t.root("save"), true, false, 0);
+    first_save(v);
+    std::shared_ptr<VFile> f;
+    CHECK_EQ(v.open_file("/Auto", kModeWrite | kModeAppend, &f), 0u);
+    Hold hold(beside(t, "work") / "Auto", FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    REQUIRE(hold.ok());
+    CHECK(LockFile(hold.h, 0, 0, 32, 0));
+    std::thread other([&] {
+        Sleep(200);
+        hold.release();
+    });
+    const std::string b(64, 'b');
+    CHECK_EQ(f->write(0, b.data(), b.size()), 0u);
+    other.join();
+    f.reset();
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), b);
+    CHECK_EQ(notices(), size_t{0});
+}
+
+// A file deleted and not made again: the committed one stays.
+NXTEST(refused_create_is_not_committed) {
+    TempDir t("badcreate");
+    Volume v(t.root("save"), true, false, 0);
+    first_save(v);
+    CHECK_EQ(v.delete_file("/Auto"), 0u);
+    CHECK(v.create_file("/Auto", int64_t{1} << 62) != 0);            // no disk has room for it
+    CHECK(put(v, "/Global", "new global", false));
+    CHECK(v.commit() != 0);
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string(64, 'a'));
+    CHECK_EQ(on_disk(t.p / "save" / "Global"), std::string("old global"));
+    CHECK_EQ(notices(), size_t{1});
+    // the same, but made again after all: a whole save
+    CHECK_EQ(v.delete_file("/Auto"), 0u);
+    CHECK(v.create_file("/Auto", int64_t{1} << 62) != 0);
+    CHECK(put(v, "/Auto", "whole"));
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string("whole"));
+    nxrt::modnotice::reset_for_tests();
+}
+
+// "Not found" and "already exists" are answers the game asks for in every save, not failures.
+NXTEST(ordinary_answers_do_not_refuse_the_save) {
+    TempDir t("answers");
+    Volume v(t.root("save"), true, false, 0);
+    first_save(v);
+    std::shared_ptr<VFile> f;
+    CHECK_EQ(v.open_file("/Route_A", kModeWrite, &f), rc::kPathNotFound);
+    CHECK_EQ(v.create_file("/Auto", 0), rc::kPathAlreadyExists);
+    CHECK_EQ(v.delete_file("/none"), rc::kPathNotFound);
+    CHECK_EQ(v.create_dir("/no/dir"), rc::kPathNotFound);
+    CHECK(put(v, "/Route_A", "R"));
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(on_disk(t.p / "save" / "Route_A"), std::string("R"));
+    CHECK_EQ(notices(), size_t{0});
+}
+
+// A file that could not be opened for writing, and could a moment later, is whole.
+NXTEST(refused_open_then_written_is_committed) {
+    TempDir t("openagain");
+    Volume v(t.root("save"), true, false, 0);
+    first_save(v);
+    Hold hold(t.p / "save" / "Auto", 0);
+    REQUIRE(hold.ok());
+    std::shared_ptr<VFile> f;
+    CHECK(v.open_file("/Auto", kModeWrite | kModeAppend, &f) != 0);
+    CHECK(!stdfs::exists(beside(t, "work") / "Auto"));               // no part of a copy left
+    hold.release();
+    CHECK(put(v, "/Auto", "new", false));
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string("new"));
+    nxrt::modnotice::reset_for_tests();
+}
+
+// The change list is held by another program when it is renamed to the marker: a short hold is waited for.
+NXTEST(commit_waits_for_a_held_change_list) {
+    TempDir t("heldlist");
+    Volume v(t.root("save"), true, false, 0);
+    first_save(v);
+    CHECK(put(v, "/Auto", "new", false));
+    Hold hold(beside(t, "journal"), kShareNoDelete);
+    REQUIRE(hold.ok());
+    std::thread other([&] {
+        Sleep(300);
+        hold.release();
+    });
+    CHECK_EQ(v.commit(), 0u);
+    other.join();
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string("new"));
+    CHECK_EQ(notices(), size_t{0});
+}
+
+// Held for longer: the commit fails and is said on screen; the unmount commits the save. Not when something was written after the
+// failed commit: the game did not commit that.
+NXTEST(failed_commit_is_tried_again_at_unmount) {
+    TempDir t("redo");
+    {
+        Volume v(t.root("save"), true, false, 0);
+        first_save(v);
+        CHECK(put(v, "/Auto", "new", false));
+        Hold hold(beside(t, "journal"), kShareNoDelete);
+        REQUIRE(hold.ok());
+        CHECK(v.commit() != 0);
+        CHECK_EQ(notices(), size_t{1});
+        CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string(64, 'a'));
+    }
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string("new"));
+    CHECK_EQ(notices(), size_t{2});                                  // "saved after all"
+    {
+        Volume v(t.root("save"), true, false, 0);
+        CHECK(put(v, "/Auto", "newer", false));
+        Hold hold(beside(t, "journal"), kShareNoDelete);
+        REQUIRE(hold.ok());
+        CHECK(v.commit() != 0);
+        CHECK(put(v, "/Global", "not committed", false));
+    }
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string("new"));
+    CHECK_EQ(on_disk(t.p / "save" / "Global"), std::string("old global"));
+    nxrt::modnotice::reset_for_tests();
+}
+
+// A save opened again while the mount before it still tries its commit: the new mount waits and sees that save.
+NXTEST(new_mount_waits_for_the_commit_at_unmount) {
+    TempDir t("redomount");
+    auto v = std::make_unique<Volume>(t.root("save"), true, false, 0);
+    first_save(*v);
+    CHECK(put(*v, "/Auto", "new", false));
+    Hold hold(beside(t, "journal"), kShareNoDelete);
+    REQUIRE(hold.ok());
+    CHECK(v->commit() != 0);
+    std::thread closing([&] { v.reset(); });
+    std::thread other([&] {
+        Sleep(400);
+        hold.release();
+    });
+    Sleep(100);
+    {
+        Volume w(t.root("save"), true, false, 0);
+        CHECK(w.ok());
+        CHECK_EQ(read_all(w, "/Auto"), std::string("new"));
+        CHECK(put(w, "/Auto", "newer", false));
+        CHECK_EQ(w.commit(), 0u);
+    }
+    closing.join();
+    other.join();
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string("newer"));
+    nxrt::modnotice::reset_for_tests();
+}
+
+// A save file that is there but can't be opened (held for longer than the 2 s it is tried). The game is told "not found", the one answer
+// it handles, and then creates the file (save review of Dec 6 2026): that is refused, so the old file is not emptied. Only a whole save
+// written once the hold is over replaces it. The player is told not to save before that.
+NXTEST(unreadable_save_is_not_replaced_by_an_empty_one) {
+    TempDir t("unread");
+    Volume v(t.root("save"), true, false, 0);
+    first_save(v);
+    Hold hold(t.p / "save" / "Auto", 0);
+    REQUIRE(hold.ok());
+    std::shared_ptr<VFile> f;
+    CHECK_EQ(v.open_file("/Auto", kModeRead, &f), rc::kPathNotFound);
+    CHECK_EQ(notices(), size_t{1});
+    CHECK_EQ(v.create_file("/Auto", 0), rc::kPathAlreadyExists);
+    CHECK_EQ(v.commit(), 0u);                                        // nothing to commit
+    hold.release();
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string(64, 'a'));
+    CHECK_EQ(read_all(v, "/Auto"), std::string(64, 'a'));
+    CHECK(put(v, "/Auto", "a new game", false));
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string("a new game"));
+    nxrt::modnotice::reset_for_tests();
+}
+
+// A decided commit that can't be finished keeps its work folder over a new mount in the same process, whatever separators the save's
+// path has (the game's save paths have both).
+NXTEST(unfinished_commit_survives_a_new_mount) {
+    TempDir t("keptwork");
+    const std::string root = t.p.string() + "/save";
+    Hold* hold = nullptr;
+    {
+        Volume v(root, true, false, 0);
+        first_save(v);
+        CHECK(put(v, "/Auto", "new", false));
+        CHECK(put(v, "/Global", "new global", false));
+        hold = new Hold(t.p / "save" / "Auto", kShareNoDelete);
+        CHECK(v.commit() != 0);
+        CHECK_EQ(notices(), size_t{1});
+    }
+    Volume v(root, true, false, 0);
+    CHECK_EQ(read_all(v, "/Auto"), std::string("new"));
+    delete hold;
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string("new"));
+    CHECK_EQ(on_disk(t.p / "save" / "Global"), std::string("new global"));
+    CHECK(!stdfs::exists(t.p / "save.commit"));
+    nxrt::modnotice::reset_for_tests();
+}
+
+// A save refused while an earlier one is decided but not finished: the earlier one is finished whole, and nothing of the refused one is in
+// it, also when it still can't be finished at the time of the refusal.
+NXTEST(refused_save_leaves_an_unfinished_commit_whole) {
+    for (const bool held_longer : {false, true}) {
+        TempDir t(held_longer ? "keptbad2" : "keptbad1");
+        {
+            Volume v(t.root("save"), true, false, 0);
+            first_save(v);
+            CHECK(put(v, "/Auto", "second", false));
+            CHECK(put(v, "/Global", "second global", false));
+            Hold hold(t.p / "save" / "Auto", kShareNoDelete);
+            CHECK(v.commit() != 0);                                  // decided; Global moved, Auto not
+            CHECK_EQ(read_all(v, "/Auto"), std::string("second"));
+            CHECK(put(v, "/Global", "third global", false));
+            std::shared_ptr<VFile> f;
+            CHECK_EQ(v.open_file("/Auto", kModeWrite | kModeAppend, &f), 0u);
+            CHECK_EQ(f->write(0, "thi", 3), 0u);
+            void* none = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+            CHECK(f->write(3, none, 3) != 0);
+            VirtualFree(none, 0, MEM_RELEASE);
+            f.reset();
+            if (!held_longer) hold.release();
+            CHECK(v.commit() != 0);
+            CHECK_EQ(read_all(v, "/Auto"), std::string("second"));
+            CHECK_EQ(read_all(v, "/Global"), std::string("second global"));
+        }
+        Volume v(t.root("save"), true, false, 0);
+        CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string("second"));
+        CHECK_EQ(on_disk(t.p / "save" / "Global"), std::string("second global"));
+        CHECK(!stdfs::exists(t.p / "save.commit"));
+        nxrt::modnotice::reset_for_tests();
+    }
 }

@@ -191,19 +191,38 @@ bool save_exists(const std::string& key) {
     return stdfs::exists(meta_of(key), ec) && stdfs::is_directory(root_of(key), ec);
 }
 
+// The save folder can't be made or used: the game stops itself on the failed mount, so the reason goes first in its crash report (the
+// launcher shows that line). `err`: the Windows error, 0 when unknown.
+void save_folder_unusable(const std::string& key, uint32_t err) {
+    const auto dir = root_of(key).u8string();
+    char hint[768];
+    std::snprintf(hint, sizeof hint,
+                  "the save folder %s can't be used: %s. Check that the disk has free space and that the folder can be written ([fs] save_dir in "
+                  "the ini sets where it is), then start the game again.",
+                  std::string(dir.begin(), dir.end()).c_str(), err ? fs::host_error_text(err).c_str() : "the reason is not known (see the log)");
+    NXLOG_E("fs", "%s", hint);
+    crash_set_hint(hint);
+}
+
 uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t owner) {
     const std::string key = save_key(a);
     if (save_exists(key)) return fs::rc::kPathAlreadyExists;
     std::error_code ec;
     stdfs::create_directories(root_of(key), ec);
-    if (ec) return fs::rc::kGenericFailure;
+    if (ec) {
+        save_folder_unusable(key, static_cast<uint32_t>(ec.value()));
+        return fs::rc::kGenericFailure;
+    }
     SaveMeta m;
     m.size = size;
     m.journal = journal;
     m.owner = owner ? owner : profile().save_data_owner_id;
     m.attr_hex = hex_of(a.raw, 0x40);
     // Without its .meta the save does not exist (save_exists): the game is told it failed, not that it was made (outside review, Dec 2026)
-    if (!write_meta(key, m)) return fs::rc::kGenericFailure;
+    if (!write_meta(key, m)) {
+        save_folder_unusable(key, 0);
+        return fs::rc::kGenericFailure;
+    }
     std::lock_guard<std::mutex> lk(st().mu);
     st().ids[save_id_of(key)] = key;
     NXLOG_I("fs", "save data created: %s (%lld bytes, journal %lld)", key.c_str(), static_cast<long long>(size), static_cast<long long>(journal));
@@ -217,7 +236,10 @@ std::shared_ptr<Volume> open_save_volume(const std::string& key, bool read_only)
         if (auto v = it->second.lock()) return v;
     const SaveMeta m = read_meta(key);
     auto v = std::make_shared<Volume>(root_of(key).string(), true, read_only, static_cast<uint64_t>(m.size));
-    if (!v->ok()) return nullptr;
+    if (!v->ok()) {
+        save_folder_unusable(key, v->open_error());
+        return nullptr;
+    }
     if (!read_only) st().saves[key] = v;
     st().ids[save_id_of(key)] = key;
     return v;
