@@ -1464,6 +1464,7 @@ bool ShaderCache::open(const std::string& dir) {
         made_from = "results.tsv " + std::to_string(results_.size());
     std::vector<std::string> edits(edited_.begin(), edited_.end());
     std::sort(edits.begin(), edits.end());
+    if (!edits.empty() && edited_always_) made_from += "\nedits on every GPU";   // auto uses them on NVIDIA only (edited_wanted)
     for (const std::string& hash : edits) {
         std::string module;
         read_file(edited_dir_ + "/" + hash + ".spv", module);

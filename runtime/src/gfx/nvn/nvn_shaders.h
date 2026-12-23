@@ -325,7 +325,7 @@ public:
     const std::string& dir() const;
     // 16 hex digits naming the SPIR-V this cache gives the runtime, for lists of pipelines built from it (nvn_prewarm.cpp): the first
     // line of the harness's journal.tsv (translator version, build id and options: it changes exactly when the harness translates
-    // everything again) and the edited modules' names and bytes. results.tsv is left out: its timings differ on every run.
+    // everything again), the edited modules' names and bytes and whether [nvn] edited_shaders forces them on every GPU. results.tsv is left out: its timings differ on every run.
     // Empty before open(). A cache without a journal uses the size of results.tsv in the journal line's place.
     const std::string& fingerprint() const;
 

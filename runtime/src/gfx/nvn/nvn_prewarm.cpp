@@ -119,7 +119,7 @@ std::string seen_path() { return g_path + ".seen"; }
 constexpr char kRewarmMagic[8] = {'N', 'X', 'P', 'K', 'R', 'W', 'R', 'M'};
 std::thread g_rewarm;
 bool g_rewarm_on = false;
-std::string g_rw_identity;                                    // the cache identity the done list belongs to
+std::string g_rw_identity;                                    // rewarm_identity() the done list belongs to
 std::unordered_set<uint64_t> g_rw_done;                       // keys in the cache file as last saved
 std::vector<uint64_t> g_rw_pending;                           // keys built into the cache since the last save of the file
 bool g_rw_dirty = false;
@@ -132,8 +132,12 @@ std::string rewarm_path() { return g_path + ".rewarm"; }
 
 // What the .rewarm list's keys were built from: the GPU and driver build (the cache's identity, 42 characters) and the shaders, so an
 // update that translates them again starts the list over (the listed keys' old pipelines are in the cache file, the new ones are not).
-// The list's header holds 63 characters.
-std::string rewarm_identity() { return pipeline_cache_identity() + " s=" + shader_cache().fingerprint(); }
+// The list's header holds 63 characters; the string is cut to that here (longer vendor and device ids), so it compares equal once read back.
+std::string rewarm_identity() {
+    std::string id = pipeline_cache_identity() + " s=" + shader_cache().fingerprint();
+    if (id.size() > 63) id.resize(63);
+    return id;
+}
 
 void load_rewarm_locked(const std::string& identity) {
     g_rw_done.clear();
