@@ -17,6 +17,7 @@ mod mods;
 mod nup;
 mod pipelines;
 mod play;
+mod preflight;
 mod prepare;
 mod saves;
 mod settings;
@@ -564,6 +565,7 @@ struct SetupStatus {
 fn setup_status(app: AppHandle, state: State<Arc<setup::Shared>>) -> SetupStatus {
     let cfg = load_config(&app);
     let mut progress = state.progress.lock().unwrap().clone();
+    progress.warnings = state.warnings.lock().unwrap().clone();
     if progress.state.is_empty() {
         progress.state = "idle".into();
     }
@@ -1387,6 +1389,10 @@ fn pid_alive(pid: u32) -> Option<bool> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == preflight::PROBE_ARG) {
+        preflight::probe_main();
+        return;
+    }
     if prepare::wanted(&args) {
         std::process::exit(prepare::run(&args));
     }
