@@ -83,7 +83,7 @@ struct Edits {
 
 // Why DLSS 5 does not run.
 enum class Issue {
-    None, Checking, NeedsDlss, NoFile, NotSigned, WrongGpu, NoNgx, NoFeature, NeedsDriver, GpuRefused, Unavailable, OutOfMemory, Failed
+    None, Checking, NeedsDlss, NoFile, NotSigned, WrongGpu, NoNgx, NoFeature, NeedsDriver, GpuRefused, Unavailable, OutOfMemory, UpscalerFailed, Failed
 };
 // NVIDIA's result codes (the public NGX SDK's nvsdk_ngx_defs.h).
 constexpr uint32_t kNgxSuccess = 0x1, kNgxFail = 0xBAD00000u;
@@ -110,7 +110,7 @@ inline const char* message(Issue i) {
         case Issue::Checking: return "DLSS 5: checking NVIDIA's file.";
         case Issue::NeedsDlss: return "DLSS 5 needs DLSS as the upscaler, running since the game started.";
         case Issue::NoFile: return "DLSS 5 is off: nvngx_dlssnr.dll is not in the DLSS folder.";
-        case Issue::NotSigned: return "DLSS 5 is off: nvngx_dlssnr.dll is not NVIDIA's original file (no valid NVIDIA signature).";
+        case Issue::NotSigned: return "DLSS 5 is off: Windows could not confirm NVIDIA's signature on nvngx_dlssnr.dll. It has to be NVIDIA's unchanged file.";
         case Issue::WrongGpu: return "DLSS 5 is off: it needs a GeForce RTX 50 card.";
         case Issue::NoNgx: return "DLSS 5 is off: NVIDIA's driver does not offer what it needs. Update the driver.";
         case Issue::NoFeature: return "DLSS 5 is off: this driver works differently from the ones known. The log says how.";
@@ -118,6 +118,7 @@ inline const char* message(Issue i) {
         case Issue::GpuRefused: return "DLSS 5 is off: NVIDIA says this GPU and driver cannot run it.";
         case Issue::Unavailable: return "DLSS 5 is off: NVIDIA's driver could not start it. Restart the game if the file was just added.";
         case Issue::OutOfMemory: return "DLSS 5 stopped: not enough video memory. Lower its resolution, then turn it off and on.";
+        case Issue::UpscalerFailed: return "DLSS 5 stopped because DLSS failed, most often for lack of video memory. Lower its resolution, then turn it off and on.";
         case Issue::Failed: return "DLSS 5 stopped after an error (see the log). Turn it off and on to try again.";
         default: return "";
     }

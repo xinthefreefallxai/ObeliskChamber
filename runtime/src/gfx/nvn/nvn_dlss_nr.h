@@ -25,6 +25,7 @@ bool dlss_nr_wanted();
 // After DLSS's evaluation: every image in GENERAL layout, no pass open. True when the picture was changed (its writes are made visible).
 bool dlss_nr_run(gpu::Frame& f, const DlssNrFrame& in);
 void dlss_nr_idle();       // an evaluation it has no part in: what it made is let go after two seconds off
+void dlss_nr_upscaler_failed();   // DLSS itself failed: with the model made, it stops (else the two could take turns running out of video memory)
 void dlss_nr_shutdown();   // the device idle
 
 }  // namespace nxrt::nvn::be

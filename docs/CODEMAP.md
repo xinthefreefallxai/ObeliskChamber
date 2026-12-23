@@ -212,7 +212,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `scene.h` (79) The graphics shell's test scene and the frame loop that drives it (S4b).
 - `services.h` (174) Horizon system services at IPC level (S3c): what the recompiled SDK's own service client code (nn::fs, nn::oe, nn::account, nn::time, nn::hid, nn::audio, nn::vi, ...) gets back ...
 - `services_api.h` (108) Cross-service and host-facing entry points of the service library (S3c): what one service asks of another, and what the PC layers (window focus, settings UI) call to change cons...
-- `svc.h` (62) SVC dispatch table. Calling convention of every handler (Switchbrew "SVC" page, AArch64 column): inputs in x0..x7, the result code in w0 (x0 upper half zero) and further outputs...
+- `svc.h` (65) SVC dispatch table. Calling convention of every handler (Switchbrew "SVC" page, AArch64 column): inputs in x0..x7, the result code in w0 (x0 upper half zero) and further outputs...
 - `symbols.h` (35) Host-code symbolisation from the MSVC-format linker map (link.exe /MAP) that sits next to the exe.
 - `sync.h` (49) Guest-address-keyed synchronisation objects (the smo "side table" model, used where nn::os is answered by the host instead of by recompiled SDK code): the guest's MutexType / Co...
 - `tex_block_edit.h` (36) Texture block edit: lets the host change the blocks of a block-compressed game texture that the PC uses as the game stores it (BC1..BC7 uploaded as they are, no transcode), befo...
@@ -373,14 +373,14 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `api_device.cpp` (674) NVNdevice, NVNqueue, NVNsync, NVNevent and NVNwindow (S4d).
 - `api_dlss.cpp` (357) NVN2 DLSS entry points (api_dlss.h): the network builder, the network, the evaluation parameters and nvnCommandBufferEvaluateDlss.
 - `api_dlss.h` (112) NVN2 DLSS on the host (api_dlss.cpp: the entry points;
-- `api_dlss_replay.cpp` (1011) The render-thread half of NVN2 DLSS (api_dlss.h): an EvaluateDlss command upscales the input colour region into the output region with the host upscaler of [dlss] upscaler, then...
+- `api_dlss_replay.cpp` (1013) The render-thread half of NVN2 DLSS (api_dlss.h): an EvaluateDlss command upscales the input colour region into the output region with the host upscaler of [dlss] upscaler, then...
 - `api_memory.cpp` (571) NVNmemoryPool, NVNbuffer, NVNtexturePool and NVNsamplerPool (family memory).
 - `api_program.cpp` (271) NVNprogram: the host Program object (nvn_core.h) behind the 0xC0-byte guest object, and the entry points that set its stages.
 - `api_sampler.cpp` (322) NVNsamplerBuilder and NVNsampler through the typed thunks: plain data in the guest objects, no host resource.
 - `api_texture.cpp` (645) NVNtexture entry points (family texture, S4d): initialize and finalize, getters, the storage queries of the builder, and texel access (WriteTexels, ReadTexels, Flush, Invalidate).
 - `api_texture_builder.cpp` (397) NVNtextureBuilder and NVNtextureView: plain data in the guest objects (family texture_builder).
 - `api_vertex.cpp` (72) NVNvertexAttribState and NVNvertexStreamState: plain data in the guest object.
-- `dlss_nr_settings.h` (126) DLSS 5 (NVIDIA's neural rendering, nvn_dlss_nr.h): its settings, when an edit of them reaches the model, and why it does not run.
+- `dlss_nr_settings.h` (127) DLSS 5 (NVIDIA's neural rendering, nvn_dlss_nr.h): its settings, when an edit of them reaches the model, and why it does not run.
 - `nvn_a2b_off.cpp` (86) The a2b API (tools/textures/include/astc2bc7.h) without the transcoder: built instead of astc2bc7 when NXRT_ASTC2BC7 is off (cmake/gfx.cmake).
 - `nvn_abi.cpp` (45)
 - `nvn_abi.h` (232) Typed entry points for the NVN back end (S4d).
@@ -396,8 +396,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_cmdq.h` (47)
 - `nvn_core.h` (368) Host objects of the NVN back end (S4d). Design (see docs/S4d.md): * The game allocates every NVN object.
 - `nvn_decoded.h` (204) The "plain data" NVN objects: builders, state objects, samplers and texture views.
-- `nvn_dlss_nr.cpp` (465) DLSS 5 after DLSS (nvn_dlss_nr.h).
-- `nvn_dlss_nr.h` (30) [dlss] dlss5 (experimental, off by default): NVIDIA's DLSS 5, a neural rendering model that adds detail and light to the picture, run on what DLSS has just made and before the g...
+- `nvn_dlss_nr.cpp` (477) DLSS 5 after DLSS (nvn_dlss_nr.h).
+- `nvn_dlss_nr.h` (31) [dlss] dlss5 (experimental, off by default): NVIDIA's DLSS 5, a neural rendering model that adds detail and light to the picture, run on what DLSS has just made and before the g...
 - `nvn_enums.cpp` (399) NVN enum values -> Vulkan enum values (S4d).
 - `nvn_enums.h` (54) NVN enum values -> Vulkan enum values (S4d).
 - `nvn_format.cpp` (414) NVNformat -> FormatInfo table and the vertex-attribute format map (S4d).
@@ -406,9 +406,9 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_framegen.h` (35) The HUD-less colour of frame generation (FSR 3 and DLSS-G;
 - `nvn_framegen_select.h` (123) The rule that picks the HUD-less capture target of frame generation (nvn_framegen.cpp): what makes a colour target a candidate, and which of the frame's candidates the capture k...
 - `nvn_gpl.cpp` (1399) Pipelines linked from separately compiled parts (S24, VK_EXT_graphics_pipeline_library).
-- `nvn_gpu.cpp` (2120) The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory), the timeline semaphore, deferred destruction, barrier...
+- `nvn_gpu.cpp` (2121) The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory), the timeline semaphore, deferred destruction, barrier...
 - `nvn_gpu.h` (74) The boundary between the NVN entry points (host side, api_*.cpp) and the GPU back end (render thread, nvn_gpu*.cpp, nvn_replay.cpp).
-- `nvn_gpu_internal.h` (480) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
+- `nvn_gpu_internal.h` (481) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
 - `nvn_gpu_pool.cpp` (2492) Memory pools as Vulkan memory. A pool's storage is the game's own memory (a view of the runtime's pagefile-backed heap);
 - `nvn_gpu_stub.cpp` (46) GPU boundary without a GPU: for unit tests of the api files (scripts\nvn_unit.ps1 links this file instead of the real back end).
 - `nvn_gpu_texture.cpp` (5091) Texture images of the NVN back end (render thread only).
@@ -509,7 +509,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `svc_info.cpp` (283) Info SVCs (include/nxrt/svc.h): GetInfo 0x29, GetSystemInfo 0x6F, GetResourceLimitLimitValue 0x30, GetResourceLimitCurrentValue 0x31, GetResourceLimitPeakValue 0x37, GetProcessI...
 - `svc_ipc.cpp` (40) IPC SVCs: ConnectToNamedPort (0x1F), SendSyncRequest (0x21), SendSyncRequestWithUserBuffer (0x22).
 - `svc_memory.cpp` (806) Memory SVC group (include/nxrt/svc.h): heap, MapMemory/UnmapMemory, QueryMemory, permission and attribute calls, shared, transfer and physical memory views in the alias region.
-- `svc_thread.cpp` (280) Thread, event, synchronisation, time and diagnostic SVCs.
+- `svc_thread.cpp` (286) Thread, event, synchronisation, time and diagnostic SVCs.
 - `thread.cpp` (288) Guest threads: one Win32 thread per guest thread, a TLS region per thread (TPIDRRO_EL0) and a static TLS block (TPIDR_EL0).
 - `thread_diag.cpp` (217) [kernel] thread_log (diagnostic, off by default): how a game sizes its thread pools.
 - `time.cpp` (89) System tick and high-resolution sleep. Pattern from smo-recomp runtime/os/os_threads.c sleep_ns and SuperMarioWonderRecomp kernel.cpp system_tick.

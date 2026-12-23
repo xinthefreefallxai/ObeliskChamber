@@ -939,7 +939,7 @@ void dlss5_group(Menu& m) {
             ini_slider_row(m, *ini_key("dlss", "dlss5_color"), "Colour strength",
                            "0 keeps the game's own colours with the model's light, 1 takes the model's colours, above 1 is more saturated.", 0, 2, 0.02, "%.2f");
             ini_slider_row(m, *ini_key("dlss", "dlss5_intensity"), "Model intensity",
-                           "The model's own strength (NVIDIA's default is 1). This and the next three make the model again: a short pause.", 0, 2, 0.02, "%.2f");
+                           "The model's own strength (NVIDIA's default is 1). This, the next three, the resolution and the style load the model again: a short pause.", 0, 2, 0.02, "%.2f");
             ini_slider_row(m, *ini_key("dlss", "dlss5_structure"), "Fine structure", "How much fine structure the model adds (NVIDIA's default is 1).", 0, 2, 0.02, "%.2f");
             ini_slider_row(m, *ini_key("dlss", "dlss5_tone"), "Light and shade", "How much local contrast and shading the model adds (NVIDIA's default is 1).", 0, 2, 0.02,
                            "%.2f");

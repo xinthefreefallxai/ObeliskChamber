@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -19,6 +20,7 @@
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn_backend.h"
+#include "nxrt/svc.h"
 
 namespace nxrt::nvn::be {
 namespace {
@@ -243,6 +245,7 @@ extras::NgxNrImage ngx(const Img& i) { return {i.img.image, i.img.view, i.img.fo
 // Everything that has to be true before the model is made, looked at in turn; each answer is kept.
 bool ready(State& s) {
     if (s.asked) return true;
+    if (!extras::temporal_dlss_started()) return false;   // DLSS was not set up when the game started: the menu's line says so
     const VkPhysicalDeviceProperties& p = device().properties();
     if (!dlss_nr::gpu_may_run(p.vendorID, p.deviceID)) return stop(s, Issue::WrongGpu, "this GPU is not one DLSS 5 runs on");
     std::wstring path;
@@ -259,6 +262,7 @@ bool ready(State& s) {
         g_signed.store(0);   // the player may replace the file, then turn DLSS 5 off and on
         return stop(s, Issue::NotSigned, "NVIDIA's DLSS 5 file was refused");
     }
+    g_issue.store(Issue::None);   // no longer Checking
     switch (extras::ngx_nr_core()) {
         case extras::NgxNrCore::Ready: break;
         case extras::NgxNrCore::NotLoaded:   // Streamline loads it; not there after some seconds of DLSS, it never will be
@@ -272,7 +276,6 @@ bool ready(State& s) {
     if (const Issue i = dlss_nr::capability(caps.queried, caps.available, caps.init_result, caps.needs_driver); i != Issue::None)
         return stop(s, i, "NVIDIA does not offer DLSS 5 here", caps.init_result);
     s.asked = true;
-    g_issue.store(Issue::None);
     return true;
 }
 
@@ -310,11 +313,16 @@ void dlss_nr_idle() {
     drop_all(s);
 }
 
+void dlss_nr_upscaler_failed() {
+    State& s = st();
+    if (s.feature.handle) stop(s, Issue::UpscalerFailed, "DLSS failed while DLSS 5's model was in video memory");
+}
+
 bool dlss_nr_run(Frame& f, const DlssNrFrame& in) {
     State& s = st();
     const int64_t now = now_ms();
     s.off_ms = 0;
-    if (s.net != in.net && s.net && now - s.net_ms < 1000) return false;   // one network at a time: a second one keeps DLSS's picture
+    if (s.net != in.net && s.net && now - s.net_ms < 250) return false;   // one network at a time: a second one running beside it keeps DLSS's picture
     const bool other = s.net != in.net;
     s.net = in.net;
     s.net_ms = now;
@@ -357,6 +365,7 @@ bool dlss_nr_run(Frame& f, const DlssNrFrame& in) {
         c.skin_mask = m.skin_mask;
         gpu::memory_barrier(f.cb);
         const auto t0 = std::chrono::steady_clock::now();
+        set_before_exit_process(&backend_dlss5_exit);
         const uint32_t r = extras::ngx_nr_create(f.cb, c, &s.feature);
         gpu::memory_barrier(f.cb);
         if (dlss_nr::ngx_failed(r)) return stop(s, dlss_nr::failure(r), "NVIDIA's model could not be made", r);
@@ -447,6 +456,7 @@ void backend_dlss5_reload() { be::load_settings(); }
 
 const char* backend_dlss5_status() {
     using namespace be;
+    if (!g_generation.load()) load_settings();   // no DLSS picture yet in this run
     if (!g_on.load()) return "DLSS 5 is off.";
     if (const Issue i = g_issue.load(); i != Issue::None) return dlss_nr::message(i);
     if (g_running.load()) return "DLSS 5 is running.";
@@ -456,10 +466,12 @@ const char* backend_dlss5_status() {
 void backend_dlss5_exit() {
     using namespace be;
     g_closing.store(true);
-    const uint64_t last = g_last_serial.load();
+    uint64_t last = g_last_serial.load();
     if (!last || !gpu::active()) return;
+    // On the render thread (the menu's Quit) a batch it has not submitted yet never will be: there is nothing of it to wait for.
+    if (gpu::on_render_thread()) last = std::min(last, gpu::flushed_serial());
     const int64_t t0 = now_ms();
-    while (gpu::poll_completed() < last && now_ms() - t0 < 1000) Sleep(2);
+    while (!gpu::serial_done(last) && now_ms() - t0 < 1000) Sleep(2);
 }
 
 }  // namespace nxrt::nvn

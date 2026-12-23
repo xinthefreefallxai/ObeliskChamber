@@ -114,10 +114,10 @@ NVIDIA has not released DLSS 5 for other games yet, so support here is unofficia
 - a GeForce RTX 50 card with a recent NVIDIA driver;
 - DLSS set up as above and chosen as the Upscaler;
 - NVIDIA's `nvngx_dlssnr.dll` in the same `upscalers\streamline` folder. NVIDIA does not offer it as a download, and we don't include it or
-  link to it. The game only uses the file if NVIDIA's signature on it is intact, so changed copies do not run.
+  link to it. The game only uses the file if NVIDIA's signature on it is intact, so changed copies are refused. Not tried on Linux.
 
-Start the game and open **F1 > Graphics > DLSS 5 (experimental)**. The rows are only there when all three are in place. If it cannot run,
-the line below the rows says why, and `ObeliskChamber.log` has more on its `dlss5` lines.
+Start the game and open **F1 > Graphics > DLSS 5 (experimental)**. The rows are only there when all three are in place, so if you see none, check
+the file's name and folder first. If it still cannot run, the line below the rows says why, and `ObeliskChamber.log` has more on its `dlss5` lines.
 
 ### FSR 3 (any GPU)
 

@@ -880,7 +880,8 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
                 nf.depth = &n.sdk[1].img;
                 nf.motion = &n.sdk[2].img;
                 nf.depth_inverted = tf.depth_inverted;
-                nf.reset = sdk_reset;
+                nf.reset = p.reset != 0 || !n.sdk_valid || n.sdk_u != static_cast<int>(u) || n.sdk_out.width != out_img.width ||
+                           n.sdk_out.height != out_img.height;   // not for a new input size (dynamic resolution): the picture goes on
                 nf.frame_ms = frame_ms;
                 dlss_nr_run(f, nf);
             }
@@ -899,6 +900,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             feed_framegen(f, n, prep, in_img, out_img, tf.jitter, sdk_reset, tf.depth_inverted, true);   // FSR 3, DLSS, XeSS: out_img is the evaluated picture
             return;
         }
+        if (nr) dlss_nr_upscaler_failed();
         static bool told[6] = {};   // once per upscaler: a menu can switch to another one that cannot run either
         if (!told[static_cast<int>(u)] && !(why && why[0])) {   // a per-frame failure is logged by the backend, with its retry
             told[static_cast<int>(u)] = true;
