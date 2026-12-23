@@ -37,7 +37,7 @@ impl KeepAwake {
     #[cfg(unix)]
     pub fn new() -> Self {
         let mut c = Command::new("systemd-inhibit");
-        c.args(["--what=sleep:idle", "--who=ObeliskChamber", "--why=Set up is running", "--mode=block", "cat"]);
+        c.args(["--no-ask-password", "--what=sleep:idle", "--who=ObeliskChamber", "--why=Set up is running", "--mode=block", "cat"]);
         crate::setup::host_env(&mut c);
         KeepAwake { child: c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok() }
     }
@@ -141,7 +141,10 @@ fn newest_vulkan() -> Result<u32, ()> {
                 // VkPhysicalDeviceProperties is under 1 KiB and starts with apiVersion
                 let mut props = [0u64; 512];
                 properties(*d, props.as_mut_ptr());
-                newest = newest.max(props[0] as u32);
+                // deviceType 4 (the u32 at byte 16) is a software renderer: not a graphics card to play on
+                if props[2] as u32 != 4 {
+                    newest = newest.max(props[0] as u32);
+                }
             }
         }
         destroy(instance, std::ptr::null());

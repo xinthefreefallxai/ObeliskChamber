@@ -2452,6 +2452,12 @@ def owed_memory(per_job, starts, now):
     return sum(per_job * max(0.0, 1 - (now - t) / GROW_SECS) for t in starts)
 
 
+# First errors that say what went wrong, and it was not the hardware: memory ran short (clang's exit code 541541187, Windows' and
+# Linux's words for it, Linux's out-of-memory killer), the disk was full, or another program held a file.
+NOT_THE_PC = ('541541187', 'out of memory', 'outofmemory', 'bad_alloc', 'not enough memory', 'paging file', '(exit -9)', 'no space',
+              'not enough space', 'disk full', 'access is denied', 'accessdenied', 'permission denied', 'used by another process')
+
+
 def retried_note(retried, total):
     """What to say about files that failed to compile and built on the second try. retried: [(name, the first error)].
     -> (log lines, the warning or None). Running short of memory is expected on small PCs; anything else is not: a compiler
@@ -2461,7 +2467,7 @@ def retried_note(retried, total):
         lines.append('%s only compiled on the second try. The first time:' % name)
         lines += ['  ' + l for l in err.splitlines()[:6]]
         low = err.lower()
-        if not any(w in low for w in ('541541187', 'out of memory', 'bad_alloc', 'not enough memory', 'outofmemory')):
+        if not any(w in low for w in NOT_THE_PC):
             odd.append(name)
     if not odd:
         return lines, None
@@ -2677,6 +2683,8 @@ def compile_all(runner, gen, cache, jobs, env, variant):
     for t, first in failed:              # again one at a time with all the memory: only a failure here is real
         err = one(t)
         if err:
+            for l in retried_note(retried, total)[0]:     # what the earlier second tries said first
+                print(l, flush=True)
             raise Fail(err)
         if first:
             retried.append(('%s/%s' % (t[0], os.path.basename(t[1])), first))

@@ -56,6 +56,8 @@ class Retried(unittest.TestCase):
         self.assertEqual(fb.retried_note([], 9), ([], None))
         lines, warning = fb.retried_note([('main/c_001.cpp', 'Compiling failed (exit 541541187):\nstd::bad_alloc')], 9)
         self.assertIsNone(warning)     # memory: expected on a small PC
+        for benign in ('Compiling failed (exit -9):\n', 'the paging file is too small', 'No space left on device', 'Access is denied.'):
+            self.assertIsNone(fb.retried_note([('a.cpp', benign)], 9)[1], benign)
         self.assertIn('main/c_001.cpp', lines[0])
         lines, warning = fb.retried_note([('main/c_001.cpp', 'exit 3221225477: access violation'),
                                           ('sdk/c_002.cpp', 'LLVM ERROR: out of memory')], 9)

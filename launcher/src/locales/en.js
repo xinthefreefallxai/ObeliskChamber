@@ -411,6 +411,7 @@ export const en = {
     'setup.toolsMissingMany': '{count} missing: install them, then come back.',
     'setup.toolsAllFound': 'Everything was found.',
     'setup.checkAgain': 'Check again',
+    'setup.stepDetail.missingShaders': '{count} translated shader files are missing: Set up translates them again',
     'setup.stepDetail.modSites': 'new hook sites from {mods}: Set up recompiles the game with them',
     'setup.continueSetup': 'Continue setup',
     'setup.setUp': 'Set up',
