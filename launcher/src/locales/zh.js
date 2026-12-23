@@ -454,6 +454,11 @@ export const zh = {
     'play.lostTrack': '与 ObeliskChamber.exe 失去联系：{error}',
     'play.killedBySystem': 'ObeliskChamber.exe 被系统结束。',
     'setup.doneMsg': '构建完成，可以开始游玩。',
+    'setup.warn.vulkan': '这台电脑上没有找到支持 Vulkan 1.3 的显卡，而游戏需要它。构建会继续，但游戏可能无法启动：请先更新显卡驱动。',
+    'setup.warn.smartAppControl': 'Windows 智能应用控制已开启。构建生成的程序没有数字签名，可能会被它拦截。如果构建或启动失败，请查看“Windows 安全中心 > 应用和浏览器控制 > 智能应用控制”。',
+    'setup.warn.vcRuntime': '缺少 Microsoft Visual C++ 运行库，Trinity Core 和光照着色器修改无法运行。请从 https://aka.ms/vs/17/release/vc_redist.x64.exe 安装后再次开始构建。',
+    'setup.warn.shortDump': '你导出的游戏文件比预期小 {bytes} 字节。构建会继续。如果游戏黑屏或崩溃，请重新导出游戏。',
+    'setup.warn.retried': '游戏代码的 {total} 个文件中有 {count} 个在第二次尝试时才编译成功（{files}）。这可能说明这台电脑不稳定：请检查超频和内存设置（XMP / EXPO）。错误记录在 setup.log 中。',
     'setup.pausedMsg': '已暂停。再次开始构建会从停下的地方继续。',
     'setup.firstRunHint': '首次运行耗时很长：重新编译游戏代码是最大的一步（8 核上一小时或更久，此处使用 {jobs} 个构建进程），并需要约 30 GB 空闲空间。之后的运行只重做有变化的部分。',
 

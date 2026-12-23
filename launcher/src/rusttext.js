@@ -72,6 +72,18 @@ export function dumpText(s) {
   return key ? t(key) : s;
 }
 
+/* Set up's warnings (setup.rs, preflight.rs, fefw_build.py). */
+export function warnText(m) {
+  if (m.startsWith('No graphics card with Vulkan 1.3')) return t('setup.warn.vulkan');
+  if (m.startsWith('Windows Smart App Control is on.')) return t('setup.warn.smartAppControl');
+  if (m.startsWith('The Microsoft Visual C++ runtime is missing')) return t('setup.warn.vcRuntime');
+  let x = /^Your dump's game files are (\d+) bytes smaller than expected\./.exec(m);
+  if (x) return t('setup.warn.shortDump', { bytes: x[1] });
+  x = /^(\d+) of (\d+) files of the game code only compiled on the second try \((.+)\)\. That can mean/.exec(m);
+  if (x) return t('setup.warn.retried', { count: x[1], total: x[2], files: x[3] });
+  return m;
+}
+
 /** The line a run of the game ends with (play.rs). */
 export function statusText(s) {
   const m = (s && s.message) || '';

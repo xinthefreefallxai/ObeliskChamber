@@ -1,7 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
 import { t } from '../i18n.js';
-import { checkText, dumpText, stepDetail, stepTitle, toolText, toolHint } from '../rusttext.js';
+import { checkText, dumpText, stepDetail, stepTitle, toolText, toolHint, warnText } from '../rusttext.js';
 
 // one listener for the session; the page being shown sets the handler
 let nupHandler = null;
@@ -78,6 +78,7 @@ function stepsHtml(s) {
         <ul class="steps">${s.steps.map((x) => `<li class="${x.state}">${icon(stepIcon(x), x.state === 'running' ? 'spin' : '')}${esc(stepTitle(x))}${stepDetail(x) ? `<span class="step-detail">${esc(stepDetail(x))}</span>` : ''}</li>`).join('')}</ul>
         ${running ? `<p class="dim">${esc(progressMsg(p.message))}</p><progress max="100" ${p.total ? `value="${pct}"` : ''}></progress>
           <p class="faint">${esc((p.total ? t('setup.progressDone', { done: p.done, total: p.total }) : '') + t('setup.pauseHint'))}</p>` : ''}
+        ${(p.warnings || []).map((w) => `<div class="banner warn">${icon('triangle-alert')}<div>${esc(warnText(w))}</div></div>`).join('')}
         ${p.state === 'error' ? `<div class="banner danger">${icon('circle-x')}<div style="white-space: pre-wrap">${esc(progressMsg(p.message))}</div></div>` : ''}
         ${p.state === 'cancelled' || p.state === 'done' ? `<p class="dim">${esc(progressMsg(p.message))}</p>` : ''}
         ${!running && !s.complete && p.state !== 'error' ? `<p class="faint">${esc(t('setup.firstRunHint', { jobs: s.jobs }))}</p>` : ''}

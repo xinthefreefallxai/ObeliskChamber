@@ -540,6 +540,8 @@ pub struct Progress {
     pub done: u64,
     pub total: u64,
     pub message: String,
+    /// what the player should know about this run (preflight.rs, the dump check, the compile): shown while it runs and after
+    pub warnings: Vec<String>,
 }
 
 /// The running job's state, shared with the page.
@@ -549,6 +551,8 @@ pub struct Shared {
     pub log: Mutex<VecDeque<String>>,
     pub cancel: AtomicBool,
     pub pid: AtomicU32,
+    /// the running (or last) Set up's warnings
+    pub warnings: Mutex<Vec<String>>,
 }
 
 const LOG_LINES: usize = 600;
@@ -669,14 +673,50 @@ fn version_results(p: &Paths) -> PathBuf {
     p.spirv().join(format!("results-{}.tsv", shader_key(p)))
 }
 
+/// How many shaders `results` lists as translated whose .spv in `spirv` is missing or empty (an antivirus, a disk cleaner, a
+/// partial copy): the statuses that keep a .spv are the translator's (tools/shaders/harness/Batch.cs KeepsSpv).
+fn missing_spv(spirv: &Path, results: &Path) -> usize {
+    let text = fs::read_to_string(results).unwrap_or_default();
+    let mut want: std::collections::HashSet<String> = text
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let hash = f.next()?;
+            matches!(f.nth(3)?, "ok" | "ok-retry" | "invalid").then(|| format!("{hash}.spv"))
+        })
+        .collect();
+    // one listing of the folder rather than a lookup per shader (about 12,000 of them)
+    if let Ok(dir) = fs::read_dir(spirv) {
+        for e in dir.flatten() {
+            let Ok(name) = e.file_name().into_string() else { continue };
+            if want.contains(&name) && e.metadata().is_ok_and(|m| m.len() > 0) {
+                want.remove(&name);
+            }
+        }
+    }
+    want.len()
+}
+
 /// The translated shaders are this dump's: the active ones (the stamp's top level, from this main build or from a stamp of a release
 /// before the per-version records), or this version's record with its results.tsv kept (use_version_shaders puts it back).
 fn shaders_ok(p: &Paths) -> bool {
     let v = read_shader_stamp(p);
     let key = shader_key(p);
     let active = v["build"].as_str().map_or(true, |b| b == key);
-    p.spirv().join("results.tsv").is_file()
-        && ((active && record_ok(&v, p, false)) || (record_ok(&v["versions"][&key], p, true) && version_results(p).is_file()))
+    let live = p.spirv().join("results.tsv");
+    if !live.is_file() {
+        return false;
+    }
+    // the list this version's shaders are checked against: results.tsv itself, or the copy use_version_shaders puts back
+    let results = if active && record_ok(&v, p, false) {
+        live
+    } else if record_ok(&v["versions"][&key], p, true) && version_results(p).is_file() {
+        version_results(p)
+    } else {
+        return false;
+    };
+    missing_spv(&p.spirv(), &results) == 0
 }
 
 /// A switch back to a version translated before: its results.tsv goes back in place (copied only when it differs, so the lighting
@@ -710,7 +750,17 @@ fn use_version_shaders(r: &Runner, p: &Paths) -> Result<(), String> {
 /// What the edited lighting shader was made from: the tool and the translated shaders. A stamp that differs (a new launcher, shaders
 /// translated again) makes the next Set up run the tool again.
 fn lighting_marker(p: &Paths) -> serde_json::Value {
-    serde_json::json!({ "tool": file_stamp(&p.lighting_tool()), "shaders": file_stamp(&p.spirv().join("results.tsv")) })
+    let mut m = serde_json::json!({ "tool": file_stamp(&p.lighting_tool()), "shaders": file_stamp(&p.spirv().join("results.tsv")) });
+    // the tool's programs could not start: run it again once the runtime is installed
+    if crate::preflight::vc_runtime_missing(&tools_bin(p)) {
+        m["no_vc_runtime"] = true.into();
+    }
+    m
+}
+
+/// Where the lighting tool's programs are (spirv-cross, glslang).
+fn tools_bin(p: &Paths) -> PathBuf {
+    p.lighting_tool().with_file_name("bin")
 }
 
 fn lighting_stamp(p: &Paths) -> PathBuf {
@@ -983,8 +1033,21 @@ impl Runner<'_> {
         (self.emit_log)(lines);
     }
 
+    /// A warning for the player: in the log, and on the page from the next progress update on. Once per run.
+    fn warn(&self, text: &str) {
+        {
+            let mut w = self.shared.warnings.lock().unwrap();
+            if w.iter().any(|x| x == text) {
+                return;
+            }
+            w.push(text.to_string());
+        }
+        self.log(vec![format!("warning: {text}")]);
+    }
+
     fn progress(&self, step: &str, done: u64, total: u64, message: &str) {
-        let p = Progress { state: "running".into(), step: step.into(), done, total, message: message.into() };
+        let warnings = self.shared.warnings.lock().unwrap().clone();
+        let p = Progress { state: "running".into(), step: step.into(), done, total, message: message.into(), warnings };
         *self.shared.progress.lock().unwrap() = p.clone();
         (self.emit)(p);
     }
@@ -1037,6 +1100,9 @@ impl Runner<'_> {
                     }
                     if let Some(e) = l.strip_prefix("@error ") {
                         script_error = Some(e.replace("\\n", "\n"));
+                    }
+                    if let Some(w) = l.strip_prefix("@warn ") {
+                        self.warn(w);
                     }
                     batch.push(l);
                 }
@@ -1381,6 +1447,19 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
 /// The file count of the complete RomFS of the supported version, as the game sets `[fs] romfs_files` (game-build/fefw/src/fefw_main.cpp).
 const ROMFS_FILES: u64 = 252_686;
 
+/// The bytes of update 131072's complete RomFS, as dumps quoted in GitHub issue 163 have it. 1.2.0's is not known yet. Dumps a
+/// little under it have played without a reported problem (issue 394), so it only warns.
+const ROMFS_BYTES_131072: u64 = 29_038_319_811;
+
+fn short_dump_warning(build: &str, patch: bool, bytes: u64) -> Option<String> {
+    (build == FIRST_BUILD && !patch && bytes < ROMFS_BYTES_131072).then(|| {
+        format!(
+            "Your dump's game files are {} bytes smaller than expected. Set up goes on. If the game shows a black screen or crashes, dump the game again.",
+            ROMFS_BYTES_131072 - bytes
+        )
+    })
+}
+
 /// Files and bytes in the dump's RomFS folder (links not followed). `go` is asked every 4096 entries; false stops the count (None).
 fn romfs_count(dir: &Path, go: &dyn Fn(u64) -> bool) -> Option<(u64, u64)> {
     let (mut files, mut bytes, mut seen) = (0u64, 0u64, 0u64);
@@ -1440,6 +1519,11 @@ fn check_romfs(r: &Runner, p: &Paths) -> Result<bool, String> {
             crate::dump::fwd(&p.romfs)
         ));
     }
+    if want == ROMFS_FILES {
+        if let Some(w) = short_dump_warning(&p.build, p.romfs_patch.is_some(), bytes) {
+            r.warn(&w);
+        }
+    }
     Ok(true)
 }
 
@@ -1449,7 +1533,17 @@ pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress
     let file = fs::OpenOptions::new().create(true).append(true).open(p.log()).ok();
     let r = Runner { shared, emit, emit_log, log_file: Mutex::new(file), log_path: p.log() };
     r.log(vec![format!("--- setup: dump exefs {}, romfs {}", crate::dump::fwd(&p.exefs), crate::dump::fwd(&p.romfs))]);
-    let end = match check_romfs(&r, p).and_then(|go| if go { run_steps(&r, p, jobs) } else { Ok(false) }) {
+    shared.warnings.lock().unwrap().clear();
+    let _awake = crate::preflight::KeepAwake::new();
+    let checked = check_romfs(&r, p).map(|go| {
+        if go {
+            for w in crate::preflight::warnings(&tools_bin(p)) {
+                r.warn(w);
+            }
+        }
+        go
+    });
+    let mut end = match checked.and_then(|go| if go { run_steps(&r, p, jobs) } else { Ok(false) }) {
         Ok(true) => Progress { state: "done".into(), message: "Setup finished. Press Play.".into(), ..Default::default() },
         Ok(false) => Progress { state: "cancelled".into(), message: "Paused. Set up continues where it stopped.".into(), ..Default::default() },
         Err(e) => {
@@ -1460,6 +1554,7 @@ pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress
     if p.package.is_some() {
         settle_rebuild(p);
     }
+    end.warnings = shared.warnings.lock().unwrap().clone();
     *shared.progress.lock().unwrap() = end.clone();
     end
 }
@@ -1494,6 +1589,35 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["deep.pchtxt", "top.ips"]);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn missing_or_empty_shaders_are_counted() {
+        let d = std::env::temp_dir().join(format!("oc-missing-spv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let row = |h: &str, status: &str| format!("{h}\tg\tvs\t1\t{status}\t1.0\t4\n");
+        let text = "hash\tgroup\tstage\tstages_using\tstatus\tms\tspv_bytes\n".to_string()
+            + &row("aa", "ok") + &row("bb", "ok-retry") + &row("cc", "invalid") + &row("dd", "crash") + &row("ee", "unsupported");
+        fs::write(d.join("results.tsv"), text).unwrap();
+        assert_eq!(missing_spv(&d, &d.join("results.tsv")), 3);
+        for h in ["aa", "bb", "cc"] {
+            fs::write(d.join(format!("{h}.spv")), b"spv!").unwrap();
+        }
+        assert_eq!(missing_spv(&d, &d.join("results.tsv")), 0);
+        fs::write(d.join("bb.spv"), b"").unwrap();
+        assert_eq!(missing_spv(&d, &d.join("results.tsv")), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn short_dumps_are_warned_about() {
+        assert!(short_dump_warning(FIRST_BUILD, false, ROMFS_BYTES_131072).is_none());
+        assert!(short_dump_warning(FIRST_BUILD, false, ROMFS_BYTES_131072 + 5).is_none());
+        assert!(short_dump_warning(FIRST_BUILD, false, ROMFS_BYTES_131072 - 7).unwrap().contains(" 7 bytes"));
+        // no known total for 1.2.0, and a patch dump is split over two folders
+        assert!(short_dump_warning("BDE67CF40E0FE77113188F3AA9D01DD545C6B536", false, 1).is_none());
+        assert!(short_dump_warning(FIRST_BUILD, true, 1).is_none());
     }
 
     #[test]

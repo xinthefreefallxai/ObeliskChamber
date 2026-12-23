@@ -919,6 +919,10 @@ def _write_if_changed(path, content):
     return True
 
 
+# Windows' Python cannot wait on more than about 60 pool workers (63 handles): a PC with more hardware threads lifts with 60.
+POOL_MAX = 60
+
+
 def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print):
     """Lift every function of the module described by `spec` into outdir.
     spec: dict(kind, path, base, name, game, patches). shards > 0: exactly that many c_NNN.cpp files (balanced by
@@ -993,7 +997,7 @@ def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print):
     known = set(starts)
     pending = list(starts)
     all_funcs, total, bad = [], 0, 0
-    pool = multiprocessing.Pool(jobs, _worker_init, (spec,)) if jobs > 1 else None
+    pool = multiprocessing.Pool(min(jobs, POOL_MAX), _worker_init, (spec,)) if jobs > 1 else None
     if pool is None:
         _worker_init(spec)
     try:
@@ -1071,7 +1075,7 @@ def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print):
             spec['ends'] = {a: env.ends.get(a, env.extent(a)) for a in all_funcs}
             if pool:
                 pool.close()
-                pool = multiprocessing.Pool(jobs, _worker_init, (spec,))
+                pool = multiprocessing.Pool(min(jobs, POOL_MAX), _worker_init, (spec,))
                 mapper = pool.imap_unordered
             else:
                 _worker_init(spec)

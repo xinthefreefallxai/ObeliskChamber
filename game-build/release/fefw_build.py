@@ -300,6 +300,10 @@ class Fail(Exception):
     pass
 
 
+class Crashed(str):
+    """A compile error from the compiler itself (compile_all), as opposed to a file that could not be written."""
+
+
 class Cancelled(Exception):
     pass
 
@@ -1807,8 +1811,13 @@ class Runner:
         done = threading.Event()
         if idle:
             def watch():
+                seen = time.monotonic()
                 while not done.wait(5):
-                    if time.monotonic() - last[0] > idle:
+                    now = time.monotonic()
+                    if now - seen > SLEPT:   # the PC slept (Windows' clock counts that time): not the tool's silence
+                        last[0] = now
+                    seen = now
+                    if now - last[0] > idle:
                         stalled[0] = True
                         kill_tree(p)
                         return
@@ -1829,6 +1838,7 @@ class Runner:
 
 
 STALLED = 'stalled'
+SLEPT = 60      # seconds: a 5 s wait that took longer than this means the PC was asleep
 
 
 def descendants(pid):
@@ -2434,6 +2444,32 @@ def free_memory():
         return None
 
 
+GROW_SECS = 10   # how long a compiler that just started is taken to need to reach the memory it will use
+
+
+def owed_memory(per_job, starts, now):
+    """The memory the running compilers have yet to take: all of per_job for one that just started, none after GROW_SECS."""
+    return sum(per_job * max(0.0, 1 - (now - t) / GROW_SECS) for t in starts)
+
+
+def retried_note(retried, total):
+    """What to say about files that failed to compile and built on the second try. retried: [(name, the first error)].
+    -> (log lines, the warning or None). Running short of memory is expected on small PCs; anything else is not: a compiler
+    crash that does not repeat is an early sign of unstable memory or processor settings."""
+    lines, odd = [], []
+    for name, err in retried:
+        lines.append('%s only compiled on the second try. The first time:' % name)
+        lines += ['  ' + l for l in err.splitlines()[:6]]
+        low = err.lower()
+        if not any(w in low for w in ('541541187', 'out of memory', 'bad_alloc', 'not enough memory', 'outofmemory')):
+            odd.append(name)
+    if not odd:
+        return lines, None
+    return lines, ('%d of %d files of the game code only compiled on the second try (%s%s). That can mean this PC is unstable: '
+                   'check overclocking and memory settings (XMP / EXPO). setup.log has the errors.'
+                   % (len(odd), total, ', '.join(odd[:3]), ', ...' if len(odd) > 3 else ''))
+
+
 def pgo_gen_skip(src):
     """--pgo-gen: units built without instrumentation. clang's instrumented compile of the unit holding the lifted original of the
     game's zstd decoder (the NX_ORIG fallback of nx_hle_zstd_multiframe, one huge function) ran for over 45 CPU-minutes without
@@ -2588,7 +2624,7 @@ def compile_all(runner, gen, cache, jobs, env, variant):
             cmd = [x for x in cmd if x not in ('-fprofile-generate',)]
         rc, tail = runner.run(cmd, env=env)
         if rc != 0:
-            return 'Compiling %s/%s failed (exit %d):\n%s' % (name, os.path.basename(src), rc, tail)
+            return Crashed('Compiling %s/%s failed (exit %d):\n%s' % (name, os.path.basename(src), rc, tail))
         try:
             o = '%s.%s.o' % (stem, sha256(tmp)[:12])
             replace_retry(tmp, o)
@@ -2604,19 +2640,22 @@ def compile_all(runner, gen, cache, jobs, env, variant):
     # build runs gets the extra jobs, and one who opens something big gets fewer new ones (running jobs are never stopped).
     # At most one job is started per second, because a job that just started has not taken its memory yet.
     per_job = int(TUNE['job_gib'] * (1 << 30))   # build_options.json job_gib (the release: 2)
-    failed = []
+    failed = []                          # [(unit, its first error, or None when the compiler worked and the file system did not)]
     queue = list(todo)
     limited = False                      # the last start was held back by low memory
     with ThreadPoolExecutor(max_workers=jobs) as ex:
-        pending = {}
+        pending, started = {}, {}
         try:
             while queue or pending:
                 if queue and len(pending) < jobs:
                     avail = free_memory()
-                    held = bool(pending) and avail is not None and avail < per_job    # one job always runs, whatever the memory
+                    # one job always runs, whatever the memory
+                    held = (bool(pending) and avail is not None
+                            and avail - owed_memory(per_job, [started[f] for f in pending], time.monotonic()) < per_job)
                     if not held:
                         t = queue.pop(0)
-                        pending[ex.submit(one, t)] = t
+                        f = ex.submit(one, t)
+                        pending[f], started[f] = t, time.monotonic()
                     if held != limited:
                         limited = held
                         progress('compile', done, total, 'Compiling: %d of %d%s' % (done, total, ' (free memory is low, %d at a time)' % len(pending) if limited else ''))
@@ -2626,7 +2665,7 @@ def compile_all(runner, gen, cache, jobs, env, variant):
                 for f in fin:
                     t = pending.pop(f)
                     if f.result():
-                        failed.append(t)
+                        failed.append((t, f.result() if isinstance(f.result(), Crashed) else None))
                         continue
                     done += 1
                     progress('compile', done, total, 'Compiling: %d of %d%s' % (done, total, ' (free memory is low, %d at a time)' % max(1, len(pending)) if limited else ''))
@@ -2634,12 +2673,20 @@ def compile_all(runner, gen, cache, jobs, env, variant):
             for f in pending:
                 f.cancel()
             raise
-    for t in failed:                     # again one at a time with all the memory: only a failure here is real
+    retried = []
+    for t, first in failed:              # again one at a time with all the memory: only a failure here is real
         err = one(t)
         if err:
             raise Fail(err)
+        if first:
+            retried.append(('%s/%s' % (t[0], os.path.basename(t[1])), first))
         done += 1
         progress('compile', done, total, 'Compiling: %d of %d' % (done, total))
+    lines, warning = retried_note(retried, total)
+    for l in lines:
+        print(l, flush=True)
+    if warning:
+        say('warn', warning)
     return objects
 
 

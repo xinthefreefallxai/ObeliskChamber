@@ -282,12 +282,13 @@ struct MainBuild {
     const char* id;            // 40 upper-case hex digits
     const char* version;
     const char* romfs_files;
+    const char* romfs_bytes;   // the complete RomFS's size ([fs] romfs_bytes), "0" where it is not known
     const char* save_suffix;   // appended to [fs] save_dir ("" for the newest update)
     bool romfs_patch;          // an update a patch dump exists of: [fs] romfs_patch (its own files over the base RomFS) is used with it
 };
 constexpr MainBuild kMainBuilds[] = {
-    {"DB93B0125F4850601D61C3EDDE012F8EB2ECFE77", "131072", "252686", "-131072", false},
-    {"BDE67CF40E0FE77113188F3AA9D01DD545C6B536", "1.2.0", "253086", "", true},
+    {"DB93B0125F4850601D61C3EDDE012F8EB2ECFE77", "131072", "252686", "29038319811", "-131072", false},
+    {"BDE67CF40E0FE77113188F3AA9D01DD545C6B536", "1.2.0", "253086", "0", "", true},
 };
 const MainBuild* main_build_of(const std::string& id) {
     for (const MainBuild& b : kMainBuilds)
@@ -848,6 +849,7 @@ int fefw_run(int argc, char** argv) {
     // the complete RomFS (base and update merged): 252,686 files in update 131072. Dumps well short of it crash at boot (#64: 157,847 is
     // the base game's RomFS, 221,339 a partial copy); services/fs.cpp names the cause in the crash report. 0 turns the check off.
     if (!nxrt::config_has("fs", "romfs_files")) nxrt::config_set("fs", "romfs_files", mb ? mb->romfs_files : "252686");
+    if (mb && !nxrt::config_has("fs", "romfs_bytes")) nxrt::config_set("fs", "romfs_bytes", mb->romfs_bytes);
     if (mb) version_saves(*mb);
     // GetDisplayVersion: the title profile's default version is the default build's (game::info().version, 131072). Another update's main
     // gets its own (an ini or environment [title] display_version still wins); profile_reload() loads the profile with it, before any game

@@ -667,6 +667,14 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
         NXLOG_E("fs", "%s", hint);
         crash_set_hint(hint);
     }
+    // [fs] romfs_bytes: the complete RomFS's size, where it is known. Only compared for a dump as it is (no mods, no update
+    // folder, which change sizes), and only warns: dumps a little under it have played without a reported problem.
+    if (const int64_t want = config_get_int("fs", "romfs_bytes", 0);
+        want > 0 && romfs_mods.empty() && patch.empty() && s.overlay_files == 0 && s.edited_files == 0 && s.removed_files == 0 &&
+        s.data_bytes < static_cast<uint64_t>(want)) {
+        NXLOG_W("fs", "the game's files are %llu bytes smaller than a complete dump's: if the game shows a black screen or crashes, "
+                "dump the game again", static_cast<unsigned long long>(static_cast<uint64_t>(want) - s.data_bytes));
+    }
     st().rom = img;
     return img;
 }
