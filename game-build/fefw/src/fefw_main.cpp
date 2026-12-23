@@ -788,7 +788,11 @@ void version_saves(const MainBuild& b) {
     fsys::copy(utf8_path(old), tmp, fsys::copy_options::recursive, ec);
     if (!ec) {
         remove_empty_tree(mine);   // no files in it (has_save_files above); one that still holds a file makes the rename fail
-        fsys::rename(tmp, utf8_path(mine), ec);
+        for (int i = 0; i < 20; ++i) {   // an antivirus scanning the new files blocks the rename for a moment
+            fsys::rename(tmp, utf8_path(mine), ec);
+            if (ec.value() != ERROR_ACCESS_DENIED && ec.value() != ERROR_SHARING_VIOLATION) break;
+            Sleep(100);
+        }
     }
     if (ec) {
         const std::error_code why = ec;

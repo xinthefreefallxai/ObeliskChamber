@@ -65,18 +65,18 @@ DWORD last_error() {
     return err ? err : ERROR_GEN_FAILURE;
 }
 
-// Tells the player on screen, each kind of message at most once a minute (one failed save fails in several places, and autosaves are
-// frequent) until a commit works again.
+// Tells the player on screen, each kind of message at most once in 10 s (one failed save fails in several places) until a commit works
+// again. No longer than that: a player who saves again must hear that it failed again.
 enum NoticeKind { kNoticeNotSaved, kNoticeUnfinished, kNoticeUnread, kNoticeKinds };
 std::atomic<ULONGLONG> g_notice_until[kNoticeKinds];
 void notice(NoticeKind kind, const std::string& text) {
     const ULONGLONG now = GetTickCount64();
     ULONGLONG until = g_notice_until[kind].load();
-    if (now < until || !g_notice_until[kind].compare_exchange_strong(until, now + 60000)) return;
+    if (now < until || !g_notice_until[kind].compare_exchange_strong(until, now + 10000)) return;
     modnotice::post(modnotice::kHostOwner, kind == kNoticeUnread ? modnotice::kLevelWarning : modnotice::kLevelError, text.c_str());
 }
 void notice_not_saved(DWORD err) {
-    notice(kNoticeNotSaved, "The game could not be saved: " + host_error_text(err) + ". Your save from before is kept. Fix this, then save again.");
+    notice(kNoticeNotSaved, "The game could not be saved: " + host_error_text(err) + ". Fix this, then save again.");
 }
 
 // What went wrong with the changes made to a journalled volume since its last commit. Its open files share it (they can outlive the volume).
@@ -473,7 +473,7 @@ std::string host_error_text(uint32_t err) {
         case ERROR_SHARING_VIOLATION:
         case ERROR_LOCK_VIOLATION:
         case ERROR_USER_MAPPED_FILE: return "another program (antivirus, cloud backup) is holding the save files";
-        case ERROR_ACCESS_DENIED: return "Windows denies access to the save files (antivirus, cloud backup or a read-only folder)";
+        case ERROR_ACCESS_DENIED: return "Windows denies access to the save files (antivirus, cloud backup, or a read-only file or folder)";
         default: return "Windows error " + std::to_string(err);
     }
 }
@@ -520,6 +520,32 @@ struct Volume::Impl {
         }
         stdfs::create_directories(work, ec);
         if (ec) open_err = static_cast<DWORD>(ec.value());
+    }
+    // The work folder of a decided commit of this process that could not be finished; empty when there is none.
+    stdfs::path unfinished_work() const {
+        std::error_code ec;
+        if (!stdfs::exists(marker, ec)) return {};
+        const stdfs::path kept = marker_work(marker);
+        const std::wstring own = root.filename().native() + L".work." + std::to_wstring(GetCurrentProcessId());
+        const std::wstring name = kept.filename().native();   // names only: both are in the same folder, and its separators can differ
+        return name == own || name.compare(0, own.size() + 1, own + L".") == 0 ? kept : stdfs::path();
+    }
+    // The work folder for the changes after a commit, a refused one or a mount: empty, or, while a decided commit is unfinished, a copy of
+    // what that one has left. The game sees and commits those files as before, and the unfinished commit's own folder is not written
+    // again: a save refused later can be dropped without taking files from it, or leaving its own there.
+    void start_work() {
+        const stdfs::path kept = unfinished_work();
+        if (kept.empty()) return fresh_work();
+        std::error_code ec;
+        if (!work.empty() && work.filename() != kept.filename()) stdfs::remove_all(work, ec);
+        do work = u8(to_u8(root) + ".work." + std::to_string(GetCurrentProcessId()) + "." + std::to_string(++work_serial));
+        while (stdfs::exists(work, ec));
+        ec.clear();
+        stdfs::copy(kept, work, stdfs::copy_options::recursive, ec);
+        if (!ec) return;
+        NXLOG_W("fs", "commit %s: the unfinished commit's files could not be copied (%s): its folder is used", to_u8(root).c_str(), ec.message().c_str());
+        stdfs::remove_all(work, ec);
+        work = kept;
     }
     // The commit failed at its rename only: ~Volume tries it once more.
     void keep_for_redo() {
@@ -573,14 +599,21 @@ struct Volume::Impl {
         return f;
     }
 
+    DWORD make_work_dirs(const std::string& path) const {
+        return tried([&]() -> DWORD {
+            std::error_code ec;
+            stdfs::create_directories(wpath(path), ec);
+            return static_cast<DWORD>(ec.value());
+        });
+    }
+
     // The parents of `path` exist as directories (in some layer); creates them in the work layer.
     uint32_t ensure_parents(const std::string& path) {
         const std::string par = parent_of(path);
         const Found f = lookup(par);
         if (!f.exists || !f.is_dir) return rc::kPathNotFound;
-        std::error_code ec;
-        stdfs::create_directories(wpath(par), ec);
-        return ec ? refused(path, "making the folder of", static_cast<DWORD>(ec.value())) : 0;
+        const DWORD err = make_work_dirs(par);
+        return err ? refused(path, "making the folder of", err) : 0;
     }
 
     // Makes sure a committed file also exists in the work layer (copy on write).
@@ -595,16 +628,16 @@ struct Volume::Impl {
         return refused(path, "copying", err);
     }
 
-    // Deletes what the work layer holds at `path` (a file or a folder with all in it). A direct volume answers 0 whatever happens, as before.
-    uint32_t remove_work(const std::string& path) {
+    // Deletes what the work layer holds at `path` (a file or a folder with all in it). When that fails the game is still told it worked,
+    // as it always was (it may not handle another answer to a delete), and the next commit of a save is refused.
+    void remove_work(const std::string& path) {
         const DWORD err = tried([&]() -> DWORD {
             std::error_code ec;
             stdfs::remove_all(wpath(path), ec);
             return static_cast<DWORD>(ec.value());
         });
-        if (err && journal) return refused(path, "deleting", err);
-        changes->settled(path, true);
-        return 0;
+        if (err) refused(path, "deleting", err);
+        else changes->settled(path, true);
     }
 
     // Renames in the work layer.
@@ -623,9 +656,7 @@ struct Volume::Impl {
     uint32_t materialize_tree(const std::string& path) {
         std::vector<DirItem> items;
         if (const uint32_t r = list(path, &items)) return r;
-        std::error_code ec;
-        stdfs::create_directories(wpath(path), ec);
-        if (ec) return refused(path, "making the folder", static_cast<DWORD>(ec.value()));
+        if (const DWORD err = make_work_dirs(path)) return refused(path, "making the folder", err);
         for (const DirItem& it : items) {
             const std::string child = (path == "/" ? "" : path) + "/" + it.name;
             if (it.is_dir) {
@@ -703,17 +734,8 @@ Volume::Volume(const std::string& root, bool journal, bool read_only, uint64_t c
         recover(root);
         s.marker = stdfs::path(s.root.string() + ".commit");
         s.journal_file = stdfs::path(s.root.string() + ".journal." + std::to_string(GetCurrentProcessId()));
-        // A second open in this process starts from the committed state, unless a decided commit that could not be finished still needs
-        // this work folder: its files then stay and go into this mount's next commit.
-        const std::wstring own = s.root.filename().native() + L".work." + std::to_wstring(GetCurrentProcessId());
-        const stdfs::path kept = stdfs::exists(s.marker, ec) ? marker_work(s.marker) : stdfs::path();
-        const std::wstring name = kept.filename().native();      // names only: both are in the same folder, and its separators can differ
-        if (name == own || name.compare(0, own.size() + 1, own + L".") == 0) {
-            s.work = kept;
-            stdfs::create_directories(s.work, ec);
-        } else {
-            s.fresh_work();
-        }
+        // A second open in this process starts from the committed state and the files of a decided commit that could not be finished.
+        s.start_work();
         s.ok = stdfs::is_directory(s.root, ec) && stdfs::is_directory(s.work, ec);
     } else {
         s.ok = stdfs::is_directory(s.root, ec);
@@ -741,7 +763,7 @@ Volume::~Volume() {
     }
     // A decided commit that was not finished keeps its work folder: the next open rolls it forward. Otherwise the uncommitted
     // changes are dropped, as they are when a save is unmounted on the console without Commit.
-    if (!stdfs::exists(p_->marker, ec)) stdfs::remove_all(p_->work, ec);
+    if (p_->unfinished_work().filename() != p_->work.filename()) stdfs::remove_all(p_->work, ec);
     std::lock_guard<std::mutex> lk(g_redo_mu);
     g_redo_roots.erase(p_->root.native());
 }
@@ -818,7 +840,7 @@ uint32_t Volume::delete_file(const std::string& path) {
     std::lock_guard<std::mutex> lk(p_->mu);
     const Impl::Found f = p_->lookup(path);
     if (!f.exists || f.is_dir) return rc::kPathNotFound;
-    if (const uint32_t r = p_->remove_work(path)) return r;
+    p_->remove_work(path);
     if (p_->committed_visible(path)) p_->tomb.insert(path);
     return 0;
 }
@@ -828,9 +850,7 @@ uint32_t Volume::create_dir(const std::string& path) {
     std::lock_guard<std::mutex> lk(p_->mu);
     if (path == "/" || p_->lookup(path).exists) return rc::kPathAlreadyExists;
     if (const uint32_t r = p_->ensure_parents(path)) return r;
-    std::error_code ec;
-    stdfs::create_directory(p_->wpath(path), ec);
-    if (ec) return p_->refused(path, "making the folder", static_cast<DWORD>(ec.value()));
+    if (const DWORD err = p_->make_work_dirs(path)) return p_->refused(path, "making the folder", err);
     p_->changes->settled(path, true);
     return 0;
 }
@@ -843,7 +863,7 @@ uint32_t Volume::delete_dir(const std::string& path) {
     std::vector<DirItem> items;
     p_->list(path, &items);
     if (!items.empty()) return rc::kDirectoryNotEmpty;
-    if (const uint32_t r = p_->remove_work(path)) return r;
+    p_->remove_work(path);
     if (p_->committed_visible(path)) p_->tomb.insert(path);
     return 0;
 }
@@ -853,7 +873,7 @@ uint32_t Volume::delete_dir_recursive(const std::string& path) {
     std::lock_guard<std::mutex> lk(p_->mu);
     const Impl::Found f = p_->lookup(path);
     if (path == "/" || !f.exists || !f.is_dir) return rc::kPathNotFound;
-    if (const uint32_t r = p_->remove_work(path)) return r;
+    p_->remove_work(path);
     if (p_->committed_visible(path)) p_->tomb.insert(path);
     // work-layer tombstones below a re-created directory no longer apply
     for (auto it = p_->tomb.begin(); it != p_->tomb.end();)
@@ -1048,8 +1068,8 @@ uint32_t Volume::commit() {
     std::lock_guard<std::mutex> lk(s.mu);
     RootLock lock(to_u8(s.root));
     std::error_code ec;
-    // A change since the last commit failed: this save is not whole, so nothing of it may be committed. Its half written files go first,
-    // so that finishing an earlier commit below, which can still have files in this work folder, does not move them in.
+    // A change since the last commit failed: this save is not whole, so nothing of it may be committed. Its half written files go first:
+    // when start_work could not copy, an earlier commit finished below still has files in this work folder.
     std::map<std::string, bool> bad;
     {
         std::lock_guard<std::mutex> clk(s.changes->mu);
@@ -1086,7 +1106,7 @@ uint32_t Volume::commit() {
         NXLOG_E("fs", "commit %s: %d change(s) failed since the last commit (first: %s): not committed, the save stays as it was",
                 to_u8(s.root).c_str(), static_cast<int>(bad.size()), bad.begin()->first.c_str());
         s.tomb = s.failed_tombs;
-        if (!stdfs::exists(s.marker, ec)) s.fresh_work();   // else the work folder still holds an earlier decided commit's files
+        s.start_work();
         return rc::kGenericFailure;
     }
     if (s.tomb.empty() && !stdfs::exists(s.work, ec)) return 0;
@@ -1168,6 +1188,7 @@ uint32_t Volume::commit() {
     }
     if (applied < 0) {
         s.failed_tombs = s.tomb;      // the next commit runs the marker again first
+        s.start_work();
         notice(kNoticeUnfinished, "The save is not finished: some save files could not be replaced (antivirus, cloud backup or a read-only file). "
                                   "The next save or start of the game tries again.");
         return rc::kGenericFailure;

@@ -768,3 +768,37 @@ NXTEST(unfinished_commit_survives_a_new_mount) {
     CHECK(!stdfs::exists(t.p / "save.commit"));
     nxrt::modnotice::reset_for_tests();
 }
+
+// A save refused while an earlier one is decided but not finished: the earlier one is finished whole, and nothing of the refused one is in
+// it, also when it still can't be finished at the time of the refusal.
+NXTEST(refused_save_leaves_an_unfinished_commit_whole) {
+    for (const bool held_longer : {false, true}) {
+        TempDir t(held_longer ? "keptbad2" : "keptbad1");
+        {
+            Volume v(t.root("save"), true, false, 0);
+            first_save(v);
+            CHECK(put(v, "/Auto", "second", false));
+            CHECK(put(v, "/Global", "second global", false));
+            Hold hold(t.p / "save" / "Auto", kShareNoDelete);
+            CHECK(v.commit() != 0);                                  // decided; Global moved, Auto not
+            CHECK_EQ(read_all(v, "/Auto"), std::string("second"));
+            CHECK(put(v, "/Global", "third global", false));
+            std::shared_ptr<VFile> f;
+            CHECK_EQ(v.open_file("/Auto", kModeWrite | kModeAppend, &f), 0u);
+            CHECK_EQ(f->write(0, "thi", 3), 0u);
+            void* none = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+            CHECK(f->write(3, none, 3) != 0);
+            VirtualFree(none, 0, MEM_RELEASE);
+            f.reset();
+            if (!held_longer) hold.release();
+            CHECK(v.commit() != 0);
+            CHECK_EQ(read_all(v, "/Auto"), std::string("second"));
+            CHECK_EQ(read_all(v, "/Global"), std::string("second global"));
+        }
+        Volume v(t.root("save"), true, false, 0);
+        CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string("second"));
+        CHECK_EQ(on_disk(t.p / "save" / "Global"), std::string("second global"));
+        CHECK(!stdfs::exists(t.p / "save.commit"));
+        nxrt::modnotice::reset_for_tests();
+    }
+}
