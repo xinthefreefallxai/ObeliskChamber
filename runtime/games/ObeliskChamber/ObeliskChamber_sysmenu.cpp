@@ -86,15 +86,26 @@ void move_last(uint64_t vec, uint64_t item, uint64_t to) {
     p[to] = item;
 }
 
+// Whether the game's Return to Title is in the menu's item list. Not only the last item: a mod hooking SystemMenuItem_System::ACall adds
+// its own entry after it (issue 449).
+bool has_exit_title(uint64_t menu) {
+    uint64_t b = 0, e = 0;
+    if (!rd(menu + kMenuItems, &b) || !rd(menu + kMenuItems + 8, &e) || e <= b || ((e - b) & 7) || !mem::is_mapped(b, e - b)) return false;
+    for (uint64_t p = b; p < e; p += 8) {
+        uint64_t item = 0, vt = 0;
+        if (rd(p, &item) && rd(item, &vt) && vt == g_base + kVtExitTitle) return true;
+    }
+    return false;
+}
+
 void add_entry(::Ctx* c, uint64_t system_item) {
-    uint64_t menu = 0, root = 0, sub = 0, heap_var = 0, heap = 0, ib = 0, ie = 0, last = 0, last_vt = 0;
+    uint64_t menu = 0, root = 0, sub = 0, heap_var = 0, heap = 0;
     if (!rd(system_item + kItemMenu, &menu) || !menu) return;
     if (rd(menu + kMenuRoot, &root) && root) menu = root;
-    // the sub menu just made is the root's newest child; its last item is the game's last entry
-    if (!rd(menu + kProcChild, &sub) || !sub || !rd(sub + kMenuItems, &ib) || !rd(sub + kMenuItems + 8, &ie) || ie <= ib || !rd(ie - 8, &last) ||
-        !rd(last, &last_vt) || last_vt != g_base + kVtExitTitle) {
+    // the sub menu just made is the root's newest child; the game's Return to Title is in it
+    if (!rd(menu + kProcChild, &sub) || !sub || !has_exit_title(sub)) {
         static std::atomic<bool> told{false};
-        if (!told.exchange(true)) NXLOG_W(kTag, "the System sub menu is not where it was expected: no Recomp Options entry");
+        if (!told.exchange(true)) NXLOG_W(kTag, "the System sub menu is not where it was expected: no entries added");
         return;
     }
     if (!rd(g_base + kHeapGot, &heap_var) || !rd(heap_var, &heap) || !heap) return;
@@ -115,7 +126,7 @@ void add_entry(::Ctx* c, uint64_t system_item) {
         move_last(sub + kMenuItems, item, 1);
         move_last(sub + kMenuItems2, item, 1);
     }
-    if (g_quit_on) make(&g_vt_quit[2]);   // the last entry, after the game's Return to Title
+    if (g_quit_on) make(&g_vt_quit[2]);   // the last entry, after Return to Title and any a mod added
     if (g_added.fetch_add(1) == 0)
         NXLOG_I(kTag, "System menu entries added:%s%s", g_on ? " Recomp Options" : "", g_quit_on ? " Quit Game" : "");
 }
