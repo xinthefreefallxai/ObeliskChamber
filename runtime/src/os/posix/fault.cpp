@@ -39,6 +39,7 @@ thread_local int t_depth = 0;
 struct Guard {
     sigjmp_buf jb;
     Guard* prev;
+    int depth;     // t_depth when the guard was set: a jump out of a fault inside a handler skips that handler's own decrement
 };
 thread_local Guard* t_guard = nullptr;
 
@@ -148,6 +149,7 @@ bool fault_guarded(void (*fn)(void*), void* arg) {
     fault_thread_init();
     Guard g;
     g.prev = t_guard;
+    g.depth = t_depth;
     if (sigsetjmp(g.jb, 1) == 0) {
         t_guard = &g;
         fn(arg);
@@ -155,6 +157,7 @@ bool fault_guarded(void (*fn)(void*), void* arg) {
         return true;
     }
     t_guard = g.prev;
+    t_depth = g.depth;
     return false;
 }
 

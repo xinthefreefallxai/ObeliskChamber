@@ -993,12 +993,15 @@ void* heap_private_view(uint64_t offset, uint64_t size) {
 
 bool heap_private_view_unmap(void* view) {
     if (!view) return false;
-    std::lock_guard lk(g_heap_mu);
-    auto it = g_private_views.find(view);
-    if (it == g_private_views.end()) return false;
-    const bool ok = os::section_unmap(view, static_cast<size_t>(it->second));
-    g_private_views.erase(it);
-    return ok;
+    uint64_t size = 0;
+    {
+        std::lock_guard lk(g_heap_mu);
+        auto it = g_private_views.find(view);
+        if (it == g_private_views.end()) return false;
+        size = it->second;
+        g_private_views.erase(it);
+    }
+    return os::section_unmap(view, static_cast<size_t>(size));   // outside the lock: tens of MiB, and first-use faults need the lock
 }
 
 bool heap_alias_unmap(uint64_t view_addr) {
