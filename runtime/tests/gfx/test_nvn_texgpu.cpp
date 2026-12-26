@@ -7,15 +7,18 @@
 #include "nxrt/os/os.h"
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nxrt/config.h>
@@ -1753,4 +1756,110 @@ NXTEST(sparse_texture_segments) {
     Texture plain;
     uint64_t hp = 0;
     CHECK(!texture_hash_virtual(plain, hp));
+}
+
+// ---- pages taken away under a pool (after fefw-recomp #288, metrist38, GPL-3.0-or-later) -------------------------------------------
+// A pool outside the heap section is imported at its own address, as every pool is under Wine. pool_prepare_host_restrict must say no while
+// the pool is in use, and once it is finalized wait for the submissions before it and destroy the import, so the pages can go.
+NXTEST(host_restrict_retires_a_finished_pool) {
+    namespace be = nxrt::nvn::be;
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    const uint64_t kSize = 64ull << 10, kPg = 4096;
+    void* const p = os::vm_reserve(0, kSize);
+    REQUIRE(p != nullptr);
+    REQUIRE(os::vm_commit(p, kSize, os::Prot::RW));
+    const uint64_t addr = reinterpret_cast<uint64_t>(p);
+    Ref<be::MemoryPool> mp(new be::MemoryPool());
+    mp->base = static_cast<uint8_t*>(p);
+    mp->gpu_base = addr;
+    mp->size = kSize;
+    mp->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    be::pool_register(mp.get());
+    bool imported = false;
+    gpu::run_on_render_thread([&] {
+        (void)gpu::resolve_buffer(addr, kPg);
+        imported = gpu::resolve_buffer_imported(addr, kPg).ok;
+    });
+    if (imported) {
+        CHECK(!gpu::pool_prepare_host_restrict(addr + kPg, kPg));
+        // Finalized but still referenced (the game's texture pools and command lists do that): the pages are still needed.
+        be::pool_unregister(mp.get());
+        CHECK(!gpu::pool_prepare_host_restrict(addr + kPg, kPg));
+        CHECK(!gpu::pool_prepare_host_restrict(addr + kPg, kPg));    // asked again: no second wait, the same answer
+        CHECK(gpu::pool_prepare_host_restrict(addr + kSize, kPg));   // next to it: nothing there
+        be::pool_register(mp.get());
+    }
+    // The render thread is held up while the pool is finalized: the import is still there.
+    std::mutex mu;
+    std::condition_variable cv;
+    bool paused = false, release = false;
+    std::thread blocker([&] {
+        gpu::run_on_render_thread([&] {
+            std::unique_lock<std::mutex> lk(mu);
+            paused = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release; });
+        });
+    });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return paused; });
+    }
+    be::pool_unregister(mp.get());
+    mp->dead.store(true);
+    be::lifetime_pool_retired(mp.get());
+    mp = Ref<be::MemoryPool>();
+    std::thread unblocker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::lock_guard<std::mutex> lk(mu);
+        release = true;
+        cv.notify_all();
+    });
+    CHECK(gpu::pool_prepare_host_restrict(addr + kPg, kPg));
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (imported) CHECK(release);   // it waited
+    }
+    unblocker.join();
+    blocker.join();
+    CHECK(os::vm_protect(static_cast<uint8_t*>(p) + kPg, kPg, os::Prot::None));
+    gpu::run_frame_sync([](gpu::Frame&) {});   // the GPU still takes work
+    gpu::finish();
+    CHECK(os::vm_release(p, kSize));
+    if (!imported) nxtest::skip("the driver refused a host pointer import");
+    teardown(r);
+}
+
+// A pool still queued for the background importer when it is finalized: the call waits for the importer to let go of it.
+NXTEST(host_restrict_waits_for_the_background_import) {
+    namespace be = nxrt::nvn::be;
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    const uint64_t kSize = 4ull << 20;
+    for (int i = 0; i < 8; ++i) {
+        void* const p = os::vm_reserve(0, kSize);
+        REQUIRE(p != nullptr);
+        REQUIRE(os::vm_commit(p, kSize, os::Prot::RW));
+        Ref<be::MemoryPool> mp(new be::MemoryPool());
+        mp->base = static_cast<uint8_t*>(p);
+        mp->gpu_base = reinterpret_cast<uint64_t>(p);
+        mp->size = kSize;
+        mp->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+        be::pool_register(mp.get());
+        gpu::prefetch_pool(mp.get());
+        be::pool_unregister(mp.get());
+        if (i & 1) mp->dead.store(true);   // the importer skips a dead pool; the others it imports, and drops with the last reference
+        if (i & 1) be::lifetime_pool_retired(mp.get());
+        mp = Ref<be::MemoryPool>();
+        CHECK(gpu::pool_prepare_host_restrict(reinterpret_cast<uint64_t>(p), kSize));
+        CHECK(os::vm_release(p, kSize));
+    }
+    teardown(r);
 }

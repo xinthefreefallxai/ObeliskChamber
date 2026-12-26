@@ -131,6 +131,7 @@ void lifetime_texture_finalized();
 void lifetime_texture_freed(const Texture* t);
 void pool_register(MemoryPool* p);
 void pool_unregister(MemoryPool* p);
+bool pool_registered_in(uint64_t addr, uint64_t size);   // a pool the game has not finalized has storage in the range
 PoolHit pool_lookup(uint64_t gpu_address);          // pool is null when the address is in no pool
 inline uint8_t* host_ptr(uint64_t gpu_address) { return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(gpu_address)); }
 

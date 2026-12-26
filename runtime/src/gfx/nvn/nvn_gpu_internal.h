@@ -177,6 +177,10 @@ uint64_t pool_imports();          // statistics
 // Called from destroy_pool_gpu on the render thread.
 void pool_gpu_destroy(PoolGpu* p);
 void pool_shutdown();             // destroys every imported pool still alive and the dummy buffer (device idle)
+// mem::prepare_host_restrict's hook (AMD and Intel under Wine / Proton): destroys the imports of finalized pools that overlap [addr, addr +
+// size), after the submissions that use them; it waits for the render thread and the GPU only then. False: a pool still needs the pages, one the game
+// has not finalized (known without a wait) or a finalized one that something still references (a texture pool, a command list).
+bool pool_prepare_host_restrict(uint64_t addr, uint64_t size);
 // Device-local copies of pool pages (S38, [nvn] pool_mirror). resolve_read is resolve_buffer for data draws only read (vertex and index
 // buffers, uniform blocks): it gives the device-local copy when every page of the range is current there, else the pool. The replay calls
 // note_gpu_write for every range a command may write in pool memory (true: a copied page there went stale, so bindings must be made again),

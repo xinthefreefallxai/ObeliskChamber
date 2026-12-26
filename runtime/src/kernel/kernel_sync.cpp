@@ -364,17 +364,26 @@ os::Cond* thread_cv(KThread& t) {
 }
 #endif
 
-// One sleep on t's condition variable (g_k held, released while sleeping). On the thread set_blocked_hook names it sleeps 10 ms at most and,
-// when that runs out, calls the hook with g_k released. Every caller loops and re-checks its condition, so a wake that comes while the hook
-// runs is not lost.
+// One sleep on t's condition variable (g_k held, released while sleeping). On the thread set_blocked_hook names it sleeps 10 ms at most, and
+// when the hook last ran 10 ms or more ago it calls the hook, with g_k released, instead of sleeping. Calling it only when 10 ms ran out was
+// not enough: notify_waitable_changed wakes every WaitSynchronization waiter, and other threads' events (the audio renderer signals one every
+// 5 ms) can keep a sleep from ever lasting that long, so the keyboard applet's question would never be shown and the game would stand still.
+// Found and fixed by Kefu Chai in EmblemWeave b37b5024 (GPL-3.0-or-later), which calls the hook after every wake-up; calling it before the
+// sleep and spacing it are ours, so a wait that was just satisfied returns without running it. Every caller loops and re-checks its condition
+// and deadline after this returns, so a wake that comes while the hook runs is not lost.
 void sleep_locked(KThread& t, uint32_t ms) {
     void (*fn)() = g_blocked_fn.load(std::memory_order_acquire);
     if (fn && self_tid() == g_blocked_tid.load(std::memory_order_relaxed)) {
-        if (!thread_cv(t)->wait_ms(g_k, std::min<uint32_t>(ms, 10))) {
-            g_k.unlock();
-            fn();
-            g_k.lock();
+        static const int64_t slice = static_cast<int64_t>(os::time_frequency() / 100);
+        static thread_local int64_t next_hook = 0;
+        if (static_cast<int64_t>(os::time_ticks()) < next_hook) {
+            if (!thread_cv(t)->wait_ms(g_k, std::min<uint32_t>(ms, 10))) next_hook = 0;   // may end a little early: due now
+            return;
         }
+        g_k.unlock();
+        fn();
+        next_hook = static_cast<int64_t>(os::time_ticks()) + slice;
+        g_k.lock();
         return;
     }
     thread_cv(t)->wait_ms(g_k, ms);
