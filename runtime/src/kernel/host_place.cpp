@@ -60,10 +60,7 @@ void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
         NXLOG_W("sched", "render_place = %s: nothing to apply", how.c_str());
         return;
     }
-    if (!os::thread_set_affinity_by_id(r.host_tid, aff)) {
-        NXLOG_W("sched", "render_place: cannot place %s (tid %u)", r.name.c_str(), r.host_tid);
-        return;
-    }
+    if (!os::thread_set_affinity_by_id(r.host_tid, aff)) NXLOG_W("sched", "render_place: affinity refused for %s (tid %u)", r.name.c_str(), r.host_tid);
     os::thread_set_ideal_processor_by_id(r.host_tid, ideal);
     NXLOG_I("sched", "render_place = %s: %s (tid %u) ideal processor %d -> %d, affinity %llx", how.c_str(), r.name.c_str(), r.host_tid, before,
             os::thread_ideal_processor_by_id(r.host_tid), (unsigned long long)aff);

@@ -51,6 +51,7 @@ int win_priority(Priority p) {
     }
     return THREAD_PRIORITY_NORMAL;
 }
+thread_local unsigned long t_create_error = 0;   // GetLastError of this thread's last failed CreateThread
 thread_local Thread* t_current = nullptr;   // the Thread this thread runs (null on threads thread_create did not make)
 
 DWORD WINAPI thread_main(void* p) {
@@ -69,6 +70,7 @@ Thread* thread_create(const ThreadDesc& desc, ThreadFn fn, void* arg) {
     DWORD flags = STACK_SIZE_PARAM_IS_A_RESERVATION | CREATE_SUSPENDED;
     t->h = CreateThread(nullptr, desc.stack_size, thread_main, t, flags, &t->tid);
     if (!t->h) {
+        t_create_error = GetLastError();
         delete t;
         return nullptr;
     }
@@ -77,6 +79,7 @@ Thread* thread_create(const ThreadDesc& desc, ThreadFn fn, void* arg) {
     if (!desc.suspended) ResumeThread(t->h);
     return t;
 }
+unsigned long thread_create_error() { return t_create_error; }
 void thread_start(Thread* t) { ResumeThread(t->h); }
 void thread_join(Thread* t) {
     WaitForSingleObject(t->h, INFINITE);

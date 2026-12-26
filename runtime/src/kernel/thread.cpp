@@ -179,7 +179,7 @@ uint32_t thread_start(uint32_t handle) {
     auto* box = new std::shared_ptr<KThread>(t);
     os::Thread* h = os::thread_create(desc, host_thread_main, box);
     if (!h) {
-        NXLOG_E("thread", "creating the host thread failed for %s", t->name.c_str());
+        NXLOG_E("thread", "creating the host thread failed for %s (error %lu)", t->name.c_str(), os::thread_create_error());
         delete box;
         t->started = false;
         return kOutOfResource;

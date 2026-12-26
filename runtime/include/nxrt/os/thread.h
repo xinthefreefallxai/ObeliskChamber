@@ -29,6 +29,7 @@ struct ThreadDesc {
 };
 
 Thread* thread_create(const ThreadDesc& desc, ThreadFn fn, void* arg);   // nullptr on failure
+unsigned long thread_create_error();   // why the calling thread's last thread_create failed: GetLastError / errno
 void thread_start(Thread*);          // for a thread created suspended
 void thread_join(Thread*);           // waits for the thread to end and frees the handle
 void thread_detach(Thread*);         // frees the handle; the thread runs on

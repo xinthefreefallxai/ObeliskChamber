@@ -141,6 +141,7 @@ The idea and its findings; our own code, written here.
 - **Eden** and **Eglantine** (GPL-3.0-or-later): how mods are loaded, read and matched for the emulator mod parity work (code
   patch rules, RomFS patches, add-on mods, the module layout and the SD card); behaviour only, no code taken.
 - **sigmabeta** (Eder Bastos, their #384, brought in as #409): the FSR 4 device features on RDNA 4 and the residency feedback barrier.
+- **sigmabeta** (their #385, the native Linux port, landing in parts): the Windows/Linux file layer that save data and game files go through.
 - **Ryujinx** TextureScaling: the idea behind host-side dynamic resolution (`[nvn] dynres_host`).
 - **TCMalloc**: the design idea behind the small-allocation slots (no code).
 - **xc2-recomp** (PR 215): lifting only the functions a mod changes into a DLL that is swapped in at game start; **N64: Recompiled**

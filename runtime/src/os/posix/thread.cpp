@@ -40,6 +40,7 @@ struct Thread {
     Priority prio = Priority::Normal;
     void* stack_map = nullptr;        // stack mapping of a thread made with ThreadDesc::stack_below
     size_t stack_len = 0;
+    bool adopted = false;             // made by thread_adopt_current: the pthread belongs to whoever created it
 };
 
 namespace {
@@ -82,6 +83,7 @@ void reap_stacks() {
 pid_t gettid_() { return static_cast<pid_t>(syscall(SYS_gettid)); }
 bool set_nice(pid_t tid, Priority p) { return setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_of(p)) == 0; }
 
+thread_local unsigned long t_create_error = 0;   // the error of this thread's last failed pthread_create
 thread_local jmp_buf* t_exit_jmp = nullptr;   // thread_exit_current's target: this thread's start routine
 
 void* thread_main(void* p) {
@@ -135,6 +137,7 @@ Thread* thread_create(const ThreadDesc& desc, ThreadFn fn, void* arg) {
     int rc = pthread_create(&t->th, &attr, thread_main, t);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
+        t_create_error = static_cast<unsigned long>(rc);
         if (t->stack_map) munmap(t->stack_map, t->stack_len);
         delete t;
         return nullptr;
@@ -143,6 +146,7 @@ Thread* thread_create(const ThreadDesc& desc, ThreadFn fn, void* arg) {
     while (t->tid.load(std::memory_order_acquire) == 0) futex_wait(&t->tid, 0, 10);
     return t;
 }
+unsigned long thread_create_error() { return t_create_error; }
 void thread_start(Thread* t) {
     t->go.store(1, std::memory_order_release);
     futex_wake_all(&t->go);
@@ -155,6 +159,10 @@ void thread_join(Thread* t) {
     release(t);
 }
 void thread_detach(Thread* t) {
+    if (t->adopted) {   // never pthread_detach it: its owner still joins it
+        release(t);
+        return;
+    }
     if (t->stack_map) {
         // not pthread_detach: the thread is joined (and its stack unmapped) by reap_stacks once it has ended
         {
@@ -262,6 +270,7 @@ Thread* thread_adopt_current() {
     Thread* t = new Thread;
     t->th = pthread_self();
     t->tid.store(static_cast<uint32_t>(gettid_()));
+    t->adopted = true;
     t->refs.store(1);   // only the caller owns it: thread_detach frees it
     return t;
 }

@@ -38,9 +38,9 @@ bool sleep_until(uint64_t deadline) {
     if (now >= deadline) return true;
     uint64_t f = time_frequency();
     uint64_t d = deadline - now;
-    uint64_t hns = d / f * 10000000ull + d % f * 10000000ull / f;   // 100 ns units
+    uint64_t hns = d / f * 10000000ull + (d % f * 10000000ull + f - 1) / f;   // 100 ns units, rounded up: never early
     LARGE_INTEGER due;
-    due.QuadPart = -static_cast<LONGLONG>(hns ? hns : 1);
+    due.QuadPart = -static_cast<LONGLONG>(hns);
     if (!SetWaitableTimerEx(tl.h, &due, 0, nullptr, nullptr, nullptr, 0)) return false;
     WaitForSingleObject(tl.h, INFINITE);
     return true;

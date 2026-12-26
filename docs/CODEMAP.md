@@ -237,13 +237,13 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `dynlib.h` (18) nxrt::os dynamic libraries: LoadLibrary / dlopen with UTF-8 paths or bare names (searched by the platform loader).
 - `fault.h` (42) nxrt::os memory-fault dispatch: one place that owns the process's access-violation hook (Windows vectored exception handler, POSIX SIGSEGV/SIGBUS sigaction) and calls the regist...
-- `file.h` (47) nxrt::os files: handle-based I/O with UTF-8 paths and explicit offsets (ReadFile/WriteFile with OVERLAPPED offsets / pread, pwrite), so concurrent readers need no seek lock.
+- `file.h` (48) nxrt::os files: handle-based I/O with UTF-8 paths and explicit offsets (ReadFile/WriteFile with OVERLAPPED offsets / pread, pwrite), so concurrent readers need no seek lock.
 - `futex.h` (15) nxrt::os futex: wait on a 32-bit word until it changes (WaitOnAddress / FUTEX_WAIT_PRIVATE) and wake waiters.
 - `lock.h` (134) Inline lock and condition variable types for the runtime's hot paths (the kernel lock, guest sync objects, write tracking).
 - `os.h` (13) nxrt::os: the portability layer under the runtime (docs: one header per area, a Windows implementation in src/os/win and a POSIX one in src/os/posix).
 - `proc.h` (83) nxrt::os process facts: executable path, memory use (psapi / /proc/self/status), CPU count, process id, environment.
 - `spawn.h` (35) nxrt::os child processes: start an executable with arguments, extra environment variables, a working directory and an optional CPU affinity, wait for it with a timeout, kill it.
-- `thread.h` (97) nxrt::os threads: native threads with a chosen stack size, names, priorities and affinity (Windows CreateThread + SetThreadPriority, POSIX pthreads + nice values).
+- `thread.h` (98) nxrt::os threads: native threads with a chosen stack size, names, priorities and affinity (Windows CreateThread + SetThreadPriority, POSIX pthreads + nice values).
 - `time.h` (19) nxrt::os time: a monotonic tick counter (QueryPerformanceCounter / clock_gettime(CLOCK_MONOTONIC) in ns) and a precise sleep to a deadline (high-resolution waitable timer / cloc...
 - `vm.h` (88) nxrt::os virtual memory: the host side of the guest address space (memory.h: guest pointers are host pointers).
 
@@ -518,10 +518,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `busy_mutex.cpp` (78) nn::os::LockBusyMutex as host code (S15, debug note 240).
 - `cpu_limit.cpp` (96) [sched] cpu_limit: the process held to N physical cores for performance tests (nxrt/cpu_limit.h).
 - `handles.cpp` (99) Kernel handle table (include/nxrt/kernel.h).
-- `host_place.cpp` (109) Placement of the runtime's own busy host threads next to the console core model (notes/threads.md).
+- `host_place.cpp` (106) Placement of the runtime's own busy host threads next to the console core model (notes/threads.md).
 - `kernel_internal.h` (49) Internal to src/kernel: state shared by thread.cpp, kernel_sync.cpp and svc_thread.cpp.
-- `kernel_sync.cpp` (805) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
-- `kernel_sync.cpp` (805) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
 - `kernel_sync.cpp` (805) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
 - `occupancy.cpp` (317) [kernel] occupancy = <seconds> (diagnostic, off by default;
 - `sched.cpp` (374) Console core model. The application cores of the console (3 on Switch 1, 6 on Switch 2) are as many host processors;
@@ -529,8 +527,6 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `svc.cpp` (311) SVC table and dispatcher (see include/nxrt/svc.h).
 - `svc_info.cpp` (280) Info SVCs (include/nxrt/svc.h): GetInfo 0x29, GetSystemInfo 0x6F, GetResourceLimitLimitValue 0x30, GetResourceLimitCurrentValue 0x31, GetResourceLimitPeakValue 0x37, GetProcessI...
 - `svc_ipc.cpp` (40) IPC SVCs: ConnectToNamedPort (0x1F), SendSyncRequest (0x21), SendSyncRequestWithUserBuffer (0x22).
-- `svc_memory.cpp` (901) Memory SVC group (include/nxrt/svc.h): heap, MapMemory/UnmapMemory, QueryMemory, permission and attribute calls, shared, transfer and physical memory views in the alias region.
-- `svc_memory.cpp` (901) Memory SVC group (include/nxrt/svc.h): heap, MapMemory/UnmapMemory, QueryMemory, permission and attribute calls, shared, transfer and physical memory views in the alias region.
 - `svc_memory.cpp` (901) Memory SVC group (include/nxrt/svc.h): heap, MapMemory/UnmapMemory, QueryMemory, permission and attribute calls, shared, transfer and physical memory views in the alias region.
 - `svc_thread.cpp` (279) Thread, event, synchronisation, time and diagnostic SVCs.
 - `thread.cpp` (315) Guest threads: one host thread per guest thread (nxrt::os threads: CreateThread on Windows, pthreads on Linux), a TLS region per thread (TPIDRRO_EL0) and a static TLS block (TPI...
@@ -570,11 +566,11 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `dynlib.cpp` (33) nxrt::os dynamic libraries on Linux: dlopen(RTLD_NOW / RTLD_LOCAL) / dlsym / dlclose;
 - `fault.cpp` (177) nxrt::os fault dispatch on Linux: one SIGSEGV + SIGBUS sigaction (SA_SIGINFO / SA_ONSTACK / SA_NODEFER) installed on first use.
-- `file.cpp` (128) nxrt::os files on Linux: open(2) with O_CLOEXEC, pread/pwrite looped over short transfers and EINTR, fsync, statx for the times.
+- `file.cpp` (127) nxrt::os files on Linux: open(2) with O_CLOEXEC, pread/pwrite looped over short transfers and EINTR, fsync, statx for the times.
 - `futex.cpp` (33) nxrt::os futex on Linux: the futex(2) syscall with FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE on the 32-bit word (relative timeout).
 - `proc.cpp` (306) nxrt::os process facts on Linux: /proc/self/exe, /proc/self/status (VmRSS, VmHWM) and getrusage for page faults, sched_getaffinity for the CPU count (honours taskset / cgroup cp...
 - `spawn.cpp` (167) nxrt::os child processes on Linux: fork + execve.
-- `thread.cpp` (296) nxrt::os threads on Linux: pthreads with an explicit stack size, names through pthread_setname_np (15 characters), priorities as nice values on the thread's kernel tid (setprior...
+- `thread.cpp` (305) nxrt::os threads on Linux: pthreads with an explicit stack size, names through pthread_setname_np (15 characters), priorities as nice values on the thread's kernel tid (setprior...
 - `time.cpp` (39) nxrt::os time on Linux: CLOCK_MONOTONIC in nanoseconds (frequency 1e9) and clock_nanosleep(TIMER_ABSTIME) for deadline sleeps.
 - `vm.cpp` (236) nxrt::os virtual memory on Linux. A reservation is an anonymous PROT_NONE MAP_NORESERVE mapping placed with MAP_FIXED_NOREPLACE (never replaces a mapping);
 
@@ -582,11 +578,11 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `dynlib.cpp` (41) nxrt::os dynamic libraries on Windows: LoadLibraryW (UTF-8 converted), GetProcAddress, FreeLibrary.
 - `fault.cpp` (78) nxrt::os fault dispatch on Windows: two vectored exception handlers (one added "first", one "last", as memory.cpp / write_watch.cpp and crash.cpp do with AddVectoredExceptionHan...
-- `file.cpp` (149) nxrt::os files on Windows: CreateFileW with shared read/write/delete, positional ReadFile/WriteFile through an OVERLAPPED that carries only the offset (synchronous handles compl...
+- `file.cpp` (141) nxrt::os files on Windows: CreateFileW with shared read/write/delete, positional ReadFile/WriteFile through an OVERLAPPED that carries only the offset (synchronous handles compl...
 - `futex.cpp` (18) nxrt::os futex on Windows: WaitOnAddress / WakeByAddressSingle / WakeByAddressAll (synchronization.lib), 4-byte compare.
 - `proc.cpp` (190) nxrt::os process facts on Windows: GetModuleFileNameW, GetProcessMemoryInfo (psapi), GetActiveProcessorCount, the wide environment.
 - `spawn.cpp` (139) nxrt::os child processes on Windows: CreateProcessW with one quoted command line.
-- `thread.cpp` (205) nxrt::os threads on Windows: CreateThread with a stack *reservation* (STACK_SIZE_PARAM_IS_A_RESERVATION, as kernel/thread.cpp does), SetThreadPriority with the THREAD_PRIORITY_*...
+- `thread.cpp` (208) nxrt::os threads on Windows: CreateThread with a stack *reservation* (STACK_SIZE_PARAM_IS_A_RESERVATION, as kernel/thread.cpp does), SetThreadPriority with the THREAD_PRIORITY_*...
 - `time.cpp` (52) nxrt::os time on Windows: QueryPerformanceCounter ticks, and a sleep to a deadline on a per-thread high-resolution waitable timer (CreateWaitableTimerExW CREATE_WAITABLE_TIMER_H...
 - `vm.cpp` (122) nxrt::os virtual memory on Windows: VirtualAlloc/VirtualFree/VirtualProtect/VirtualQuery and file-mapping sections, with the flags memory.cpp uses today (MEM_RESERVE + PAGE_NOAC...
 - `win_util.h` (52) Windows-only helpers of the nxrt::os implementation: UTF-8 <-> UTF-16 and the nxrt::os::Prot mapping.

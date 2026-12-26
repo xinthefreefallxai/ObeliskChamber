@@ -15,19 +15,31 @@ struct File {
     int fd;
 };
 
-File* file_open_read(const std::string& path) {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    return fd < 0 ? nullptr : new File{fd};
+namespace {
+
+thread_local int t_open_error = 0;   // errno of this thread's last failed open
+
+File* open_file(const std::string& path, int flags) {
+    const int fd = open(path.c_str(), flags | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        t_open_error = errno;
+        return nullptr;
+    }
+    return new File{fd};
 }
-File* file_open_rw_create(const std::string& path) {
-    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    return fd < 0 ? nullptr : new File{fd};
+
+}  // namespace
+
+File* file_open_read(const std::string& path) { return open_file(path, O_RDONLY); }
+File* file_open_rw_existing(const std::string& path) { return open_file(path, O_RDWR); }
+File* file_open_rw_new(const std::string& path) { return open_file(path, O_RDWR | O_CREAT | O_EXCL); }
+File* file_open_rw_create(const std::string& path) { return open_file(path, O_RDWR | O_CREAT); }
+File* file_create(const std::string& path) { return open_file(path, O_RDWR | O_CREAT | O_TRUNC); }
+OpenError file_open_error(unsigned long* code) {
+    const int err = t_open_error;
+    if (code) *code = static_cast<unsigned long>(err);
+    return err == ENOENT || err == ENOTDIR ? OpenError::NotFound : OpenError::Other;
 }
-File* file_create(const std::string& path) {
-    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    return fd < 0 ? nullptr : new File{fd};
-}
-bool file_sync(File* f) { return fsync(f->fd) == 0; }
 void file_close(File* f) {
     if (!f) return;
     close(f->fd);
@@ -71,20 +83,7 @@ bool file_size(File* f, uint64_t* out) {
     return true;
 }
 bool file_resize(File* f, uint64_t size) { return ftruncate(f->fd, static_cast<off_t>(size)) == 0; }
-
-File* file_open_rw_existing(const std::string& path) {
-    int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
-    return fd < 0 ? nullptr : new File{fd};
-}
-File* file_open_rw_new(const std::string& path) {
-    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    return fd < 0 ? nullptr : new File{fd};
-}
-OpenError file_open_error(unsigned long* code) {
-    const int err = errno;
-    if (code) *code = static_cast<unsigned long>(err);
-    return err == ENOENT || err == ENOTDIR ? OpenError::NotFound : OpenError::Other;
-}
+bool file_sync(File* f) { return file_flush(f); }
 bool file_flush(File* f) {
     while (fsync(f->fd) != 0)
         if (errno != EINTR) return false;

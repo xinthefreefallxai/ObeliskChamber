@@ -41,7 +41,7 @@ void sleep_once(int64_t ns) {
         } while (os::time_ticks() - s < ticks);
         return;
     }
-    const uint64_t deadline = os::time_ticks() + (static_cast<uint64_t>(ns) / 1000000000) * f + (static_cast<uint64_t>(ns) % 1000000000) * f / 1000000000;
+    const uint64_t deadline = os::time_ticks() + (static_cast<uint64_t>(ns) / 1000000000) * f + ((static_cast<uint64_t>(ns) % 1000000000) * f + 999999999) / 1000000000;   // rounded up: never early
     if (!os::sleep_until(deadline)) os::sleep_for_ms(static_cast<uint32_t>((ns + 999999) / 1000000));
 }
 }  // namespace

@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <system_error>
+#include <thread>
 
 #include "nxrt/os/futex.h"
 #include "nxrt/os/proc.h"
@@ -100,7 +102,7 @@ NXTEST(adopt_current_thread_and_cpu_time) {
     REQUIRE(me != nullptr);
     CHECK_EQ(thread_id(me), thread_current_id());
     volatile uint64_t sink = 0;
-    for (uint64_t i = 0; i < 20'000'000; i++) sink = sink + i;
+    for (const uint64_t until = time_ticks() + time_frequency() / 10; time_ticks() < until;) sink = sink + 1;   // 100 ms, as below
     const uint64_t t0 = thread_cpu_time_ns(me), t1 = thread_cpu_time_ns(nullptr);
     CHECK(t0 > 0);
     CHECK(t1 >= t0);
@@ -110,8 +112,21 @@ NXTEST(adopt_current_thread_and_cpu_time) {
     (void)thread_priority_reversible();
     CHECK(thread_set_affinity_by_id(thread_current_id(), uint64_t(1) << thread_current_cpu()));
     CHECK_EQ(thread_priority_by_id(thread_current_id()), Priority::Normal);
-    thread_set_affinity(me, ~uint64_t(0));
+    CHECK(thread_set_affinity(me, process_affinity()));   // unpinned again for the tests after this one
     thread_detach(me);
+}
+
+// Detaching an adopted handle frees the handle only: the thread's owner can still join it.
+NXTEST(adopted_thread_stays_joinable) {
+    std::thread t([] { thread_detach(thread_adopt_current()); });
+    sleep_for_ms(20);
+    bool joined = true;
+    try {
+        t.join();
+    } catch (const std::system_error&) {
+        joined = false;
+    }
+    CHECK(joined);
 }
 
 NXTEST(cpu_time_of_another_thread) {
@@ -119,7 +134,8 @@ NXTEST(cpu_time_of_another_thread) {
     Thread* t = thread_create(ThreadDesc{}, [](void* a) {
         S* s = static_cast<S*>(a);
         volatile uint64_t sink = 0;
-        for (uint64_t i = 0; i < 30'000'000; i++) sink = sink + i;
+        const uint64_t until = time_ticks() + time_frequency() / 10;   // 100 ms: Windows counts CPU time in ticks of up to 15.6 ms
+        while (time_ticks() < until) sink = sink + 1;
         s->done.store(1);
         futex_wake_all(reinterpret_cast<std::atomic<uint32_t>*>(&s->go));
         while (!s->go.load()) futex_wait(reinterpret_cast<std::atomic<uint32_t>*>(&s->go), 0, 50);
