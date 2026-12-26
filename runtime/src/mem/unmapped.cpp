@@ -764,6 +764,7 @@ Entry g_entries[kMaxGranules];
 std::atomic<int> g_used{0};
 std::atomic<uint64_t> g_faults{0};
 std::atomic<bool> g_on{false};
+std::atomic<int> g_placing{0};   // threads between reserving a granule and making it accessible (or giving it back)
 void* g_handler = nullptr;
 
 os::FaultAction on_fault(const os::FaultInfo& fi, void*) {
@@ -773,15 +774,20 @@ os::FaultAction on_fault(const os::FaultInfo& fi, void*) {
     const uint64_t granule = addr & ~(kGranule - 1);
     if (vm_query(granule).state != kMemFree) return os::FaultAction::Continue;   // not free for the guest
     if (g_used.load(std::memory_order_relaxed) >= kMaxGranules) return os::FaultAction::Continue;
+    g_placing.fetch_add(1, std::memory_order_seq_cst);
     if (!os::vm_reserve(static_cast<uintptr_t>(granule), kGranule)) {
-        // not wholly free: someone's (or one of ours mapped by another thread just now: run again if it is accessible now)
+        // not wholly free: someone's, or one of ours that another thread is mapping: wait for that, and run again if it is accessible then
+        g_placing.fetch_sub(1, std::memory_order_seq_cst);
+        while (g_placing.load(std::memory_order_seq_cst) > 0) os::cpu_relax();
         os::Prot now = os::Prot::None;
         return os::vm_prot_at(reinterpret_cast<void*>(granule), &now) && now != os::Prot::None ? os::FaultAction::Retry : os::FaultAction::Continue;
     }
     if (!os::vm_commit(reinterpret_cast<void*>(granule), kGranule, os::Prot::RW)) {
         os::vm_release(reinterpret_cast<void*>(granule), kGranule);
+        g_placing.fetch_sub(1, std::memory_order_seq_cst);
         return os::FaultAction::Continue;
     }
+    g_placing.fetch_sub(1, std::memory_order_seq_cst);
     const int slot = g_used.fetch_add(1, std::memory_order_relaxed);   // a slot only for a granule that was mapped (the log thread waits on each)
     if (slot >= kMaxGranules) {
         os::vm_release(reinterpret_cast<void*>(granule), kGranule);

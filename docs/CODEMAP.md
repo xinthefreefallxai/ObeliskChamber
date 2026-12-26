@@ -536,8 +536,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## runtime/src/mem
 
-- `memory.cpp` (1113) Guest address space on the host (layout and contract: include/nxrt/memory.h).
-- `unmapped.cpp` (861) Reads (and writes) of guest addresses nothing is mapped at: [memory] unmapped_access = zero (default) answers them the way the yuzu family of emulators (yuzu, Eden, Citron, Suyu...
+- `memory.cpp` (1116) Guest address space on the host (layout and contract: include/nxrt/memory.h).
+- `unmapped.cpp` (867) Reads (and writes) of guest addresses nothing is mapped at: [memory] unmapped_access = zero (default) answers them the way the yuzu family of emulators (yuzu, Eden, Citron, Suyu...
 - `write_watch.cpp` (1076) Page write tracking by page protection (include/nxrt/write_watch.h).
 
 ## runtime/src/os
@@ -546,7 +546,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## runtime/src/os/posix
 
-- `fault.cpp` (177) nxrt::os fault dispatch on Linux: one SIGSEGV + SIGBUS sigaction (SA_SIGINFO / SA_ONSTACK / SA_NODEFER) installed on first use.
+- `fault.cpp` (180) nxrt::os fault dispatch on Linux: one SIGSEGV + SIGBUS sigaction (SA_SIGINFO / SA_ONSTACK / SA_NODEFER) installed on first use.
 - `file.cpp` (124) nxrt::os files on Linux: open(2) with O_CLOEXEC, pread/pwrite looped over short transfers and EINTR, fsync, statx for the times.
 - `futex.cpp` (33) nxrt::os futex on Linux: the futex(2) syscall with FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE on the 32-bit word (relative timeout).
 - `proc.cpp` (179) nxrt::os processes on Linux: kill(pid, 0) for liveness, flock(2) on a file in the temp folder for the lock.

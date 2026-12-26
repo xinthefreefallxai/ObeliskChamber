@@ -195,3 +195,19 @@ NXTEST(exec_fault_is_not_a_read) {
     fault_remove_handler(tok);
     vm_release(reinterpret_cast<void*>(base), 2 * ps);
 }
+
+// A handler that itself faults inside a guarded call: every such call returns false, however many there were before.
+NXTEST(guarded_call_survives_faulting_handlers) {
+    const size_t ps = page_size();
+    void* base = vm_reserve(0, 2 * ps);   // never committed: any access faults
+    REQUIRE(base != nullptr);
+    void* tok = fault_add_handler(5, [](const FaultInfo& fi, void* p) {
+        // on the first page: faults on the second one, whose own fault nobody fixes
+        if (fi.address - reinterpret_cast<uintptr_t>(p) < page_size()) static_cast<volatile char*>(p)[page_size()] = 1;
+        return FaultAction::Continue;
+    }, base);
+    REQUIRE(tok != nullptr);
+    for (int i = 0; i < 6; i++) CHECK(!fault_guarded([](void* p) { *static_cast<volatile char*>(p) = 1; }, base));
+    fault_remove_handler(tok);
+    vm_release(base, 2 * ps);
+}
