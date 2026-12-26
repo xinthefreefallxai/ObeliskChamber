@@ -11,10 +11,10 @@
 //                  share a core; main's own affinity is unchanged;
 //   <hex mask>     affinity = that mask (ideal = its lowest processor).
 // [sched] place_log = 1 logs every registered host thread's ideal processor once the game runs (diagnostic).
+// Linux has no ideal processor: placement there sets the affinity only (render_place = core5 / apart / <mask> narrow where the thread may
+// run; the ideal processor of the log lines reads -1).
 // A placer thread looks for the named threads in the diag registry every 2 s for the first 120 s (the render thread starts with the
 // first NVN device), applies the setting once to each, and exits.
-#include <windows.h>
-
 #include <cctype>
 #include <cstdlib>
 #include <string>
@@ -26,25 +26,15 @@
 #include "nxrt/diag.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "nxrt/os/os.h"
 
 namespace nxrt::kernel {
 namespace {
 
-// The physical-core mask (all SMT siblings) holding processor `p` of group 0; just that bit when the call fails.
+// The physical-core mask (all SMT siblings) holding processor `p` of group 0; just that bit when the system cannot say.
 uint64_t phys_core_of(int p) {
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len) {
-        std::string buf(len, '\0');
-        auto* base = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data());
-        if (GetLogicalProcessorInformationEx(RelationProcessorCore, base, &len))
-            for (DWORD off = 0; off < len;) {
-                auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-                if (e->Relationship == RelationProcessorCore && e->Processor.GroupMask[0].Group == 0 && (e->Processor.GroupMask[0].Mask >> p & 1))
-                    return static_cast<uint64_t>(e->Processor.GroupMask[0].Mask);
-                off += e->Size;
-            }
-    }
+    for (const os::CpuCore& c : os::cpu_cores())
+        if (c.mask >> p & 1) return c.mask;
     return 1ull << p;
 }
 
@@ -54,18 +44,8 @@ int low_bit(uint64_t m) {
     return 0;
 }
 
-int ideal_of(HANDLE h) {
-    PROCESSOR_NUMBER pn{};
-    return GetThreadIdealProcessorEx(h, &pn) ? pn.Number : -1;
-}
-
 void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
-    HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, r.host_tid);
-    if (!h) {
-        NXLOG_W("sched", "render_place: cannot open %s (tid %u): error %lu", r.name.c_str(), r.host_tid, GetLastError());
-        return;
-    }
-    const int before = ideal_of(h);
+    const int before = os::thread_ideal_processor_by_id(r.host_tid);
     uint64_t aff = si.pool;
     int ideal = -1;
     if (how == "core5" || how == "apart") {
@@ -73,28 +53,27 @@ void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
         ideal = low_bit(si.host_masks[last]);
         if (how == "apart") aff &= ~phys_core_of(low_bit(si.host_masks[0]));
     } else {
-        const uint64_t m = _strtoui64(how.c_str(), nullptr, 16);
+        const uint64_t m = std::strtoull(how.c_str(), nullptr, 16);
         if (m) aff = m, ideal = low_bit(m);
     }
     if (!aff || ideal < 0) {
         NXLOG_W("sched", "render_place = %s: nothing to apply", how.c_str());
-        CloseHandle(h);
         return;
     }
-    SetThreadAffinityMask(h, static_cast<DWORD_PTR>(aff));
-    PROCESSOR_NUMBER pn{};
-    pn.Number = static_cast<BYTE>(ideal);
-    SetThreadIdealProcessorEx(h, &pn, nullptr);
-    NXLOG_I("sched", "render_place = %s: %s (tid %u) ideal processor %d -> %d, affinity %llx", how.c_str(), r.name.c_str(), r.host_tid, before, ideal_of(h),
-            (unsigned long long)aff);
-    CloseHandle(h);
+    if (!os::thread_set_affinity_by_id(r.host_tid, aff)) {
+        NXLOG_W("sched", "render_place: cannot place %s (tid %u)", r.name.c_str(), r.host_tid);
+        return;
+    }
+    os::thread_set_ideal_processor_by_id(r.host_tid, ideal);
+    NXLOG_I("sched", "render_place = %s: %s (tid %u) ideal processor %d -> %d, affinity %llx", how.c_str(), r.name.c_str(), r.host_tid, before,
+            os::thread_ideal_processor_by_id(r.host_tid), (unsigned long long)aff);
 }
 
 void placer(std::string how, bool log) {
     std::unordered_set<uint32_t> done;
     bool logged = false;
     for (int i = 0; i < 60; i++) {
-        Sleep(2000);
+        os::sleep_for_ms(2000);
         const SchedInfo si = sched_info();
         if (!si.active) return;
         const std::vector<ThreadRecord> recs = diag_threads();
@@ -105,12 +84,11 @@ void placer(std::string how, bool log) {
             logged = true;
             std::string line;
             for (const ThreadRecord& r : recs) {
-                HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, r.host_tid);
-                if (!h) continue;
+                const os::Priority prio = os::thread_priority_by_id(r.host_tid);
                 char b[96];
-                snprintf(b, sizeof b, " %s=%d/%s", r.name.c_str(), ideal_of(h), GetThreadPriority(h) == THREAD_PRIORITY_NORMAL ? "n" : std::to_string(GetThreadPriority(h)).c_str());
+                snprintf(b, sizeof b, " %s=%d/%s", r.name.c_str(), os::thread_ideal_processor_by_id(r.host_tid),
+                         prio == os::Priority::Normal ? "n" : std::to_string(static_cast<int>(prio)).c_str());
                 line += b;
-                CloseHandle(h);
             }
             NXLOG_I("sched", "host threads (name=ideal processor/priority):%s", line.c_str());
         }

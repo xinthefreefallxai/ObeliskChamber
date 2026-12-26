@@ -16,13 +16,23 @@
 // for its length: a higher priority alone does not help a thread pinned to a processor that another thread at the top normal priority (the
 // highest band is 15 in the high priority class, the same as the boost) or DPC work holds; any idle processor does. Config: [sched] starvation_guard (default on), [sched] starvation_ms (default 100, time a thread must
 // have been ready and unscheduled before it is boosted), [sched] starvation_poll_ms (default 50).
+//
+// Linux: the same guard with the system's own bookkeeping. A guest thread is "ready" when /proc/self/task/<tid>/stat says R (running or
+// runnable) and its CPU time (schedstat) has not moved since the last poll: running would have advanced it, so it waited. After the
+// same number of polls it gets the same boost: its affinity widens to the whole processor pool (any idle processor takes it) and its
+// priority goes to time critical, which on Linux needs privilege (nice -10) and is skipped without it; its yields stop handing the
+// processor over. Back to its band after 450 ms. The log line names the thread and its band, but not the competing threads or
+// programs (Windows reads those from the process list).
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <atomic>
 #include <chrono>
 #include <algorithm>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <string>
 #include <cstdint>
@@ -38,9 +48,25 @@
 #include "nxrt/gauge.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "nxrt/os/os.h"
 
 namespace nxrt::kernel {
 namespace {
+
+struct Guard {
+    std::mutex m;
+    std::condition_variable cv;
+    std::thread th;
+    bool stop = false;
+    std::atomic<uint64_t> boosts{0};
+};
+
+Guard& guard() {
+    static Guard* g = new Guard;     // never destroyed: a joinable thread must not die with the static
+    return *g;
+}
+
+#ifdef _WIN32
 
 // The parts of the NtQuerySystemInformation(SystemProcessInformation) records that are used (stable since Windows Vista, x64 layout).
 struct ThreadRec {
@@ -62,19 +88,6 @@ constexpr ULONG kStateStandby = 3;
 constexpr int kSystemProcessInformation = 5;
 
 using NtQuery = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
-
-struct Guard {
-    std::mutex m;
-    std::condition_variable cv;
-    std::thread th;
-    bool stop = false;
-    std::atomic<uint64_t> boosts{0};
-};
-
-Guard& guard() {
-    static Guard* g = new Guard;     // never destroyed: a joinable thread must not die with the static
-    return *g;
-}
 
 struct Seen {
     ULONG switches = 0;
@@ -110,7 +123,7 @@ const char* band_name(int host_prio) {
 std::string placement(const KThread& t) {
     PROCESSOR_NUMBER pn{};
     char ideal[24] = "?";
-    if (GetThreadIdealProcessorEx(static_cast<HANDLE>(t.host_handle), &pn)) std::snprintf(ideal, sizeof ideal, "%u:%u", pn.Group, pn.Number);
+    if (GetThreadIdealProcessorEx(static_cast<HANDLE>(os::thread_native_handle(static_cast<os::Thread*>(t.host_handle))), &pn)) std::snprintf(ideal, sizeof ideal, "%u:%u", pn.Group, pn.Number);
     char buf[128];
     std::snprintf(buf, sizeof buf, "host affinity 0x%llx, ideal processor %s, last ran on processor %d (at its last SVC)",
                   static_cast<unsigned long long>(t.host_affinity.load(std::memory_order_relaxed)), ideal, t.last_proc.load(std::memory_order_relaxed));
@@ -245,7 +258,7 @@ void loop(Guard* g, int poll_ms, int need_polls, bool lean, int idle_poll_ms) {
             else s.ready_polls = ready ? 1 : 0;
             if (s.ready_polls >= 1 || s.boosted) watching = true;   // ready now: poll again soon
             s.switches = r.context_switches;
-            HANDLE h = static_cast<HANDLE>(t->host_handle);
+            HANDLE h = static_cast<HANDLE>(os::thread_native_handle(static_cast<os::Thread*>(t->host_handle)));   // host_handle is an os::Thread
             if (s.boosted) {                                    // boosted: keep it for boost_polls polls, then back to its band
                 if (++s.boost_polls >= boost_polls) {
                     sched_apply(*t);                            // its band, and under strict its own processor again
@@ -279,6 +292,118 @@ void loop(Guard* g, int poll_ms, int need_polls, bool lean, int idle_poll_ms) {
         }
     }
 }
+
+#else  // Linux
+
+struct Seen {
+    uint64_t run_ns = 0;
+    int ready_polls = 0;
+    int boost_polls = 0;
+    bool boosted = false;
+};
+constexpr int kBoostMs = 450;      // a boost lasts this long (rounded up to whole polls)
+constexpr uint64_t kProgressNs = 1000000;   // less CPU time than this between two polls counts as "did not run"
+
+// State letter (R running or runnable, S sleeping ...) and CPU time of a thread of this process; false when it is gone.
+bool read_task(uint32_t tid, bool* runnable, uint64_t* run_ns) {
+    char path[64], line[512];
+    std::snprintf(path, sizeof path, "/proc/self/task/%u/schedstat", tid);
+    FILE* f = std::fopen(path, "r");
+    if (!f) return false;
+    unsigned long long run = 0, wait = 0, slices = 0;
+    const int n = std::fscanf(f, "%llu %llu %llu", &run, &wait, &slices);
+    std::fclose(f);
+    if (n < 1) return false;
+    *run_ns = run;
+    std::snprintf(path, sizeof path, "/proc/self/task/%u/stat", tid);
+    f = std::fopen(path, "r");
+    if (!f) return false;
+    const bool got = std::fgets(line, sizeof line, f) != nullptr;
+    std::fclose(f);
+    if (!got) return false;
+    const char* close = std::strrchr(line, ')');
+    *runnable = close && close[1] == ' ' && close[2] == 'R';
+    return true;
+}
+
+const char* band_name(int host_prio) {
+    switch (static_cast<os::Priority>(host_prio)) {
+        case os::Priority::TimeCritical: return "time critical";
+        case os::Priority::Highest: return "highest";
+        case os::Priority::AboveNormal: return "above normal";
+        case os::Priority::Normal: return "normal";
+        case os::Priority::BelowNormal: return "below normal";
+        case os::Priority::Lowest: return "lowest";
+        default: return "?";
+    }
+}
+
+void loop(Guard* g, int poll_ms, int need_polls, bool lean, int idle_poll_ms) {
+    log_set_thread_name("starve-guard");
+    os::thread_set_priority(os::Priority::Highest);   // it should run when everything else is starved (needs privilege here)
+    std::unordered_map<uint32_t, Seen> seen;          // by host thread id
+    const int boost_polls = std::max(1, (kBoostMs + poll_ms - 1) / poll_ms);
+    uint64_t last_line_ms = 0, quiet = 0;
+    bool watching = true;                             // lean: some guest thread was ready without progress at the last poll (or a boost runs)
+    const uint64_t freq = os::time_frequency();
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(g->m);
+            const int wait_ms = lean && !watching ? idle_poll_ms : poll_ms;
+            if (g->cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [g] { return g->stop; })) return;
+        }
+        watching = false;
+        for (const std::shared_ptr<KThread>& t : threads()) {
+            if (!t->started || t->exited || !t->host_handle || !t->host_tid) continue;
+            Seen& s = seen[t->host_tid];
+            bool runnable = false;
+            uint64_t run_ns = 0;
+            if (!read_task(t->host_tid, &runnable, &run_ns)) {
+                s = Seen{};
+                continue;
+            }
+            const bool waited = runnable && run_ns - s.run_ns < kProgressNs && run_ns >= s.run_ns;
+            if (waited) s.ready_polls++;
+            else s.ready_polls = runnable ? 1 : 0;
+            if (s.ready_polls >= 1 || s.boosted) watching = true;   // ready now: poll again soon
+            s.run_ns = run_ns;
+            os::Thread* h = static_cast<os::Thread*>(t->host_handle);
+            if (s.boosted) {                                    // boosted: keep it for boost_polls polls, then back to its band
+                if (++s.boost_polls >= boost_polls) {
+                    sched_apply(*t);                            // its band and its own processors again
+                    t->aged = false;
+                    s.boosted = false;
+                    s.ready_polls = 0;
+                }
+            } else if (s.ready_polls >= need_polls) {
+                const SchedInfo si = sched_info();
+                if (si.active && si.pool) {                     // any idle processor of the pool
+                    os::thread_set_affinity(h, si.pool);
+                    t->host_affinity.store(si.pool, std::memory_order_relaxed);
+                }
+                os::thread_set_priority(h, os::Priority::TimeCritical);   // refused without privilege: the affinity is the remedy
+                t->aged = true;                                 // its yields keep the processor while it is aged
+                s.boosted = true;
+                s.boost_polls = 0;
+                const uint64_t n = ++g->boosts;
+                const uint64_t now_ms = os::time_ticks() / (freq / 1000);
+                if (now_ms - last_line_ms >= 1000) {            // every boost names its starver, at most one line per second
+                    last_line_ms = now_ms;
+                    if (quiet) NXLOG_W("sched", "(%llu more starvation boosts since the last line)", static_cast<unsigned long long>(quiet));
+                    quiet = 0;
+                    NXLOG_W("sched", "starved: %s (console cores 0x%llx, band %s; host affinity 0x%llx, last ran on processor %d) was ready for %d ms "
+                            "without running: boosted for %d ms (boost %llu)", t->name.c_str(), static_cast<unsigned long long>(t->core_mask),
+                            band_name(sched_host_priority(t->prio)), static_cast<unsigned long long>(t->host_affinity.load(std::memory_order_relaxed)),
+                            t->last_proc.load(std::memory_order_relaxed), (s.ready_polls - 1) * poll_ms, kBoostMs, static_cast<unsigned long long>(n));
+                } else {
+                    ++quiet;
+                }
+            }
+        }
+    }
+}
+
+#endif
 
 }  // namespace
 

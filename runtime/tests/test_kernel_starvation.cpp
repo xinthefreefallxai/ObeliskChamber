@@ -17,6 +17,7 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
 #include "nxrt/memory.h"
+#include "nxrt/os/thread.h"
 #include "nxrt/svc.h"
 #include "test_framework.h"
 
@@ -84,7 +85,7 @@ NXTEST(boosts_a_lowest_band_thread_that_other_programs_starve) {
     Sleep(200);
     REQUIRE(k::thread_start(h) == k::kOk);
     auto t = k::handle_as<k::KThread>(h);
-    HANDLE host = static_cast<HANDLE>(t->host_handle);
+    HANDLE host = static_cast<HANDLE>(nxrt::os::thread_native_handle(static_cast<nxrt::os::Thread*>(t->host_handle)));
     Sleep(3000);
     const uint64_t without = cpu_ms(host);               // no guard yet: the hogs outrank the lowest band
     const uint64_t boosts0 = k::starvation_boosts();

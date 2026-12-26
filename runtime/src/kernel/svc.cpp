@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SVC table and dispatcher (see include/nxrt/svc.h). Dispatch pattern from SuperMarioWonderRecomp runtime/src/kernel.cpp (MIT).
 #include "nxrt/svc.h"
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include "nxrt/tl_counts.h"
 
 #include <algorithm>
@@ -24,6 +26,8 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
+#include "nxrt/os/thread.h"
+#include "nxrt/os/time.h"
 #include "nxrt/tt.h"
 
 namespace nxrt {
@@ -206,7 +210,7 @@ struct GameSvcTimer {
         if (number >= 0x21 && number <= 0x23) hitch_phase_add(kHpGameIpc, d);   // SendSyncRequest(WithUserBuffer), SendAsyncRequestWithUserBuffer
         else if (is_wait()) {
             hitch_phase_add(kHpGameWait, d);
-            static const uint64_t one_ms = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<uint64_t>(f.QuadPart / 1000); }();
+            static const uint64_t one_ms = os::time_frequency() / 1000;
             if (sp && d >= one_ms) {
                 uint64_t site[2] = {0, 0};
                 wait_site_of(lr, fp, sp, site);
@@ -222,7 +226,11 @@ void svc_set_busy_hook(void (*fn)()) { g_busy_hook.store(fn, std::memory_order_r
 
 void svc_dispatch(::Ctx* c, uint32_t number, uint64_t pc) {
     GameSvcTimer game_timer(number, c);
+#ifdef _WIN32
     if (kernel::KThread* self = kernel::current_thread()) self->last_proc.store(static_cast<int>(GetCurrentProcessorNumber()), std::memory_order_relaxed);   // the starvation line
+#else
+    if (kernel::KThread* self = kernel::current_thread()) self->last_proc.store(os::thread_current_cpu(), std::memory_order_relaxed);
+#endif
     if (auto fn = g_busy_hook.load(std::memory_order_relaxed)) fn();
     if (tt::detail::svc_every.load(std::memory_order_relaxed)) tt::detail::on_svc(c);      // test tooling: frame_source = svc:N
     SvcHandler h = svc_handler(number);

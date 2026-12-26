@@ -27,6 +27,7 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
+#include "nxrt/os/thread.h"
 #include "nxrt/runtime.h"
 #include "nxrt/svc.h"
 #include "test_framework.h"
@@ -172,6 +173,9 @@ bool has_line(const std::vector<LogLine>& v, const std::string& needle, int leve
         if (l.text.find(needle) != std::string::npos && (level < 0 || static_cast<int>(l.level) == level)) return true;
     return false;
 }
+
+// The Win32 handle of a guest thread's host thread (KThread::host_handle is an os::Thread).
+HANDLE host_of(const k::KThread& t) { return static_cast<HANDLE>(nxrt::os::thread_native_handle(static_cast<nxrt::os::Thread*>(t.host_handle))); }
 
 // Console-model helpers.
 int bit_of(uint64_t m) { return m ? __builtin_ctzll(m) : -1; }
@@ -713,7 +717,7 @@ NXTEST(console_core_placement) {
         auto t = thread_of(hs[core]);
         REQUIRE(t);
         GROUP_AFFINITY ga{};
-        CHECK(GetThreadGroupAffinity(static_cast<HANDLE>(t->host_handle), &ga) != 0);
+        CHECK(GetThreadGroupAffinity(host_of(*t), &ga) != 0);
         CHECK_EQ(ga.Group, 0);
         CHECK_EQ(static_cast<uint64_t>(ga.Mask), si.host_masks[core]);
     }
@@ -752,7 +756,7 @@ NXTEST(core_mask_0x3_stays_on_cores_0_and_1) {
     auto t = thread_of(h);
     REQUIRE(t);
     GROUP_AFFINITY ga{};
-    GetThreadGroupAffinity(static_cast<HANDLE>(t->host_handle), &ga);
+    GetThreadGroupAffinity(host_of(*t), &ga);
     CHECK_EQ(static_cast<uint64_t>(ga.Mask), si.host_masks[0] | si.host_masks[1]);
     CHECK(join_guest(h, "mask3"));
     const int ok0 = bit_of(si.host_masks[0]), ok1 = bit_of(si.host_masks[1]);
@@ -790,7 +794,7 @@ NXTEST(set_core_mask_moves_running_thread) {
     auto t = thread_of(h);
     REQUIRE(t);
     GROUP_AFFINITY ga{};
-    GetThreadGroupAffinity(static_cast<HANDLE>(t->host_handle), &ga);
+    GetThreadGroupAffinity(host_of(*t), &ga);
     CHECK_EQ(static_cast<uint64_t>(ga.Mask), si.host_masks[2]);
     CHECK(join_guest(h, "mover"));
 
@@ -844,7 +848,7 @@ NXTEST(started_thread_win32_priority_follows_bands) {
     for (int i = 0; i < 6; i++) {
         auto t = thread_of(hs[i]);
         if (!t || !t->host_handle) continue;
-        const int got = GetThreadPriority(static_cast<HANDLE>(t->host_handle));
+        const int got = GetThreadPriority(host_of(*t));
         CHECK_EQ(got, k::sched_host_priority(prios[i]));
         if (k::sched_info().active) CHECK_EQ(got, band_active(prios[i] - 28));
     }
@@ -852,7 +856,7 @@ NXTEST(started_thread_win32_priority_follows_bands) {
     auto t0 = thread_of(hs[0]);
     if (t0) {
         CHECK(k::thread_set_priority(*t0, 28 + 17));
-        CHECK_EQ(GetThreadPriority(static_cast<HANDLE>(t0->host_handle)), k::sched_host_priority(28 + 17));
+        CHECK_EQ(GetThreadPriority(host_of(*t0)), k::sched_host_priority(28 + 17));
     }
     g_release = true;
     for (int i = 0; i < 6; i++)
@@ -879,7 +883,7 @@ NXTEST(config_switch_console_cores) {
     auto t = thread_of(h);
     REQUIRE(t);
     GROUP_AFFINITY ga{};
-    GetThreadGroupAffinity(static_cast<HANDLE>(t->host_handle), &ga);
+    GetThreadGroupAffinity(host_of(*t), &ga);
     CHECK_EQ(static_cast<uint64_t>(ga.Mask), static_cast<uint64_t>(proc));
     g_release = true;
     CHECK(join_guest(h, "unpinned"));
