@@ -48,12 +48,29 @@ thread_local char t_name[64] = {};
 // log_flush and log_shutdown write everything queued and the line itself on the calling thread, in order, so a crash report is complete.
 // Warnings are queued too but the writer flushes at once. g_fmu orders the file: the writer and the synchronous paths take it, then take
 // the queue (g_qmu), so lines stay in the order they were logged. Read once at the first line.
-std::recursive_mutex g_fmu;                // the file writes (recursive: a crash inside fwrite may log again on the same thread)
-std::mutex g_qmu;
-std::condition_variable g_qcv;
-std::vector<std::string> g_queue;          // formatted lines, newline included
+//
+// The writer is a detached thread that outlives main: when main returns, the C runtime destroys statics while it may still be inside
+// writer_loop, and a queue freed under it corrupted the heap at exit (CI: the mod_panels group, which logs an Info line just before
+// returning, ended with 0xC0000374 or an access violation after its test had passed). So the queue, its locks and the file lock are never
+// destroyed (NoDestroy), and at exit (log_at_exit, registered when the writer starts) the queue is written out on the exiting thread and
+// the writer stops touching the file before the C runtime closes it.
+template <class T>
+union NoDestroy {
+    T v;
+    constexpr NoDestroy() : v() {}   // constant initialization where T allows it (std::mutex, std::vector), as before
+    ~NoDestroy() {}
+};
+NoDestroy<std::recursive_mutex> g_fmu_store;
+NoDestroy<std::mutex> g_qmu_store;
+NoDestroy<std::condition_variable> g_qcv_store;
+NoDestroy<std::vector<std::string>> g_queue_store;
+std::recursive_mutex& g_fmu = g_fmu_store.v;      // the file writes (recursive: a crash inside fwrite may log again on the same thread)
+std::mutex& g_qmu = g_qmu_store.v;
+std::condition_variable& g_qcv = g_qcv_store.v;
+std::vector<std::string>& g_queue = g_queue_store.v;   // formatted lines, newline included
 bool g_queue_flush = false;                // a queued warning: the writer flushes after this batch
 bool g_writer_started = false;
+std::atomic<bool> g_exiting{false};        // the process is exiting: the writer has stopped, every line is written synchronously
 int g_async = -1;                          // -1: not read yet
 
 // [log] repeat_limit (default 30; env NXRT_LOG_REPEAT_LIMIT; 0 = off): at most this many Info / Debug / Trace lines from one call site
@@ -94,7 +111,11 @@ void writer_loop() {
             std::unique_lock<std::mutex> q(g_qmu);
             g_qcv.wait(q, [] { return !g_queue.empty(); });
         }
-        std::lock_guard<std::recursive_mutex> f(g_fmu);
+        std::unique_lock<std::recursive_mutex> f(g_fmu);
+        if (g_exiting.load(std::memory_order_acquire)) {   // log_at_exit has written the queue and owns the file now
+            f.unlock();
+            for (;;) os::sleep_for_ms(0xFFFFFFFFu);   // parked, not returning: no thread exit running beside the static destructors
+        }
         bool flush;
         {
             std::lock_guard<std::mutex> q(g_qmu);
@@ -109,7 +130,37 @@ void writer_loop() {
     }
 }
 
-bool async_on() { return g_async > 0; }   // g_mu held
+// atexit: waits for the writer's batch in progress (g_fmu), writes what is queued, and stops the writer, all before the C runtime
+// closes the file and runs the static destructors. The locks are only tried, for up to about a second: when this runs from a DLL's
+// unload, ExitProcess has already ended the other threads, and one may have died holding a lock (there is no race left to stop then).
+void log_at_exit() {
+    auto try_for = [](auto& m) {
+        for (int i = 0; i < 100; ++i) {
+            if (m.try_lock()) return true;
+            os::sleep_for_ms(10);
+        }
+        return false;
+    };
+    // g_mu first (the order logf takes them): a line that chose the queue before g_exiting is set is in it before the drain below
+    const bool have_log = try_for(g_mu);
+    const bool have_file = try_for(g_fmu);
+    g_exiting.store(true, std::memory_order_release);
+    if (!have_file) {   // the writer is stuck in a write for over a second: what it still had queued is lost
+        if (have_log) g_mu.unlock();
+        return;
+    }
+    if (try_for(g_qmu)) {
+        std::vector<std::string> batch;
+        batch.swap(g_queue);
+        g_queue_flush = false;
+        g_qmu.unlock();
+        write_lines_locked(batch, true);
+    }
+    g_fmu.unlock();
+    if (have_log) g_mu.unlock();
+}
+
+bool async_on() { return g_async > 0 && !g_exiting.load(std::memory_order_acquire); }   // g_mu held
 
 struct Resolved {
     std::string path;
@@ -385,6 +436,7 @@ void log_text(LogLevel l, const char* tag, const char* site, const char* text) {
             }
             if (!g_writer_started) {
                 g_writer_started = true;
+                std::atexit(log_at_exit);
                 std::thread(writer_loop).detach();
             }
             g_qcv.notify_one();

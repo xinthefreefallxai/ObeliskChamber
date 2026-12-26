@@ -142,6 +142,10 @@ struct DeviceFeatures {
     bool gpu_checkpoints = false;             // VK_NV_device_diagnostic_checkpoints, enabled by [gfx] gpu_checkpoints (nvn_checkpoints.cpp)
     bool buffer_marker_amd = false;           // VK_AMD_buffer_marker, enabled by [gfx] gpu_checkpoints where the NVIDIA extension is missing (#157)
     bool buffer_float32_atomic_add = false;   // VK_EXT_shader_atomic_float: shaderBufferFloat32AtomicAdd (OpAtomicFAddEXT on storage buffers)
+    // AMD only (vk_device.cpp): the features FSR 4's shaders declare are enabled: cooperativeMatrix, shaderFloat8 and
+    // shaderFloat8CooperativeMatrix, and cooperativeMatrixConversions where the driver lists VK_NV_cooperative_matrix2. [upscale]
+    // fsr_version = auto asks for FSR 4 only with this (temporal_ffx.cpp).
+    bool fsr4_shader_features = false;
     bool debug_labels = false;            // VK_EXT_debug_utils is enabled on the instance (command buffer labels)
     bool occlusion_query = false, occlusion_query_precise = false, pipeline_statistics_query = false;
     bool sparse_binding = false, sparse_residency_image2d = false, sparse_residency_image3d = false, sparse_residency_aliased = false;
@@ -425,6 +429,17 @@ public:
     void capture_next_frame(std::vector<uint8_t>* rgba, uint32_t* width, uint32_t* height);
     // True while a screenshot or a frame capture is requested and has not been taken yet (safe from any thread).
     bool capture_pending() const;
+    // As request_screenshot, but only when no screenshot or frame capture is requested or in progress (checked and set under one
+    // lock); false leaves the slot alone. nxp.capture uses it so it never replaces the player's or the game's screenshot.
+    // hdr_extras false: with HDR output only the PNG is written (no .hdrmap.png and .pfm beside it; the player's screenshot key).
+    bool request_screenshot_if_idle(const std::string& png_path, bool hdr_extras = true);
+    // Called once per request_screenshot() path: on the PNG writer thread when the write finished (ok: the PNG exists) or failed,
+    // on the render thread when the frame could not be captured, or on the requester's thread when a later request replaced it
+    // before it was taken (not ok). From EmblemWeave by XiØN (commit 2edf96c, GPL-3.0-or-later), extended here.
+    void set_capture_done_hook(std::function<void(bool ok, const std::string& path)> hook);
+    // A second completion hook, called the same way after the first one: the player's screenshot key (play mode). Each hook is called
+    // for every path and keeps only its own.
+    void set_player_capture_done_hook(std::function<void(bool ok, const std::string& path)> hook);
 
     RendererStats stats() const;
     void wait_idle();
@@ -435,8 +450,17 @@ private:
     Impl* impl_ = nullptr;
 };
 
+// nxp.capture (nxrt/mod_nxp.h): binds the runtime's capture service to this renderer, so a code mod can ask for the presented frame
+// as a PNG with a request id and a status. One renderer per process; while unbound the service offers no capture interface.
+// nxp_render_bind_renderer binds nxp.graphics (output size and kind). Both from EmblemWeave by XiØN (commit 2edf96c, GPL-3.0-or-later).
+void nxp_capture_bind_renderer(Renderer* renderer);
+void nxp_render_bind_renderer(Renderer* renderer);
+void nxp_capture_unbind_renderer(Renderer* renderer);
+
 // ---- image helpers (PNG through SDL3, no extra dependency) --------------------------------------------------------------
 bool save_png_rgba(const std::string& path, const uint8_t* rgba, uint32_t w, uint32_t h);
+// Waits (at most 15 s) until every screenshot requested with Renderer::request_screenshot is on disk (they are written on a worker).
+void wait_screenshot_writes();
 bool load_png_rgba(const std::string& path, std::vector<uint8_t>* rgba, uint32_t* w, uint32_t* h);
 struct ImageDiff {
     uint32_t width = 0, height = 0;

@@ -7,6 +7,9 @@
 // resolver after releasing it, so a resolver may not assume the lock is held.
 #include "nxrt/mod_interfaces.h"
 
+#include "nxrt/log.h"
+#include "nxrt/mod_nxp.h"
+
 #include <cstring>
 
 namespace nxrt::nxmod {
@@ -94,6 +97,20 @@ InterfaceRegistry& interfaces() {
         auto* r = new InterfaceRegistry;
         r->add_resolver(kNativeApi, kNativeApiVersion,
                         [](const void* context, void*) { return context; });
+        // The shared optional NXP interfaces (nxrt/mod_nxp.h; Trinity's include/nxp/nxp.h), as EmblemWeave serves them (ported from
+        // EmblemWeave by XiØN, commit 2edf96c, GPL-3.0-or-later). nxp.host, nxp.input, nxp.render, nxp.notice and nxp.graphics are
+        // always present; nxp.capture answers only while play mode has a renderer bound (not in nxmod_early). nxp.notice is
+        // the NXP bridge (its calls are attributed to "nxp"); NxModApi::notice (version 7) keeps the calling mod's name.
+        namespace nxp = ::nxrt::nxmod::nxp;
+        r->add_resolver(nxp::kHostName, nxp::kVersion, [](const void*, void*) -> const void* { return nxp::host_table(); });
+        r->add_resolver(nxp::kInputName, nxp::kVersion, [](const void*, void*) -> const void* { return nxp::input_table(); });
+        r->add_resolver(nxp::kCaptureName, nxp::kVersion, [](const void*, void*) -> const void* { return nxp::capture_table(); });
+        r->add_resolver(nxp::kRenderName, nxp::kVersion, [](const void*, void*) -> const void* { return nxp::render_table(); });
+        r->add_resolver(nxp::kNoticeName, nxp::kVersion, [](const void*, void*) -> const void* { return nxp::notice_table(); });
+        r->add_resolver(nxp::kGraphicsName, nxp::kVersion, [](const void*, void*) -> const void* { return nxp::graphics_table(); });
+        // One line as the table is built, so a start-up log names the optional interfaces this build serves.
+        NXLOG_I("mods", "host interfaces: %s, %s, %s, %s, %s, %s (v%u)", nxp::kHostName, nxp::kInputName, nxp::kCaptureName,
+                nxp::kRenderName, nxp::kNoticeName, nxp::kGraphicsName, nxp::kVersion);
         return r;
     }();
     return *registry;

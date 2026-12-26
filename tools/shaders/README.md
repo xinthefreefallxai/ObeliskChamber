@@ -215,11 +215,20 @@ replaces that module, so none of them run in the port. Make the list on the test
 it there with the corpus. Shaders whose results legitimately change from run to run (`--may-vary h1,h2`), such as a float sum built
 by atomics in completion order (ef6da91d) or a suspected race (77e4809e), are reported `varies` instead of `nondeterministic`.
 
+### Rounding modes (translator 6)
+
+`.RZ`, `.RM` and `.RP` on FADD, FMUL, FFMA, I2F/I2FP and conversions to half are honoured. Vulkan has no rounding mode per arithmetic
+instruction, so `AmpereEmit.cs` takes the nearest result and moves it one unit when its exact error (fused multiply-add, or TwoSum)
+says the mode wants the neighbour. The perspective pair `(input * w) * (1 / w)` is folded back to the input together with its rounding.
+Known gaps: results below the smallest normal float (and FFMA products or results near it), and FFMA products that overflow before the
+addend brings them back, can be one unit off; a GPU that flushes denormals can miss a step in some near-cancelling sums.
+`nxrt_shader_verify` shows large differences against translator 5 on its huge seeded angles: one unit of the angle is another sine there.
+
 ### After a translator update
 
 - **Lighting edit** (`lighting_edit.py`): the edit is reviewed against the TESTED SHA-256 of the translated module. When a translator
   change gives that shader a new SHA-256, the exact edits (`probes`, `fake_loops`) are redone on the new module and written only if
-  `nxrt_shader_verify` (8 seeds with `--finite`: no inf/NaN or huge inputs, since the probes edit skips weight-0 probes where the plain shader computes 0 x inf; plain new module as A, edited as B) passes; `sun_shadows` (not exact) needs a new review, so only the exact edits are written then (fake_loops changes the loops, which the verifier cannot compare). Otherwise the
+  `nxrt_shader_verify` (8 seeds with `--finite`: no inf/NaN or huge inputs, since the probes edit skips weight-0 probes where the plain shader computes 0 x inf; plain new module as A, edited as B) passes; `sun_shadows` (not exact) needs a new review and TESTED hash, so only the exact edits are written then (fake_loops changes the loops, which the verifier cannot compare; it stays tied to `_FAKE_LOOPS_SHA`, the one module its loop ids were read from). Otherwise the
   shader stays plain and `edit.json` names why under `left_alone`. The release package carries the checker in `tools/shaders/bin` when
   `make-release.ps1` finds `nxrt_shader_verify.exe` in the runtime DLL's build folder.
 - **Every shader** (`translator_regress.py`): `--old` (the cache's `spirv` folder from the old translator) against `--new` (the same

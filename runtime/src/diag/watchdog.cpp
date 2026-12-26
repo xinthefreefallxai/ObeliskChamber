@@ -337,6 +337,7 @@ struct Control {
     uint32_t poll_ms = 250;
     std::string report_path;   // "" = no file
     std::string request_path;  // <exe dir>\dump_threads
+    std::string dump_base;     // [diag] minidump: the freeze dump's path without ".dmp"; "" = switch off
     void (*on_fire)(const char* dump, void* user) = nullptr;
     void* user = nullptr;
 };
@@ -399,6 +400,8 @@ void run_loop(Control* c) {
                 runlog_event("freeze", ev);
             }
             std::string text = emit_dump(c->report_path, header);
+            // [diag] minidump: every thread as it stands at the freeze (before the second sample's wait)
+            if (!c->dump_base.empty()) minidump_write(c->dump_base.c_str(), nullptr, 0, "watchdog");
             // [diag] freeze_resample_s: a second dump after that many seconds, so a stalled thread (same place) can be told from a busy one
             const double resample = config_get_double("diag", "freeze_resample_s", 0.0);
             if (resample > 0 && g_frames.load(std::memory_order_relaxed) == frames) {
@@ -432,6 +435,7 @@ void watchdog_start(const WatchdogOptions& opt) {
     c.poll_ms = opt.poll_ms ? opt.poll_ms : 1;
     c.report_path = opt.report_path ? std::string(opt.report_path) : default_report_path(exe);
     c.request_path = exe_dir(exe) + kRequestName;
+    c.dump_base = minidump_enabled() ? minidump_base(c.report_path, "_freeze") : std::string();
     c.on_fire = opt.on_fire;
     c.user = opt.user;
     {

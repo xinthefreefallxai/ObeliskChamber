@@ -8,13 +8,18 @@
 //   * Mods: the RomFS mods under [fs] mods (installed_mods(), services_internal.h) are laid over that image (LayeredFS style).
 //   * Add-on content: OpenDataStorageByDataId serves the RomFS of the DLC the player supplied from their own dump ([aoc] dir, default
 //     game/dlc; installed_aoc() in services_internal.h).
-//   * SD card, game card, BIS: absent (the results of a console without them).
+//   * SD card: OpenSdCardFileSystem serves the folder [fs] sd_card_dir (default sdmc, relative to the working directory) as a plain,
+//     unjournalled file system, and IsSdCardInserted / IsSdCardAccessible answer yes, as Eden and yuzu do with their sdmc folder
+//     (mods that keep their own files on the SD card, such as Chore-Less's saved looks, need it). [fs] sd_card = false goes back to a
+//     console without one. Save data on the SD card (space ids 2 and 4) stays absent: the game keeps its saves in the system space.
+//   * Game card, BIS: absent (the results of a console without them).
 // Command ids, argument layouts: Switchbrew "Filesystem services", ScarletNX fs.swipc (GPL-3.0-or-later), Ryujinx IFileSystemProxy (MIT).
 // The commit/recovery design is smo-recomp runtime/fs/nnfs.c (GPL-3.0), see fs_volume.h.
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
 #include <atomic>
 #include <chrono>
 #include <algorithm>
+#include <cctype>
 #include <cwctype>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +28,9 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#ifndef _WIN32
+#include <strings.h>
+#endif
 
 #include "fs_romfs.h"
 #include "nxrt/boot_timeline.h"
@@ -46,8 +54,21 @@ using ipc::Response;
 using ipc::Service;
 using fs::Volume;
 
+// strcmp ignoring the case of ASCII letters.
+int cmp_nocase(const char* a, const char* b) {
+#ifdef _WIN32
+    return _stricmp(a, b);
+#else
+    return strcasecmp(a, b);
+#endif
+}
+
 constexpr size_t kPathBuf = 0x301;
 constexpr uint32_t kUnsupportedWrite = fs::rc::kReadOnlyFileSystem;
+
+// [fs] sd_card (default on, mod parity with Eden's sdmc folder) and [fs] sd_card_dir.
+bool sd_card_on() { return config_get_bool("fs", "sd_card", true); }
+std::string sd_card_dir() { return config_get_str("fs", "sd_card_dir", "sdmc"); }
 
 // ---- process-wide state ---------------------------------------------------------------------------------------------------------
 
@@ -154,15 +175,27 @@ SaveMeta read_meta(const std::string& key) {
     }
     return m;
 }
-void write_meta(const std::string& key, const SaveMeta& m) {
+// True when the .meta file holds `m` (written to a temp file and renamed over it); false, logged, with the old file left as it was.
+bool write_meta(const std::string& key, const SaveMeta& m) {
     std::error_code ec;
     stdfs::create_directories(meta_of(key).parent_path(), ec);
     const stdfs::path tmp(meta_of(key).string() + ".tmp");
+    bool written = false;
     {
         std::ofstream out(tmp, std::ios::trunc);
         out << "size=" << m.size << "\njournal=" << m.journal << "\nowner=" << std::hex << m.owner << std::dec << "\nattr=" << m.attr_hex << "\n";
+        out.flush();
+        written = static_cast<bool>(out);
     }
-    stdfs::rename(tmp, meta_of(key), ec);
+    ec.clear();
+    if (written) stdfs::rename(tmp, meta_of(key), ec);
+    if (!written || ec) {
+        NXLOG_E("fs", "save data %s: cannot write %s (%s)", key.c_str(), meta_of(key).string().c_str(), written ? ec.message().c_str() : "write failed");
+        std::error_code rm;
+        stdfs::remove(tmp, rm);
+        return false;
+    }
+    return true;
 }
 
 bool save_exists(const std::string& key) {
@@ -181,7 +214,8 @@ uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t 
     m.journal = journal;
     m.owner = owner ? owner : profile().save_data_owner_id;
     m.attr_hex = hex_of(a.raw, 0x40);
-    write_meta(key, m);
+    // Without its .meta the save does not exist (save_exists): the game is told it failed, not that it was made (outside review, Dec 2026)
+    if (!write_meta(key, m)) return fs::rc::kGenericFailure;
     std::lock_guard<std::mutex> lk(st().mu);
     st().ids[save_id_of(key)] = key;
     NXLOG_I("fs", "save data created: %s (%lld bytes, journal %lld)", key.c_str(), static_cast<long long>(size), static_cast<long long>(journal));
@@ -483,7 +517,7 @@ bool has_exefs_patches(const RomfsMod& m) {
 }
 
 // What the last Set up did with each mod's exefs patches: <[fs] exefs>/exefs_mods.txt (fefw_build.py write_exefs_record), lines
-// "applied<TAB>mod", "left out<TAB>mod<TAB>why", "not used<TAB>mod". Empty when the file is missing (no Set up since, or no patches).
+// "applied<TAB>mod[<TAB>notes]", "left out<TAB>mod<TAB>why", "not used<TAB>mod". Empty when the file is missing (no Set up since, or no patches).
 std::map<std::string, std::pair<std::string, std::string>> exefs_record() {
     std::map<std::string, std::pair<std::string, std::string>> out;
     const std::string dir = config_get_str("fs", "exefs", "");
@@ -511,12 +545,49 @@ void log_exefs_patches(const RomfsMod& m, const std::map<std::string, std::pair<
         NXLOG_I("mods", "%s: exefs files other than .ips / .ips32 / .pchtxt patches and DLLs are not used", m.name.c_str());
     else if (it == rec.end())
         NXLOG_W("mods", "%s: exefs patches are not in this build (Set up applies them, not the start-up): press Set up to apply them", m.name.c_str());
+    else if (it->second.first == "applied" && !it->second.second.empty())   // notes about lines read as Eden reads them ([mods] patch_rules)
+        NXLOG_W("mods", "%s: exefs patches applied by Set up, with notes: %s", m.name.c_str(), it->second.second.c_str());
     else if (it->second.first == "applied")
         NXLOG_I("mods", "%s: exefs patches applied by Set up", m.name.c_str());
     else if (it->second.first == "left out")
         NXLOG_W("mods", "%s: exefs patches left out by the last Set up: %s", m.name.c_str(), it->second.second.c_str());
+    else if (!it->second.second.empty())   // "not used" with notes: e.g. a pchtxt with no @enabled line, read as Eden reads it
+        NXLOG_W("mods", "%s: no exefs patch line applies to this main: %s", m.name.c_str(), it->second.second.c_str());
     else
         NXLOG_I("mods", "%s: exefs patches are for another version of the game (none for this main)", m.name.c_str());
+}
+
+// The overlays and romfs_ext of `mods`, given in the order they are laid (the winner of a clash last). Within one mod, romfs/ wins over
+// romfslite/ (Eden lays romfs, then romfslite, first layer wins: file_sys/patch_manager.cpp ApplyLayeredFS); the later overlay
+// replaces, so romfslite goes first. romfs_ext/ is added in the same order, so of two .ips for one file the one of the mod whose files
+// win is used, as Eden's layered romfs_ext folder does.
+std::shared_ptr<fs::RomfsExt> lay_mods(const std::vector<RomfsMod>& mods, std::vector<std::string>& overlays) {
+    std::string case_mode = config_get_str("fs", "mod_name_case", "ignore");
+    for (char& c : case_mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    auto ext = std::make_shared<fs::RomfsExt>(case_mode == "exact");
+    for (const RomfsMod& m : mods) {
+        if (!m.romfslite.empty()) overlays.push_back(m.romfslite);
+        if (!m.romfs.empty()) overlays.push_back(m.romfs);
+        if (!m.romfs_ext.empty()) {
+            const auto n = ext->add(m.romfs_ext, m.name);
+            NXLOG_I("mods", "%s: romfs_ext from %s: %zu stub(s) removing files or folders, %zu .ips patch(es) of files", m.name.c_str(),
+                    m.romfs_ext.c_str(), n.first, n.second);
+        }
+    }
+    return ext;
+}
+
+// The name a mod has inside its title folder: "contents/<id>/X" and "<id>/X" give "X", others their own name. Eden sorts a title's
+// mod folders by that name (load/<title id>/<name>).
+std::string mod_name_in_title(const std::string& name) {
+    size_t from = 0;
+    for (size_t at = 0; at <= name.size();) {
+        const size_t slash = std::min(name.find('/', at), name.size());
+        const std::string seg = name.substr(at, slash - at);
+        if (seg.size() == 16 && std::all_of(seg.begin(), seg.end(), [](unsigned char c) { return std::isxdigit(c) != 0; })) from = slash + 1;
+        at = slash + 1;
+    }
+    return from >= name.size() ? name : name.substr(from);
 }
 
 std::shared_ptr<fs::RomfsImage> rom_image() {
@@ -528,32 +599,59 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
     const std::string dir = romfs_dir();
     std::vector<std::string> overlays;
     const auto record = exefs_record();
-    std::vector<std::pair<std::string, std::string>> romfs_mods;   // (name, host folder)
+    std::vector<RomfsMod> romfs_mods;   // mods with romfs/, romfslite/ or romfs_ext/
     for (const RomfsMod& m : installed_mods()) {
         if (m.has_exefs && has_exefs_patches(m)) log_exefs_patches(m, record);
-        if (!m.romfs.empty()) {
-            NXLOG_I("mods", "%s: RomFS from %s", m.name.c_str(), m.romfs.c_str());
-            romfs_mods.emplace_back(m.name, m.romfs);
-        }
+        if (!m.romfs.empty()) NXLOG_I("mods", "%s: RomFS from %s", m.name.c_str(), m.romfs.c_str());
+        if (!m.romfslite.empty()) NXLOG_I("mods", "%s: romfslite from %s (under its romfs/, as on Eden)", m.name.c_str(), m.romfslite.c_str());
+        if (!m.romfs.empty() || !m.romfslite.empty() || !m.romfs_ext.empty()) romfs_mods.push_back(m);
     }
     // [fs] mod_priority: which mod's file is used when two mods have the same path. first (default): as Eden and the yuzu family
     // (file_sys/patch_manager.cpp: mod folders sorted by name bytes, the first layer that has the file wins), so a pack tested
     // there gets the same files. last: the mod sorted last (ignoring case) wins, as before. Overlays are laid over each other in
     // order with the later replacing, so for first they are laid in reverse byte order.
     const std::string prio = config_get_str("fs", "mod_priority", "first");
-    if (prio != "last") {
-        if (prio != "first") NXLOG_W("mods", "[fs] mod_priority = %s: not first or last, first is used", prio.c_str());
-        std::sort(romfs_mods.begin(), romfs_mods.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
-    }
+    if (prio != "last" && prio != "first") NXLOG_W("mods", "[fs] mod_priority = %s: not first or last, first is used", prio.c_str());
+    // sorted by the name inside the title folder (mods/contents/<id>/X and mods/<id>/X sort as X, as Eden's load/<id>/X), then the
+    // whole path, the same key as the DLC mods below and Set up (fefw_build.py mod_sort_key)
+    std::stable_sort(romfs_mods.begin(), romfs_mods.end(), [&](const RomfsMod& x, const RomfsMod& y) {
+        const std::string nx = mod_name_in_title(x.name), ny = mod_name_in_title(y.name);
+        if (prio == "last") {
+            const int c = cmp_nocase(nx.c_str(), ny.c_str());
+            return c != 0 ? c < 0 : cmp_nocase(x.name.c_str(), y.name.c_str()) < 0;
+        }
+        return nx != ny ? nx > ny : x.name > y.name;
+    });
     if (romfs_mods.size() > 1)
         NXLOG_I("mods", "RomFS mods: where two have the same file, the %s ([fs] mod_priority = %s)",
                 prio == "last" ? "one sorted last (ignoring case) wins" : "one sorted first (by name bytes) wins, as on Eden",
                 prio == "last" ? "last" : "first");
-    for (const auto& m : romfs_mods) overlays.push_back(m.second);
-    // code mods' file edits (nxrt/mod_api.h edit_file): applied to the tree with the RomFS mods laid over it
+    // [fs] romfs_patch: an update's own RomFS when the dump holds only the files it changed or added (a patch dump): laid over [fs] romfs
+    // first, so its files win over the base's by path and the mods' files win over both
+    const std::string patch = romfs_patch_dir();
+    if (!patch.empty()) {
+        overlays.push_back(patch);
+        NXLOG_I("fs", "RomFS: the update's files from %s over %s", patch.c_str(), dir.c_str());
+    }
+    auto ext = lay_mods(romfs_mods, overlays);
+    // romfs_ext stubs and .ips patches (Eden's ExtLayeredFS), then code mods' file edits (nxrt/mod_api.h edit_file), applied to the
+    // tree with the RomFS mods laid over it; a code mod's edit sees the file as the .ips left it
     fs::RomfsEdits edits;
-    edits.wants = &modapi::file_edit_wanted;
-    edits.edit = &modapi::file_edit_run;
+    if (!ext->empty()) {
+        edits.removed = [ext](const std::string& path, bool is_dir) { return ext->removed(path, is_dir); };
+        edits.wants = [ext](const std::string& path) {
+            const bool mod_api = modapi::file_edit_wanted(path);   // always asked: it closes the code mods' edit registration
+            return ext->has_ips(path) || mod_api;
+        };
+        edits.edit = [ext](const std::string& path, std::vector<uint8_t>& data) {
+            const bool patched = ext->patch(path, data);
+            const bool edited = modapi::file_edit_run(path, data);
+            return patched || edited;
+        };
+    } else {
+        edits.wants = &modapi::file_edit_wanted;
+        edits.edit = &modapi::file_edit_run;
+    }
     if (!img->build(dir, &err, overlays, &edits)) {
         NXLOG_E("fs", "RomFS folder '%s' cannot be served: %s (set [fs] romfs)", dir.c_str(), err.c_str());
         st().rom_failed = true;
@@ -563,11 +661,15 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
     const fs::RomfsImage::Stats s = img->stats();
     NXLOG_I("fs", "RomFS image from %s: %u files, %u directories, %llu bytes of data, image size %llu", dir.c_str(), s.files, s.dirs,
             static_cast<unsigned long long>(s.data_bytes), static_cast<unsigned long long>(img->size()));
-    if (!overlays.empty()) NXLOG_I("mods", "%zu RomFS mod(s), %u files from mods", overlays.size(), s.overlay_files);
-    if (s.edited_files) NXLOG_I("mods", "%u file(s) edited by code mods", s.edited_files);
+    if (!romfs_mods.empty()) NXLOG_I("mods", "%zu RomFS mod(s), %u files from mods%s", romfs_mods.size(), s.overlay_files,
+                                     patch.empty() ? "" : " and the update's RomFS");
+    else if (!patch.empty()) NXLOG_I("fs", "%u files from the update's RomFS", s.overlay_files);
+    if (s.edited_files) NXLOG_I("mods", "%u file(s) edited by mods (romfs_ext .ips, code mods)", s.edited_files);
     // [fs] romfs_files: the file count of the complete RomFS of the supported version (the game sets it). A dump well short of it (the
     // base game's RomFS beside the update's code, a copy that stopped part way) boots and then crashes on a file that is not there (#64).
-    if (const int64_t want = config_get_int("fs", "romfs_files", 0); want > 0 && s.files < want * 95 / 100) {
+    // files a mod's romfs_ext stubs removed count as there: the check is about the dump, not what mods take out
+    if (s.removed_files) NXLOG_I("mods", "%u file(s) removed by romfs_ext stubs", s.removed_files);
+    if (const int64_t want = config_get_int("fs", "romfs_files", 0); want > 0 && s.files + s.removed_files < want * 95 / 100) {
         char hint[768];
         std::snprintf(hint, sizeof hint,
                       "the game's files are incomplete: the RomFS folder %s has %u files, the complete RomFS of this version has %lld. "
@@ -591,7 +693,46 @@ std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
         if (a.data_id != id) continue;
         auto img = std::make_shared<fs::RomfsImage>();
         std::string err;
-        if (!img->build(a.romfs, &err)) {
+        // [fs] dlc_mods (off switch, default on): the DLC's RomFS gets the RomFS mods in a folder named by its data id
+        // (mods/<data id>/<name>/, mods/contents/<data id>/<name>/), with romfslite/ and romfs_ext/, in [fs] mod_priority order, as
+        // on Eden: fsp-srv OpenDataStorageByDataId patches Data content with PatchManager{data id}, whose load root is load/<data id>/
+        // alone (the parent-application merge in GetModificationLoadRoot is for program indexes 1..255, not add-on content). The
+        // game's own mods are not laid over DLC files. Code mods' edit_file is not run on DLC files (Eden has no code mods).
+        std::vector<std::string> overlays;
+        fs::RomfsEdits edits;
+        if (config_get_bool("fs", "dlc_mods", true)) {
+            std::vector<RomfsMod> mods;
+            for (const RomfsMod& m : installed_mods(id))
+                if (m.title == id && (!m.romfs.empty() || !m.romfslite.empty() || !m.romfs_ext.empty())) mods.push_back(m);
+            // lay order (winner last): first = by the name inside the title folder, bytes, reversed (Eden's order, first wins); last =
+            // by that name ignoring case
+            const std::string prio = config_get_str("fs", "mod_priority", "first");
+            std::stable_sort(mods.begin(), mods.end(), [&](const RomfsMod& x, const RomfsMod& y) {
+                const std::string nx = mod_name_in_title(x.name), ny = mod_name_in_title(y.name);
+                if (prio == "last") {
+                    const int c = cmp_nocase(nx.c_str(), ny.c_str());
+                    return c != 0 ? c < 0 : cmp_nocase(x.name.c_str(), y.name.c_str()) < 0;
+                }
+                return nx != ny ? nx > ny : x.name > y.name;
+            });
+            for (const RomfsMod& m : mods)
+                NXLOG_I("mods", "Add-on content %016llX: %s laid over it", static_cast<unsigned long long>(id), m.name.c_str());
+            auto ext = lay_mods(mods, overlays);
+            if (!ext->empty()) {
+                edits.removed = [ext](const std::string& path, bool is_dir) { return ext->removed(path, is_dir); };
+                edits.wants = [ext](const std::string& path) { return ext->has_ips(path); };
+                edits.edit = [ext](const std::string& path, std::vector<uint8_t>& data) { return ext->patch(path, data); };
+            }
+        }
+        const bool modded = !overlays.empty() || edits.removed || edits.wants;
+        if (modded && !img->build(a.romfs, &err, overlays, &edits)) {   // a mod that cannot be laid: the DLC as dumped, not no DLC
+            NXLOG_W("mods", "Add-on content %016llX: its mods cannot be laid over it (%s): served without them",
+                    static_cast<unsigned long long>(id), err.c_str());
+            img = std::make_shared<fs::RomfsImage>();
+            overlays.clear();
+            err.clear();
+        }
+        if (!img->built() && !img->build(a.romfs, &err)) {
             NXLOG_E("fs", "Add-on content %016llX: folder '%s' cannot be served: %s", static_cast<unsigned long long>(id), a.romfs.c_str(),
                     err.c_str());
             return nullptr;
@@ -599,6 +740,9 @@ std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
         const fs::RomfsImage::Stats s = img->stats();
         NXLOG_I("fs", "Add-on content %016llX (index %u) from %s: %u files, image size %llu", static_cast<unsigned long long>(id), a.index,
                 a.romfs.c_str(), s.files, static_cast<unsigned long long>(img->size()));
+        if (!overlays.empty() || s.edited_files || s.removed_files)
+            NXLOG_I("mods", "Add-on content %016llX: %u file(s) from mods, %u patched, %u removed", static_cast<unsigned long long>(id),
+                    s.overlay_files, s.edited_files, s.removed_files);
         st().aoc_rom[id] = img;
         return img;
     }
@@ -619,7 +763,7 @@ std::shared_ptr<Service> make_event_notifier() {
 std::shared_ptr<Service> make_device_operator() {
     return make_iface("nn::fssrv::sf::IDeviceOperator", [](Service& s) {
         s.add_cmd(0, "IsSdCardInserted", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push<uint8_t>(0);
+            rsp.push<uint8_t>(sd_card_on() ? 1 : 0);
             return 0;
         });
         s.add_cmd(200, "IsGameCardInserted", [](Request&, Response& rsp) -> uint32_t {
@@ -755,7 +899,20 @@ std::shared_ptr<Service> make_fsp() {
     s->add_cmd(8, "OpenFileSystemWithId", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(9, "OpenDataFileSystemByProgramId", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(11, "OpenBisFileSystem", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
-    s->add_cmd(18, "OpenSdCardFileSystem", [](Request&, Response&) -> uint32_t { return fs::rc::kPortSdCardNoDevice; });
+    s->add_cmd(18, "OpenSdCardFileSystem", [](Request&, Response& rsp) -> uint32_t {
+        if (!sd_card_on()) return fs::rc::kPortSdCardNoDevice;
+        const std::string dir = sd_card_dir();
+        auto v = std::make_shared<Volume>(dir, false, false, 0);
+        if (!v->ok()) {
+            NXLOG_W("fs", "OpenSdCardFileSystem: cannot use the SD card folder '%s' ([fs] sd_card_dir); answering 'no SD card'", dir.c_str());
+            return fs::rc::kPortSdCardNoDevice;
+        }
+        static std::once_flag logged;
+        std::call_once(logged, [&] { NXLOG_I("fs", "SD card opened: folder '%s' ([fs] sd_card)", dir.c_str()); });
+        diag_note_file("sdmc", dir.c_str());
+        rsp.push_object(make_filesystem(v, "sdmc:"));
+        return 0;
+    });
     s->add_cmd(19, "FormatSdCardFileSystem", [](Request&, Response&) -> uint32_t { return fs::rc::kPortSdCardNoDevice; });
     s->add_cmd(22, "CreateSaveDataFileSystem", [](Request& req, Response&) -> uint32_t {
         if (req.in_size < 0x90) return fs::rc::kInvalidArgument;
@@ -811,8 +968,7 @@ std::shared_ptr<Service> make_fsp() {
         SaveMeta m = read_meta(key);
         m.size = std::max<int64_t>(m.size, req.arg<int64_t>(16));
         m.journal = std::max<int64_t>(m.journal, req.arg<int64_t>(24));
-        write_meta(key, m);
-        return 0;
+        return write_meta(key, m) ? 0 : fs::rc::kGenericFailure;
     });
     s->add_cmd(33, "DeleteCacheStorage", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(34, "GetCacheStorageSize", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
@@ -907,7 +1063,7 @@ std::shared_ptr<Service> make_fsp() {
     s->add_cmd(620, "SetSdCardEncryptionSeed", [](Request&, Response&) -> uint32_t { return 0; });
     s->add_cmd(630, "SetSdCardAccessibility", [](Request&, Response&) -> uint32_t { return 0; });
     s->add_cmd(631, "IsSdCardAccessible", [](Request&, Response& rsp) -> uint32_t {
-        rsp.push<uint8_t>(0);
+        rsp.push<uint8_t>(sd_card_on() ? 1 : 0);
         return 0;
     });
     s->add_cmd(800, "GetAndClearFileSystemProxyErrorInfo", [](Request&, Response& rsp) -> uint32_t {
@@ -960,10 +1116,15 @@ void start_romfs_prescan() {
     static const bool prescan = config_get_bool("fs", "prescan", true);
     if (!prescan) return;
     std::vector<std::string> folders{romfs_dir()};
+    if (!romfs_patch_dir().empty()) folders.push_back(romfs_patch_dir());
     for (const ModInfo& m : mods_list())   // the mods rom_image() lays over the game's files (installed_mods: romfs on in mod.ini)
         if (m.has_romfs && m.romfs_on) {
             const std::u8string u = (std::filesystem::u8path(m.dir) / "romfs").u8string();
             folders.emplace_back(reinterpret_cast<const char*>(u.data()), u.size());
+            if (m.has_romfslite) {
+                const std::u8string l = (std::filesystem::u8path(m.dir) / "romfslite").u8string();
+                folders.emplace_back(reinterpret_cast<const char*>(l.data()), l.size());
+            }
         }
     fs::romfs_prescan(folders);
 }

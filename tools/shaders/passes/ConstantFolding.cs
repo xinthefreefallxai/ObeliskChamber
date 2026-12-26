@@ -3,6 +3,7 @@
 //
 // Derived from Ryujinx's Translation/Optimizations/ConstantFolding (MIT, Copyright (c) Ryujinx Team and Contributors) with the
 // same results, including where .NET throws (Math.Clamp with min > max, int.MinValue / -1): the translation then fails as before.
+// One difference: the typed FP32 IsNan folds (Ryujinx's case matched the untyped op, which the emitter never makes).
 
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.Translation;
@@ -93,7 +94,7 @@ namespace Nx.Shaders.Passes
                 IrOp.FP32 | IrOp.CompareLessOrEqual => Bool(F(0) <= F(1)),
                 IrOp.FP32 | IrOp.CompareGreater => Bool(F(0) > F(1)),
                 IrOp.FP32 | IrOp.CompareGreaterOrEqual => Bool(F(0) >= F(1)),
-                IrOp.IsNan => Bool(float.IsNaN(F(0))),
+                IrOp.FP32 | IrOp.IsNan => Bool(float.IsNaN(F(0))),   // the emitter always adds the type (EmitterInsts.IsNan)
 
                 // One half of the packed pair, chosen by the operation's index, widened to float.
                 IrOp.UnpackHalf2x16 => Bits((float)BitConverter.UInt16BitsToHalf((ushort)((I(0) >> op.Index * 16) & 0xffff))),

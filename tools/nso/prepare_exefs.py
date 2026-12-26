@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Copy the ExeFS of your own dump to game/dump/exefs, the folder the lifter and ObeliskChamber.exe read, with `main` written uncompressed.
 
-    python -I tools/nso/prepare_exefs.py --exefs <dump>/exefs [--out game/dump/exefs] [--game fefw]
+    python -I tools/nso/prepare_exefs.py --exefs <dump>/exefs [--base-exefs <base dump>/exefs] [--out game/dump/exefs] [--game fefw]
 
 Checks first that main is the build the game's recomp config supports (recomp/games/<game>/config.py, BUILDS), so a different
 version is reported in seconds instead of failing an hour into the lift. The dump is only read. `source.txt` in the output records
-which ExeFS it came from (the launcher uses it to see that the copy is current).
+which ExeFS it came from (the launcher uses it to see that the copy is current). A patch dump of an update (main and main.npdm only)
+takes the other modules from --base-exefs, a dump of another supported build (the release's Set up checks their hashes; this
+developer copy does not).
 """
 import argparse
 import os
@@ -32,11 +34,17 @@ def supported_builds(game):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--exefs', required=True, help="the dump's exefs folder (main, sdk, subsdk0..2, rtld)")
+    ap.add_argument('--base-exefs', help='for a patch dump: the exefs of the base dump the other modules come from')
     ap.add_argument('--out', default=os.path.join(ROOT, 'game', 'dump', 'exefs'))
     ap.add_argument('--game', default='fefw')
     a = ap.parse_args()
 
-    missing = [f for f in FILES if not os.path.isfile(os.path.join(a.exefs, f))]
+    src_of = {f: os.path.join(a.exefs, f) for f in FILES + OPTIONAL}
+    if a.base_exefs:
+        for f in FILES[1:]:
+            if not os.path.isfile(src_of[f]):
+                src_of[f] = os.path.join(a.base_exefs, f)
+    missing = [f for f in FILES if not os.path.isfile(src_of[f])]
     if missing:
         sys.exit(f'prepare_exefs: {a.exefs} has no {", ".join(missing)}. Pick the exefs folder of the decrypted dump '
                  f'(of the update when you have one).')
@@ -53,7 +61,7 @@ def main():
 
     os.makedirs(a.out, exist_ok=True)
     for name in FILES + OPTIONAL:
-        src = os.path.join(a.exefs, name)
+        src = src_of[name]
         if not os.path.isfile(src):
             continue
         dst = os.path.join(a.out, name)

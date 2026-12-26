@@ -2,7 +2,7 @@
 // Fire Emblem: Fortune's Weave: a "Recomp Options" entry in the game's own + menu, under System ([fefw] system_menu_entry, default on).
 // It opens the native settings screen (ObeliskChamber_optmenu.cpp, [fefw] native_options) or, without it, the F1 settings menu. No lifted-code site is needed: everything goes through the game's vtables.
 //
-// The game's menus (main of update 131072; names after the community decompilation's, addresses are this build's):
+// The game's menus (main of update 131072, 1.2.0's in ObeliskChamber_build.h; names after the community decompilation's, addresses are 131072's):
 //   game::menu::BasicMenuItem      vtable slots: 0/1 destructors, 2 GetText() -> const char* (UTF-8), 3 GetMid(), 25 ACall() -> int, 41 PlayDecideSe()
 //   SystemMenuItem_System::ACall   0x188b930  makes the "SubMenu" (0x171fa20) under the menu's root, then for each entry allocates the item
 //                                             (HeapManager::Allocate 0x652310, heap = *[GOT 0x2169fa8]), fills it and calls
@@ -21,6 +21,7 @@
 #include <cstring>
 
 #include "ObeliskChamber_game.h"
+#include "ObeliskChamber_build.h"
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
@@ -31,13 +32,20 @@
 namespace nxrt::games::ObeliskChamber {
 namespace {
 constexpr const char* kTag = "fefw.sysmenu";
-constexpr uint64_t kSystemACall = 0x188b930, kAllocate = 0x652310, kAddItem = 0x1714cc0, kHeapGot = 0x2169fa8;
-constexpr uint64_t kVtSystem = 0x2127818, kVtMouseGuide = 0x2128ee8, kVtExitTitle = 0x2129828;
+const auto& kSystemACall = g_build.sysmenu.kSystemACall;
+const auto& kAllocate = g_build.sysmenu.kAllocate;
+const auto& kAddItem = g_build.sysmenu.kAddItem;
+const auto& kHeapGot = g_build.sysmenu.kHeapGot;
+const auto& kVtSystem = g_build.sysmenu.kVtSystem;
+const auto& kVtMouseGuide = g_build.sysmenu.kVtMouseGuide;
+const auto& kVtExitTitle = g_build.sysmenu.kVtExitTitle;
 // The menu item base class has 56 virtual functions, the System menu's item classes 71 (Draw goes on to slots 63 to 65): the copy has to
 // hold all of them.
 constexpr int kSlots = 71, kSlotGetText = 2, kSlotACall = 25, kSlotDecideSe = 41;
 constexpr uint64_t kItemBytes = 0x90, kItemMenu = 0x8, kItemReady = 0x52;
-constexpr uint64_t kMenuRoot = 0x98, kProcChild = 0x28, kMenuItems = 0xe8, kMenuItems2 = 0x100;
+constexpr uint64_t kMenuRoot = 0x98, kProcChild = 0x28;
+const auto& kMenuItems = g_build.menu.kMenuItems;
+const auto& kMenuItems2 = g_build.menu.kMenuItems2;
 constexpr uint32_t kOpenedSubMenu = 10;
 
 uint64_t g_base = 0;

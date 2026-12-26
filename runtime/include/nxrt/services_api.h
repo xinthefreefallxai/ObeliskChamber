@@ -75,6 +75,13 @@ struct ModCodec {
     int64_t (*zstd_compress)(const void* src, uint64_t src_size, void* dst, uint64_t cap, int level) = nullptr;
 };
 void set_codec(const ModCodec& c);
+// nxp.input optional readers (mod_nxp_input.cpp): play mode publishes the current keyboard and merged pad snapshot here; nxp.input's
+// pad and key_down read it. The snapshot is process-wide, locked, and independent of the mod input gate. Ported from EmblemWeave.
+void input_snapshot_key(uint32_t sdl_scancode, bool down);
+void input_snapshot_pad(uint32_t buttons, const int16_t axes[6], bool connected);
+void input_snapshot_clear();
+bool input_snapshot_key_down(uint32_t sdl_scancode);
+bool input_snapshot_pad(uint32_t* buttons, int16_t axes[6]);
 // The list screen of the interface's version 4 (open_list): the game module that has one hands its opener over when it is installed.
 // Without one open_list answers 0.
 using ListOpener = int (*)(::Ctx* c, uint64_t item, const ::NxModList* list);

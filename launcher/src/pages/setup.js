@@ -28,7 +28,8 @@ const dumpError = (s) => dumpText(s);
 const progressMsg = (m) => dumpText(m);
 
 function candidateHtml(c, chosen) {
-  const title = c.kind === 'base' ? t('common.baseGame') : c.kind === 'update' ? t('common.update', { version: c.version }) : t('common.folder');
+  const title = c.kind === 'base' ? t('common.baseGame') : c.kind === 'update' ? t('common.update', { version: c.version })
+    : c.kind === 'patch' || c.patch ? t('setup.patchDump') : t('common.folder');
   const used = chosen && chosen.path === c.path;
   const unneeded = chosen && !used && !c.ok;
   const chip = used
@@ -40,6 +41,7 @@ function candidateHtml(c, chosen) {
     <div class="candidate ${used ? 'chosen' : ''}">
       <div class="row between"><h3>${esc(title)}</h3>${chip}</div>
       <div class="path">${esc(c.path)}</div>
+      ${c.base ? `<div class="path faint">${esc(t('setup.patchBase', { version: c.base.game_version, path: c.base.path }))}</div>` : ''}
       ${unneeded ? '' : `<ul class="checks">${c.checks.map((k) => `<li class="${k.ok ? 'ok' : 'bad'}">${icon(k.ok ? 'circle-check' : 'circle-x')}${esc(checkLabel(k.label) || k.label)}</li>`).join('')}</ul>`}
       ${!unneeded && c.checks.some((k) => k.label === 'exefs/main is decrypted' && !k.ok) ? `<p class="faint">${esc(t('setup.encryptedHint'))}</p>` : ''}
     </div>`;
@@ -94,14 +96,19 @@ function stepsHtml(s) {
 export async function render(el, ctx) {
   const [cfg, ov] = await Promise.all([api('get_config'), api('get_overview')]);
   let path = cfg.dump_dir || '';
+  // a patch dump's base game files (src-tauri/src/dump.rs) and the version picked when the folder holds more than one
+  let base = cfg.base_dump_dir || '';
+  let build = cfg.game_build || '';
   let saved = path;
+  let savedChoice = base + '|' + build;
+  const scanArgs = () => ({ path, base, build });
   let report = null;
   let status = null;
   let log = [];
   let nupBusy = false;
   let nupProgress = null;
   const refresh = async () => {
-    report = path && ov.repo_ok ? await api('validate_dump', { path }) : null;
+    report = path && ov.repo_ok ? await api('validate_dump', scanArgs()) : null;
     status = ov.repo_ok ? await api('setup_status') : null;
     if (status) log = status.log.slice();
   };
@@ -177,17 +184,24 @@ export async function render(el, ctx) {
 
         ${report && report.errors.length ? `<div class="banner danger">${icon('circle-x')}<div>${report.errors.map((e) => esc(dumpError(e))).join('<br>')}</div></div>` : ''}
         ${report && report.candidates.length ? `<div class="stack">${report.candidates.map((c) => candidateHtml(c, report.chosen)).join('')}</div>` : ''}
+        ${report && report.versions && report.versions.length > 1 ? `<div class="card"><h2>${icon('layers')}${esc(t('setup.versionTitle'))}</h2>
+          <div class="row"><select id="game-build">${report.versions.map(([id, v], i) => `<option value="${esc(id)}" ${report.chosen && report.chosen.build === id ? 'selected' : ''}>${esc(t(i === 0 ? 'setup.versionNewest' : 'setup.versionItem', { version: v }))}</option>`).join('')}</select></div>
+          <p class="faint">${esc(t('setup.versionHint'))}</p></div>` : ''}
+        ${report && (report.candidates.some((c) => c.patch) || base) ? `<div class="card"><h2>${icon('folder')}${esc(t('setup.baseTitle'))}</h2>
+          <div class="row"><input type="text" id="base" spellcheck="false" placeholder="${esc(t('setup.basePlaceholder'))}" value="${esc(base)}" />
+          <button class="btn" id="browse-base">${icon('folder-open')}${esc(t('common.browse'))}</button></div>
+          <p class="faint">${esc(t('setup.baseHint'))}</p></div>` : ''}
         ${report && report.dlc && report.dlc.length ? `<div class="banner info">${icon('package')}<div>${esc(t('setup.dlcFound', { list: report.dlc.join(', ') }))}</div></div>` : ''}
 
         <div class="row">
-          <button class="btn ${ok && saved !== path ? 'primary' : ''}" id="use" ${ok && status.progress.state !== 'running' ? '' : 'disabled'}>${icon('circle-check')}${esc(t('setup.useFiles'))}</button>
+          <button class="btn ${ok && (saved !== path || savedChoice !== base + '|' + build) ? 'primary' : ''}" id="use" ${ok && status.progress.state !== 'running' ? '' : 'disabled'}>${icon('circle-check')}${esc(t('setup.useFiles'))}</button>
         </div>
 
         ${status.cpu_problem ? `<div class="banner danger" id="cpu-problem">${icon('circle-x')}<div><strong>${esc(t('setup.cpuProblem'))}</strong> ${esc(status.cpu_problem)}</div></div>` : ''}
         ${!status.cpu_problem && status.cpu_note ? `<div class="banner info" id="cpu-note">${icon('info')}<div><strong>${esc(t('setup.cpuCompat'))}</strong> ${esc(status.cpu_note)}</div></div>` : ''}
 
         ${status.package ? '' : toolsHtml(status.tools)}
-        ${ok && saved === path ? stepsHtml(status) : ''}
+        ${ok && saved === path && savedChoice === base + '|' + build ? stepsHtml(status) : ''}
 
         <div class="card">
           <h2>${icon('terminal')}${esc(t('setup.log'))}</h2>
@@ -199,10 +213,26 @@ export async function render(el, ctx) {
     const input = el.querySelector('#path');
     const check = async () => {
       path = input.value.trim();
-      report = path ? await api('validate_dump', { path }).catch((e) => ({ errors: [errText(e)], candidates: [], chosen: null })) : null;
+      report = path ? await api('validate_dump', scanArgs()).catch((e) => ({ errors: [errText(e)], candidates: [], chosen: null })) : null;
       draw();
     };
     input.addEventListener('change', check);
+    el.querySelector('#game-build')?.addEventListener('change', (e) => {
+      build = e.target.value;
+      check();
+    });
+    const baseInput = el.querySelector('#base');
+    baseInput?.addEventListener('change', () => {
+      base = baseInput.value.trim();
+      check();
+    });
+    el.querySelector('#browse-base')?.addEventListener('click', async () => {
+      const picked = await api('pick_folder', { title: t('setup.baseTitle'), start: baseInput.value || null });
+      if (picked) {
+        base = picked;
+        check();
+      }
+    });
     input.addEventListener('keydown', (e) => e.key === 'Enter' && check());
     el.querySelector('#browse').addEventListener('click', async () => {
       const picked = await api('pick_folder', { title: t('setup.chooseDumpTitle'), start: input.value || null });
@@ -219,7 +249,7 @@ export async function render(el, ctx) {
       draw();
       try {
         path = await api('import_nup', { path: picked });
-        report = await api('validate_dump', { path });
+        report = await api('validate_dump', scanArgs());
       } catch (e) {
         toast(errText(e), 'error');
       }
@@ -228,8 +258,9 @@ export async function render(el, ctx) {
     });
     el.querySelector('#use').addEventListener('click', async () => {
       try {
-        await api('save_dump', { path });
+        await api('save_dump', scanArgs());
         saved = path;
+        savedChoice = base + '|' + build;
         status = await api('setup_status');
         toast(t('setup.filesSaved'), 'ok');
         draw();

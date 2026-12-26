@@ -341,15 +341,49 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 // ---- float
                 case "FADD":
-                    Dst(ctx, o[0], FinishF(ctx, i, ctx.FPAdd(FSrc(ctx, o[1]), FSrc(ctx, o[2]))));
-                    return;
+                    {
+                        IrOperand a = FSrc(ctx, o[1]), b = FSrc(ctx, o[2]);
+                        IrOperand r = ctx.FPAdd(a, b);
+                        if (Directed(i) && (IsPlusZero(a) || IsPlusZero(b)))
+                        {
+                            // x + RZ (square root's slow path) is exact in every mode; only .RM differs from nearest: -0 + +0 is -0,
+                            // so the sum has x's sign. .SAT: see ZeroSignRm
+                            if (Has(i, "RM") && !Has(i, "SAT")) r = ctx.BitwiseOr(r, ctx.BitwiseAnd(IsPlusZero(a) ? b : a, Const(unchecked((int)0x80000000))));
+                        }
+                        else if (Directed(i))
+                        {
+                            IrOperand err = AddError(ctx, a, b, r);
+                            r = ZeroSignRm(ctx, i, RoundDirected(ctx, i, r, err), err, a, b);
+                        }
+                        Dst(ctx, o[0], FinishF(ctx, i, r));
+                        return;
+                    }
                 case "FMUL":
                     {
                         IrOperand a = FSrc(ctx, o[1]), b = FSrc(ctx, o[2]);
                         IrOperand zeroFactor = Fmz(ctx, i) ? FmzZero(ctx, a, b) : null;
                         IrOperand r = ctx.FPMultiply(a, b);
+                        // the product's rounding error, exact (a fused multiply-add rounds once). The scale after it is exact too, except
+                        // for .D2/.D4/.D8 results below the smallest normal float, which it rounds to nearest (.FTZ flushes those).
+                        if (Directed(i))
+                        {
+                            Operation product = (Operation)r.AsgOp;
+                            r = RoundDirected(ctx, i, r, ProductError(ctx, a, b, r).scaled);
+                            product.RoundedResult = (Operation)r.AsgOp;   // see Optimizer.RemovePerspectiveDivideRoundTrip
+                        }
                         float scale = Has(i, "M2") ? 2 : Has(i, "M4") ? 4 : Has(i, "M8") ? 8 : Has(i, "D2") ? 0.5f : Has(i, "D4") ? 0.25f : Has(i, "D8") ? 0.125f : 1;
-                        if (scale != 1) r = ctx.FPMultiply(r, ConstF(scale));
+                        if (scale != 1)
+                        {
+                            IrOperand unscaled = r;
+                            r = ctx.FPMultiply(r, ConstF(scale));
+                            // a finite product that the scale takes past the largest float: the mode may want that float, not inf
+                            if (Directed(i))
+                            {
+                                IrOperand over = ctx.BitwiseAnd(ctx.FPCompareLess(ctx.FPAbsolute(unscaled), ConstF(float.PositiveInfinity)),
+                                                                ctx.FPCompareEqual(ctx.FPAbsolute(r), ConstF(float.PositiveInfinity)));
+                                r = ctx.ConditionalSelect(over, RoundDirected(ctx, i, r, ctx.FPNegate(r)), r);
+                            }
+                        }
                         if (zeroFactor != null) r = ctx.ConditionalSelect(zeroFactor, ConstF(0f), r);
                         Dst(ctx, o[0], FinishF(ctx, i, r));
                         return;
@@ -358,6 +392,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     {
                         IrOperand a = FSrc(ctx, o[1]), b = FSrc(ctx, o[2]), c = FSrc(ctx, o[3]);
                         IrOperand r = ctx.FPFusedMultiplyAdd(a, b, c);
+                        if (Directed(i))
+                        {
+                            IrOperand err = FmaError(ctx, a, b, c, r);
+                            r = ZeroSignRm(ctx, i, RoundDirected(ctx, i, r, err), err, ctx.FPMultiply(a, b), c);
+                        }
                         if (Fmz(ctx, i)) r = ctx.ConditionalSelect(FmzZero(ctx, a, b), ctx.FPAdd(c, ConstF(0f)), r); // +0 product + c: -0 + +0 = +0
                         Dst(ctx, o[0], FinishF(ctx, i, r));
                         return;
@@ -381,9 +420,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 case "F2I": EmitF2iAmpere(ctx, i); return;
                 case "I2F": EmitI2fAmpere(ctx, i); return;
                 case "I2FP":
-                    if (!Has(i, "F32")) throw Unsup();
-                    Dst(ctx, o[0], Has(i, "U32") ? ctx.IConvertU32ToFP32(Src(ctx, o[1])) : ctx.IConvertS32ToFP32(Src(ctx, o[1])));
-                    return;
+                    {
+                        if (!Has(i, "F32")) throw Unsup();
+                        IrOperand v = Src(ctx, o[1]);
+                        bool unsignedSrc = Has(i, "U32");
+                        IrOperand f = unsignedSrc ? ctx.IConvertU32ToFP32(v) : ctx.IConvertS32ToFP32(v);
+                        Dst(ctx, o[0], Directed(i) ? RoundIntToFloat(ctx, i, v, f, unsignedSrc) : f);
+                        return;
+                    }
                 case "F2F": EmitF2fAmpere(ctx, i); return;
                 case "F2FP": EmitF2fpAmpere(ctx, i); return;
                 case "HADD2": case "HMUL2": case "HFMA2": case "HMNMX2": EmitHalfAmpere(ctx, i); return;
@@ -872,7 +916,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 IrOperand hiD = ctx.FPFloor(ctx.FPMultiply(d, ctx.PackDouble2x32(1.0 / 4294967296.0), Instruction.FP64), Instruction.FP64);
                 IrOperand loD = ctx.FPFusedMultiplyAdd(hiD, ctx.PackDouble2x32(-4294967296.0), d, Instruction.FP64);
                 IrOperand valid = ctx.FPCompareLess(ctx.PackDouble2x32(-1.0), d, Instruction.FP64);
-                IrOperand big = ctx.Add(Instruction.LogicalNot, Local(), ctx.FPCompareLess(d, ctx.PackDouble2x32(18446744073709551616.0), Instruction.FP64));
+                // ordered: NaN is not big, so it falls to the valid test and gives 0 (was !(d < 2^64), true for NaN: all ones)
+                IrOperand big = ctx.Add(Instruction.FP64 | Instruction.CompareLessOrEqual, Local(), ctx.PackDouble2x32(18446744073709551616.0), d);
                 IrOperand Word(IrOperand w) => ctx.ConditionalSelect(big, Const(-1), ctx.ConditionalSelect(valid, ctx.FP64ConvertToU32(w), Const(0)));
                 DstWord(ctx, o[0], 0, Word(loD));
                 DstWord(ctx, o[0], 1, Word(hiD));
@@ -924,7 +969,152 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 v = unsigned ? ctx.BitfieldExtractU32(v, Const(byteSel * 8), Const(bits)) : ctx.BitfieldExtractS32(v, Const(byteSel * 8), Const(bits));
             if (o[1].Abs) v = IAbs(ctx, v);
             if (o[1].Neg) v = ctx.INegate(v);
-            Dst(ctx, o[0], unsigned ? ctx.IConvertU32ToFP32(v) : ctx.IConvertS32ToFP32(v));
+            IrOperand fl = unsigned ? ctx.IConvertU32ToFP32(v) : ctx.IConvertS32ToFP32(v);
+            // up to 16 bits every value is a float; 32-bit values above 2^24 are rounded, so .RM/.RP/.RZ matter there
+            if (bits == 32 && Directed(i)) fl = RoundIntToFloat(ctx, i, v, fl, unsigned);
+            Dst(ctx, o[0], fl);
+        }
+
+        // ---- directed rounding (.RM/.RP/.RZ) --------------------------------------------------------------------------
+        // SPIR-V rounds float math to nearest even, with no per-instruction rounding mode for arithmetic (FPRoundingMode decorates
+        // conversions only, and VK_KHR_shader_float_controls sets one mode for a whole shader, while game shaders mix them). So the
+        // nearest result r is stepped one ulp, by its bits, when the exact result lies on the side the mode excludes. The sign of the
+        // rounding error (exact result minus r) says which side; it is computed exactly with error-free transformations: the product's
+        // error is fma(a, b, -r), a sum's is TwoSum (Knuth, TAOCP vol. 2, 4.2.2; Shewchuk 1997). Steps: toward zero = bits - 1, away
+        // from zero = bits + 1, for either sign. r = 0 is left as it is (the console flushes those tiny results with .FTZ anyway).
+        // Overflow of finite inputs: r is +-inf and RZ (or RM above, RP below) gives the largest finite float, bits - 1.
+
+        static readonly float TwoM60 = BitConverter.Int32BitsToSingle(67 << 23), TwoP64 = BitConverter.Int32BitsToSingle(191 << 23),
+                              TwoM64 = BitConverter.Int32BitsToSingle(63 << 23);   // 2^-60, 2^64, 2^-64
+
+        static bool Directed(SassInst i) => Has(i, "RZ") || Has(i, "RM") || Has(i, "RP");
+
+        // finite a and b: |x| < inf for both (false for NaN)
+        static IrOperand Finite(EmitterContext ctx, IrOperand a, IrOperand b) =>
+            ctx.BitwiseAnd(ctx.FPCompareLess(ctx.FPAbsolute(a), ConstF(float.PositiveInfinity)), ctx.FPCompareLess(ctx.FPAbsolute(b), ConstF(float.PositiveInfinity)));
+
+        // TwoSum: a + b - r exactly, with additions only (no contraction possible)
+        static IrOperand TwoSumError(EmitterContext ctx, IrOperand a, IrOperand b, IrOperand r)
+        {
+            IrOperand bv = ctx.FPSubtract(r, a);
+            IrOperand av = ctx.FPSubtract(r, bv);
+            return ctx.FPAdd(ctx.FPSubtract(a, av), ctx.FPSubtract(b, bv));
+        }
+
+        static bool IsPlusZero(IrOperand x) => x.Type == OperandType.Constant && x.Value == 0;
+
+        // a + b - r; on overflow of finite inputs (TwoSum gives NaN there) -r, the side of the largest finite float
+        static IrOperand AddError(EmitterContext ctx, IrOperand a, IrOperand b, IrOperand r)
+        {
+            IrOperand over = ctx.BitwiseAnd(Finite(ctx, a, b), ctx.FPCompareEqual(ctx.FPAbsolute(r), ConstF(float.PositiveInfinity)));
+            return ctx.ConditionalSelect(over, ctx.FPNegate(r), TwoSumError(ctx, a, b, r));
+        }
+
+        // a * b - p for p = a * b rounded: fma(a, b, -p). Below 2^-60 that error can fall under the smallest float and read as 0, so
+        // there the smaller factor and p are scaled by 2^64 first (exact: the smaller factor is at most 2^-30): scaled has the error's
+        // sign (times 2^64 when small), error is it at scale 1.
+        static (IrOperand scaled, IrOperand error) ProductError(EmitterContext ctx, IrOperand a, IrOperand b, IrOperand p)
+        {
+            IrOperand small = ctx.FPCompareLess(ctx.FPAbsolute(p), ConstF(TwoM60));
+            if (a.Type == OperandType.Constant) (a, b) = (b, a);
+            if (b.Type == OperandType.Constant && MathF.Abs(b.AsFloat()) is >= 8.67361738e-19f and < float.PositiveInfinity)   // 2^-60
+            {
+                // a constant factor of at least 2^-60 (1 / (2 pi) before MUFU.SIN/COS): when p is small the other factor is at most
+                // about 1, so it can always take the scale, and the comparison of the factors goes
+                IrOperand scale = ctx.ConditionalSelect(small, ConstF(TwoP64), ConstF(1f));
+                IrOperand e = ctx.FPFusedMultiplyAdd(ctx.FPMultiply(a, scale), b, ctx.FPNegate(ctx.FPMultiply(p, scale)));
+                return (e, ctx.ConditionalSelect(small, ctx.FPMultiply(e, ConstF(TwoM64)), e));
+            }
+            IrOperand aSmaller = ctx.FPCompareLess(ctx.FPAbsolute(a), ctx.FPAbsolute(b));
+            IrOperand scaleA = ctx.BitwiseAnd(small, aSmaller), scaleB = ctx.BitwiseAnd(small, ctx.Add(Instruction.LogicalNot, Local(), aSmaller));
+            IrOperand sa = ctx.ConditionalSelect(scaleA, ctx.FPMultiply(a, ConstF(TwoP64)), a);
+            IrOperand sb = ctx.ConditionalSelect(scaleB, ctx.FPMultiply(b, ConstF(TwoP64)), b);
+            IrOperand sp = ctx.ConditionalSelect(small, ctx.FPMultiply(p, ConstF(TwoP64)), p);
+            IrOperand scaled = ctx.FPFusedMultiplyAdd(sa, sb, ctx.FPNegate(sp));
+            return (scaled, ctx.ConditionalSelect(small, ctx.FPMultiply(scaled, ConstF(TwoM64)), scaled));
+        }
+
+        // a * b + c - r: the product p is a float plus its error pe, p + c is a float s plus its exact error e1, and s - r is exact
+        // (r and s are neighbours). t = (s - r) + e1 is a sum of floats, so 0 or at least the smallest float: when it is 0 the error
+        // is pe's (its sign from the scaled form, which cannot underflow), else t + pe has the right sign unless pe was rounded into
+        // cancelling t exactly. CPU model against exact rounding, 40,000 random triples x 3 modes (cancellation and huge/tiny mixes):
+        // 7 differ, each a product under ~2^-200 or a product that overflows to infinity before c brings it back. A product or result
+        // near the smallest normal float (up to about 2^-121) can also be one unit off, as pe is rounded there.
+        static IrOperand FmaError(EmitterContext ctx, IrOperand a, IrOperand b, IrOperand c, IrOperand r)
+        {
+            IrOperand p = ctx.FPMultiply(a, b);
+            ((Operation)p.AsgOp).KeepProduct = true;
+            var (peScaled, pe) = ProductError(ctx, a, b, p);
+            IrOperand sum = ctx.FPAdd(p, c);
+            IrOperand e1 = TwoSumError(ctx, p, c, sum);
+            IrOperand t = ctx.FPAdd(ctx.FPSubtract(sum, r), e1);
+            IrOperand e = ctx.ConditionalSelect(ctx.FPCompareEqual(t, ConstF(0)), peScaled, ctx.FPAdd(t, pe));
+            IrOperand finite = ctx.BitwiseAnd(Finite(ctx, a, b), ctx.FPCompareLess(ctx.FPAbsolute(c), ConstF(float.PositiveInfinity)));
+            IrOperand over = ctx.BitwiseAnd(finite, ctx.FPCompareEqual(ctx.FPAbsolute(r), ConstF(float.PositiveInfinity)));
+            return ctx.ConditionalSelect(over, ctx.FPNegate(r), e);
+        }
+
+        // r, stepped by the mode for an exact result r + err (only err's sign is used). A NaN err never steps (FMUL: the error of an
+        // infinite input is NaN; of an infinite product of finite inputs it is -inf, which steps to the largest finite float as the
+        // mode wants). FMUL and FADD in the CPU model (FmaError): exact in every case with a normal result.
+        static IrOperand RoundDirected(EmitterContext ctx, SassInst i, IrOperand r, IrOperand err)
+        {
+            IrOperand errPos = ctx.FPCompareLess(ConstF(0), err), errNeg = ctx.FPCompareLess(err, ConstF(0));
+            return StepDirected(ctx, i, r, errPos, errNeg);
+        }
+
+        static IrOperand StepDirected(EmitterContext ctx, SassInst i, IrOperand r, IrOperand errPos, IrOperand errNeg) =>
+            StepBits(ctx, i, r, ctx.FPCompareLess(ConstF(0), r), ctx.FPCompareLess(r, ConstF(0)), errPos, errNeg);
+
+        // r's bits (a float, or a half in the low 16 bits) stepped one unit toward or away from zero; pos/neg: the sign of r's value
+        static IrOperand StepBits(EmitterContext ctx, SassInst i, IrOperand r, IrOperand pos, IrOperand neg, IrOperand errPos, IrOperand errNeg)
+        {
+            IrOperand toward, away;
+            if (Has(i, "RZ")) { toward = ctx.BitwiseOr(ctx.BitwiseAnd(pos, errNeg), ctx.BitwiseAnd(neg, errPos)); away = null; }
+            else if (Has(i, "RM")) { toward = ctx.BitwiseAnd(pos, errNeg); away = ctx.BitwiseAnd(neg, errNeg); }
+            else { toward = ctx.BitwiseAnd(neg, errPos); away = ctx.BitwiseAnd(pos, errPos); }
+            IrOperand res = away == null ? r : ctx.ConditionalSelect(away, ctx.IAdd(r, Const(1)), r);
+            return ctx.ConditionalSelect(toward, ctx.ISubtract(r, Const(1)), res);
+        }
+
+        // IEEE 754 6.3: an exact zero sum of addends of opposite sign (or of -0 and +0) is -0 under round toward -inf, +0 otherwise; the
+        // nearest sum r is +0 there. x and y are the addends (FFMA: the product a * b and c); r = 0 with both +0 stays +0. Only an
+        // exact zero (err = 0): a tiny result that rounded to zero keeps the sign of its exact value. With .SAT the console's result is
+        // +0 anyway (and SPIR-V's clamp of -0 may give either zero), so nothing changes there.
+        static IrOperand ZeroSignRm(EmitterContext ctx, SassInst i, IrOperand r, IrOperand err, IrOperand x, IrOperand y)
+        {
+            if (!Has(i, "RM") || Has(i, "SAT")) return r;
+            IrOperand zero = ctx.BitwiseAnd(ctx.FPCompareEqual(r, ConstF(0)), ctx.FPCompareEqual(err, ConstF(0)));
+            IrOperand bothPlus = ctx.BitwiseAnd(ctx.ICompareEqual(x, Const(0)), ctx.ICompareEqual(y, Const(0)));   // bits: +0
+            return ctx.ConditionalSelect(ctx.BitwiseAnd(zero, ctx.Add(Instruction.LogicalNot, Local(), bothPlus)), Const(unchecked((int)0x80000000)), r);
+        }
+
+        // F2F.F16.F32 / F2FP with .RZ/.RM/.RP: the nearest half h (PackHalf2x16), converted back; x - back is exact (neighbours, or
+        // inf on overflow, which steps to the largest half as the mode wants). The half's bits, in the low 16 bits.
+        static IrOperand HalfDirected(EmitterContext ctx, SassInst i, IrOperand x)
+        {
+            IrOperand h = ctx.BitwiseAnd(ctx.PackHalf2x16(x, ConstF(0)), Const(0xffff));
+            IrOperand back = ctx.UnpackHalf2x16Low(h);
+            IrOperand err = ctx.FPSubtract(x, back);
+            // the sign is x's: a value too small for a half gives a zero half, which .RP (above 0) and .RM (below 0) step to the
+            // smallest. With .FTZ a denormal x counts as 0.
+            float zero = Has(i, "FTZ") ? BitConverter.Int32BitsToSingle(0x007fffff) : 0f;
+            return StepBits(ctx, i, h, ctx.FPCompareLess(ConstF(zero), x), ctx.FPCompareLess(x, ConstF(-zero)),
+                            ctx.FPCompareLess(ConstF(0), err), ctx.FPCompareLess(err, ConstF(0)));
+        }
+
+        // I2F/I2FP of a 32-bit integer v to f (nearest): f converted back says on which side v lies. f can be 2^32 (u32) or 2^31
+        // (s32), outside the integer range: then f is above v.
+        // Unsigned toward zero (.RZ, and .RM as nothing is below 0) is the nearest float of v & ~(v >> 24): that clears the highest
+        // bit the float has no room for, so the rest is under half a unit and the nearest float is the one below (all 2^32 checked).
+        static IrOperand RoundIntToFloat(EmitterContext ctx, SassInst i, IrOperand v, IrOperand f, bool unsignedSrc)
+        {
+            if (unsignedSrc && !Has(i, "RP")) return ctx.IConvertU32ToFP32(ctx.BitwiseAnd(v, ctx.BitwiseNot(ctx.ShiftRightU32(v, Const(24)))));
+            IrOperand over = ctx.FPCompareLess(ConstF(unsignedSrc ? 4294967040f : 2147483520f), f);   // f >= 2^32 / 2^31
+            IrOperand back = unsignedSrc ? ctx.FP32ConvertToU32(f) : ctx.FP32ConvertToS32(f);
+            IrOperand above = ctx.BitwiseOr(over, unsignedSrc ? ctx.ICompareGreaterUnsigned(back, v) : ctx.ICompareGreater(back, v));
+            IrOperand below = ctx.BitwiseAnd(ctx.Add(Instruction.LogicalNot, Local(), over), unsignedSrc ? ctx.ICompareLessUnsigned(back, v) : ctx.ICompareLess(back, v));
+            return StepDirected(ctx, i, f, below, above);   // exact value above f: error positive
         }
 
         static void EmitF2fAmpere(EmitterContext ctx, SassInst i)
@@ -935,7 +1125,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (f16 < f32)
             {
                 // F2F.F16.F32: f32 -> f16 in the low half
-                Dst(ctx, o[0], ctx.PackHalf2x16(FSrc(ctx, o[1]), ConstF(0)));
+                IrOperand x = FSrc(ctx, o[1]);
+                Dst(ctx, o[0], Directed(i) ? HalfDirected(ctx, i, x) : ctx.PackHalf2x16(x, ConstF(0)));
             }
             else
             {
@@ -949,13 +1140,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (Has(i, "PACK_AB"))
             {
                 // {a -> high half, b -> low half}
-                Dst(ctx, o[0], ctx.PackHalf2x16(FSrc(ctx, o[2]), FSrc(ctx, o[1])));
+                if (Directed(i))
+                    Dst(ctx, o[0], ctx.BitwiseOr(HalfDirected(ctx, i, FSrc(ctx, o[2])), ctx.ShiftLeft(HalfDirected(ctx, i, FSrc(ctx, o[1])), Const(16))));
+                else
+                    Dst(ctx, o[0], ctx.PackHalf2x16(FSrc(ctx, o[2]), FSrc(ctx, o[1])));
                 return;
             }
             if (Has(i, "MERGE_C"))
             {
                 // inferred from the compiler's use: Rd = {low half of c -> high half, f16(a) -> low half}
-                IrOperand lo = ctx.BitwiseAnd(ctx.PackHalf2x16(FSrc(ctx, o[1]), ConstF(0)), Const(0xffff));
+                IrOperand lo = Directed(i) ? HalfDirected(ctx, i, FSrc(ctx, o[1])) : ctx.BitwiseAnd(ctx.PackHalf2x16(FSrc(ctx, o[1]), ConstF(0)), Const(0xffff));
                 Dst(ctx, o[0], ctx.BitwiseOr(lo, ctx.ShiftLeft(Src(ctx, o[2]), Const(16))));
                 return;
             }

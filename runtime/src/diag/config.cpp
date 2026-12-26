@@ -288,6 +288,32 @@ std::string config_file_path() {
     return g_file;
 }
 
+namespace {
+// The ini as it is now, the base a write merges into. A file that is not there yet reads as empty; one that is there but cannot be read
+// (held by another program: antivirus, a sync tool, an editor) fails the write, or the rename below would replace every setting in it
+// with the one key written (outside review, Dec 2026).
+bool read_ini_for_update(const std::string& path, std::string* base, std::string* err) {
+    namespace fs = std::filesystem;
+    base->clear();
+    std::error_code ec;
+    const bool there = fs::exists(fs::path(path), ec);   // the path spelled as the rest of this file opens it
+    if (ec) {
+        if (err) *err = "cannot check " + path + ": " + ec.message();
+        return false;
+    }
+    if (!there) return true;
+    const uintmax_t size = fs::file_size(fs::path(path), ec);
+    std::ifstream in(path, std::ios::binary);
+    if (in) base->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    // a read cut short (a range another program locked) ends the copy above without an error: the size tells
+    if (ec || !in.is_open() || in.bad() || base->size() != size) {
+        if (err) *err = "cannot read " + path + " (left as it is)";
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
 bool config_write(const char* section, const char* key, const std::string& value, std::string* err) {
     namespace fs = std::filesystem;
     const std::string path = config_file_path();
@@ -302,10 +328,7 @@ bool config_write(const char* section, const char* key, const std::string& value
     for (size_t i = 1; i < v.size() && !quote; ++i) quote = (v[i] == ';' || v[i] == '#') && is_space(v[i - 1]);
     if (quote) v = "\"" + v + "\"";
     std::string base;
-    {
-        std::ifstream in(path, std::ios::binary);
-        if (in) base.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    if (!read_ini_for_update(path, &base, err)) return false;
     const std::string sec = S(section);
     const std::string upd = (sec.empty() ? std::string() : "[" + sec + "]\n") + S(key) + " = " + v + "\n";
     const std::string text = ini_merge(base, upd);
@@ -346,10 +369,7 @@ bool config_remove(const char* section, const char* key, std::string* err) {
     }
     std::lock_guard<std::mutex> file_lock(g_file_mu);
     std::string base;
-    {
-        std::ifstream in(path, std::ios::binary);
-        if (in) base.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    if (!read_ini_for_update(path, &base, err)) return false;
     const std::string text = ini_remove(base, section, key);
     if (text != base) {   // nothing to take out: the file is left alone
         const std::string tmp = path + ".tmp";

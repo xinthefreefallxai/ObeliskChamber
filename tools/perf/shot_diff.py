@@ -99,7 +99,14 @@ def main():
     second_b = next((s for s in sb[1:] if s and s is not first_b), {}) if len(sb) > 1 else {}
     names = sorted(set(first_a) & set(first_b))
     if not names:
-        print('no screenshots with thumbnails on both sides ([gfx] screenshot_thumb, ab_run.ps1 sets it): no picture comparison')
+        # never read as a match: say which side has no pictures (testrun.py reads the "PICTURES NOT CHECKED" line)
+        if not first_a and not first_b:
+            why = 'neither side has screenshots with thumbnails'
+        elif not first_a or not first_b:
+            why = 'side %s has no screenshots with thumbnails' % (a.names[0] if not first_a else a.names[1])
+        else:
+            why = 'the sides have no screenshot name in common'
+        print('PICTURES NOT CHECKED: %s ([gfx] screenshot_thumb, ab_run.ps1 sets it). This is not a match.' % why)
         return 0
     if a.out:
         os.makedirs(a.out, exist_ok=True)
@@ -139,7 +146,12 @@ def main():
         w = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
         for r in rows:
             print('  '.join(c.ljust(w[i]) for i, c in enumerate(r)))
+    unjudged = sum(1 for r in rows[1:] if r[4] in ('sizes differ', 'no noise run'))
     print()
+    if unjudged == len(names):
+        print('PICTURES NOT CHECKED: every screenshot was unjudged (sizes differ, or no second run on a side for the noise)')
+    print(f'PICTURES CHECKED: {len(names)} screenshots, {flagged} differ' +
+          (f', {unjudged} could not be judged (sizes differ or no second run on a side)' if unjudged else ''))
     print(f'Mean colour difference (0-255) and the share of the picture off by more than 24; {flagged} of {len(names)} screenshots differ '
           f'by more than twice the run-to-run noise.' + (f' Side by side (A, B, difference x4) in {a.out}.' if a.out and flagged else ''))
     return 0

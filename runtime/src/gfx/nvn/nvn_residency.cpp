@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Texture residency: the pool feedback marks (nvn_residency.h).
 #include "nvn_residency.h"
+#include "nvn_gpu.h"
 
 #include <algorithm>
 #include <cctype>
@@ -87,7 +88,8 @@ bool residency_on() {
         // and the demotion they feed has room there (a 4K DLAA run used 7.7 of 23 GB; long sessions filled 12 and 16 GB cards). Measured on
         // NVIDIA only, so AMD keeps it; integrated GPUs (unified memory: their budget counts system RAM) keep it; so does a run with the
         // [gfx] residency_test_budget_mb test aid (a smaller card's pressure). 0 (no device yet): the budget is not known, it stays on.
-        const VkPhysicalDeviceProperties* pp = active() ? &device().properties() : nullptr;   // no device (a unit test): not NVIDIA, stays on
+        // (No back end at all: the shader unit tests reflect and patch modules without a device, and device() is then a null dereference.)
+        const VkPhysicalDeviceProperties* pp = active() ? &device().properties() : nullptr;
         const bool nv_discrete = pp && pp->vendorID == 0x10de && pp->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
         const bool test_budget = config_get_int("gfx", "residency_test_budget_mb", 0) > 0;
         const uint64_t budget = auto_v && nv_discrete && !test_budget ? nxrt::gfx::video_budget_bytes() : 0;
@@ -258,6 +260,11 @@ void feedback_record(PoolFeedback* fb, Frame& f) {
     memory_barrier(f.cb);
     VkBufferCopy c = {0, 0, kFbBytes};
     vkCmdCopyBuffer(f.cb, fb->dev.buffer, fb->rb.buffer, 1, &c);
+    // The clear writes the buffer the copy reads: without a dependency between them the GPU may clear before the copy has read
+    // (synchronization validation: SYNC-HAZARD-WRITE-AFTER-READ, vkCmdFillBuffer after vkCmdCopyBuffer), and the readback then
+    // says nothing was sampled, so textures in use count as idle. Seen on RADV; NVIDIA happened to order them. A write after a read
+    // needs only an execution dependency: copy (transfer) before clear (transfer), no access scopes.
+    scoped_barrier(f.cb, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0);
     vkCmdFillBuffer(f.cb, fb->dev.buffer, 0, kFbBytes, 0);
     memory_barrier(f.cb);
     fb->pending = true;

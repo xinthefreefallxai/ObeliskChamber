@@ -233,6 +233,12 @@ void present_on_render_thread(Window* w, int index, bool again) {
             prm.pic[3] = pic.gamma;
             prm.colour_blind = pic.colour_blind;
             prm.colour_blind_strength = pic.colour_blind_strength;
+            prm.tone[0] = pic.exposure;
+            prm.tone[1] = pic.shadows;
+            prm.tone[2] = pic.highlights;
+            prm.tone[3] = pic.highlight_saturation;
+            prm.dither = pic.dither;
+            prm.gamut_expand = hs.scene_hdr ? static_cast<float>(extras::settings().hdr.gamut_expand) : 0.0f;
             op->record(fi.cmd, to, rend->format(), fi.extent, prm);
         } else {
             pp->record(fi.cmd, to, fi.extent, from, from_extent, from_crop, keep_aspect());

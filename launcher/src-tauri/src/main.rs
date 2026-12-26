@@ -7,7 +7,9 @@ mod cpu;
 mod diag;
 mod diskspace;
 mod dump;
+mod handheld;
 mod ini;
+mod layout;
 mod locale;
 mod mod_browse;
 mod mod_install;
@@ -20,6 +22,7 @@ mod saves;
 mod settings;
 mod setup;
 mod steam;
+mod trinity;
 mod update;
 
 use serde::{Deserialize, Serialize};
@@ -39,8 +42,13 @@ const EXE_GONE: &str = "ObeliskChamber.exe was built but is no longer there. An 
 struct Config {
     /// The repository checkout. Empty: found from the launcher's own location.
     repo_dir: String,
-    /// The dump folder the player picked (exefs/ and romfs/, or base/ and updates/).
+    /// The dump folder the player picked (exefs/ and romfs/, or base/, updates/ and patch/).
     dump_dir: String,
+    /// The base game files for a patch dump of an update (dump.rs): a dump of another supported version whose sdk, subsdk0-2, rtld and
+    /// romfs the update is laid over. Empty: looked for beside the dump and in the install's nup_dump.
+    base_dump_dir: String,
+    /// The version to set up when the dump folder holds more than one (main's build ID). Empty: the newest.
+    game_build: String,
     /// Where ObeliskChamber.ini, controls.ini, the log and the saves live. Empty: <repo>/work/play.
     game_dir: String,
     /// Build processes. 0: one fewer than the CPU threads.
@@ -159,15 +167,23 @@ fn need_repo(cfg: &Config) -> Result<PathBuf, String> {
 /// Setup's paths from the configuration, when the dump is usable.
 fn paths(cfg: &Config) -> Result<setup::Paths, String> {
     let repo = need_repo(cfg)?;
-    let report = dump::scan(&cfg.dump_dir, &builds_of(&repo));
+    let report = scan_dump(cfg, &cfg.dump_dir, &repo);
     let chosen = report.chosen.ok_or_else(|| {
         if cfg.dump_dir.trim().is_empty() { "Choose your game files first.".to_string() } else { format!("The game files at {} are not usable: {}", cfg.dump_dir, report.errors.join(" ")) }
     })?;
     let game_dir = game_dir_of(cfg, &repo);
+    // a patch dump: the update's main with the base's other modules, the base's romfs with the update's files over it
+    let (base_exefs, romfs, romfs_patch) = match &chosen.base {
+        Some(b) => (Some(PathBuf::from(&b.exefs)), PathBuf::from(&b.romfs), Some(PathBuf::from(&chosen.romfs))),
+        None => (None, PathBuf::from(&chosen.romfs), None),
+    };
     Ok(setup::Paths {
         repo,
         exefs: PathBuf::from(chosen.exefs),
-        romfs: PathBuf::from(chosen.romfs),
+        base_exefs,
+        romfs,
+        romfs_patch,
+        build: chosen.build.unwrap_or_default(),
         dlc: report.dlc_dir.map(PathBuf::from),
         game_dir,
         package: package_tools(),
@@ -177,16 +193,24 @@ fn paths(cfg: &Config) -> Result<setup::Paths, String> {
     })
 }
 
-/// The supported builds of main: the package's dump_hashes.json, else the checkout's recomp/games/fefw/config.py.
+/// The supported builds of main, oldest first: the package's dump_hashes.json, else the checkout's recomp/games/fefw/config.py.
 fn builds_of(repo: &Path) -> Vec<(String, String)> {
     if let Some(t) = package_tools() {
         let v: serde_json::Value = fs::read_to_string(t.join("build").join("dump_hashes.json")).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
-        if let (Some(id), Some(ver)) = (v["main_build_id"].as_str(), v["version"].as_str()) {
-            return vec![(id.to_uppercase(), ver.to_string())];
-        }
-        return vec![];
+        return dump::hash_builds(&v);
     }
     dump::supported_builds(repo)
+}
+
+/// The dump at `path` as Setup uses it: the player's base game files and the install's nup_dump are where a patch dump's base is
+/// looked for, and the player's chosen version picks among the usable ones.
+fn scan_dump(cfg: &Config, path: &str, repo: &Path) -> dump::DumpReport {
+    let mut bases = Vec::new();
+    if !cfg.base_dump_dir.trim().is_empty() {
+        bases.push(PathBuf::from(cfg.base_dump_dir.trim()));
+    }
+    bases.extend(nup_dir(cfg).ok());
+    dump::scan(path, &builds_of(repo), &bases, &cfg.game_build)
 }
 
 fn jobs_of(cfg: &Config) -> usize {
@@ -363,15 +387,27 @@ async fn import_nup(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path: 
     Ok(dump::fwd(&res))
 }
 
-#[tauri::command]
-fn validate_dump(app: AppHandle, path: String) -> Result<dump::DumpReport, String> {
-    Ok(dump::scan(&path, &builds_of(&need_repo(&load_config(&app))?)))
+/// The Setup page's base game files and version choice over the saved ones: None keeps the saved value.
+fn with_choice(mut cfg: Config, base: Option<String>, build: Option<String>) -> Config {
+    if let Some(b) = base {
+        cfg.base_dump_dir = b.trim().to_string();
+    }
+    if let Some(b) = build {
+        cfg.game_build = b.trim().to_uppercase();
+    }
+    cfg
 }
 
 #[tauri::command]
-fn save_dump(app: AppHandle, path: String) -> Result<dump::DumpReport, String> {
-    let mut cfg = load_config(&app);
-    let report = dump::scan(&path, &builds_of(&need_repo(&cfg)?));
+fn validate_dump(app: AppHandle, path: String, base: Option<String>, build: Option<String>) -> Result<dump::DumpReport, String> {
+    let cfg = with_choice(load_config(&app), base, build);
+    Ok(scan_dump(&cfg, &path, &need_repo(&cfg)?))
+}
+
+#[tauri::command]
+fn save_dump(app: AppHandle, path: String, base: Option<String>, build: Option<String>) -> Result<dump::DumpReport, String> {
+    let mut cfg = with_choice(load_config(&app), base, build);
+    let report = scan_dump(&cfg, &path, &need_repo(&cfg)?);
     if report.chosen.is_none() {
         return Err(report.errors.join(" "));
     }
@@ -560,6 +596,8 @@ fn start_setup(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), S
     unfinished_update(&app)?;
     let cfg = load_config(&app);
     let p = paths(&cfg)?;
+    // each update's own saves and mods (layout.rs): the folders of the layout before change once, before Set up reads the mods
+    let moved = saves::flip_folders_or_stop(&p.game_dir)?;
     {
         let mut pr = state.progress.lock().unwrap();
         if pr.state == "running" {
@@ -579,6 +617,9 @@ fn start_setup(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), S
         let emit_log = move |lines: Vec<String>| {
             let _ = a2.emit("setup-log", lines);
         };
+        if !moved.is_empty() {
+            emit_log(moved);
+        }
         let end = setup::run(&shared, &p, jobs, &emit, &emit_log);
         let _ = app.emit("setup-status", end);
     });
@@ -596,6 +637,9 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
     if state.progress.lock().unwrap().state == "running" {
         return Err("Setup is running. Wait for it or pause it first.".into());
     }
+    if trinity::updating() {
+        return Err("Trinity Core is being updated: wait a moment, then press Play.".into());
+    }
     if saves::replacing() {
         return Err("The saves are being restored or imported: wait for that, then play.".into());
     }
@@ -612,7 +656,14 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
         }
         return Err("Setup is not finished: open Setup and press Set up.".into());
     }
+    for line in saves::flip_folders_or_stop(&p.game_dir)? {
+        eprintln!("{line}");
+    }
     settings::ensure_play_paths(&p.game_dir, &p)?;
+    // the bundled Trinity Core (trinity.rs): installed or brought up to the bundled version before the game reads its mods
+    if let Err(e) = trinity::ensure_installed(&exe_dir(), &p.mods()) {
+        eprintln!("[trinity] {e}");
+    }
     play::set_auto_backup(!cfg.no_save_backups);
     if cfg.build_pipelines {
         let driver = pipelines::driver_fingerprint();
@@ -764,7 +815,7 @@ fn open_game_dir(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn open_mods_dir(app: AppHandle) -> Result<(), String> {
     let cfg = load_config(&app);
-    let dir = game_dir_of(&cfg, &need_repo(&cfg)?).join("mods");
+    let dir = mods::mods_root(&flipped(game_dir_of(&cfg, &need_repo(&cfg)?))?);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     play::open_with_shell(&dir)
 }
@@ -871,7 +922,7 @@ fn report_info(game_dir: &Path, p: Option<&setup::Paths>) -> String {
 /// The game's run folder (where save-backups/ goes).
 fn saves_game_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let cfg = load_config(app);
-    Ok(game_dir_of(&cfg, &need_repo(&cfg)?))
+    flipped(game_dir_of(&cfg, &need_repo(&cfg)?))
 }
 
 fn saves_may_change(app: &AppHandle) -> Result<(), String> {
@@ -924,12 +975,86 @@ fn saves_open_backups(app: AppHandle) -> Result<(), String> {
     play::open_with_shell(&dir)
 }
 
+// ---- Trinity Core (trinity.rs) ----
+
+#[derive(Serialize)]
+struct TrinityStatus {
+    installed: Option<trinity::Installed>,
+    /// the version the release package carries, if any
+    bundled: Option<String>,
+    /// what ensure_installed did just now, if anything
+    message: Option<String>,
+    /// false until Set up has finished: nothing is installed before that
+    ready: bool,
+    /// the mods folder's own name (mods, mods-131072: one per game update), for the page's "in <folder>/..." line
+    mods_dir: String,
+    /// the folders when more than one switched-on copy is in mods/ (the game would load each)
+    duplicates: Vec<String>,
+}
+
+/// The Trinity page's status. Installs the bundled copy first when that is due and nothing holds the mods.
+#[tauri::command]
+async fn trinity_status(app: AppHandle, state: State<'_, Arc<setup::Shared>>) -> Result<TrinityStatus, String> {
+    let bundled = trinity::bundled(&exe_dir()).map(|b| b.version);
+    let cfg = load_config(&app);
+    // before Set up has finished, the run folder may not be the one the game will use: nothing is installed yet
+    let Some(p) = paths(&cfg).ok().filter(setup::complete) else {
+        return Ok(TrinityStatus { installed: None, bundled, message: None, ready: false, mods_dir: "mods".into(), duplicates: Vec::new() });
+    };
+    let mods = p.mods();
+    let mods_dir = mods.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "mods".into());
+    // mods/ is the newest update's folder only once the layout before has been changed (flipped): until then nothing is installed
+    let may = mods_may_change(&app, &state).is_ok() && flipped(p.game_dir.clone()).is_ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let message = if may { trinity::ensure_installed(&exe_dir(), &mods)? } else { None };
+        let all = trinity::find_all(&mods);
+        let duplicates = if all.iter().filter(|i| i.enabled).count() > 1 { all.iter().filter(|i| i.enabled).map(|i| i.folder.clone()).collect() } else { Vec::new() };
+        Ok(TrinityStatus { installed: all.into_iter().next(), bundled, message, ready: true, mods_dir, duplicates })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The latest Trinity release on GitHub.
+#[tauri::command]
+async fn trinity_check() -> Result<trinity::Release, String> {
+    tauri::async_runtime::spawn_blocking(trinity::latest).await.map_err(|e| e.to_string())?
+}
+
+/// Downloads, checks and installs the latest Trinity release into mods/ (the game must not be running).
+#[tauri::command]
+async fn trinity_update(app: AppHandle, state: State<'_, Arc<setup::Shared>>) -> Result<String, String> {
+    mods_may_change(&app, &state)?;
+    let p = paths(&load_config(&app))?;
+    if !setup::complete(&p) {
+        return Err("Set up is not finished: open Setup and press Set up first.".into());
+    }
+    let dir = flipped(p.game_dir.clone())?;
+    let mods = p.mods();
+    tauri::async_runtime::spawn_blocking(move || {
+        let rel = trinity::latest()?;
+        // scratch space beside mods/, so the final step is a rename on one drive
+        trinity::install_release(&rel, &mods, &dir.join("trinity-update"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 // ---- the Mods page (mods.rs) ----
 
 /// The run folder whose mods/ the game reads.
 fn mods_game_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let cfg = load_config(app);
-    Ok(game_dir_of(&cfg, &need_repo(&cfg)?))
+    flipped(game_dir_of(&cfg, &need_repo(&cfg)?))
+}
+
+/// `game_dir` after the folders of the layout before changed (saves::flip_folders_or_stop; not while the game runs: it has them
+/// open). Err while they have not: the Saves and Mods pages would otherwise show and change the other update's folder.
+fn flipped(game_dir: PathBuf) -> Result<PathBuf, String> {
+    for line in saves::flip_folders_or_stop(&game_dir)? {
+        eprintln!("{line}");
+    }
+    Ok(game_dir)
 }
 
 /// Changes to the mods wait while the game (it holds their files and reads mod.ini at its start) or Set up (it reads the patches) runs.
@@ -1009,7 +1134,7 @@ async fn mods_pick_folder(app: AppHandle) -> Option<String> {
 #[tauri::command]
 async fn mods_inspect(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path: String) -> Result<mod_install::Preview, String> {
     mods_may_change(&app, &state)?;
-    let mods_dir = mods_game_dir(&app)?.join("mods");
+    let mods_dir = mods::mods_root(&mods_game_dir(&app)?);
     tauri::async_runtime::spawn_blocking(move || mod_install::inspect(&mods_dir, Path::new(&path))).await.map_err(|e| e.to_string())?
 }
 
@@ -1019,7 +1144,7 @@ async fn mods_install(app: AppHandle, state: State<'_, Arc<setup::Shared>>, sess
     mods_may_change(&app, &state)?;
     let game_dir = mods_game_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut done = mod_install::install(&game_dir.join("mods"), &session, &picks)?;
+        let mut done = mod_install::install(&mods::mods_root(&game_dir), &session, &picks)?;
         if win && !done.names.is_empty() {
             let tops: Vec<String> = mods::list(&game_dir).mods.into_iter().filter(|m| m.top_level).map(|m| m.folder).collect();
             let mut order: Vec<String> = done.names.iter().filter(|n| tops.contains(n)).cloned().collect();
@@ -1062,7 +1187,7 @@ async fn mods_browse_detail(app: AppHandle, source: String, id: String) -> Resul
 async fn mods_download(app: AppHandle, state: State<'_, Arc<setup::Shared>>, item: mod_browse::BrowseModItem, file: mod_browse::BrowseFile) -> Result<mod_install::Preview, String> {
     browse_on(&app)?;
     mods_may_change(&app, &state)?;
-    let mods_dir = mods_game_dir(&app)?.join("mods");
+    let mods_dir = mods::mods_root(&mods_game_dir(&app)?);
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         mod_browse::download_and_inspect(&mods_dir, &item, &file, |p| {
@@ -1347,6 +1472,9 @@ fn main() {
             mods_reorder,
             mods_delete,
             mods_open,
+            trinity_status,
+            trinity_check,
+            trinity_update,
             mods_pick_archive,
             mods_pick_folder,
             mods_inspect,

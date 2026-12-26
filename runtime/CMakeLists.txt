@@ -68,6 +68,13 @@ if(NOT NXRT_BUILD_GAMES OR NOT NXRT_TEST_GAME IN_LIST NXRT_GAMES)
     set(NXRT_TEST_GAME "")      # the test game must be one of the modules built
 endif()
 
+# CMPXCHG16B for the whole runtime. MSVC's <atomic> marks its functions target("cx16") under clang on x64; without the flag clang may not
+# inline them into code that lacks it, and every std::atomic load, store or add is a call. The game code needs the instruction anyway
+# (recomp/cmake/NxRecomp.cmake). From fefw-recomp 039751df (metrist38), who measured +1.4 to +1.9 % mean fps with it.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mcx16>)
+endif()
+
 file(GLOB_RECURSE NXRT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/gfx/")   # the graphics shell is its own library (cmake/gfx.cmake)
 # nxrt::os: one implementation per platform (include/nxrt/os, src/os/win, src/os/posix)
@@ -105,6 +112,14 @@ else()
     list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/media/movie_(ffmpeg[a-z_]*|none)\\.cpp$")
 endif()
 add_library(nxrt STATIC ${NXRT_SOURCES})
+# The guest interpreter ([mods] interp_fallback) computes as the lifted code does, so it is built with the lifted code's options
+# (recomp/cmake/NxRecomp.cmake): no fused multiply-adds the guest did not ask for, 128-bit exclusives as cmpxchg16b.
+file(GLOB NXRT_INTERP_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/interp/*.cpp")
+if(MSVC)
+    set_source_files_properties(${NXRT_INTERP_SOURCES} PROPERTIES COMPILE_OPTIONS "-mcx16;-fno-strict-aliasing;/clang:-ffp-contract=off")
+else()
+    set_source_files_properties(${NXRT_INTERP_SOURCES} PROPERTIES COMPILE_OPTIONS "-mcx16;-fno-strict-aliasing;-ffp-contract=off")
+endif()
 target_include_directories(nxrt PUBLIC include)
 if(EXISTS "${NXRT_RECOMP_INCLUDE}")
     target_include_directories(nxrt PUBLIC "${NXRT_RECOMP_INCLUDE}")

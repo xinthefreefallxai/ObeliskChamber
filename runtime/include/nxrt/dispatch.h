@@ -24,6 +24,9 @@ void fn_clear();                                  // tests only: no thread may b
 // The guest function whose host code contains `host_rip` (nearest registered function at or below it, within 4 MiB), or 0.
 // Used by the crash handler and the watchdog to turn a host address into the lifted function it belongs to.
 uint64_t guest_function_of(uint64_t host_rip);
+// Names host code that runs in place of the function registered at guest_addr (a mod swap's copy, mod_swap.h) for the lookups below and
+// above by host address; calls are unchanged. guest_addr 0: code from `fn` on is no lifted function (the end of a mod swap's DLL).
+void fn_add_host(uint64_t guest_addr, GuestFn fn);
 // The host addresses of every registered lifted function, sorted (a snapshot; takes the same lock as guest_function_of).
 std::vector<uint64_t> host_function_starts();
 uint64_t fn_generation();   // changes whenever a function is registered or replaced
@@ -56,6 +59,10 @@ void host_callback_restore(uint32_t flags);
 // Runs the lifted function or HLE thunk at `addr` on `c`; an unknown target is a guest trap (GUEST TRAP report, exception
 // 0xE0000001, handled by the crash handler).
 void dispatch_call(::Ctx* c, uint64_t addr);
+// [mods] interp_fallback (core/interp_glue.cpp): runs the guest code at `addr` in the guest interpreter when it lies inside a loaded
+// module's image and the switch is on; false (nothing run) otherwise. dispatch_call asks it before trapping on an unknown target.
+bool interp_fallback(::Ctx* c, uint64_t addr);
+uint64_t interp_current_pc();   // the guest pc this thread is interpreting, 0 when none (crash reports)
 [[noreturn]] void trap(const char* what, uint64_t addr);   // logs "GUEST TRAP: what (0xaddr)" and raises 0xE0000001
 // The target of an indirect call to an address with no function, when that is what this thread trapped on: the crash report
 // (built on the trapping thread) reads it to describe the bad call. False on a thread that has not trapped that way.

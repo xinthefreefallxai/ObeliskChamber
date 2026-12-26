@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ObeliskChamber.exe (Linux: the ELF ObeliskChamber): Fire Emblem: Fortune's Weave (Switch 2, 04007EF01F8AE000, update 131072) as a native Windows process. A minimal pkp_main.cpp:
+// ObeliskChamber.exe (Linux: the ELF ObeliskChamber): Fire Emblem: Fortune's Weave (Switch 2, 04007EF01F8AE000, update 131072 or 1.2.0) as a native Windows process. A minimal pkp_main.cpp:
 //   1. map the six NSOs (rtld, main, subsdk0 dlss, subsdk1 cuda, subsdk2 movie, sdk) at the bases the lifter baked into the generated code
 //      (recomp/games/fefw/config.py; each library's NxModule carries its base),
 //   2. register the lifted module tables with the runtime (each library carries the ABI version it was built with),
@@ -30,6 +30,7 @@
 #include <malloc.h>
 #endif
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -61,6 +62,7 @@
 #include "nxrt/runlog.h"
 #include "nxrt/memguard.h"
 #include "nxrt/memory.h"
+#include "nxrt/mod_swap.h"
 #include "nxrt/module.h"
 #include "nxrt/nvn.h"
 #include "nxrt/nvn_backend.h"
@@ -72,6 +74,9 @@
 #include "nxrt/services.h"
 
 #include "ObeliskChamber/ObeliskChamber_game.h"   // the Fortune's Weave game module (runtime/games/ObeliskChamber)
+#ifndef FEFW_RT_DLL
+#include "fefw_hle_build.h"   // kMainBuild of the developer build (FEFW_BUILD_<id>: game-build/fefw/CMakeLists.txt)
+#endif
 #include "fefw_cpu.h"         // the CPU features the lifted code needs (per build: FMA3 + AVX or SSE4.2 + POPCNT; CX16), checked first
 #include "fefw_paths.h"       // FEFW_EXEFS_DEFAULT, FEFW_MAIN_DEFAULT, FEFW_ROMFS_DEFAULT (game-build/fefw/CMakeLists.txt)
 #include "fefw_build_id.h"    // FEFW_BUILD_ID: version and git describe (cmake/build_id.cmake)
@@ -151,6 +156,14 @@ bool dir_exists(const std::string& p) {
     return std::filesystem::is_directory(std::filesystem::path(p), ec);
 }
 #endif
+
+FILE* open_read_utf8(const std::string& path) {
+#ifdef _WIN32
+    return _wfopen(widen_utf8(path).c_str(), L"rb");
+#else
+    return std::fopen(path.c_str(), "rb");
+#endif
+}
 
 // Windows: Sleep / GetTickCount64; elsewhere the standard clock (ms).
 void sleep_ms(uint32_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
@@ -300,17 +313,53 @@ void gpu_boot_wait() {
 // NSO header flags (0x0C): bits 0..2 LZ4 per segment, bit 7 ZBIC (Switch 2's patched zstd). 0xFFFFFFFF when unreadable.
 uint32_t nso_flags(const std::string& path) {
     uint32_t flags = 0xFFFFFFFFu;
-#ifdef _WIN32
-    FILE* f = _wfopen(widen_utf8(path).c_str(), L"rb");
-#else
-    FILE* f = std::fopen(path.c_str(), "rb");
-#endif
-    if (f) {
+    if (FILE* f = open_read_utf8(path)) {
         uint8_t h[16] = {};
         if (std::fread(h, 1, sizeof h, f) == sizeof h && !std::memcmp(h, "NSO0", 4)) std::memcpy(&flags, h + 12, 4);
         std::fclose(f);
     }
     return flags;
+}
+
+// The supported builds of main (recomp/games/fefw/config.py BUILDS) and what differs between them here: the complete RomFS's file
+// count ([fs] romfs_files: 131072's base and update merged; 1.2.0's is that plus the 400 files its update adds, counted on a dump) and
+// the save folder (the newest update, 1.2.0, uses [fs] save_dir itself; an older one gets its own beside it: version_saves).
+struct MainBuild {
+    const char* id;            // 40 upper-case hex digits
+    const char* version;
+    const char* romfs_files;
+    const char* save_suffix;   // appended to [fs] save_dir ("" for the newest update)
+    bool romfs_patch;          // an update a patch dump exists of: [fs] romfs_patch (its own files over the base RomFS) is used with it
+};
+constexpr MainBuild kMainBuilds[] = {
+    {"DB93B0125F4850601D61C3EDDE012F8EB2ECFE77", "131072", "252686", "-131072", false},
+    {"BDE67CF40E0FE77113188F3AA9D01DD545C6B536", "1.2.0", "253086", "", true},
+};
+const MainBuild* main_build_of(const std::string& id) {
+    for (const MainBuild& b : kMainBuilds)
+        if (id.compare(0, 40, b.id) == 0) return &b;
+    return nullptr;
+}
+
+// main's build ID the game code was lifted from (fefw_rt_api.h main_build; the developer build: fefw_hle_build.h), "" when the stub is
+// older than the field.
+std::string g_lifted_build;
+
+// The build ID in an NSO's header (32 bytes at +0x40) as upper-case hex; "" when the file cannot be read or is not an NSO.
+std::string nso_build_id(const std::string& path) {
+    std::string id;
+    if (FILE* f = open_read_utf8(path)) {
+        uint8_t h[0x60] = {};
+        if (std::fread(h, 1, sizeof h, f) == sizeof h && !std::memcmp(h, "NSO0", 4)) {
+            static const char kHex[] = "0123456789ABCDEF";
+            for (int i = 0x40; i < 0x60; i++) {
+                id += kHex[h[i] >> 4];
+                id += kHex[h[i] & 15];
+            }
+        }
+        std::fclose(f);
+    }
+    return id;
 }
 
 // [boot] press = "A@12,A@20:500,PLUS@30,A#1500": scripted controller presses on player 1 (pkp_main.cpp has the same syntax).
@@ -494,6 +543,7 @@ int fefw_rt_start(int argc, char** argv) {
         kModules[i].nx = nx[i];
         kModules[i].abi = abi[i];
     }
+    if (m->size >= offsetof(FefwRtModules, main_build) + sizeof(m->main_build) && m->main_build) g_lifted_build = m->main_build;
     return fefw_run(argc, argv);
 }
 }  // namespace
@@ -512,6 +562,7 @@ int fefw_start(int argc, char** argv) {
         kModules[i].nx = nx[i];
         kModules[i].abi = abi[i];
     }
+    g_lifted_build = fefw_build::kMainBuild;   // game-build/fefw/CMakeLists.txt: the build the libraries were lifted from
     return fefw_run(argc, argv);
 }
 }  // namespace
@@ -698,6 +749,156 @@ constexpr int kBuildOk = 0, kBuildError = 1, kBuildStopped = 5;
     for (;;) sleep_ms(1000);                                    // finish ends the process
 }
 
+// A save folder for each update of main: the newest (1.2.0) uses [fs] save_dir as it is; an older one uses it with its version after it
+// (save -> save-131072, %APPDATA%\...\save -> save-131072 beside it), so the two never write each other's files. The layout before
+// (0.4.x and PR 414 test builds: the folder itself held 131072's saves, 1.2.0 had save-1.2.0) is changed once here (flip_layout; the
+// launcher's layout.rs does the same, with the same rules, for the save, save-backups and mods folders), which then writes the marker
+// file <folder>.layout beside the folder. The first start of 1.2.0 whose folder is missing or empty copies the 131072 folder into it,
+// every slot (never moves it, and never copies back): the files are copied to <folder>.copying and renamed when all are there, so a
+// copy cut short starts over on the next start.
+std::filesystem::path utf8_path(const std::string& s) {
+    return std::filesystem::path(std::u8string(s.begin(), s.end()));
+}
+
+constexpr const char* kLayoutMarker = ".layout";            // beside the folder: save.layout (layout.rs MARKER_SUFFIX)
+constexpr const char* kNewest = "1.2.0";
+constexpr const char* kOldSuffix = "-131072";
+constexpr const char* kTestSuffix = "-1.2.0";               // PR 414's name for 1.2.0's folder
+
+// A regular file below `d`.
+bool has_save_files(const std::string& d) {
+    namespace fsys = std::filesystem;
+    std::error_code e;
+    for (fsys::recursive_directory_iterator it(utf8_path(d), e), end; !e && it != end; it.increment(e))
+        if (it->is_regular_file(e)) return true;
+    return false;
+}
+
+// Removes `d` and the folders in it, but never a file: a folder that still holds one stays (std::filesystem::remove fails on it).
+void remove_empty_tree(const std::string& d) {
+    namespace fsys = std::filesystem;
+    std::error_code e;
+    std::vector<fsys::path> dirs;
+    for (fsys::recursive_directory_iterator it(utf8_path(d), e), end; !e && it != end; it.increment(e))
+        if (it->is_directory(e) && !it->is_symlink(e)) dirs.push_back(it->path());
+    std::sort(dirs.begin(), dirs.end(), [](const fsys::path& a, const fsys::path& b) { return a.native().size() > b.native().size(); });
+    for (const auto& x : dirs) fsys::remove(x, e);
+    fsys::remove(utf8_path(d), e);
+}
+
+// The folder layout before: `base` held 131072's saves, `base`-1.2.0 1.2.0's. Moves `base` to `base`-131072 unless that exists already
+// (then `base` is the newest update's, from a change that stopped before its marker), and `base`-1.2.0 to `base` when that is free;
+// deletes nothing. True once the marker is there; false when a move failed (logged; no marker, so the next start tries again).
+bool flip_layout(const std::string& base) {
+    namespace fsys = std::filesystem;
+    std::error_code ec;
+    const std::string marker = base + kLayoutMarker, old = base + kOldSuffix, test = base + kTestSuffix;
+    if (fsys::exists(utf8_path(marker), ec)) return true;
+    if (fsys::exists(utf8_path(base), ec) && !fsys::exists(utf8_path(old), ec)) {
+        fsys::rename(utf8_path(base), utf8_path(old), ec);
+        if (ec) {
+            NXLOG_E("boot", "saves: moving the update 131072 saves from %s to %s failed (%s)", base.c_str(), old.c_str(), ec.message().c_str());
+            return false;
+        }
+        NXLOG_I("boot", "saves: the update 131072 saves moved from %s to %s (the newest update uses %s)", base.c_str(), old.c_str(), base.c_str());
+    }
+    if (fsys::is_directory(utf8_path(test), ec)) {
+        if (fsys::exists(utf8_path(base), ec)) {
+            NXLOG_W("boot", "saves: %s was left as it is: %s is the newest update's folder already", test.c_str(), base.c_str());
+        } else {
+            fsys::rename(utf8_path(test), utf8_path(base), ec);
+            if (ec) {
+                NXLOG_E("boot", "saves: moving the update 1.2.0 saves from %s to %s failed (%s)", test.c_str(), base.c_str(), ec.message().c_str());
+                return false;
+            }
+            NXLOG_I("boot", "saves: the update 1.2.0 saves moved from %s to %s", test.c_str(), base.c_str());
+        }
+    }
+    fsys::create_directories(utf8_path(marker).parent_path(), ec);
+    const std::string name = utf8_path(base).filename().string();
+#ifdef _WIN32
+    FILE* const f = _wfopen(utf8_path(marker).wstring().c_str(), L"wb");
+#else
+    FILE* const f = std::fopen(marker.c_str(), "wb");
+#endif
+    if (f) {
+        std::fprintf(f, "%s = update %s, %s%s = update 131072\n", name.c_str(), kNewest, name.c_str(), kOldSuffix);
+        std::fclose(f);
+    } else {
+        NXLOG_W("boot", "saves: could not write %s (the folders are checked again at the next start)", marker.c_str());
+    }
+    return true;
+}
+
+void version_saves(const MainBuild& b) {
+    namespace fsys = std::filesystem;
+    std::string base = nxrt::services::save_dir();
+    while (base.size() > 3 && (base.back() == '\\' || base.back() == '/')) base.pop_back();
+    if (std::filesystem::path(base).relative_path().empty()) {   // a drive root: no folder beside it to put the other update's saves in
+        NXLOG_E("boot", "update %s: [fs] save_dir = %s is a drive root; its saves stay there (set a folder to keep each update's apart)",
+                b.version, base.c_str());
+        return;
+    }
+    const auto use = [](const std::string& dir) {
+        // the environment wins over the ini (diag/config.cpp lookup): with NXRT_FS_SAVE_DIR set, that is what has to change
+        if (const char* e = std::getenv("NXRT_FS_SAVE_DIR"); e && *e) nxrt::os::setenv_utf8("NXRT_FS_SAVE_DIR", dir.c_str());
+        else nxrt::config_set("fs", "save_dir", dir.c_str());
+    };
+    std::error_code ec;
+    const bool flipped = flip_layout(base);
+    const std::string mine = base + b.save_suffix, old = base + kOldSuffix, test = base + kTestSuffix;
+    if (!flipped) {
+        // a move failed (logged): this start keeps the layout before (launcher layout.rs folder_for), so neither update writes the
+        // other's files: 131072 the plain folder (or -131072 once the plain one has moved), the newest the -1.2.0 folder; nothing copied
+        const bool moved = !fsys::exists(utf8_path(base), ec) && fsys::exists(utf8_path(old), ec);
+        const std::string dir = *b.save_suffix ? (moved ? old : base) : test;
+        if (dir != base) use(dir);
+        NXLOG_W("boot", "update %s: save data in %s this time (the folders were not changed, see above)", b.version, dir.c_str());
+        return;
+    }
+    if (*b.save_suffix) {
+        use(mine);
+        NXLOG_I("boot", "update %s: save data in %s (its own folder)", b.version, mine.c_str());
+        return;
+    }
+    if (has_save_files(mine) || !has_save_files(old)) {
+        NXLOG_I("boot", "update %s: save data in %s%s", b.version, mine.c_str(), has_save_files(mine) ? "" : " (new; no update 131072 saves to copy)");
+        return;
+    }
+    const fsys::path tmp = utf8_path(mine + ".copying");
+    fsys::remove_all(tmp, ec);
+    ec.clear();
+    fsys::copy(utf8_path(old), tmp, fsys::copy_options::recursive, ec);
+    if (!ec) {
+        remove_empty_tree(mine);   // no files in it (has_save_files above); one that still holds a file makes the rename fail
+        fsys::rename(tmp, utf8_path(mine), ec);
+    }
+    if (ec) {
+        NXLOG_E("boot", "update %s: copying the update 131072 saves from %s to %s failed (%s): this start uses %s as it is", b.version,
+                old.c_str(), mine.c_str(), ec.message().c_str(), mine.c_str());
+        fsys::remove_all(tmp, ec);
+        return;
+    }
+    size_t n = 0;
+    for (fsys::recursive_directory_iterator it(utf8_path(mine), ec), end; !ec && it != end; it.increment(ec)) n += it->is_regular_file(ec) ? 1 : 0;
+    NXLOG_I("boot", "update %s: first start, the update 131072 saves were copied from %s to %s (%zu files; the 131072 folder is unchanged "
+            "and nothing is copied back)", b.version, old.c_str(), mine.c_str(), n);
+}
+
+// The add-on contents in the [aoc] folder, by title ID, with main's update: which add-ons need which update is not checked.
+void log_dlc(const MainBuild* b) {
+    namespace fsys = std::filesystem;
+    const std::string dir = nxrt::config_get_str("aoc", "dir", "game/dlc");
+    std::string ids;
+    std::error_code ec;
+    for (fsys::directory_iterator it(utf8_path(dir), ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string n = it->path().filename().string();
+        if (n.size() == 16 && std::all_of(n.begin(), n.end(), [](unsigned char c) { return std::isxdigit(c) != 0; }))
+            ids += (ids.empty() ? "" : " ") + n;
+    }
+    NXLOG_I("boot", "add-on content for update %s in %s: %s", b ? b->version : "(unknown)", dir.c_str(), ids.empty() ? "none" : ids.c_str());
+}
+
 int fefw_run(int argc, char** argv) {
     nxrt_register_game_ObeliskChamber();           // before anything reads it (nxrt::init, the services): docs/GAME_BOUNDARY.md
     std::string exefs_arg, main_arg, romfs_arg;
@@ -751,9 +952,37 @@ int fefw_run(int argc, char** argv) {
     const std::string romfs = fs_path("romfs", romfs_arg, FEFW_ROMFS_DEFAULT);
     nxrt::config_set("process", "program_id", "0x04007EF01F8AE000");     // GetInfo(ProgramId); an ini value or the environment still wins
     if (nxrt::config_get_bool("boot", "build_pipelines", false)) build_pipelines_mode();   // no game: the pipelines, then the end (does not return)
-    // the complete RomFS of update 131072 (base and update merged): 252,686 files. Dumps well short of it crash at boot (#64: 157,847 is the
-    // base game's RomFS, 221,339 a partial copy); services/fs.cpp names the cause in the crash report. 0 turns the check off.
-    if (!nxrt::config_has("fs", "romfs_files")) nxrt::config_set("fs", "romfs_files", "252686");
+    // main's build ID before play mode starts: the game module takes that build's addresses (runtime/games/ObeliskChamber/ObeliskChamber_build.cpp)
+    const std::string main_bid = nso_build_id(main_nso.empty() ? exefs + "\\main" : main_nso);
+    nxrt::game::set_main_build_id(main_bid);
+    const MainBuild* mb = main_build_of(main_bid);
+    // ObeliskChamber.exe's game code is one build's: another main would run that build's code with the other's addresses and data
+    if (!g_lifted_build.empty() && !main_bid.empty() && main_bid.compare(0, 40, g_lifted_build) != 0) {
+        const MainBuild* lb = main_build_of(g_lifted_build);
+        const std::string msg = std::string("ObeliskChamber.exe was built from the game code of update ") + (lb ? lb->version : g_lifted_build.c_str()) +
+                                ", but the game files it is pointed at are update " + (mb ? mb->version : "(unknown)") + " (main build ID " +
+                                main_bid + ").\n\nRun Set up again in the launcher: it builds ObeliskChamber.exe for the game files you picked.";
+        die("%s", msg.c_str());
+    }
+    // the complete RomFS (base and update merged): 252,686 files in update 131072. Dumps well short of it crash at boot (#64: 157,847 is
+    // the base game's RomFS, 221,339 a partial copy); services/fs.cpp names the cause in the crash report. 0 turns the check off.
+    if (!nxrt::config_has("fs", "romfs_files")) nxrt::config_set("fs", "romfs_files", mb ? mb->romfs_files : "252686");
+    if (mb) version_saves(*mb);
+    // GetDisplayVersion: the title profile's default version is the default build's (game::info().version, 131072). Another update's main
+    // gets its own (an ini or environment [title] display_version still wins); profile_reload() loads the profile with it, before any game
+    // service call reads it. 131072 is unchanged (nothing set, the profile still loads on first use).
+    if (mb && !nxrt::config_has("title", "display_version") && std::strcmp(mb->version, nxrt::game::info().version) != 0) {
+        nxrt::config_set("title", "display_version", mb->version);
+        nxrt::services::profile_reload();
+    }
+    // [fs] romfs_patch is an update's files: left over in the ini, or set with another main, it would lay them over the wrong version
+    if ((!mb || !mb->romfs_patch) && !nxrt::services::romfs_patch_dir().empty()) {
+        NXLOG_W("boot", "[fs] romfs_patch = %s is not used: main is update %s, which has no update RomFS", nxrt::services::romfs_patch_dir().c_str(),
+                mb ? mb->version : "(unknown)");
+        if (const char* e = std::getenv("NXRT_FS_ROMFS_PATCH"); e && *e) nxrt::os::unsetenv_utf8("NXRT_FS_ROMFS_PATCH");
+        nxrt::config_set("fs", "romfs_patch", "");
+    }
+    log_dlc(mb);
     NXLOG_I("boot", "ObeliskChamber.exe build: %s", fefw_cpu::build_name(g_cpu_needs));
     nxrt::cpu::set_game_build(fefw_cpu::build_name(g_cpu_needs));   // the F1 menu's Debug page shows it
     NXLOG_I("boot", "CPU: %s", nxrt::cpu::summary_line().c_str());
@@ -769,8 +998,10 @@ int fefw_run(int argc, char** argv) {
         NXLOG_I("boot", "native replacement switches set: %s", set.empty() ? "none (each at its default: runtime/docs/CONFIG.md)" : set.c_str());
     }
     NXLOG_I("boot", "power: %s", nxrt::cpu::power_line().c_str());
-    NXLOG_I("boot", "%s (update %s): exefs '%s', main '%s', romfs '%s'", nxrt::game::info().title, nxrt::game::info().version, exefs.c_str(),
+    NXLOG_I("boot", "%s (update %s): exefs '%s', main '%s', romfs '%s'", nxrt::game::info().title, mb ? mb->version : nxrt::game::info().version, exefs.c_str(),
             main_nso.c_str(), romfs.c_str());
+    NXLOG_I("boot", "main build ID: %s (%s)%s%s", main_bid.empty() ? "(cannot be read)" : main_bid.c_str(), mb ? mb->version : "not a supported update",
+            g_lifted_build.empty() ? "" : "; the game code is built for ", g_lifted_build.empty() ? "" : g_lifted_build.c_str());
     // a folder, or a .nup package served as the RomFS image; without either the game aborts in its first fs call (issue 142)
     if (!dir_exists(romfs) && !file_exists(romfs)) die_romfs(romfs);
     nxrt::services::start_romfs_prescan();   // [fs] prescan: the folder trees are read while the window and the Vulkan device are made
@@ -796,13 +1027,13 @@ int fefw_run(int argc, char** argv) {
             if (gpu_thread && !headless && (disp.window_mode != "windowed" || disp.monitor > 0)) {
                 // [fefw] output = window takes the game's output size from the window at play start. With gpu_thread the switch to
                 // borderless or exclusive and the move to another display only happen once the device exists (play::attach_graphics),
-                // so that size would be the windowed one: keep the old order there.
+                // so that size would be the windowed one: keep the old order there. output = screen only minds the move to another display.
                 std::string out = nxrt::config_get_str("fefw", "output", "console");
                 for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                if (out == "window") {
+                if (out == "window" || (out == "screen" && disp.monitor > 0)) {
                     gpu_thread = false;
-                    NXLOG_I("boot", "gpu_thread: off for this start ([fefw] output = window with a %s window%s: the output size needs the placed window)",
-                            disp.window_mode.c_str(), disp.monitor > 0 ? " on another display" : "");
+                    NXLOG_I("boot", "gpu_thread: off for this start ([fefw] output = %s with a %s window%s: the output size needs the placed window)",
+                            out.c_str(), disp.window_mode.c_str(), disp.monitor > 0 ? " on another display" : "");
                 }
             }
             if (gpu_thread) {
@@ -875,6 +1106,12 @@ int fefw_run(int argc, char** argv) {
         if (!r.ok()) die("lifted module %s refused: %s", g.file, r.message.c_str());
         NXLOG_I("boot", "module %s at 0x%llx (%s)", g.file, static_cast<unsigned long long>(m->base()), path.c_str());
     }
+
+    // The functions the installed mods change, from the DLL Set up built for them (nxrt/mod_swap.h); nothing without one. The patched
+    // main is mapped by now, so the game can't go on without its code.
+    if (std::string why; !nxrt::mod_swap_load(exefs, &why))
+        die("The code of the installed mods can't be used: %s.\n\nPress Set up in the launcher to build it again. If that doesn't help, an antivirus "
+            "may be holding the file back, or set \"mod_swap\" to false in build_options.json and press Set up: the mods are then built into the game.", why.c_str());
 
     // The game reaches NVN only through `nvnBootstrapLoader` (an import the sdk defines): forced to the runtime's NVN front end, and the
     // sdk's own definition replaced in the call table for indirect calls (pkp_main.cpp, debug note 120).

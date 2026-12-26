@@ -74,9 +74,15 @@ class GameConfig:
     def function_name(self, module, addr):
         return None
 
+    # a hook for a game with several supported builds: called with the lift's spec (dict: path, name, base, ...) before anything is
+    # read from the config, so that the config can take the files and addresses of the build being lifted (or stop the lift)
+    def for_input(self, spec):
+        pass
 
-def load_game(name):
-    """The GameConfig instance of recomp/games/<name>/config.py (class `Config`)."""
+
+def load_game(name, lift=None):
+    """The GameConfig instance of recomp/games/<name>/config.py (class `Config`); with the lift's spec (`lift`), set up for its
+    input (GameConfig.for_input)."""
     if not name or name == 'generic':
         return GameConfig()
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -86,4 +92,6 @@ def load_game(name):
     spec.loader.exec_module(mod)
     cfg = mod.Config()
     cfg.dir = os.path.dirname(path)
+    if lift is not None:
+        cfg.for_input(lift)
     return cfg

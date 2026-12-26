@@ -31,6 +31,15 @@ pub fn write_lock() -> MutexGuard<'static, ()> {
     WRITE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The same lock, or None while someone holds it.
+pub fn try_write_lock() -> Option<MutexGuard<'static, ()>> {
+    match WRITE.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 #[derive(Serialize, Clone, Default)]
 pub struct ModEntry {
     /// The path below mods/ with `/` between folders: what the game logs and sorts by.
@@ -85,7 +94,8 @@ pub struct Snapshot {
     pub priority: String,
     pub exact_case: bool,
     pub dll_mods: bool,
-    /// `[mods] exefs_order` as Set up reads it: `eden` (name bytes) or `lower` (name ignoring case, the default).
+    /// `[mods] exefs_order` as Set up reads it: `case_sensitive` (name bytes) or `ignore_case` (name ignoring case, the default); the
+    /// values from before, `eden` and `lower`, read as those two.
     pub exefs_order: String,
     /// Folders left over from a reorder that did not finish, given their names back when the page was read.
     pub recovered: u32,
@@ -157,7 +167,7 @@ pub fn last_run(game_dir: &Path) -> Option<LastRun> {
     let mut run: LastRun = serde_json::from_slice(&bytes).ok()?;
     let written = mtime(&file)?;
     run.at = written.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let mods = game_dir.join("mods");
+    let mods = mods_root(game_dir);
     for d in &mut run.dlls {
         let dll = mods.join(&d.mod_folder).join("exefs").join(&d.dll);
         let bad = d.mod_folder.split('/').any(|c| c.is_empty() || c == "." || c == "..") || d.dll.contains(['/', '\\']);
@@ -173,7 +183,7 @@ pub fn last_run(game_dir: &Path) -> Option<LastRun> {
                 Some(md) => md.modified().map_or(true, |m| m > written),
             };
     }
-    run.rebuilt = mtime(&game_dir.join("ObeliskChamber.exe")).is_some_and(|m| m > written);
+    run.rebuilt = crate::setup::built_at(game_dir, &game_dir.join("ObeliskChamber.exe")).is_some_and(|m| m > written);
     Some(run)
 }
 
@@ -262,15 +272,17 @@ pub fn game_setting(game_dir: &Path, section: &str, key: &str) -> Option<String>
 }
 
 /// mod.ini as the runtime reads it (common.cpp read_mod_state): a missing file or line means on.
-fn read_state(dir: &Path) -> (bool, bool) {
+pub(crate) fn read_state(dir: &Path) -> (bool, bool) {
     let (mut romfs, mut exefs) = (true, true);
-    if let Ok(text) = fs::read_to_string(dir.join("mod.ini")) {
-        for line in text.lines() {
+    if let Ok(bytes) = fs::read(dir.join("mod.ini")) {
+        let text = String::from_utf8_lossy(&bytes); // a comment in another encoding must not hide the switches
+        for line in text.trim_start_matches('\u{feff}').lines() {
             let line = line.split(['#', ';']).next().unwrap_or("");
             let Some((k, v)) = line.split_once('=') else { continue };
             let k: String = k.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
             let v: String = v.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
-            let off = matches!(v.as_str(), "off" | "0" | "false" | "no");
+            let v = unquote(&v);
+            let off = matches!(v, "off" | "0" | "false" | "no");
             match k.as_str() {
                 "romfs" => romfs = !off,
                 "exefs" => exefs = !off,
@@ -281,13 +293,75 @@ fn read_state(dir: &Path) -> (bool, bool) {
     (romfs, exefs)
 }
 
-/// Writes mod.ini as the game's Mods menu does (common.cpp mods_set), through a temporary file so a crash leaves the old one.
-fn write_state(dir: &Path, romfs: bool, exefs: bool) -> Result<(), String> {
-    let text = format!(
+/// A mod.ini value without one pair of matching quotes around it ("off" or 'off' is off), as Set up reads it (fefw_build.py
+/// mod_ini_value) and the game (runtime/src/services/common.cpp read_mod_state). Cases: runtime/tests/data/mod_ini_switches.txt.
+fn unquote(v: &str) -> &str {
+    let b = v.as_bytes();
+    if b.len() >= 2 && b[0] == b[b.len() - 1] && (b[0] == b'"' || b[0] == b'\'') {
+        &v[1..v.len() - 1]
+    } else {
+        v
+    }
+}
+
+/// The lower-case key of a mod.ini line (the text before `=`, with no comment before it), or None.
+fn ini_key(line: &[u8]) -> Option<String> {
+    let line = line.split(|&c| c == b'#' || c == b';').next().unwrap_or(&[]);
+    let eq = line.iter().position(|&c| c == b'=')?;
+    Some(String::from_utf8_lossy(&line[..eq]).trim().to_ascii_lowercase())
+}
+
+/// The lines of mod.ini bytes, without a UTF-8 BOM and without line ends.
+fn ini_lines(text: &[u8]) -> Vec<&[u8]> {
+    let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+    let mut v: Vec<&[u8]> = text.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect();
+    if v.last().is_some_and(|l| l.is_empty()) {
+        v.pop();
+    }
+    v
+}
+
+/// mod.ini `text` with its romfs and exefs lines set to these values: the two lines and the "# Written by" line of the game's Mods
+/// menu or this page are written first, every other line (such as a mod's own `patch_rules = recomp`, which Set up reads) is kept
+/// below them byte for byte (a file in another encoding keeps its other lines too, as the game's menu keeps them).
+pub(crate) fn mod_ini_with_parts(text: &[u8], romfs: bool, exefs: bool) -> Vec<u8> {
+    let mut out = format!(
         "# Written by the launcher's Mods page. on = this part of the mod is used, off = it is left out.\nromfs = {}\nexefs = {}\n",
         if romfs { "on" } else { "off" },
         if exefs { "on" } else { "off" }
-    );
+    )
+    .into_bytes();
+    for line in ini_lines(text) {
+        let lead = line.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(line.len());
+        if line[lead..].starts_with(b"# Written by the") || matches!(ini_key(line).as_deref(), Some("romfs" | "exefs")) {
+            continue;
+        }
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
+}
+
+/// The mod.ini of a reinstalled mod: the new version's file with the player's romfs / exefs switches from the old one, and the old
+/// file's patch_rules line when the new file has none (a player who added it because Set up suggested it keeps it).
+pub(crate) fn merged_mod_ini(new: &[u8], old_dir: &Path) -> Vec<u8> {
+    let (romfs, exefs) = read_state(old_dir);
+    let mut out = mod_ini_with_parts(new, romfs, exefs);
+    let has = |t: &[u8]| ini_lines(t).iter().any(|l| ini_key(l).as_deref() == Some("patch_rules"));
+    if !has(new) {
+        let old = fs::read(old_dir.join("mod.ini")).unwrap_or_default();
+        for line in ini_lines(&old).into_iter().filter(|l| ini_key(l).as_deref() == Some("patch_rules")) {
+            out.extend_from_slice(line);
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+/// Writes mod.ini as the game's Mods menu does (common.cpp mods_set), through a temporary file so a crash leaves the old one. Lines
+/// other than romfs and exefs are kept.
+fn write_state(dir: &Path, romfs: bool, exefs: bool) -> Result<(), String> {
+    let text = mod_ini_with_parts(&fs::read(dir.join("mod.ini")).unwrap_or_default(), romfs, exefs);
     let tmp = dir.join("mod.ini.tmp");
     fs::write(&tmp, text).map_err(|e| format!("Could not write mod.ini: {e}"))?;
     fs::rename(&tmp, dir.join("mod.ini")).map_err(|e| format!("Could not write mod.ini: {e}"))
@@ -385,9 +459,16 @@ struct Found {
 
 /// The mods below `root`, switched-off ones too, as common.cpp find_mods walks them.
 fn discover(root: &Path) -> Vec<Found> {
+    // [fs] romfs_ext = false: romfslite/ and romfs_ext/ do not make a mod, as in the game (common.cpp find_mods)
+    let ext_on = root
+        .parent()
+        .and_then(|g| game_setting(g, "fs", "romfs_ext"))
+        .map(|s| !matches!(s.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true);
+    let parts: &[&str] = if ext_on { &["romfs", "romfslite", "romfs_ext", "exefs"] } else { &["romfs", "exefs"] };
     let mut out = Vec::new();
-    fn rec(dir: &Path, name: &str, depth: usize, off: bool, out: &mut Vec<Found>) {
-        if depth > 0 && (dir.join("romfs").is_dir() || dir.join("exefs").is_dir()) {
+    fn rec(dir: &Path, name: &str, depth: usize, off: bool, parts: &[&str], out: &mut Vec<Found>) {
+        if depth > 0 && parts.iter().any(|p| dir.join(p).is_dir()) {
             out.push(Found { folder: name.to_string(), dir: dir.to_path_buf(), off_by_name: off });
             return;
         }
@@ -403,14 +484,15 @@ fn discover(root: &Path) -> Vec<Found> {
             if sub.is_empty() || sub.starts_with('.') {
                 continue;
             }
-            if is_hex_id(&sub) && u64::from_str_radix(&sub, 16).ok() != Some(crate::setup::PROGRAM_ID) {
+            // the game's own title folder, and a DLC's (its mods change that DLC's files, so they are listed too)
+            if is_hex_id(&sub) && !u64::from_str_radix(&sub, 16).is_ok_and(|id| id == crate::setup::PROGRAM_ID || crate::setup::is_dlc_id(id)) {
                 continue;
             }
             let child = if name.is_empty() { sub.clone() } else { format!("{name}/{sub}") };
-            rec(&e.path(), &child, depth + 1, off || sub.starts_with('-') || sub.starts_with('_'), out);
+            rec(&e.path(), &child, depth + 1, off || sub.starts_with('-') || sub.starts_with('_'), parts, out);
         }
     }
-    rec(root, "", 0, false, &mut out);
+    rec(root, "", 0, false, parts, &mut out);
     out
 }
 
@@ -435,9 +517,15 @@ fn recover_reorder(root: &Path) -> u32 {
     n
 }
 
+/// The mods folder of the update the run folder is set up for: mods for the newest update, mods-131072 for 131072 (layout.rs; the
+/// ini's [fs] mods names the same folder after Set up, settings.rs).
+pub fn mods_root(game_dir: &Path) -> PathBuf {
+    crate::layout::with_suffix(&game_dir.join("mods"), crate::saves::version_suffix(game_dir))
+}
+
 /// What the Mods page shows.
 pub fn list(game_dir: &Path) -> Snapshot {
-    let root = game_dir.join("mods");
+    let root = mods_root(game_dir);
     let _g = write_lock();
     let recovered = recover_reorder(&root);
     // compared exactly, as fs.cpp does (anything but "last" is first)
@@ -446,20 +534,28 @@ pub fn list(game_dir: &Path) -> Snapshot {
         _ => "first",
     };
     let exact_case = game_setting(game_dir, "fs", "mod_name_case").map(|s| s.eq_ignore_ascii_case("exact")).unwrap_or(false);
-    let exefs_order = if game_setting(game_dir, "mods", "exefs_order").is_some_and(|s| s.eq_ignore_ascii_case("eden")) { "eden" } else { "lower" };
+    let exefs_order = if game_setting(game_dir, "mods", "exefs_order").is_some_and(|s| s.eq_ignore_ascii_case("case_sensitive") || s.eq_ignore_ascii_case("eden")) { "case_sensitive" } else { "ignore_case" };
     let dll_mods = game_setting(game_dir, "fs", "dll_mods").map(|s| !matches!(s.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")).unwrap_or(true);
     let mut mods = Vec::new();
     let mut romfs_of: Vec<Vec<String>> = Vec::new();
     for f in discover(&root) {
         let manifest: Manifest = fs::read(f.dir.join("mod.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let (romfs_on, exefs_on) = read_state(&f.dir);
-        let has_romfs = f.dir.join("romfs").is_dir();
+        // a DLC's mods change that DLC's files, not the game's: they never clash with the game's mods here
+        let for_dlc = f.folder.split('/').any(|s| is_hex_id(s) && u64::from_str_radix(s, 16).is_ok_and(crate::setup::is_dlc_id));
+        // romfslite/ and romfs_ext/ are data parts too (common.cpp find_mods), switched with romfs in mod.ini
+        let has_romfs = ["romfs", "romfslite", "romfs_ext"].iter().any(|p| f.dir.join(p).is_dir());
         let has_exefs = f.dir.join("exefs").is_dir();
-        let (patches, dlls, sites) = if has_exefs { exefs_counts(&f.dir.join("exefs")) } else { (0, 0, 0) };
+        // a DLC's mod: its exefs/ is not used (only the DLC's files are changed), so nothing of it is counted as code
+        let (patches, dlls, sites) = if has_exefs && !for_dlc { exefs_counts(&f.dir.join("exefs")) } else { (0, 0, 0) };
         let (mut files, mut bytes) = (0u64, 0u64);
         let mut paths = Vec::new();
         if has_romfs {
             walk(&f.dir.join("romfs"), "", &mut files, &mut bytes, Some(&mut paths));
+            walk(&f.dir.join("romfslite"), "", &mut files, &mut bytes, Some(&mut paths));
+            walk(&f.dir.join("romfs_ext"), "", &mut files, &mut bytes, None);
+            paths.sort();
+            paths.dedup(); // a path in both romfs/ and romfslite/ is one file of this mod
         }
         let romfs_files = files;
         if has_exefs {
@@ -493,14 +589,21 @@ pub fn list(game_dir: &Path) -> Snapshot {
             source_file_id: source.get("file_id").and_then(|v| v.as_str()).map(String::from),
             folder: f.folder,
         });
-        romfs_of.push(if has_romfs && romfs_on && !f.off_by_name { paths } else { Vec::new() });
+        romfs_of.push(if has_romfs && romfs_on && !f.off_by_name && !for_dlc { paths } else { Vec::new() });
     }
     // The game's order: by name bytes (first wins) or ignoring case (last wins), src/services/fs.cpp.
     let mut order: Vec<usize> = (0..mods.len()).collect();
+    // Sorted by the name inside the title folder (contents/<id>/X and <id>/X sort as X, as Eden's load/<id>/X), then the whole path.
     if priority == "first" {
-        order.sort_by(|&a, &b| mods[a].folder.as_bytes().cmp(mods[b].folder.as_bytes()));
+        order.sort_by(|&a, &b| {
+            let (fa, fb) = (&mods[a].folder, &mods[b].folder);
+            (name_in_title(fa).as_bytes(), fa.as_bytes()).cmp(&(name_in_title(fb).as_bytes(), fb.as_bytes()))
+        });
     } else {
-        order.sort_by(|&a, &b| mods[b].folder.to_ascii_lowercase().cmp(&mods[a].folder.to_ascii_lowercase()));
+        order.sort_by(|&a, &b| {
+            let (fa, fb) = (mods[a].folder.to_ascii_lowercase(), mods[b].folder.to_ascii_lowercase());
+            (name_in_title(&fb), fb.as_str()).cmp(&(name_in_title(&fa), fa.as_str()))
+        });
     }
     // first owner of each path in that order wins
     let mut owner: HashMap<String, (usize, String)> = HashMap::new();
@@ -509,6 +612,7 @@ pub fn list(game_dir: &Path) -> Snapshot {
         for p in &romfs_of[i] {
             let key = if exact_case { p.clone() } else { p.to_ascii_lowercase() };
             match owner.get(&key) {
+                Some((w, _)) if *w == i => {} // the same file in this mod's romfs/ and romfslite/
                 Some((w, shown)) => {
                     let e = pairs.entry((*w, i)).or_default();
                     e.0 += 1;
@@ -533,7 +637,7 @@ pub fn list(game_dir: &Path) -> Snapshot {
 
 /// `folder` as a path inside mods/, refusing anything that could leave it.
 fn resolve(game_dir: &Path, folder: &str) -> Result<PathBuf, String> {
-    let root = game_dir.join("mods");
+    let root = mods_root(game_dir);
     let rel = Path::new(folder);
     if folder.is_empty() || rel.is_absolute() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err("That is not a mod folder.".into());
@@ -543,7 +647,7 @@ fn resolve(game_dir: &Path, folder: &str) -> Result<PathBuf, String> {
     if !cp.starts_with(&cr) || cp == cr {
         return Err("That is not a mod folder.".into());
     }
-    if !(p.join("romfs").is_dir() || p.join("exefs").is_dir()) {
+    if !["romfs", "romfslite", "romfs_ext", "exefs"].iter().any(|k| p.join(k).is_dir()) {
         return Err("That folder is not a mod (no romfs or exefs folder in it).".into());
     }
     Ok(p)
@@ -585,7 +689,7 @@ pub fn set_parts(game_dir: &Path, folder: &str, romfs: bool, exefs: bool) -> Res
 /// names never collides; a pass that stops half way is undone at the next list(). Returns old folder -> new folder.
 pub fn reorder(game_dir: &Path, wins_first: &[String]) -> Result<BTreeMap<String, String>, String> {
     let _g = write_lock();
-    let root = game_dir.join("mods");
+    let root = mods_root(game_dir);
     let priority_last = game_setting(game_dir, "fs", "mod_priority").map(|s| s == "last").unwrap_or(false);
     let mut seen = std::collections::HashSet::new();
     for f in wins_first {
@@ -643,6 +747,21 @@ pub fn dir_of(game_dir: &Path, folder: &str) -> Result<PathBuf, String> {
     resolve(game_dir, folder)
 }
 
+/// The name a mod has inside its title folder, as the game's mod_name_in_title (src/services/fs.cpp): "contents/<id>/X" and
+/// "<id>/X" give "X", other names stay.
+fn name_in_title(name: &str) -> &str {
+    let mut from = 0;
+    let mut at = 0;
+    for seg in name.split('/') {
+        let end = at + seg.len();
+        if seg.len() == 16 && seg.bytes().all(|c| c.is_ascii_hexdigit()) {
+            from = end + 1;
+        }
+        at = end + 1;
+    }
+    if from >= name.len() { name } else { &name[from..] }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,6 +779,82 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The cases the game (common.cpp read_mod_state) and Set up (fefw_build.py mod_exefs_on) are tested against too.
+    #[test]
+    fn mod_ini_switches_shared_cases() {
+        let cases = include_str!("../../../runtime/tests/data/mod_ini_switches.txt");
+        let g = tmp();
+        let mut n = 0;
+        for case in cases.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let mut it = case.splitn(3, '\t');
+            let (romfs, exefs, line) = (it.next().unwrap() == "on", it.next().unwrap() == "on", it.next().unwrap());
+            fs::write(g.join("mod.ini"), format!("{line}\n")).unwrap();
+            assert_eq!(read_state(&g), (romfs, exefs), "mod.ini line {line:?}");
+            n += 1;
+        }
+        assert!(n >= 10);
+    }
+
+    #[test]
+    fn romfslite_and_romfs_ext_make_a_mod_and_one_mods_two_layers_do_not_clash() {
+        let g = tmp();
+        mk(&g, "Ext", &["romfs_ext/Data/a.bin.stub", "romfs_ext/Data/b.bin.ips"]);
+        mk(&g, "Lite", &["romfs/Data/a.bin", "romfslite/Data/A.bin", "romfslite/Data/c.bin"]);
+        let s = list(&g);
+        let names: Vec<&str> = s.mods.iter().map(|m| m.folder.as_str()).collect();
+        assert_eq!(names, vec!["Ext", "Lite"]);
+        assert!(s.mods.iter().all(|m| m.has_romfs));
+        assert!(s.clashes.is_empty());
+        assert!(dir_of(&g, "Ext").is_ok());
+    }
+
+    #[test]
+    fn a_dlcs_mods_are_listed_and_never_clash_with_the_games() {
+        let g = tmp();
+        mk(&g, "04007EF01F8AF001/Dlc", &["romfs/Data/a.bin"]);
+        mk(&g, "0100000000000000/Other", &["romfs/Data/a.bin"]);
+        mk(&g, "Game", &["romfs/Data/a.bin"]);
+        let s = list(&g);
+        let names: Vec<&str> = s.mods.iter().map(|m| m.folder.as_str()).collect();
+        assert_eq!(names, vec!["04007EF01F8AF001/Dlc", "Game"]);
+        assert!(s.clashes.is_empty());
+        assert!(crate::setup::is_dlc_id(0x04007EF01F8AF001) && !crate::setup::is_dlc_id(0x04007EF01F8AF000));
+    }
+
+    #[test]
+    fn writing_the_parts_keeps_a_mods_own_lines() {
+        let g = tmp();
+        fs::write(g.join("mod.ini"), "\u{feff}exefs = off\r\npatch_rules = recomp ; made for EmblemWeave\r\nROMFS = off\n# Written by the game's mod menu.\n").unwrap();
+        assert_eq!(read_state(&g), (false, false));
+        write_state(&g, true, false).unwrap();
+        let text = fs::read_to_string(g.join("mod.ini")).unwrap();
+        assert!(text.contains("romfs = on\nexefs = off\n"), "{text}");
+        assert!(text.contains("patch_rules = recomp ; made for EmblemWeave"), "{text}");
+        assert_eq!(text.matches("# Written by").count(), 1, "{text}");
+        assert!(!text.contains("ROMFS"), "{text}");
+        assert_eq!(read_state(&g), (true, false));
+    }
+
+    #[test]
+    fn writing_the_parts_keeps_lines_in_another_encoding() {
+        let g = tmp();
+        fs::write(g.join("mod.ini"), b"; \x83\x82\x83h\nromfs = off\npatch_rules = recomp\n").unwrap();   // Shift-JIS comment
+        write_state(&g, false, true).unwrap();
+        let bytes = fs::read(g.join("mod.ini")).unwrap();
+        assert!(bytes.windows(6).any(|w| w == b"; \x83\x82\x83h"));
+        assert!(bytes.windows(20).any(|w| w == b"patch_rules = recomp"));
+        assert_eq!(read_state(&g), (false, true));
+    }
+
+    #[test]
+    fn name_in_title_drops_the_title_folders() {
+        assert_eq!(name_in_title("contents/0100A6301214E000/Alpha"), "Alpha");
+        assert_eq!(name_in_title("0100A6301214E000/Alpha"), "Alpha");
+        assert_eq!(name_in_title("Zebra"), "Zebra");
+        assert_eq!(name_in_title("My Pack/x"), "My Pack/x");
+        assert_eq!(name_in_title("0100A6301214E000"), "0100A6301214E000");
     }
 
     #[test]
@@ -837,6 +1032,14 @@ mod tests {
         fs::write(g.join(STATUS_FILE), status(1)).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1100));
         fs::write(g.join("ObeliskChamber.exe"), b"MZ").unwrap();
+        assert!(last_run(&g).unwrap().rebuilt);
+        // and once more without a new exe (a mod swap)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(g.join(STATUS_FILE), status(1)).unwrap();
+        assert!(!last_run(&g).unwrap().rebuilt);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::create_dir_all(g.join("build")).unwrap();
+        fs::write(g.join("build/done.json"), b"{}").unwrap();
         assert!(last_run(&g).unwrap().rebuilt);
         let _ = fs::remove_dir_all(&g);
     }

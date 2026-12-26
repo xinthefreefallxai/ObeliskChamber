@@ -29,7 +29,7 @@ What the game is told about the console, the user and the title. Defaults match 
 | `title` | `cache_save_size` | Setting | `0` | `NXRT_TITLE_CACHE_SAVE_SIZE` | `src/services/common.cpp` | Cache save data size, in bytes. `0`: none. |
 | `title` | `device_save_journal` | Setting | `0` (Fortune's Weave 64 MiB) | `NXRT_TITLE_DEVICE_SAVE_JOURNAL` | `src/services/common.cpp` | Device save data journal size, in bytes. `0`: none. |
 | `title` | `device_save_size` | Setting | `0` (Fortune's Weave 64 MiB) | `NXRT_TITLE_DEVICE_SAVE_SIZE` | `src/services/common.cpp` | Device save data size, in bytes. `0`: none. |
-| `title` | `display_version` | Setting | the game's version | `NXRT_TITLE_DISPLAY_VERSION` | `src/services/common.cpp` | Display version string in the control data. |
+| `title` | `display_version` | Setting | the game's version (main's update: `131072` or `1.2.0`) | `NXRT_TITLE_DISPLAY_VERSION` | `src/services/common.cpp` | Display version string in the control data (GetDisplayVersion). Unset, ObeliskChamber.exe sets it from main's build ID at start-up. |
 | `title` | `main_thread_core` | Setting | `0` | `NXRT_TITLE_MAIN_THREAD_CORE` | `src/services/common.cpp` | Main thread processor number (main.npdm). |
 | `title` | `main_thread_priority` | Setting | `44` | `NXRT_TITLE_MAIN_THREAD_PRIORITY` | `src/services/common.cpp` | Main thread priority (main.npdm). |
 | `title` | `main_thread_stack` | Setting | `1048576` (0x100000) | `NXRT_TITLE_MAIN_THREAD_STACK` | `src/services/common.cpp` | Main thread stack size, in bytes (main.npdm). |

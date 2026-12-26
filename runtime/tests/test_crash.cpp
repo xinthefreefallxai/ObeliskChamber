@@ -341,6 +341,18 @@ NXTEST_CHILD(crash_trap_vcall) {
     return 3;
 }
 
+// The exception code the heap raises when it finds itself damaged; the handler's heap-corruption path writes no minidump.
+NXTEST_CHILD(crash_heap) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    ensure_symbols();
+    nxrt::crash_install(o);
+#ifdef _WIN32
+    RaiseException(0xC0000374u, 0, 0, nullptr);
+#endif
+    return 3;
+}
+
 NXTEST_CHILD(crash_stackoverflow) {
     nxrt::CrashOptions o;
     child_options(argc, argv, o);
@@ -441,6 +453,69 @@ NXTEST(guest_heap_fault_reports_protection_and_owner) {
     CHECK(has(rep, "prot=1 valid=1 guard=1"));
     mem::ww::region_destroy(r);
     mem::shutdown();
+}
+
+// [diag] minidump = small: the child's report gets a minidump beside it (<report without extension>.dmp); off (the default) writes none.
+namespace {
+std::string dump_path_of(const std::string& report) { return nxrt::minidump_base(report, "_crash") + ".dmp"; }
+
+void check_child_minidump(const char* mode, const char* header) {
+    const std::string report = temp_file("nxr");
+    const std::string log = temp_file("nxl");
+    const std::string dump = dump_path_of(report);
+    DeleteFileA(dump.c_str());
+    SetEnvironmentVariableA("NXRT_DIAG_MINIDUMP", "small");
+    int code = 0;
+    const bool finished = run_child(mode, report, log, code);
+    SetEnvironmentVariableA("NXRT_DIAG_MINIDUMP", nullptr);
+    CHECK_MSG(finished, "child did not finish within 30 s");
+    CHECK_EQ(code, kChildExitCode);
+    CHECK_MSG(has(read_file(report), header), "report header missing");
+    const std::string bytes = read_file(dump);
+    CHECK_MSG(bytes.size() > 1024 && bytes.compare(0, 4, "MDMP") == 0, "no minidump beside the report: " + dump);
+    const std::string text = read_file(log);
+    CHECK_MSG(has(text, "[diag] minidump = small: on"), "no \"on\" log line");
+    CHECK_MSG(has(text, "minidump: written to"), "no log line for the written dump");
+    DeleteFileA(dump.c_str());
+    remove_temp(report);
+    remove_temp(log);
+}
+}  // namespace
+
+NXTEST(child_access_violation_writes_minidump_when_on) { check_child_minidump("crash_av", "HOST EXCEPTION 0xC0000005"); }
+
+NXTEST(child_stack_overflow_writes_minidump_when_on) { check_child_minidump("crash_stackoverflow", "EXCEPTION 0xC00000FD"); }
+
+NXTEST(child_heap_corruption_skips_minidump_with_a_log_line) {
+    const std::string report = temp_file("nxr");
+    const std::string log = temp_file("nxl");
+    const std::string dump = dump_path_of(report);
+    DeleteFileA(dump.c_str());
+    SetEnvironmentVariableA("NXRT_DIAG_MINIDUMP", "small");
+    int code = 0;
+    const bool finished = run_child("crash_heap", report, log, code);
+    SetEnvironmentVariableA("NXRT_DIAG_MINIDUMP", nullptr);
+    CHECK_MSG(finished, "child did not finish within 30 s");
+    CHECK_EQ(code, kChildExitCode);
+    CHECK_MSG(has(read_file(report), "HEAP CORRUPTION"), "report header missing");
+    CHECK_MSG(GetFileAttributesA(dump.c_str()) == INVALID_FILE_ATTRIBUTES, "a minidump was written on the heap-corruption path");
+    CHECK_MSG(has(read_file(log), "minidump: skipped (heap corruption"), "no log line for the skipped dump");
+    DeleteFileA(dump.c_str());
+    remove_temp(report);
+    remove_temp(log);
+}
+
+NXTEST(child_crash_writes_no_minidump_by_default) {
+    const std::string report = temp_file("nxr");
+    const std::string log = temp_file("nxl");
+    const std::string dump = dump_path_of(report);
+    DeleteFileA(dump.c_str());
+    int code = 0;
+    CHECK_MSG(run_child("crash_av", report, log, code), "child did not finish within 30 s");
+    CHECK_EQ(code, kChildExitCode);
+    CHECK_MSG(GetFileAttributesA(dump.c_str()) == INVALID_FILE_ATTRIBUTES, "a minidump was written with the switch off");
+    remove_temp(report);
+    remove_temp(log);
 }
 
 #endif  // _WIN32

@@ -980,7 +980,7 @@ const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state() {
     return &dy;
 }
 
-// A constant bank read past its bound size gives zero on the console; translated shaders index banks with values read from them (the
+// A constant bank read past its bound size gives zero on the console (we bind it rounded up to 256 bytes: uniform_bind_size, nvn_cmd.h); translated shaders index banks with values read from them (the
 // light loops of the game's lighting compute shaders run past their 896-byte block), and without robust access those reads go anywhere.
 const void* ubo_robustness() {
     auto make = [](VkPipelineRobustnessBufferBehaviorEXT ubo) {

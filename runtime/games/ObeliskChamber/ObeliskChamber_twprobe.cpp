@@ -32,6 +32,8 @@
 #include "nxrt/kernel.h"
 #include "nxrt/os/os.h"
 
+#include "ObeliskChamber_build.h"
+
 namespace nxrt::nvn {
 void debug_text_draw(uint64_t* textbox, uint64_t* buffer, int* instances);   // gfx/nvn/api_cmd_work.cpp ([nvn] draw_bt)
 }
@@ -41,6 +43,11 @@ namespace nxrt::games::ObeliskChamber {
 namespace {
 
 constexpr const char* kTag = "fefw.twprobe";
+const auto& kTextBoxVt = g_build.twprobe.kTextBoxVt;       // nn::ui2d::TextBox's vtable
+const auto& kTextBoxExVt = g_build.twprobe.kTextBoxExVt;   // ui::control::TextBoxEx's vtable
+const auto& kPrintA = g_build.twprobe.kPrintA;             // the two text print routines
+const auto& kPrintB = g_build.twprobe.kPrintB;
+const auto& kTextBoxUpdate = g_build.twprobe.kTextBoxUpdate;
 constexpr size_t kObjBytes = 0x800;
 
 double now_ms() { return static_cast<double>(os::time_ticks()) * 1000.0 / static_cast<double>(os::time_frequency()); }
@@ -288,7 +295,7 @@ void probe(uint64_t base, double at_s, double dur_ms, std::vector<uint64_t> kVta
     if (objs.size() > 4000) objs.resize(4000);
     if (config_get_int("fefw", "tw_probe_watch", 0) == 1) {
         std::vector<uint64_t> boxes;
-        for (const Obj& o : objs) if (o.vt == 0x1fc9990) boxes.push_back(o.addr);
+        for (const Obj& o : objs) if (o.vt == kTextBoxVt) boxes.push_back(o.addr);
         watch(base, boxes);
         return;
     }
@@ -485,20 +492,23 @@ void caller_report() {
 
 void twprobe_start(uint64_t base) {
     if (config_get_int("fefw", "tw_hooks", 0) == 2) {
-        hook_add_entry(base + 0x568880, &hook_print_any);
-        hook_add_entry(base + 0x566e80, &hook_print_any);
+        hook_add_entry(base + kPrintA, &hook_print_any);
+        hook_add_entry(base + kPrintB, &hook_print_any);
         std::thread([] { sleep_ms(55000); caller_report(); }).detach();
         NXLOG_I(kTag, "print-caller hooks on");
     } else if (config_get_int("fefw", "tw_hooks", 0) == 1) {
-        hook_add_entry(base + 0x59c320, &hook_textbox_update);
-        hook_add_entry(base + 0x568880, &hook_print16);
+        hook_add_entry(base + kTextBoxUpdate, &hook_textbox_update);
+        hook_add_entry(base + kPrintA, &hook_print16);
         NXLOG_I(kTag, "typewriter hooks on");
     }
     const double at = config_get_double("fefw", "tw_probe", 0.0);
     if (!(at > 0)) return;
     const double ms = config_get_double("fefw", "tw_probe_ms", 4000.0);
     std::vector<uint64_t> vts;
-    const std::string list = config_get_str("fefw", "tw_probe_vt", "0x1fc9990,0x213d4f8");   // nn::ui2d::TextBox, ui::control::TextBoxEx
+    char vt_default[48];
+    std::snprintf(vt_default, sizeof vt_default, "0x%llx,0x%llx", static_cast<unsigned long long>(kTextBoxVt),
+                  static_cast<unsigned long long>(kTextBoxExVt));
+    const std::string list = config_get_str("fefw", "tw_probe_vt", vt_default);   // nn::ui2d::TextBox, ui::control::TextBoxEx
     for (size_t i = 0; i < list.size();) {
         size_t j = list.find(',', i);
         if (j == std::string::npos) j = list.size();

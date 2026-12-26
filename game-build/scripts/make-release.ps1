@@ -126,7 +126,7 @@ Put (Join-Path $RtDir 'fonts\DejaVuSans.ttf') 'fonts\DejaVuSans.ttf'
 Get-ChildItem $RtDir -Filter 'astcdec-*-shared.dll' -ErrorAction SilentlyContinue | ForEach-Object { Put $_.FullName $_.Name }
 Put $Launcher 'ObeliskChamber-launcher.exe'
 Put (Join-Path $RtDir 'fefw_rt.lib') 'tools\build\sdk\fefw_rt.lib'
-foreach ($f in 'fefw_rt_api.h', 'fefw_stub.cpp', 'fefw_fma.c', 'fefw_hle.cpp') { Put "$root\game-build\fefw\src\$f" "tools\build\sdk\$f" }
+foreach ($f in 'fefw_rt_api.h', 'fefw_stub.cpp', 'fefw_fma.c', 'fefw_hle.cpp', 'fefw_hle_build.h') { Put "$root\game-build\fefw\src\$f" "tools\build\sdk\$f" }
 foreach ($f in 'fefw.rc', 'fefw.manifest', 'fefw.ico') { Put "$root\game-build\fefw\res\$f" "tools\build\sdk\$f" }
 Mirror "$root\game-build\fefw\third_party\zstd" 'tools\build\sdk\zstd'
 foreach ($f in 'fefw_build.py', 'dump_hashes.json') { Put "$root\game-build\release\$f" "tools\build\$f" }
@@ -134,7 +134,8 @@ Put "$root\tools\nso\nso_unpack.py" 'tools\build\nso_unpack.py'
 Put "$root\recomp\LICENSE" 'tools\build\recomp\LICENSE'
 Mirror "$root\recomp\nxrecomp" 'tools\build\recomp\nxrecomp' @('*__pycache__*', '*.pyc')
 Mirror "$root\recomp\include\nxrecomp" 'tools\build\recomp\include\nxrecomp'
-foreach ($f in 'CMakeLists.txt', 'config.py', 'main.sites', 'hot.txt', 'inline.txt') { Put "$root\recomp\games\fefw\$f" "tools\build\recomp\games\fefw\$f" }
+foreach ($f in 'CMakeLists.txt', 'config.py') { Put "$root\recomp\games\fefw\$f" "tools\build\recomp\games\fefw\$f" }
+Mirror "$root\recomp\games\fefw\builds" 'tools\build\recomp\games\fefw\builds'   # each build's main.sites, hot.txt, inline.txt
 Put "$root\tools\shaders\ampere\extract_corpus.py" 'tools\shaders\extract_corpus.py'
 # Set up's lighting shader step (made for every player): the tool, and spirv-cross and glslang from the Vulkan SDK on this PC.
 # The step can't run without the two programs, so a package is not made without them.
@@ -176,6 +177,24 @@ Put "$root\tools\shaders\licenses\LICENSE.Ryubing.MIT" 'licenses\LICENSE.Ryujinx
 $tables = Get-ChildItem "$root\locales" -Filter '*.ini' -File -ErrorAction SilentlyContinue
 if ($tables) { foreach ($t in $tables) { Put $t.FullName "locales\$($t.Name)" } }
 Put "$root\locales\README.md" 'locales\README.md'
+
+# --- Trinity Core (XiON's shared plugin layer), pinned in game-build\release\trinity.json and checked against the official SHA256SUMS
+# digest recorded there. Flat in plugins\TrinityCore (the package check refuses folders named exefs); the launcher copies it into
+# the game's mods\TrinityCore\exefs at Play when none is installed or the installed one is older, and can update it from Trinity's
+# releases (launcher\src-tauri\src\trinity.rs).
+$trin = Get-Content -Raw "$root\game-build\release\trinity.json" | ConvertFrom-Json
+$zipTrin = Fetch $trin.url "Trinity-v$($trin.version)-windows-x64.zip" $trin.sha256
+$tx = Join-Path $cache "trinity-$($trin.version)"
+if (Test-Path $tx) { Remove-Item -Recurse -Force $tx }
+[IO.Compression.ZipFile]::ExtractToDirectory($zipTrin, $tx)
+$tcore = Join-Path $tx 'TrinityCore'
+Need (Join-Path $tcore 'exefs\Trinity.dll') 'Trinity.dll in the Trinity archive'
+if ((Get-Content -Raw (Join-Path $tcore 'plugin.json') | ConvertFrom-Json).version -ne $trin.version) { throw "the Trinity archive is not version $($trin.version)" }
+Put (Join-Path $tcore 'exefs\Trinity.dll') 'plugins\TrinityCore\Trinity.dll'
+Put (Join-Path $tcore 'plugin.json') 'plugins\TrinityCore\plugin.json'
+Put (Join-Path $tcore 'LICENSE') 'plugins\TrinityCore\LICENSE'
+Put (Join-Path $tcore 'README.md') 'plugins\TrinityCore\README.md'
+Put (Join-Path $tcore 'LICENSE') 'licenses\LICENSE.Trinity.txt'
 
 # --- the shader translator, self-contained (no .NET install needed on the player's PC)
 $harness = Join-Path $Out 'harness'

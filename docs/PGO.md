@@ -15,7 +15,7 @@ no `llvm-profdata`, so Set up cannot do it.
   finds the runtime's folder next to the compiler on its own.
 - A folder for the profiles **without spaces in its path**, e.g. `C:\pgo`.
 
-Keep everything else the same between the two builds: `recomp/games/fefw/main.sites`, the lifter, and any other flags. A function whose lifted
+Keep everything else the same between the two builds: `recomp/games/fefw/builds/<build ID>/main.sites`, the lifter, and any other flags. A function whose lifted
 code changed gets no profile data. The developer build does not apply exefs patches (that is the release package's Set up): put patches you want in
 both builds into `main.sites` as `patch` lines.
 

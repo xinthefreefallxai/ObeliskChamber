@@ -88,6 +88,7 @@ struct HostMem {
 struct Pool {
     std::unique_ptr<NVNmemoryPool> obj;
     HostMem mem;
+    bool live = false;     // initialized: App::shutdown finalizes it
     size_t bump = 0;
     uint8_t* base() const { return mem.view; }
     size_t size() const { return mem.size; }
@@ -230,6 +231,7 @@ public:
         api.nvnMemoryPoolBuilderSetStorage(&b, p->mem.view, p->mem.size);
         api.nvnMemoryPoolBuilderSetFlags(&b, flags);
         if (!api.nvnMemoryPoolInitialize(p->obj.get(), &b)) return nullptr;
+        p->live = true;
         return p;
     }
 
@@ -382,6 +384,15 @@ public:
     void shutdown() {
         if (!dev) return;
         if (queue && ok) api.nvnQueueFinish(queue.get());
+        // Finalize the pools before their memory goes, as a game does. A pool left registered keeps its address range in the runtime's
+        // pool map (and, after the back end is gone, a pointer to its freed import): the next App's pools are mapped where these were,
+        // and an address in the overlap resolved to the stale pool, so a copy landed in the dummy buffer (the DLSS history tests read
+        // back zeros on CI now and then: "is not in an importable memory pool").
+        for (auto* p : {pool_main.get(), pool_cmd.get(), pool_desc.get()})
+            if (p && p->obj && p->live) {
+                api.nvnMemoryPoolFinalize(p->obj.get());
+                p->live = false;
+            }
         nxrt::nvn::shutdown_backend();
         rend.reset();
         dev.reset();

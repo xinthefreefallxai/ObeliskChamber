@@ -4,7 +4,7 @@
 // flag), and for each case the radius and the plane offset at which the answers change, which must match exactly (random answers alone do
 // not show a difference in rounding). Needs cull_fns.inc, which hle_cull_extract.py writes from a lift of your own dump (game code: never committed).
 //
-//   clang++ -O2 -mfma -std=c++20 -fno-exceptions -ffp-contract=off -I recomp/include -I recomp/tests -I game-build/fefw/third_party/zstd
+//   clang++ -O2 -mfma -std=c++20 -fno-exceptions -ffp-contract=off -DFEFW_BUILD_DB93B0125F4850601D61C3EDDE012F8EB2ECFE77 -I recomp/include -I recomp/tests -I game-build/fefw/third_party/zstd
 //       recomp/tests/hle_cull_test.cpp game-build/fefw/src/fefw_hle.cpp <zstd decoder objects or stubs> -o hle_cull_test
 //   hle_cull_test [cases, default 3000000]        exit 0 when no answer differs
 // Run it for each way the game code is built: -mfma, and without it with and without -DNX_FAST_FMA.

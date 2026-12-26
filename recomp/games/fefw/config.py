@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Per-game configuration of Fire Emblem: Fortune's Weave (Nintendo Switch 2, title 04007EF01F8AE000).
 
-Supported builds of main are listed in BUILDS (build id -> title version). main of this build is ZBIC-compressed (NSO flag bit 7, a
-patched zstd) on the console; the lifter and the runtime read the uncompressed NSO made from it (segment hashes unchanged).
+Supported builds of main are listed in BUILDS (build id -> version). Each has a folder builds/<build id>/ with its hook sites (main.sites),
+hot list (hot.txt) and inline edges (inline.txt); the addresses of main below are 131072's, and BUILD_ADDRESSES maps them for the other
+builds. The lifter picks the build from main's build ID (Config.for_input). main is ZBIC-compressed (NSO flag bit 7, a patched zstd) on
+the console; the lifter and the runtime read the uncompressed NSO made from it (segment hashes unchanged). The other five modules are the
+same in both builds.
 Modules: main at 0x7100000000; sdk (nnSdk 22.2.0), subsdk0 (dlss: NVIDIA DLSS/DLAA for NVN2), subsdk1 (cuda: NVIDIA CUDA 12.9),
 subsdk2 (movie: nn::movie) and rtld in the runtime's SDK module region (nxrt/memory.h: kSdkBase up to kHeapBase). sdk, subsdk0 and
 rtld sit where Pokopia has them; the subsdk modules are 1 GiB apart from 0x7600000000.
@@ -15,7 +18,49 @@ from nxrecomp.config import GameConfig, ModuleSpec          # noqa: E402
 
 BUILDS = {
     'DB93B0125F4850601D61C3EDDE012F8EB2ECFE77': '131072',
+    'BDE67CF40E0FE77113188F3AA9D01DD545C6B536': '1.2.0',
 }
+BUILD_BASE = 'DB93B0125F4850601D61C3EDDE012F8EB2ECFE77'      # the build the addresses of main in Config are written for
+
+# For each other build: main's addresses in Config.inline_replace and Config.nvlocal_plain (131072's) -> that build's. Found by matching
+# the two builds' functions (the first instruction words of each inline_replace entry are checked by the lifter as for 131072).
+BUILD_ADDRESSES = {
+    'BDE67CF40E0FE77113188F3AA9D01DD545C6B536': {
+        0x71000c6a60: 0x71000c6a60,   # nx_hle_zstd_multiframe
+        0x71019786c0: 0x71019a7fc0,   # nx_hle_cull_view_box
+        0x7101980580: 0x71019afe80,   # nx_hle_cull_cylinder_box
+        0x7101978d50: 0x71019a8650,   # nx_hle_cull_screen_area
+        0x710196c9e0: 0x710199c2e0,   # nx_hle_cull_occlusion_box
+        0x710196d100: 0x710199ca00,   # nx_hle_cull_depth_tiles
+        0x710197ee60: 0x71019ae760,   # nx_hle_cull_visibility_job
+        0x7100a83340: 0x7100a89320,   # nx_hle_cull_range
+        0x7100a9d840: 0x7100aa3820,   # nx_hle_object_pass_a
+        0x7100a9e0c0: 0x7100aa40a0,   # nx_hle_object_pass_b
+        0x7100a9ea60: 0x7100aa4a40,   # nx_hle_object_pass_c
+        0x7100525000: 0x7100525000,   # nx_hle_physx_raycast
+        0x7100524940: 0x7100524940,   # nx_hle_physx_raycast_inflated
+        0x71005f4620: 0x71005f4620,   # nx_hle_g3d_bone_axes
+        0x71005f0bc0: 0x71005f0bc0,   # nx_hle_g3d_euler_rows
+        0x7100aadbe0: 0x7100ab3bc0,   # nx_hle_lod_pick
+        0x7100a9bb60: 0x7100aa1b40,   # nx_hle_job_group_invoke
+        0x710197e6e0: 0x71019adfe0,   # nx_hle_job_drain
+        0x710197e800: 0x71019ae100,   # nx_hle_job_wait
+        0x7100280a00: 0x7100280a00,   # nx_hle_atk_sound_update
+        0x71019434a0: 0x7101972720,   # nvlocal_plain: the capture setup
+        0x710194acc0: 0x7101979f40,   # nvlocal_plain: the per-frame corner read
+    },
+}
+MAIN_LO, MAIN_HI = 0x7100000000, 0x7500000000                # main's addresses (the next module, sdk, is at 0x7500000000)
+
+
+def nso_build_id(path):
+    """The first 20 bytes of an NSO's build ID (header +0x40) as upper-case hex, or None when the file is not an NSO."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(0x60)
+    except OSError:
+        return None
+    return head[0x40:0x54].hex().upper() if len(head) == 0x60 and head[:4] == b'NSO0' else None
 
 
 class Config(GameConfig):
@@ -105,10 +150,35 @@ class Config(GameConfig):
         # voices and listener-space position for the renderer (game-build/fefw/src/fefw_hle.cpp; reads guest memory only)
         0x7100280a00: ('nx_hle_atk_sound_update(c, NX_ORIG);', (0xd503237f, 0xd10243ff, 0xa9047bfd, 0xf9002bf9)),
     }
-    # hot code packed together (guest entries from the perf push's profiles, hottest first; see hot.txt's header)
-    hot_order = 'hot.txt'
-    # small hot callees copied into their hot callers' translation units (inline.txt's header)
-    inline_edges = 'inline.txt'
+    # hot code packed together (guest entries from the perf push's profiles, hottest first; see hot.txt's header), per build
+    hot_order = 'builds/%s/hot.txt' % BUILD_BASE
+    # small hot callees copied into their hot callers' translation units (inline.txt's header), per build
+    inline_edges = 'builds/%s/inline.txt' % BUILD_BASE
     # rtld's process entry (0x0): this rtld has an FDE there, Pokopia's has none; listed so discovery roots it either way
     extra_entries = {'rtld': [0x0]}
     patches = None
+
+    def for_input(self, spec):
+        """The build of main this lift is for: the input's own build ID when it is main, else that of the main next to it (the six NSOs
+        of the dump are lifted from one folder). Its folder's lists and its addresses of main are used; another build stops the lift."""
+        path = spec.get('path') or ''
+        bid = nso_build_id(path)
+        if bid not in BUILDS:
+            bid = nso_build_id(os.path.join(os.path.dirname(path), 'main'))
+        if bid not in BUILDS:
+            raise SystemExit('fefw: %s: main %s is not a supported build (%s). Dump one of those versions of the game.'
+                             % (path, 'has build ID %s, which' % bid if bid else 'cannot be read next to it, so the build',
+                                ', '.join('%s %s' % (v, b) for b, v in BUILDS.items())))
+        self.build_id, self.version = bid, BUILDS[bid]
+        self.hot_order = 'builds/%s/hot.txt' % bid
+        self.inline_edges = 'builds/%s/inline.txt' % bid
+        if bid == BUILD_BASE:
+            return
+        moves = BUILD_ADDRESSES[bid]
+        main = [a for a in list(self.inline_replace) + list(self.nvlocal_plain) if MAIN_LO <= a < MAIN_HI]
+        missing = [a for a in main if a not in moves]
+        if missing:
+            raise SystemExit('fefw: BUILD_ADDRESSES has no %s address for %s' % (self.version, ', '.join(hex(a) for a in missing)))
+        move = lambda a: moves[a] if MAIN_LO <= a < MAIN_HI else a
+        self.inline_replace = {move(a): v for a, v in self.inline_replace.items()}
+        self.nvlocal_plain = tuple(move(a) for a in self.nvlocal_plain)

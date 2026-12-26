@@ -128,6 +128,7 @@ bool same_settings(const Settings& a, const Settings& b) {
     const FpsSettings &fa = a.fps, &fb = b.fps;
     if (!(fa.show == fb.show && fa.key == fb.key && fa.corner == fb.corner && fa.detail == fb.detail && fa.in_screenshots == fb.in_screenshots))
         return false;
+    if (!(a.shot.key == b.shot.key)) return false;
     for (int i = 0; i < kPadSrcCount; ++i) {
         if (a.pad.remap[i] != b.pad.remap[i]) return false;
     }
@@ -1129,6 +1130,48 @@ NXTEST(extras_hdr_gt_keys) {
     CHECK(!parse_settings("[hdr]\nui_nits = 20\n", &s, &err));
 }
 
+// [picture] tone controls, dither and [hdr] gamut_expand: neutral by default, ranges, round trip; a preset resets the tone controls and keeps dither.
+NXTEST(extras_picture_tone_keys) {
+    Settings d;
+    CHECK(d.extras.picture.exposure == 0.0 && d.extras.picture.shadows == 0.0 && d.extras.picture.highlights == 0.0);
+    CHECK(d.extras.picture.highlight_saturation == 1.0);
+    CHECK(!d.extras.picture.dither);
+    CHECK(d.extras.picture.neutral());
+    CHECK(d.extras.hdr.gamut_expand == 0.0);
+    Settings s;
+    std::string err;
+    REQUIRE_MSG(parse_settings("[picture]\nexposure = 0.5\nshadows = -0.25\nhighlights = 0.75\nhighlight_saturation = 0.5\ndither = 1\n"
+                               "[hdr]\ngamut_expand = 0.4\n", &s, &err), err);
+    CHECK(s.extras.picture.exposure == 0.5);
+    CHECK(s.extras.picture.shadows == -0.25);
+    CHECK(s.extras.picture.highlights == 0.75);
+    CHECK(s.extras.picture.highlight_saturation == 0.5);
+    CHECK(s.extras.picture.dither);
+    CHECK(!s.extras.picture.neutral());
+    CHECK(s.extras.hdr.gamut_expand == 0.4);
+    const std::string text = format_settings(s);
+    CHECK(text.find("exposure = 0.5\nshadows = -0.25\nhighlights = 0.75\nhighlight_saturation = 0.5\ndither = 1\n") != std::string::npos);
+    CHECK(text.find("gamut_expand = 0.4\n") != std::string::npos);
+    Settings r;
+    REQUIRE_MSG(parse_settings(text, &r, &err), err);
+    CHECK(r.extras.picture.exposure == 0.5 && r.extras.picture.highlights == 0.75 && r.extras.picture.dither && r.extras.hdr.gamut_expand == 0.4);
+    CHECK(!parse_settings("[picture]\nexposure = 3\n", &s, &err));
+    CHECK(!parse_settings("[picture]\nshadows = -1.5\n", &s, &err));
+    CHECK(!parse_settings("[picture]\nhighlight_saturation = 2.5\n", &s, &err));
+    CHECK(!parse_settings("[hdr]\ngamut_expand = 1.5\n", &s, &err));
+    // dither alone is not a picture to work on (the present step stays a plain copy in SDR)
+    nxrt::extras::PictureSettings only_dither;
+    only_dither.dither = true;
+    CHECK(only_dither.neutral());
+    // presets set the tone controls (neutral) and keep dither and the colour-blind filter
+    nxrt::extras::PictureSettings p = r.extras.picture;
+    p.colour_blind = 2;
+    CHECK(nxrt::extras::picture_preset("vivid", &p));
+    CHECK(p.tone_neutral() && p.dither && p.colour_blind == 2 && p.contrast == 1.10);
+    CHECK(nxrt::extras::picture_preset("neutral", &p));
+    CHECK(p.controls_neutral() && p.dither);
+}
+
 NXTEST(extras_bad_enum_words_name_the_allowed_ones) {
     struct Case {
         const char* text;
@@ -1463,6 +1506,41 @@ NXTEST(fps_and_padmap_file_round_trip) {
     REQUIRE_MSG(parse_settings(text, &r, &err), err);
     CHECK(same_settings(s, r));
     CHECK_EQ(format_settings(r), text);
+}
+
+// ---- screenshot key ---------------------------------------------------------------------------------------------------------------
+
+NXTEST(screenshot_key_defaults_to_f12) {
+    const Settings s = default_settings();
+    CHECK(s.shot.key == key_id(kScancodeF12));
+    CHECK_EQ(s.shot.key.code, 69);   // SDL_SCANCODE_F12
+    CHECK(format_settings(s).find("\n[screenshot]\nkey = F12\n") != std::string::npos);
+}
+
+NXTEST(screenshot_key_none_and_round_trip) {
+    Settings s;
+    std::string err;
+    REQUIRE_MSG(parse_settings("[screenshot]\nkey = none\n", &s, &err), err);
+    CHECK(s.shot.key.kind == InKind::None);
+    const std::string text = format_settings(s);
+    CHECK(text.find("\n[screenshot]\nkey = none\n") != std::string::npos);
+    Settings r;
+    REQUIRE_MSG(parse_settings(text, &r, &err), err);
+    CHECK(r.shot.key.kind == InKind::None);
+    CHECK_EQ(format_settings(r), text);
+
+    REQUIRE_MSG(parse_settings("[screenshot]\nkey = print screen\n", &s, &err), err);
+    CHECK(s.shot.key == key_id(SDL_SCANCODE_PRINTSCREEN));
+    REQUIRE_MSG(parse_settings(format_settings(s), &r, &err), err);
+    CHECK(same_settings(s, r));
+}
+
+NXTEST(screenshot_key_refuses_mouse_and_unknown) {
+    Settings s;
+    std::string err;
+    CHECK(!parse_settings("[screenshot]\nkey = Mouse1\n", &s, &err));
+    CHECK(err.find("key must be a keyboard key name") != std::string::npos);
+    CHECK(!parse_settings("[screenshot]\nkey = NotAKey\n", &s, &err));
 }
 
 NXTEST(fps_key_and_corner_spellings) {

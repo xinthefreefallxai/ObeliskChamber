@@ -16,10 +16,18 @@ Everything about installing, setting up and playing Obelisk Chamber. The [README
   are not supported; Set up and `ObeliskChamber.exe` say so instead of crashing
 - A GPU with Vulkan 1.3 and an up-to-date driver
 - 16 GB of RAM and about 30 GB of free disk space
-- Your own decrypted dump of the game at update **131072**, in one of these forms:
+- Your own decrypted dump of the game at update **131072** or **1.2.0**, in one of these forms:
   - a folder with `exefs\` and `romfs\`
-  - a dump folder with `base\` and `updates\<version>\`
+  - a dump folder with `base\` and `updates\<version>\` (or `patch\`)
   - a [`.nup`](https://github.com/a55uka/nup) package
+  - update 1.2.0 dumped as only the files it changed (its `exefs\` has `main` and `main.npdm` but no `sdk`, `subsdk0`-`2` or `rtld`,
+    and its `romfs\` only the changed files), together with your complete 131072 dump: Setup finds that dump beside the 1.2.0
+    folder or in the launcher's `nup_dump\`, or you choose it under **Base game files**. Its other modules are checked against the
+    known 131072 ones, and the 1.2.0 files are laid over its RomFS when the game runs.
+
+  When your files hold both versions, Setup builds the newest unless you pick the other under **Version**. Each version's game code
+  is built once: switching back to one you built before with the same release skips that step, though the shaders are translated
+  again for the version you switch to. Until the new build is finished, the old one stays playable.
 
 ### Install and play
 
@@ -29,7 +37,12 @@ Everything about installing, setting up and playing Obelisk Chamber. The [README
    your PC and prepares the shaders. The first setup takes a while; you can **Pause** it and continue later.
 4. Press **Play**.
 
-Your saves are in the `save\` folder next to the launcher.
+Your saves are in the `save\` folder next to the launcher, and your mods in `mods\`. Those are update 1.2.0's: update 131072
+keeps its own in `save-131072\` and `mods-131072\`. The first start of 1.2.0 copies your 131072 saves into `save\` (the
+131072 folder is left as it is), and nothing is ever copied back, so each version keeps its own progress from then on. Mods are
+not copied: a mod made for one version may not work on the other. The save backups follow the version you set up
+(`save-backups\` and `save-backups-131072\`). Coming from 0.4.x, whose `save\` and `mods\` held 131072's files, the launcher
+moves them to the `-131072` folders once. Don't go back to a 0.4.x release after that: it would read 1.2.0's saves.
 
 ### Linux and Steam Deck
 
@@ -137,8 +150,8 @@ key and they show keys, touch the controller and they show its buttons. The keyb
 | 1 2 3 4, or numpad 8 2 4 6 | D-pad up, down, left, right | |
 | V / B | Left / right stick click | |
 
-The movement keys push the stick all the way. **F1** (settings), **F2** (frame rate counter) and **Alt+Enter** (full screen) are
-the runtime's own keys. **F1 > Controls** lists the keys as they are now. To leave the game cleanly, use **Quit game** at the
+The movement keys push the stick all the way. **F1** (settings), **F2** (frame rate counter), **F12** (screenshot, saved in the
+`screenshots` folder next to the game) and **Alt+Enter** (full screen) are the runtime's own keys. **F1 > Controls** lists the keys as they are now. To leave the game cleanly, use **Quit game** at the
 bottom of the F1 menu (click it twice), **Quit Game** under **+ > System**, or close the window (**Alt+F4**): each saves the settings
 and ends the game normally.
 
@@ -204,14 +217,16 @@ whose name sorts first wins (as on Eden), so you can name them `01-...` and `02-
 #### Code patches (exefs)
 
 Code mods (exefs patches) go in `mods\<mod name>\exefs\` or a folder inside it: an `.ips` / `.ips32` file named after main's
-build ID (`DB93B0125F4850601D61C3EDDE012F8EB2ECFE77.ips`) or a `.pchtxt` with that `@nsobid`. Because the game code is compiled ahead of
-time, they are applied when the game is built, not when it starts: after adding, changing or removing one, press **Set up** again
-(the Play page says the build is out of date). Patches for the other modules (sdk, subsdk*) are not used. A mod whose patches
-cannot be applied (a patch on an instruction this port hooks, outside main, or a file Set up cannot read) is left out with a note
-naming it, and the other mods are still applied; the game's log says at each start which mods' patches are in the build and which
-were left out. A `.pchtxt` is read as EmblemWeave reads it: lines before the first `@enabled` / `@disabled` apply, offsets may
-have any number of digits and a `0x`, and bytes may be run together or two digits apart. A patch may also add code in the padding right
-after main's code or rodata (a "code cave", up to the next 4 KiB page): Set up then grows that segment so the code is built in.
+build ID (`BDE67CF40E0FE77113188F3AA9D01DD545C6B536.ips` for 1.2.0, `DB93B0125F4850601D61C3EDDE012F8EB2ECFE77.ips` for 131072)
+or a `.pchtxt` with that `@nsobid`; patches for the other code files (`sdk`, `subsdk0`-`2`, `rtld`) work too. Because the game code is
+compiled ahead of time, they are applied when the game is built, not when it starts: after adding, changing or removing one, press
+**Set up** again (the Play page says the build is out of date). Patches are read as Eden reads them, so a mod made for Eden works
+as it does there; a mod made for fefw-recomp or EmblemWeave may need the line `patch_rules = recomp` in its `mod.ini` (Set up's
+note says when). A mod whose patches cannot be applied (a patch on an instruction this port hooks, or a file Set up cannot read) is
+left out with a note naming it, and the other mods are still applied; the game's log says at each start which mods' patches are in
+the build and which were left out. Each game version reads its own mods folder (`mods\` for 1.2.0, `mods-131072\` for 131072), so
+install a mod in each folder you play. A patch may also add code in the padding right after main's code or rodata (a "code cave", up
+to the next 4 KiB page): Set up then grows that segment so the code is built in. Details for mod makers: [MODDING.md](MODDING.md).
 Removing a mod that only adds hook sites (`.sites`) builds the game again; switching it off (in the Mods menu, or with a `-` or `_`
 at the start of its folder name) does not: the build keeps its sites.
 
@@ -238,8 +253,12 @@ on), which you can also edit by hand. RomFS files and DLLs follow it at the next
 
 ### Troubleshooting
 
-- **"These game files are a different version"**: only update 131072 is supported. Check that you dumped the update, not only the
-  base game.
+- **"These game files are a different version"**: updates 131072 and 1.2.0 are supported. Check that you dumped the update, not only
+  the base game.
+- **"These game files hold only what the update changed"**: a 1.2.0 dump of only the changed files needs your 131072 dump too.
+  Choose its folder under **Base game files** on the Setup page.
+- **"ObeliskChamber.exe was built from the game code of update ..."** at start: the game files the launcher points at are another
+  version than the one Set up built. Press **Set up** again.
 - **Setup stopped or failed**: press **Set up** again to continue where it stopped. **Open full log** on the Setup page shows what
   went wrong.
 - **The game closes or freezes**: look at `ObeliskChamber.log` in the launcher's folder, and update your GPU driver.

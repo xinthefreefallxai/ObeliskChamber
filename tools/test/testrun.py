@@ -107,7 +107,9 @@ def one_launch(cfg, case, case_dir, exe, run_tag):
     if case.get('save_slot'):
         ini_edits['fefw.save_slot'] = case['save_slot']
     ini, save_dir = sandbox.make(cfg, case_dir, ini_edits, saves=case.get('saves', True))
-    before = sandbox.snapshot(save_dir)
+    with open(ini, encoding='utf-8', errors='replace') as f:
+        saves_used = sandbox.used_save_dir(cfg, save_dir, f.read())   # save-131072 under update 131072 (the game adds it)
+    before = sandbox.snapshot(saves_used)
     env = {'NXRT_DEV_PROFILE': case.get('profile', 'test')}
     env['NXRT_FS_SAVE_DIR'] = save_dir
     if case.get('save_slot'):
@@ -140,7 +142,7 @@ def one_launch(cfg, case, case_dir, exe, run_tag):
     res['route'] = env.get('NXRT_TEST_SCRIPT', '')
     ctx = checks.Context(res, runrecord.RunRecord(res['events']), case_dir,
                          crash_text=take_report(crash_p, t_crash, case_dir), freeze_text=take_report(freeze_p, t_freeze, case_dir),
-                         save_diff=sandbox.diff(before, sandbox.snapshot(save_dir)),
+                         save_diff=sandbox.diff(before, sandbox.snapshot(saves_used)),
                          tt_result=read_json(os.path.join(res['tt'], 'result.json')), ref_dirs=ref_dirs)
     return ctx, res
 
@@ -346,18 +348,23 @@ def warmup(cfg, suite, cases, out, exe):
 
 
 def shot_compare(dirs_a, dirs_b, names, out):
-    """tools/perf/shot_diff.py over the sides' screenshot folders: (its text, names of the shots that differ)"""
+    """tools/perf/shot_diff.py over the sides' screenshot folders: (its text, names of the shots that differ, why nothing was
+    compared or '' when pictures were compared). No pictures is "not checked", never a match."""
     if not dirs_a or not dirs_b:
-        return '', []
+        return '', [], 'no screenshots from %s' % ('either side' if not dirs_a and not dirs_b else
+                                                   names[0] if not dirs_a else names[1])
     tool = os.path.join(machine.REPO, 'tools', 'perf', 'shot_diff.py')
     cmd = [sys.executable, '-I', tool, '--a'] + dirs_a[:2] + ['--b'] + dirs_b[:2] + ['--names'] + list(names) + \
           ['--out', os.path.join(out, 'diffs')]
     try:
         text = subprocess.run(cmd, capture_output=True, text=True, timeout=600).stdout
     except (OSError, subprocess.SubprocessError) as e:
-        return 'shot_diff.py did not run: %r' % e, []
+        return 'shot_diff.py did not run: %r' % e, [], 'shot_diff.py did not run: %r' % e
     differ = [ln.split()[0] for ln in text.splitlines() if ln.rstrip().endswith('DIFFERS') and ln.split()]
-    return text, differ
+    note = next((ln for ln in text.splitlines() if ln.startswith('PICTURES NOT CHECKED')), '')
+    if not note and 'PICTURES CHECKED' not in text:
+        note = 'shot_diff.py printed no result'
+    return text, differ, note.replace('PICTURES NOT CHECKED: ', '')
 
 
 def parse_env(s):
@@ -392,6 +399,11 @@ def cmd_ab(cfg, a):
     runs, stopped, n = [], '', 0
     head = {'names': names, 'a': a.a, 'b': a.b, 'exe_a': exe_a, 'exe_b': exe_b, 'route': a.route, 'save_slot': a.save_slot,
             'machine': cfg['name'], 'time': now().strftime('%Y-%m-%d %H:%M %Z')}
+    route_path = machine.find_route(cfg, a.route) if a.route else ''
+    # what the batch ran with, so combine_batches reads only like against like (an exe path alone says nothing about the build)
+    head['identity'] = {'exe_a_sha': builds.file_sha256(exe_a), 'exe_b_sha': builds.file_sha256(exe_b), 'commit': builds.git_commit(),
+                        'profile': base['profile'], 'route_sha': builds.file_sha256(route_path) if route_path else '',
+                        'cold_cache': bool(a.cold_cache), 'driver': ''}
     lint = routelint.lint_file(machine.find_route(cfg, a.route)) if a.route else []
     head['route_notes'] = ['line %d %s' % (ln, why) for ln, why in lint]
     for note in head['route_notes']:
@@ -458,8 +470,14 @@ def cmd_ab(cfg, a):
                     stopped = why_stop
                     break
     rows = abstats.compare(recs[0], recs[1])
-    shot_text, differ = shot_compare(shots[0], shots[1], names, out)
-    word, reasons = abstats.verdict(rows, differ)
+    shot_text, differ, unchecked = shot_compare(shots[0], shots[1], names, out)
+    word, reasons = abstats.verdict(rows, differ, unchecked)
+    head['pictures'] = 'NOT CHECKED: ' + unchecked if unchecked else 'checked'
+    # the whole scene's frames are not in the gauge when it ran past its ring (runtime/src/diag/gauge.cpp): fps of the tail only
+    cut = sorted({'%s %s' % (names[sd], sc) for sd in (0, 1) for rec in recs[sd] for sc, e in rec.scenes().items() if e.get('truncated')})
+    head['truncated_scenes'] = cut
+    if cut:
+        reasons.append('scene longer than the gauge keeps, fps and hitches cover its last frames only: %s' % ', '.join(cut[:4]))
     head['verdict_numbers'] = word
     if not (stopped and word == 'worse'):   # an early stop on "worse" stands: more runs would only cost time
         word, reasons = abstats.too_few(word, reasons, len(recs[0]), len(recs[1]))
@@ -474,6 +492,7 @@ def cmd_ab(cfg, a):
     head['display_differs'] = shown
     head['vsync_held'] = held
     head['proof'] = proof
+    head['identity']['driver'] = next((r.driver() for sd in (0, 1) for r in recs[sd] if r.driver()), '')
     if not recs[0] or not recs[1]:
         empty = [names[i] for i in (0, 1) if not recs[i]]
         word = 'no runs'
@@ -496,23 +515,52 @@ def cmd_ab(cfg, a):
 
 
 def combine_batches(batches):
+    """combine_batches_words(batches), then no merge on pictures that were never compared or on a scene measured on its tail only."""
+    unchecked, cut = [], []
+    word, lines = _combine(batches, unchecked, cut)
+    if (word.startswith('merges') or word == 'needs a second batch') and (unchecked or cut):
+        if unchecked:
+            return 'pictures not checked', lines + ['- merge rule part 1 needs exact pictures: none were compared in %s (rerun with screenshots on both sides, or compare by hand and say so in the PR)' % ', '.join(unchecked)]
+        return 'scene truncated', lines + ['- a scene ran past the gauge ring (65,535 frames): its fps and hitches cover the tail only (%s); split the scene or shorten it' % ', '.join(cut)]
+    return word, lines
+
+
+def _combine(batches, unchecked, cut):
     """The merge rule (CLAUDE.md section 1) over several A/B batches: [(summary dict, folder)] -> (word, lines).
 
     Part 1: no batch worse or not exact on any machine. Part 2: a clear gain in some batch, or every batch leaning the same way, on
     two machines where possible, plus a measured benefit besides fps (the tool can't see that: the PR has to name it)."""
     lines, words, machines, sides = [], [], set(), set()
+    drivers, builds_by_machine = {}, {}
     for summ, folder in batches:
         head = summ.get('head', {})
         word = summ.get('verdict', '?')
         words.append(word)
         machines.add(head.get('machine', '?'))
-        sides.add((head.get('a', ''), head.get('b', ''), head.get('exe_a', '') != head.get('exe_b', '')))
+        ident = head.get('identity') or {}
+        # the same two sides: settings, whether the exes differ, profile and cold-cache mode. Each PC builds its own exe, so the
+        # exe and route hashes are compared within a machine only (below), never across machines
+        ea, eb = ident.get('exe_a_sha') or head.get('exe_a', ''), ident.get('exe_b_sha') or head.get('exe_b', '')
+        sides.add((head.get('a', ''), head.get('b', ''), ea != eb, ident.get('profile', ''), ident.get('cold_cache', False)))
+        builds_by_machine.setdefault(head.get('machine', '?'), set()).add((ea, eb, ident.get('route_sha', '')))
+        if head.get('truncated_scenes'):
+            cut.append(head.get('machine', '?') + ' ' + head.get('time', ''))
+        drivers.setdefault(head.get('machine', '?'), set()).add(ident.get('driver', ''))
+        if str(head.get('pictures', '')).startswith('NOT CHECKED'):
+            unchecked.append(head.get('machine', '?') + ' ' + head.get('time', ''))
         used = sum(1 for r in summ.get('runs', []) if r.get('used'))
         lines.append('- %s, %s: **%s** (%d used runs) %s  `%s`' % (head.get('machine', '?'), head.get('time', ''), word, used,
                                                                    ' '.join(summ.get('reasons', [])[:2]), folder))
     if len(sides) > 1:
         lines.append('- the batches did not compare the same sides (other --a/--b or builds): read them separately')
         return 'unlike batches', lines
+    for m, bs in sorted(builds_by_machine.items()):
+        if len(bs) > 1:
+            lines.append('- %s: its batches ran other exes or another route file (hashes differ): read them separately' % m)
+            return 'unlike batches', lines
+    for m, ds in sorted(drivers.items()):
+        if len(ds - {''}) > 1:
+            lines.append('- %s: its batches ran on different GPU drivers (%s): numbers may not compare' % (m, ', '.join(sorted(ds - {''}))))
     if 'invalid' in words:
         return 'invalid batch', lines + ['- a batch ran its sides with other settings besides the ones compared: rerun it']
     if any(w in ('worse', 'not exact') for w in words):

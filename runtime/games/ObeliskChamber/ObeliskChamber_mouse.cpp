@@ -23,6 +23,7 @@
 #include <cstring>
 
 #include "ObeliskChamber_game.h"
+#include "ObeliskChamber_build.h"
 #include "nxrt/config.h"
 #include "nxrt/jc2_mouse.h"
 #include "nxrt/log.h"
@@ -34,7 +35,8 @@ namespace nxrt::games::ObeliskChamber {
 namespace {
 
 constexpr const char* kTag = "fefw";
-constexpr uint64_t kInputGot = 0x216a4b0;   // GOT slot: the address of the input object's pointer
+const auto& kInputGot = g_build.mouse.kInputGot;   // GOT slot: the address of the input object's pointer
+const auto& kMouseSystem = g_build.mouse.kMouseSystem;   // [ptr] the mouse system (the settings and the movement after calibration)
 constexpr uint64_t kMouseMgr = 0x2c8;
 
 uint64_t g_base = 0;
@@ -119,7 +121,8 @@ void handover(uint64_t mgr, const MouseInfo& mi) {
                 if (hid::jc2_mouse_host_pointer(&u, &v)) {
                     const WideInfo wi = wide_info();
                     const float k = wi.active && wi.k > 0 ? wi.k : 1.0f;
-                    const int32_t x = static_cast<int32_t>(std::clamp(((u - 0.5f) * k + 0.5f) * 1920.0f, 0.0f, 1920.0f));
+                    const float r = wi.active ? wi.ptr_reach : 0.0f;   // past the 16:9 edges with the HUD at the edges
+                    const int32_t x = static_cast<int32_t>(std::clamp(((u - 0.5f) * k + 0.5f) * 1920.0f, -r, 1920.0f + r));
                     const int32_t y = static_cast<int32_t>(std::clamp(v * 1080.0f, 0.0f, 1080.0f));
                     std::memcpy(reinterpret_cast<void*>(mgr + 0xdc), &x, 4);
                     std::memcpy(reinterpret_cast<void*>(mgr + 0xe0), &y, 4);
@@ -176,7 +179,7 @@ void mouse_frame() {
         uint64_t sys = 0, blocks = 0, start = 0, count = 0, blk = 0;
         float mv[4] = {};
         int32_t situation = -1;
-        if (rd(g_base + 0x22983a8, &sys) && sys && mem::is_mapped(sys + 0x200, 0x18)) {
+        if (rd(g_base + kMouseSystem, &sys) && sys && mem::is_mapped(sys + 0x200, 0x18)) {
             std::memcpy(mv, reinterpret_cast<const void*>(sys + 0x208), sizeof mv);
             if (rd(sys + 0xa0, &blocks) && rd(sys + 0xb8, &start) && rd(sys + 0xc0, &count) && count) {
                 const uint64_t i = start + count - 1;

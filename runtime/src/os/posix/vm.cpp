@@ -71,6 +71,9 @@ bool vm_protect(void* addr, size_t size, Prot prot, Prot* old) {
     }
     return mprotect(addr, size, prot_flags(prot)) == 0;
 }
+void vm_flush_code(void* addr, size_t size) {
+    __builtin___clear_cache(static_cast<char*>(addr), static_cast<char*>(addr) + size);
+}
 bool vm_release(void* base, size_t size) { return munmap(base, size) == 0; }
 
 bool vm_query(const void* addr, VmInfo* out) {

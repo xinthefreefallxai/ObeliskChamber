@@ -98,7 +98,7 @@ pub(crate) fn system_tool(name: &str) -> PathBuf {
     if p.is_file() { p } else { PathBuf::from(name) }
 }
 
-fn curl() -> Command {
+pub(crate) fn curl() -> Command {
     let mut c = Command::new(system_tool(CURL));
     c.args(["--fail", "--location", "--silent", "--show-error", "--user-agent", AGENT]);
     crate::setup::quiet(&mut c);
@@ -377,7 +377,7 @@ fn walk(root: &Path) -> Vec<PathBuf> {
 }
 
 /// fs::rename with a few retries: antivirus scanners and the search indexer hold new files open for a moment.
-fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut wait = 100;
     loop {
         match fs::rename(from, to) {
@@ -473,8 +473,10 @@ pub fn install(install: &Path, top: &Path, old: &Path) -> Result<(), String> {
         let mut lost = 0;
         for (rel, had, placed) in done.iter().rev() {
             let target = install.join(rel);
-            if *placed {
-                let _ = fs::remove_file(&target);
+            // a new file that cannot be taken away (in use) where nothing was before counts as not undone: the journal names it,
+            // so the next start (recover) takes it away; where an old file was, putting that back replaces it
+            if *placed && fs::remove_file(&target).is_err() && !*had && fs::symlink_metadata(&target).is_ok() {
+                lost += 1;
             }
             if *had && rename_retry(&old.join(rel), &target).is_err() {
                 lost += 1;
@@ -482,7 +484,7 @@ pub fn install(install: &Path, top: &Path, old: &Path) -> Result<(), String> {
         }
         if lost > 0 {
             // the journal stays: the next start puts back what is still in old/
-            return Err(format!("{e} {lost} files of the previous version could not be put back yet; they are in {} and are put back when the launcher starts again.", old.display()));
+            return Err(format!("{e} {lost} files could not be put back or taken away yet; the previous version's files are in {} and the launcher finishes undoing the update when it starts again.", old.display()));
         }
         let _ = fs::remove_file(&journal);
         return Err(format!("{e} Nothing was changed."));
@@ -550,6 +552,7 @@ fn recover(install: &Path, old: &Path) -> Result<(), String> {
     let trash = old.with_file_name("trash");
     let added = fs::read_to_string(&journal).unwrap_or_default();
     let mut failed = 0;
+    let mut added_left = 0;
     let mut n = 0;
     for rel in walk(old) {
         let target = install.join(&rel);
@@ -573,11 +576,13 @@ fn recover(install: &Path, old: &Path) -> Result<(), String> {
         if target.starts_with(install) && !rel.contains("..") && fs::symlink_metadata(&target).is_ok() {
             let t = free_name(&trash, &mut n);
             let _ = fs::create_dir_all(&trash);
-            let _ = rename_retry(&target, &t);
+            if rename_retry(&target, &t).is_err() {
+                added_left += 1; // the journal stays, so the next start tries again
+            }
         }
     }
-    if failed > 0 {
-        return Err(format!("An earlier update did not finish and {failed} files of the previous version could not be put back from {}. Close every program using the launcher's folder and start the launcher again.", old.display()));
+    if failed > 0 || added_left > 0 {
+        return Err(format!("An earlier update did not finish and {} files could not be put back from {} or taken away. Close every program using the launcher's folder and start the launcher again.", failed + added_left, old.display()));
     }
     let _ = fs::remove_file(&journal);
     Ok(())

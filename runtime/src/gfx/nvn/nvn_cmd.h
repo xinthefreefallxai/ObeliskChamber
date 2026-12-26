@@ -52,6 +52,14 @@ const char* op_name(Op op);
 struct P_BindProgram { Program* program; uint32_t stages; uint32_t pad; };                  // stages: NVN shader stage bits
 enum BufferKind : uint32_t { kBufVertex = 0, kBufUniform = 1, kBufStorage = 2, kBufXfb = 3 };
 struct P_BindBuffers { uint32_t kind, stage, first, count; };                                 // blob: NVNbufferRange[count]
+// The size a uniform block is bound with: the game's size, up to the next multiple of 256 (the uniform buffer alignment the device
+// reports). Fortune's Weave binds a 24-byte block and its shader reads bytes 68 to 72 of it, where the game did write a value; cut off at
+// 24, robust access ([nvn] robust_ubo) gives zero there and the shader divides by it (issue 420: black characters). That the console
+// rounds the same way is inferred from this. The block's end is what is rounded, so a block at an address that isn't a multiple of 256
+// can't run past its memory pool (pools are whole pages). 0 (no size given) stays 0.
+constexpr uint64_t uniform_bind_size(uint64_t address, uint64_t size) {
+    return size ? ((address + size + 255) & ~uint64_t{255}) - address : 0;
+}
 struct P_BindTextures { uint32_t stage, first, count, pad; };                                 // blob: u64 handles[count]
 struct P_BindVertexAttribs { uint32_t count, pad; };                                           // blob: u32 raw NVNvertexAttribState[count]
 struct P_BindVertexStreams { uint32_t count, pad; };                                           // blob: 8-byte raw NVNvertexStreamState[count]

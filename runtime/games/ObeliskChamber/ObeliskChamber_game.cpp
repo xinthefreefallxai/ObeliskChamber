@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "ObeliskChamber_build.h"
+#include "nxrt/log.h"
 #include "play_display.h"
 #include "play_game.h"
 #include "play_types.h"
@@ -88,31 +90,54 @@ const play::GameDefaults& game_defaults() {
 // Frame update: the game's present wrapper (main 0x5d170: nvnWindowSetPresentInterval when the interval changed, nvnQueuePresentTexture),
 // once per presented frame on the main thread, after the frame's input was read: it pumps play mode (window events, the gamepad into the
 // npad state the next frame samples). Pacing stays in the present (nvn_present.cpp, the game's own rate): [latency] pace defaults to
-// present for a game that sets present_interval_hz (extras/lowlat.cpp), so this hook never runs the limiter.
+// present for a game that sets present_interval_hz (extras/lowlat.cpp), so this hook never runs the limiter. Not in the build table: it is read
+// when the game module is registered, before the build is known, and it is the same in 131072 and 1.2.0 (ObeliskChamber_build.h).
 constexpr uint64_t kPresentWrapper = 0x5d170;
 
 // play mode's install / remove / frame: the game hooks (ObeliskChamber_play.cpp) and the button glyphs (ObeliskChamber_prompts.cpp)
+// On a build of main without a table (ObeliskChamber_build.h) only the button glyphs are installed: every other part needs the game's addresses.
+bool g_build_known = false;
 void install_all(uint64_t base, play::GameHost* host, const play::Settings& s) {
-    play_install(base, host, s);
-    mouse_install(base);
-    sysmenu_install(base);
-    optmenu_install(base);
-    saveslot_install(base);
-    modmenu_install(base);
+    g_build_known = build_select();
+    if (g_build_known) {
+        NXLOG_I("fefw", "main is update %s (build %.8s...): its addresses are used", g_build.version, g_build.build_id);
+        play_install(base, host, s);
+        mouse_install(base);
+        sysmenu_install(base);
+        optmenu_install(base);
+        saveslot_install(base);
+        modmenu_install(base);
+        achieve_install(base);
+    } else {
+        const std::string& id = game::main_build_id();
+        NXLOG_W("fefw", "main's build %s is not one this version knows (131072, 1.2.0): the game's hooks are off", id.empty() ? "(not read)" : id.c_str());
+        NXLOG_W("fefw", "unknown build: play hooks off (frame rate, frame-rate fixes, resolution, wide screen, camera, crowd, file cache, settings file and message edits)");
+        NXLOG_W("fefw", "unknown build: mouse hooks off");
+        NXLOG_W("fefw", "unknown build: Exit to Title and the system menu entries off");
+        NXLOG_W("fefw", "unknown build: Recomp Options screen off");
+        NXLOG_W("fefw", "unknown build: save slot screens off");
+        NXLOG_W("fefw", "unknown build: mod menu off");
+        NXLOG_W("fefw", "unknown build: achievements off");
+    }
     prompts_install(host);
 }
 void remove_all() {
     prompts_remove();
-    play_remove();
+    if (g_build_known) {
+        achieve_remove();
+        play_remove();
+    }
 }
 void frame_all(bool, double, play::GameFrame*) {
     prompts_frame();
+    if (!g_build_known) return;
     mouse_frame();
     sysmenu_frame();
     optmenu_frame();
     res_frame();
     saveslot_frame();
     modmenu_frame();
+    achieve_frame();
 }
 
 // The picture's shape for play mode's pointer geometry (window <-> picture, the Joy-Con 2 mouse's pointer hand-over): the output when it

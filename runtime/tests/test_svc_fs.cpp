@@ -8,8 +8,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 
 #include "nxrt/config.h"
+#include "nxrt/services.h"
 #include "nxrt/services_api.h"
 #include "svc_test_util.h"
 
@@ -40,6 +42,7 @@ struct Fixture {
         write(rom / "Worlds" / "b.pak", "bee");
         nxrt::config_set("fs", "romfs", rom.string().c_str());
         nxrt::config_set("fs", "save_dir", save.string().c_str());
+        nxrt::config_set("fs", "sd_card_dir", (dir / "sdmc").string().c_str());
         nxrt::services::reset_all();
     }
     ~Fixture() {
@@ -286,6 +289,44 @@ NXTEST(rom_storage_with_mods) {
     CHECK_EQ(first_root_file(st2), std::string(1000, 'a'));
 }
 
+// [fs] romfs_patch: a patch dump's RomFS (the files an update changed or added) laid over [fs] romfs. Its file wins over the base's by
+// path (case ignored, as mods), and a RomFS mod wins over both.
+NXTEST(rom_storage_with_update_patch) {
+    Fixture f;
+    nxrt::services::profile_reload();
+    const stdfs::path patch = f.dir / "patch_romfs";
+    const stdfs::path mods = f.dir / "mods";
+    std::error_code ec;
+    stdfs::create_directories(patch, ec);
+    Fixture::write(patch / "A.bin", "update");
+    nxrt::config_set("fs", "romfs_patch", patch.string().c_str());
+    nxrt::config_set("fs", "mods", (f.dir / "no_mods").string().c_str());
+    nxrt::services::reset_all();
+    {
+        Session s = open_fsp();
+        Session st = s.sub(s.call(200));
+        REQUIRE(st.valid());
+        CHECK_EQ(first_root_file(st), std::string("update"));
+    }
+    stdfs::create_directories(mods / "m" / "romfs", ec);
+    Fixture::write(mods / "m" / "romfs" / "a.bin", "mod");
+    nxrt::config_set("fs", "mods", mods.string().c_str());
+    nxrt::services::reset_all();
+    {
+        Session s = open_fsp();
+        Session st = s.sub(s.call(200));
+        REQUIRE(st.valid());
+        CHECK_EQ(first_root_file(st), std::string("mod"));
+    }
+    nxrt::config_set("fs", "romfs_patch", "");
+    nxrt::config_set("fs", "mods", (f.dir / "no_mods").string().c_str());
+    nxrt::services::reset_all();
+    Session s = open_fsp();
+    Session st = s.sub(s.call(200));
+    REQUIRE(st.valid());
+    CHECK_EQ(first_root_file(st), std::string(1000, 'a'));
+}
+
 NXTEST(aoc_storage_by_data_id) {
     Fixture f;
     nxrt::services::profile_reload();
@@ -309,8 +350,9 @@ NXTEST(aoc_storage_by_data_id) {
     CHECK_EQ(s.call(202, Args().u8(0).pad(7).u64(id + 1)).result, kTargetNotFound);   // not supplied
 }
 
-NXTEST(sd_card_is_absent) {
+NXTEST(sd_card_is_absent_when_switched_off) {
     Fixture f;
+    nxrt::config_set("fs", "sd_card", "false");
     Session s = open_fsp();
     CHECK_EQ(s.call(18).result, kSdNoDevice);
     Session op = s.sub(s.call(400));
@@ -320,6 +362,34 @@ NXTEST(sd_card_is_absent) {
     CHECK_EQ(r.get<uint8_t>(0), 0u);
     r = s.call(631);
     CHECK_EQ(r.get<uint8_t>(0), 0u);
+    CHECK(!stdfs::exists(f.dir / "sdmc"));
+}
+
+// [fs] sd_card is on by default (Eden's sdmc folder): the folder is served as a plain file system, writes land on disk at once.
+NXTEST(sd_card_is_a_plain_folder_by_default) {
+    Fixture f;
+    Session s = open_fsp();
+    Session op = s.sub(s.call(400));
+    REQUIRE(op.valid());
+    CHECK_EQ(op.call(0).get<uint8_t>(0), 1u);
+    CHECK_EQ(s.call(631).get<uint8_t>(0), 1u);
+    Reply r = s.call(18);
+    REQUIRE(r.ok());
+    Session fsys = s.sub(r);
+    CHECK(stdfs::is_directory(f.dir / "sdmc"));
+    CHECK(fs_call_path(fsys, 2, "/FEFW-Customizer").ok());                                  // CreateDirectory
+    CHECK(fs_call_path(fsys, 0, "/FEFW-Customizer/a.look", Args().u32(0).pad(4).i64(0)).ok());
+    r = fs_call_path(fsys, 8, "/FEFW-Customizer/a.look", Args().u32(6));                     // write | append
+    REQUIRE(r.ok());
+    {
+        Session file = fsys.sub(r);
+        const char data[4] = {'L', 'O', 'O', 'K'};
+        CHECK(file.call(1, Args().u32(1).pad(4).i64(0).i64(4).buf_a(data, 4)).ok());
+    }
+    std::ifstream in(f.dir / "sdmc" / "FEFW-Customizer" / "a.look", std::ios::binary);   // no Commit needed
+    std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK_EQ(got, std::string("LOOK"));
+    CHECK_EQ(open_save(s, attr(1, 1, 1), 4).result, kSdNoDevice);                          // SD save data stays absent
 }
 
 NXTEST(save_open_missing_then_create_open_write_commit) {
@@ -362,6 +432,23 @@ NXTEST(save_open_missing_then_create_open_write_commit) {
     r = fs_call_path(fsys, 8, "/slot0", Args().u32(2));
     Session w = fsys.sub(r);
     CHECK_EQ(w.call(1, Args().u32(0).pad(4).i64(20).i64(8).buf_a(buf, 8)).result, kNoAppend);
+}
+
+// A save whose .meta can't be written does not exist (save_exists needs it): creating it fails instead of reporting success.
+NXTEST(save_create_fails_when_its_meta_cannot_be_written) {
+    Fixture f;
+    Session s = open_fsp();
+    const stdfs::path meta = f.save / "account" / "07000000000000000800000000000000.meta";
+    const stdfs::path tmp = meta.string() + ".tmp";
+    stdfs::create_directories(tmp);                                  // a folder where the .meta is written first: the write fails
+    Fixture::write(tmp / "held", "x");
+    CHECK(!create_save(s, attr(1, 7, 8), 4 << 20, 1 << 20).ok());
+    CHECK(!stdfs::exists(meta));
+    CHECK_EQ(open_save(s, attr(1, 7, 8)).result, kTargetNotFound);
+    std::error_code ec;
+    stdfs::remove_all(tmp, ec);
+    CHECK(create_save(s, attr(1, 7, 8), 4 << 20, 1 << 20).ok());     // once it can: made as usual
+    CHECK(stdfs::is_regular_file(meta));
 }
 
 NXTEST(save_disk_layout_is_a_folder_under_save_dir) {
@@ -446,4 +533,34 @@ NXTEST(multi_commit_manager_opens) {
     // (Add / Commit are exercised through the file system's own Commit: the manager only forwards)
     CHECK(fsys.call(10).ok());
     CHECK(stdfs::is_directory(f.save / "account" / "03000000000000000400000000000000" / "d"));
+}
+
+// A mod's mod.ini switches as the game reads them (common.cpp read_mod_state, through mods_list), on the cases the launcher's Mods page
+// (mods.rs read_state) and Set up (fefw_build.py mod_exefs_on) are tested against too: tests/data/mod_ini_switches.txt, one mod.ini
+// line per case and the romfs / exefs switches it gives.
+NXTEST(mod_ini_switches_shared_cases) {
+    Fixture f;
+    std::ifstream cases(NXRT_TEST_DATA_DIR "/mod_ini_switches.txt");
+    REQUIRE(cases.good());
+    const stdfs::path mods = f.dir / "mods_switches";
+    std::error_code ec;
+    stdfs::create_directories(mods / "m" / "romfs", ec);
+    stdfs::create_directories(mods / "m" / "exefs", ec);
+    nxrt::config_set("fs", "mods", mods.string().c_str());
+    int n = 0;
+    std::string line;
+    while (std::getline(cases, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        const size_t t1 = line.find('\t'), t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
+        REQUIRE(t2 != std::string::npos);
+        const bool romfs = line.compare(0, t1, "on") == 0, exefs = line.compare(t1 + 1, t2 - t1 - 1, "on") == 0;
+        Fixture::write(mods / "m" / "mod.ini", line.substr(t2 + 1) + "\n");
+        const std::vector<nxrt::services::ModInfo> list = nxrt::services::mods_list();
+        REQUIRE(list.size() == 1);
+        CHECK_MSG(list[0].romfs_on == romfs, "romfs, mod.ini line: " + line.substr(t2 + 1));
+        CHECK_MSG(list[0].exefs_on == exefs, "exefs, mod.ini line: " + line.substr(t2 + 1));
+        n++;
+    }
+    CHECK(n >= 10);
 }

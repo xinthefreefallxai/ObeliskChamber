@@ -38,7 +38,8 @@ constexpr bool kFsr4Word = true;
 // Auto: HDR when the display offers it. On: the HDR scene pipeline even without an HDR display (the runtime expands the game's SDR picture).
 // Native: the game's own HDR picture, as on a Switch 2 with an HDR TV: with an HDR10 swapchain the display is reported to the game as HDR
 // (nn::vi::QueryDisplayHdrStatus, QueryDisplayHdrPaperWhite), the game renders PQ-encoded BT.2020 and the present passes it through unchanged
-// (no HDR scene pipeline, no tone-map patch); the swapchain metadata carries the levels the game declares. Without HDR10 it behaves like On.
+// unless a [picture] control or the colour-blind filter is set (then decoded to nits, worked on, encoded again) (no HDR scene pipeline, no
+// tone-map patch); the swapchain metadata carries the levels the game declares. Without HDR10 it behaves like On.
 // (Before 0.3.0 Native was the HDR scene pipeline with the game's declared levels; "game" is read as Native too.)
 enum class HdrMode : uint8_t { Off = 0, Auto, On, Native };
 enum class HdrFormat : uint8_t { Auto = 0, Hdr10, ScRgb };     // swapchain flavour (Auto: HDR10 when offered, else scRGB)
@@ -56,6 +57,9 @@ struct HdrSettings {
     // 0 = the UI's white is paper white (as before), else 40..500: the UI's own white; the 3D scene keeps paper white (by moistman7 in
     // fefw-recomp, 63667db)
     double ui_nits = 0;
+    // 0 = the console's colours (the exact BT.709 -> BT.2020 conversion), up to 1: saturated colours partly re-read with DCI-P3 primaries
+    // so they reach past BT.709 on a wide-gamut display; greys, skin and most of the UI stay. HDR output of the HDR scene only. Live.
+    double gamut_expand = 0;
 };
 
 // Nis: NVIDIA Image Scaling v1.0.3 (spatial, any GPU). Fsr3, Dlss, Dlaa, Xess: temporal (Dlaa = DLSS at the input size).
@@ -83,33 +87,46 @@ struct LatencySettings {
     bool log_timings = false;        // log one line of timings per second
 };
 
-// Picture controls applied in the present step (the output pass), on the display-encoded picture: black level, contrast, saturation, then gamma.
-// All neutral (1, 1, 0, 1): the present step is left exactly as it is (the pass is skipped).
+// Picture controls applied in the present step (the output pass). The tone controls (exposure, shadows, highlights, highlight saturation) work
+// first, on linear light; then black level, contrast, saturation and gamma on the display-encoded picture. In SDR, the HDR scene and the game's
+// own HDR picture ([hdr] mode = native) alike. All neutral: the present step is left exactly as it is (the pass is skipped).
+// The controls act on the whole finished picture, so the UI moves with them.
 struct PictureSettings {
     double contrast = 1.0;     // 0.5 .. 1.5, around mid grey (0.5 of the encoded signal)
     double saturation = 1.0;   // 0 .. 2 (0 = grey)
     double black = 0.0;        // -0.5 .. 0.25: below 0 pulls the blacks down (the signal at -black becomes black), above 0 lifts them; white stays
     double gamma = 1.0;        // 0.5 .. 2: mid-tone brightness (signal^(1/gamma)); above 1 brightens
+    // Tone controls on linear light (the output pass's tone(); gen_extras_shaders.py). Brightening past white (SDR) or the peak (HDR) rolls off
+    // instead of clipping.
+    double exposure = 0.0;     // -2 .. 2 stops: a plain gain
+    double shadows = 0.0;      // -1 .. 1: up to a stop darker / brighter below mid grey, most in the deepest shadows; black stays black
+    double highlights = 0.0;   // -1 .. 1: up to a stop darker / brighter above mid grey, most from white up
+    double highlight_saturation = 1.0;   // 0 .. 2: colour of the bright tones (from a quarter of white up); 0 = white, 1 = the game's own
+    // Dither the output by one code value of the swapchain (8-bit SDR, 10-bit HDR10) to break up banding. Only where the colours were
+    // worked on (the HDR scene, or any control set); a plain copy of the game's 8-bit picture has nothing to dither.
+    bool dither = false;
     // Colour-blind filter ([picture] colour_blind, accessibility): 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia. Daltonization: the
     // colour differences the player cannot see are moved into ones they can (Fidaner, Lin and Ozguven, "Analysis of Color Blindness", 2005).
     int colour_blind = 0;
     double colour_blind_strength = 1.0;   // 0 .. 1 ([picture] colour_blind_strength)
-    bool controls_neutral() const { return contrast == 1.0 && saturation == 1.0 && black == 0.0 && gamma == 1.0; }   // the four colour controls
-    bool neutral() const { return controls_neutral() && colour_blind == 0; }                                        // nothing to apply
+    bool tone_neutral() const { return exposure == 0.0 && shadows == 0.0 && highlights == 0.0 && highlight_saturation == 1.0; }
+    bool controls_neutral() const { return contrast == 1.0 && saturation == 1.0 && black == 0.0 && gamma == 1.0 && tone_neutral(); }   // what a preset sets
+    bool neutral() const { return controls_neutral() && colour_blind == 0; }   // nothing to apply (dither alone works on nothing)
 };
 // The named presets ([picture] preset): "neutral" and "vivid". False for any other name (*out unchanged).
 inline bool picture_preset(const std::string& name, PictureSettings* out) {   // inline: the launcher's settings code uses it without nxrt_gfx
-    // A preset sets the four colour controls only: the colour-blind filter (accessibility) is kept.
+    // A preset sets the colour and tone controls only: the colour-blind filter (accessibility) and dither are kept.
     const int cb = out->colour_blind;
     const double cbs = out->colour_blind_strength;
+    const bool dither = out->dither;
     if (name == "neutral" || name == "off" || name.empty()) {
         *out = PictureSettings{};
-        out->colour_blind = cb, out->colour_blind_strength = cbs;
+        out->colour_blind = cb, out->colour_blind_strength = cbs, out->dither = dither;
         return true;
     }
     if (name == "vivid") {   // a modest push against the game's hazy look
         *out = PictureSettings{};
-        out->colour_blind = cb, out->colour_blind_strength = cbs;
+        out->colour_blind = cb, out->colour_blind_strength = cbs, out->dither = dither;
         out->contrast = 1.10;
         out->saturation = 1.15;
         out->black = -0.03;
@@ -191,12 +208,17 @@ void temporal_note_game_jitter(float x_ndc, float y_ndc);
 // The picture controls in force for the present step (lock-free; the F1 page's sliders change them live before Apply and save).
 struct PictureLive {
     float contrast = 1, saturation = 1, black = 0, gamma = 1;
+    float exposure = 0, shadows = 0, highlights = 0, highlight_saturation = 1;
     int colour_blind = 0;            // PictureSettings::colour_blind
     float colour_blind_strength = 1;
     bool active = false;             // false: all neutral, the present step skips the adjustment
+    bool dither = false;             // PictureSettings::dither (read also when not active)
 };
 PictureLive picture_live();
 void set_picture_live(const PictureSettings& p);   // only the live copy; set_settings() also sets it
+// A code mod's picture controls (nxp.render): while active they replace the player's contrast, saturation, black level and gamma in
+// picture_live() (the colour-blind filter stays the player's); inactive gives the player's back. Any thread.
+void set_mod_picture(bool active, float contrast, float saturation, float black, float gamma);
 
 // ---- HDR runtime state ---------------------------------------------------------------------------------------------------------
 enum class OutputKind : uint8_t { Sdr8 = 0, Hdr10, ScRgb };

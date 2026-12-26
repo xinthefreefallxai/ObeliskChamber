@@ -79,6 +79,10 @@ TemporalBackend* temporal_xess(void* gfx_device);   // Intel XeSS (temporal_xess
 // True when the backend's DLLs can be found (for the F1 page; does not load anything).
 bool temporal_ffx_available();
 bool temporal_ffx_ready();   // available and, on Linux, the Vulkan device was made with what the fsr4-vk library needs (ffx_device_setup)
+// [upscale] fsr_version changed while running (Recomp Options): the FSR context is made again before its next frame. Any thread.
+void temporal_ffx_version_changed();
+// The FSR DLL was loaded (the FSR upscaler ran) on an RDNA 4 GPU, the only one auto gives FSR 4: the FSR Version row is shown only then.
+bool temporal_ffx_fsr4_gpu();
 bool temporal_dlss_available();
 bool temporal_xess_available();   // libxess.dll is found
 bool temporal_xess_ready();       // libxess.dll is loaded and the Vulkan instance and device were made with what XeSS needs

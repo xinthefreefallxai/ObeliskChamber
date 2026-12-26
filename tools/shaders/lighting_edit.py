@@ -27,7 +27,7 @@ A shader this was not written for is left alone: the edit is applied only to a m
 shader verifier (nxrt_shader_verify, runtime/apps/shader_verify.cpp) is at hand, the exact edits alone are made first and run against the
 translated shader on the GPU with the same seeded finite inputs (--finite): only if every output word matches is that checked module
 written, with the exact edits alone (sun_shadows, not exact, and fake_loops, which the verifier's loop budget can't compare, wait for a
-review of the new translation and a new TESTED hash). Otherwise the shader is left alone and edit.json says why, so a translator update can no longer drop the edit without a word. Measured on an RTX 3090 Ti at 4K DLAA: the pass went
+review of the new translation: a new TESTED hash for sun_shadows, new loop ids for fake_loops). Otherwise the shader is left alone and edit.json says why, so a translator update can no longer drop the edit without a word. Measured on an RTX 3090 Ti at 4K DLAA: the pass went
 from 1.85 ms to 1.30 ms and a walk through the town from 88.3 to 90.9 fps, with matching screenshots.
 
 usage: lighting_edit.py --spirv <shader cache>/spirv --out <shader cache>/edited [--spirv-cross exe] [--glslang exe] [--verify exe] [--edits a,b,..]
@@ -53,10 +53,13 @@ TARGETS = {
     "6385c299b541c5be": ("sun_shadows", "probes"),
 }
 
-# SHA-256 of the translated modules (shader_cache/spirv/<hash>.spv) the edits were measured on
+# SHA-256 of the translated modules (shader_cache/spirv/<hash>.spv) the edits were measured on or reviewed for
 TESTED = {
     "6385c299b541c5be": {
-        "46d146908da5b40a570c9651fee963b532a94733724a86ce572919d5d6257ebd",
+        "46d146908da5b40a570c9651fee963b532a94733724a86ce572919d5d6257ebd",   # translator 5
+        # translator 6 (rounding modes): the three shadow filters are the same code line for line, and both edits on it give the same
+        # output as both edits on translator 5's (verifier, 2 seeds, finite); probes alone against the plain module: 8 seeds
+        "6b918beff3213e126b6a1036f5428c4109e96483fc5770e660e716b157994e04",
     },
 }
 
@@ -173,42 +176,108 @@ def edit_sun_shadows(src, probes=SUN_PROBES):
 # ---------------------------------------------------------------------------------------------------------------------
 # edit: reflection probe loop
 
-# Names in the decompiled text are the module's own result ids, so they are the same wherever the translator made the same
-# module (TESTED). weight; the accumulators' new values; their old values, in the same order.
-_PROBE_WEIGHT = '_2220'
-_PROBE_NEW = ('_2302', '_2304', '_2306', '_2308', '_2310', '_2312')
-_PROBE_OLD = ('_2140', '_2142', '_2144', '_2146', '_2148', '_2150')
+# Names in the decompiled text are the module's own result ids, which any translator change can move, so the loop is found by its
+# shape: six accumulators  new = fma(weight, log2(colour), old)  with one weight, after two cube map reads.
+_PROBE_ACC = re.compile(r'(?:float )?(_\d+) = fma\((_\d+), log2\(.*\), (_\d+)\);')
+
+# lines the edit may skip: `type _1 = ...;` or `_1 = ...;`, and a declaration alone
+_PROBE_SET = re.compile(r'(?:(?:precise )?\w+ )?(_\d+) = [^;]*;')
+_PROBE_VAR = re.compile(r'(?:precise )?\w+ _\d+;')
+# what they may call: built-ins that only compute their result from their arguments (no out argument, no derivatives or subgroup reads)
+_PROBE_CALLS = {'if', 'fma', 'log2', 'exp2', 'log', 'exp', 'pow', 'sqrt', 'inversesqrt', 'sin', 'cos', 'abs', 'sign', 'min', 'max', 'clamp', 'mix', 'step',
+                'floor', 'ceil', 'trunc', 'round', 'roundEven', 'fract', 'dot', 'cross', 'length', 'normalize', 'isnan', 'isinf', 'not', 'any', 'all',
+                'float', 'int', 'uint', 'bool', 'vec2', 'vec3', 'vec4', 'ivec2', 'ivec3', 'ivec4', 'uvec2', 'uvec3', 'uvec4', 'bvec2', 'bvec3', 'bvec4',
+                'floatBitsToInt', 'floatBitsToUint', 'intBitsToFloat', 'uintBitsToFloat', 'bitfieldExtract', 'bitfieldInsert', 'bitCount', 'findLSB', 'findMSB',
+                'packHalf2x16', 'unpackHalf2x16', 'textureLod', 'texelFetch', 'textureSize', 'nonuniformEXT', 'sampler2D', 'sampler2DArray', 'sampler3D',
+                'samplerCube', 'samplerCubeArray'}
 
 
 def edit_probes(src):
     """In the probe loop, the lines between the weight and the accumulators run only when the weight is above 0."""
-    starts = [i for i, l in enumerate(src) if l.strip() == 'float _2232 = _2224;']
-    _need(len(starts) == 1, "the probe loop's start was not found")
-    a = starts[0] + 1
-    ends = [i for i in range(a, min(a + 140, len(src))) if src[i].strip().startswith(f'float {_PROBE_NEW[-1]} = fma({_PROBE_WEIGHT},')]
-    _need(len(ends) == 1, "the probe loop's end was not found")
-    b = ends[0]
+    by_weight = {}
+    for i, l in enumerate(src):
+        m = _PROBE_ACC.fullmatch(l.strip())
+        if m:
+            by_weight.setdefault(m.group(2), []).append((i, m.group(1), m.group(3)))
+    indent = lambda l: len(l) - len(l.lstrip())
+
+    def loop_start(weight, acc):
+        """The line of the copy right before the box test, when what follows it, up to the last accumulator, is one block with two cube
+        reads and the weight is set before it. Copies further up fit too, but there the weight's own sum would be skipped: the last one."""
+        b = acc[-1][0]
+        for i in range(acc[0][0] - 1, max(0, b - 140) - 1, -1):
+            body = src[i + 1:b + 1]
+            if (re.fullmatch(r'float _\d+ = _\d+;', src[i].strip()) and body[0].strip().startswith('if (')
+                    and indent(src[i]) == indent(body[0]) == indent(src[b])
+                    and sum(l.count('{') - l.count('}') for l in body) == 0
+                    and sum('textureLod(' in l and 'samplerCube' in l for l in body) == 2
+                    and any(l.strip().startswith(f'float {weight} = ') for l in src[:i])):
+                return i
+        return None
+    # the shader has other groups of six such sums; only the probe loop's has that start
+    loops = [(w, acc, i) for w, acc in by_weight.items() if len(acc) == 6 and (i := loop_start(w, acc)) is not None]
+    _need(len(loops) == 1, f"{len(loops)} loops of the probe loop's shape instead of one")
+    weight, acc, start = loops[0]
+    news, olds = [n for _, n, _ in acc], [o for _, _, o in acc]
+    _need(len(set(news)) == 6 and len(set(olds)) == 6 and not set(news) & set(olds), "the probe accumulators are not six separate values")
+    a, b = start + 1, acc[-1][0]
     body = src[a:b + 1]
-    _need(src[a].strip().startswith('if ('), "the probe loop does not start with the box test")
-    _need(any(l.strip().startswith(f'float {_PROBE_WEIGHT} = ') for l in src[:a]), "the probe weight is not set before the reads")
-    _need(sum(l.count('{') - l.count('}') for l in body) == 0, "the probe reads are not one block")
-    _need(sum('textureLod(' in l and 'samplerCube' in l for l in body) == 2, "the probe loop does not read two cube maps")
-    _need(not any(re.search(r'\._m\d+\[.*\] = ', l) for l in body), "the probe loop writes to a buffer")
-    joined = '\n'.join(body)
-    for new, old in zip(_PROBE_NEW, _PROBE_OLD):
-        # every accumulator is  new = fma(weight, log2(...), old)
-        _need(re.search(rf'{new} = fma\({_PROBE_WEIGHT}, log2\(.*\), {old}\);', joined), f"accumulator {new} is not weight * log2(colour) + {old}")
+    depth = 0
+    for l in body:
+        depth += l.count('{') - l.count('}')
+        _need(depth >= 0, "the probe loop's sums are in another block than its box test")
+    # only tests and assignments to whole values: no output, buffer or image writes, loops, break or discard
+    set_here = set()
+    for l in body:
+        t = l.strip()
+        m = _PROBE_SET.fullmatch(t)
+        _need((m or t in ('', '{', '}', 'else') or re.fullmatch(r'(?:else )?if \(.*\)', t) or _PROBE_VAR.fullmatch(t))
+              and set(re.findall(r'(\w+)\s*\(', t)) <= _PROBE_CALLS and len(re.findall(r'(?<![=<>!])=(?!=)', t)) <= 1 and not re.search(r'\+\+|--|[-+*/%&|^]=', t), f"a line of the probe loop is not a plain assignment or test: {t[:60]}")
+        if m:
+            set_here.add(m.group(1))
+    for n in news:
+        sets = [l for l in body if (m := _PROBE_SET.fullmatch(l.strip())) and m.group(1) == n]
+        _need(len(sets) == 1 and indent(sets[0]) == indent(src[a]), f"the probe accumulator {n} is not set exactly once, on every path")
+    # apart from the accumulators, skipped lines set nothing that is read outside them: not later, not in the next round of the loop
+    set_here -= set(news)
+    names = lambda l: set(re.findall(r'\b_\d+\b', l))
+    outside = {weight} | set(olds)
+    for l in src[b + 1:]:
+        if not _PROBE_VAR.fullmatch(l.strip()):
+            outside |= names(l)
+    # before the block, setting such a value is fine when it is done anew each round: in the block's own scope (the box test's
+    # values). Set only further out, the block could read what its last round left.
+    scope = next((i for i in range(start, -1, -1) if src[i].strip() and indent(src[i]) < indent(src[a])), 0)
+    set_out, set_anew = set(), set()
+    for i, l in enumerate(src[:a]):
+        m = _PROBE_SET.fullmatch(l.strip())
+        if m:
+            (set_anew if i > scope and indent(l) == indent(src[a]) else set_out).add(m.group(1))
+            outside |= names(l.split(' = ', 1)[1])
+        elif not _PROBE_VAR.fullmatch(l.strip()):
+            outside |= names(l)
+    # declared further out without a start value: the block has to set it on every path before reading it
+    for l in src[:scope]:
+        if _PROBE_VAR.fullmatch(l.strip()):
+            set_out.add(l.strip()[:-1].split()[-1])
+    for v in (set_here & set_out) - set_anew:
+        first = next(l for l in body if v in names(l))
+        m = _PROBE_SET.fullmatch(first.strip())
+        if m and m.group(1) == v and indent(first) == indent(src[a]) and v not in names(first.split(' = ', 1)[1]):
+            set_anew.add(v)
+    bad = set_here & (outside | (set_out - set_anew))
+    _need(not bad, f"values set in the probe loop are used outside it: {', '.join(sorted(bad))}")
     ind = src[a][:len(src[a]) - len(src[a].lstrip())]
     decls, real = _hoist(body, ind)
-    skip = [f"{ind}    {new} = {old};" for new, old in zip(_PROBE_NEW, _PROBE_OLD)]
-    new_body = decls + [f"{ind}if ({_PROBE_WEIGHT} > 0.0)", f"{ind}{{"] + real + [f"{ind}}}", f"{ind}else", f"{ind}{{"] + skip + [f"{ind}}}"]
+    skip = [f"{ind}    {new} = {old};" for new, old in zip(news, olds)]
+    new_body = decls + [f"{ind}if ({weight} > 0.0)", f"{ind}{{"] + real + [f"{ind}}}", f"{ind}else", f"{ind}{{"] + skip + [f"{ind}}}"]
     return src[:a] + new_body + src[b + 1:], "probes with weight 0 skipped"
 
 
 # ---------------------------------------------------------------------------------------------------------------------
 # edit: dispatch loops from the jump tables
 
-# The closing line of each loop, as spirv-cross writes it for the TESTED module (its own result ids); the count of `break;`
+# The closing line of each loop, as spirv-cross writes it for _FAKE_LOOPS_SHA's module (its own result ids); the count of `break;`
 # that belong to the loop itself (they jump to its end, which after the edit is where the block ends anyway).
 _FAKE_LOOPS = (
     ('} while (_534);', 0),                              # sun shadow cascade switch, outer
@@ -216,6 +285,7 @@ _FAKE_LOOPS = (
     ('} while ((_896 || _894) || _892);', 0),            # second cascade switch
     ('} while ((_1484 || _1482) || _1480);', 1),         # light type switch, inside the light loop
 )
+_FAKE_LOOPS_SHA = "46d146908da5b40a570c9651fee963b532a94733724a86ce572919d5d6257ebd"   # the one module those ids were read from
 _LOOP_HEAD = re.compile(r'^(do|for \(.*\)|while \(.*\)|switch \(.*\))$')
 
 
@@ -235,8 +305,8 @@ def _block_end(src, o):
 
 def edit_fake_loops(src):
     """Each do { if (..) {A} else {B} [if (flag) { continue; } ...] } while (flags); listed in _FAKE_LOOPS becomes { if (..) {A} {B} }.
-    The checks below prove the shape, not that A always sets a flag that makes the test false and B clears it again: that was read off the
-    TESTED module (reviewed in PR #259), which the result-id anchors stand for. Do not use it with --allow-untested on another module."""
+    The checks below prove the shape, not that A always sets a flag that makes the test false and B clears it again: that was read off
+    _FAKE_LOOPS_SHA's module (reviewed in PR #259), which the result-id anchors stand for. Do not use it with --allow-untested on another module."""
     drop, repl = set(), {}
     for close, nbreak in _FAKE_LOOPS:
         hits = [i for i, l in enumerate(src) if l.strip() == close]
@@ -501,6 +571,8 @@ def edit_one(h, spirv_dir, out_dir, cross, glslang, allow_untested, keep, edits=
     data = open(path, 'rb').read()
     sha = hashlib.sha256(data).hexdigest()
     tested = sha in TESTED.get(h, ())
+    if 'fake_loops' in edits and tested and sha != _FAKE_LOOPS_SHA and not allow_untested:
+        return f"{h}: left alone (fake_loops was read off another translation of this shader); the game uses the translated shader as before."
     checked = ''
     tmp = tempfile.mkdtemp(prefix='lighting_edit_')
     try:
@@ -568,7 +640,7 @@ def self_test():
     assert text.index('int _600;') < text.index('if (sh1_mixed)')          # declarations moved out of the branch
     assert sum(l.count('{') - l.count('}') for l in out) == 0
 
-    w, new, old = _PROBE_WEIGHT, _PROBE_NEW, _PROBE_OLD
+    w, new, old = '_2220', ('_2302', '_2304', '_2306', '_2308', '_2310', '_2312'), ('_2140', '_2142', '_2144', '_2146', '_2148', '_2150')
     body = ["    float _2220 = _1;", "    float _2224 = _2;", "    float _2232 = _2224;", "    if (!(!_2198))", "    {", "        _2232 = _3;", "    }",
             "    vec3 _2286 = textureLod(samplerCube(a, s), vec3(_2232), 0.0).xyz;", "    vec3 _2294 = textureLod(samplerCube(b, s), vec3(_2232), 1.0).xyz;"]
     for k, (n_, o_) in enumerate(zip(new, old)):
@@ -577,6 +649,47 @@ def self_test():
     text = '\n'.join(out)
     assert 'if (_2220 > 0.0)' in text and '_2312 = _2150;' in text and text.count('textureLod(') == 2
     assert text.index('vec3 _2286;') < text.index('if (_2220 > 0.0)')
+    try:
+        edit_probes(["void main()", "{"] + body + ["    float _9000 = _2232;", "}"])
+        raise AssertionError("a value the skipped lines set is read later, and the edit was made")
+    except Skip:
+        pass
+    # lines that may not be skipped: control flow, writes outside the block, partial writes, a value the next round reads
+    for bad in ("break;", "discard;", "fp_out0.x = _1;", "imageStore(img, ivec2(0), vec4(_1));", "_77 = imageAtomicAdd(img, ivec2(0), 1);",
+                "fp_s0._m0[1] = 2u;", "_77[0] = _3;", "_77.x = _3;", "_77 += _3;", "_77_copy = _3;", "_77 = _3;", "_2220 = _3;", "_2140 = _3;",
+                "_77 = modf(_5, _80);", "_77 = _200(_5);", "_77 = _80 = _5;", "_79 = _80++;", "_79 = _80=_5;", "_79 = _80 += _5;", "_79 = dFdx(_5);", "_79 = texture(a, vec2(_5)).x;", "_2302 = _3;"):
+        try:
+            edit_probes(["void main()", "{", "    float _78 = _77;"] + body[:6] + ["        " + bad] + body[6:] + ["}"])
+            raise AssertionError(f"the edit skips `{bad}`")
+        except Skip:
+            pass
+    # the box test sets three values, all given a start value each round before it: edited. Given one only before the loop, or read
+    # by the next round: refused
+    three = [body[0], "    float _2226 = _4;", "    float _2228 = _5;"] + body[1:6] + ["        _2226 = _6;", "        _2228 = _7;"] + body[6:7] \
+        + ["    vec2 _2266 = vec2(_2226, _2228);"] + body[7:]
+    loop = lambda before, lines: ["void main()", "{", "    float _1 = 0.5;"] + before + ["    for (;;)", "    {"] + ["    " + l for l in lines] + ["    }", "}"]
+    assert any('if (_2220 > 0.0)' in l for l in edit_probes(loop([], three))[0])
+    at = three.index("    }") + 1
+    put = lambda k, *lines: three[:k] + list(lines) + three[k:]
+    far = ["    float _80;"]                 # no start value: fine when the block always sets it first
+    assert any('if (_2220 > 0.0)' in l for l in edit_probes(loop(far, put(at, "    _80 = _81;", "    float _90 = _80;")))[0])
+    for ls in (loop(far, put(at, "    if (_52)", "    {", "        _80 = _81;", "    }", "    float _90 = _80;")), loop(far, put(at, "    float _90 = _80;", "    _80 = _81;")),
+               loop([], ["    if (_52)", "    {"] + ["    " + l for l in three[:-6]] + ["    }", "    if (_53)", "    {"] + ["    " + l for l in three[-6:]] + ["    }"]),
+               loop([], put(len(three) - 1, "    _2302 = _2302 * 2.0;")),
+               loop([three[1]], three[:1] + three[2:]), loop([], three[:1] + ["    float _79 = _2226;"] + three[1:])):
+        try:
+            edit_probes(ls)
+            raise AssertionError("a value kept from the last round of the loop or a changed sum, and the edit was made")
+        except Skip:
+            pass
+    # an earlier copy + test before the weight's last sum, and a second group of six sums after the loop, change nothing
+    pre = ["    float _2100 = _1;", "    if (_4)", "    {", "        _2100 = _5;", "    }"]
+    more = [f"    float _24{k}0 = fma(_2346, log2(_7), _25{k}0);" for k in range(6)]
+    around = edit_probes(["void main()", "{", body[0]] + pre + body[1:] + more + ["}"])[0]
+    assert around == ["void main()", "{", body[0]] + pre + out[3:-1] + more + ["}"]
+    # the same shader with every id moved gives the same edit with the ids moved
+    move = lambda ls: [re.sub(r'\b_(\d{4})\b', lambda m: f"_{int(m.group(1)) + 320}", l) for l in ls]
+    assert edit_probes(move(["void main()", "{"] + body + ["}"]))[0] == move(out)
     try:
         edit_probes(["void main()", "{", "}"])
         raise AssertionError("an unknown shader was edited")
@@ -638,19 +751,20 @@ def main():
         return 0
     if not a.spirv or not a.out:
         ap.error("--spirv and --out are needed")
+    # an edit from an earlier Set up goes first, before anything can stop this run (a missing tool, the launcher closed during the
+    # check): the runtime takes <out>/<hash>.spv by name, so a stale edit of an older translation must not stay behind
+    for h in TARGETS:
+        stale = os.path.join(a.out, h + '.spv')
+        if os.path.isfile(stale):
+            os.remove(stale)
     cross = find_tool(a.cross, ('spirv-cross',))
     glslang = find_tool(a.glslang, ('glslang', 'glslangValidator'))
     if not cross or not glslang:
         why = (' and '.join(n for n, t in (('spirv-cross', cross), ('glslang', glslang)) if not t)
                + " not found (tools/shaders/bin, the Vulkan SDK's Bin folder, or PATH)")
-        print("lighting shader edit: " + why + ". Nothing was changed.")
+        print(f"lighting shader edit: {why}. The game uses the translated shader.")
         # a package ships both, so a missing one was most likely quarantined or deleted: retried, like a tool that did not run
-        os.makedirs(a.out, exist_ok=True)
-        for h in TARGETS:   # and no edit from an earlier run stays for shaders that may have changed since
-            if os.path.isfile(os.path.join(a.out, h + '.spv')):
-                os.remove(os.path.join(a.out, h + '.spv'))
-        with open(os.path.join(a.out, 'edit.json'), 'w', encoding='utf-8') as f:
-            json.dump({"tool_version": TOOL_VERSION, "shaders": {}, "left_alone": {}, "failed": {h: why for h in TARGETS}}, f, indent=1)
+        write_report(a.out, {}, {}, {h: why for h in TARGETS})
         print("@error The lighting edit tool could not run: " + why, flush=True)
         return EXIT_RETRY
     edits = None
@@ -664,10 +778,6 @@ def main():
         os.makedirs(a.keep, exist_ok=True)
     done, left, failed = {}, {}, {}
     for h in TARGETS:
-        # an edit from an earlier Set up goes first: if this run stops part way (launcher closed during the check), no stale edit stays
-        stale = os.path.join(a.out, h + '.spv')
-        if os.path.isfile(stale):
-            os.remove(stale)
         try:
             r = edit_one(h, a.spirv, a.out, cross, glslang, a.allow_untested, a.keep, edits, verify)
         except ToolFail as e:
@@ -683,13 +793,18 @@ def main():
             print("lighting shader edit: " + r)
             if 'left alone' in r:
                 left[h] = r
-    os.makedirs(a.out, exist_ok=True)
-    with open(os.path.join(a.out, 'edit.json'), 'w', encoding='utf-8') as f:
-        json.dump({"tool_version": TOOL_VERSION, "shaders": done, "left_alone": left, "failed": failed}, f, indent=1)
+    write_report(a.out, done, left, failed)
     if failed:
         print("@error The lighting edit tool failed on " + ', '.join(failed) + " (" + next(iter(failed.values())) + ")", flush=True)
         return EXIT_RETRY
     return 0
+
+
+def write_report(out, done, left, failed):
+    """<out>/edit.json: what was edited (with the module hashes), what was left alone, and what a tool failed on, and why."""
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, 'edit.json'), 'w', encoding='utf-8') as f:
+        json.dump({"tool_version": TOOL_VERSION, "shaders": done, "left_alone": left, "failed": failed}, f, indent=1)
 
 
 if __name__ == '__main__':

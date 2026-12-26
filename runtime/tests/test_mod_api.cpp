@@ -81,9 +81,12 @@ SAME_OFFSET(panel_visible);
 
 static_assert(sizeof(NxModApiV5) == offsetof(NxModApi, get_interface),
               "get_interface must be appended directly after panel_visible");
-static_assert(sizeof(NxModApi) == offsetof(NxModApi, get_interface) + sizeof(NxModGetInterfaceFn),
-              "get_interface is the last member of version 6");
-static_assert(NXMOD_API_VERSION == 6, "this build implements version 6");
+static_assert(offsetof(NxModApi, notice) == offsetof(NxModApi, get_interface) + sizeof(NxModGetInterfaceFn),
+              "notice (version 7) is appended directly after get_interface");
+static_assert(sizeof(NxModApi) == offsetof(NxModApi, notice) + sizeof(void*), "notice is the last member of version 7");
+// Trinity's NxModApi 7 and EmblemWeave's: notice at offset 208, sizeof 216 (64-bit)
+static_assert(sizeof(void*) != 8 || (offsetof(NxModApi, notice) == 208 && sizeof(NxModApi) == 216), "the shared version 7 layout");
+static_assert(NXMOD_API_VERSION == 7, "this build implements version 7");
 
 struct TestTable {
     uint32_t size;
@@ -98,8 +101,9 @@ TestTable g_table_v3{sizeof(TestTable), 3, 0x3333};
 }  // namespace
 
 NXTEST(version_and_layout) {
-    CHECK_EQ(NXMOD_API_VERSION, 6u);
-    CHECK_EQ(sizeof(NxModApi), offsetof(NxModApi, get_interface) + sizeof(NxModGetInterfaceFn));
+    CHECK_EQ(NXMOD_API_VERSION, 7u);
+    CHECK_EQ(sizeof(NxModApi), offsetof(NxModApi, notice) + sizeof(void*));
+    CHECK_EQ(offsetof(NxModApi, notice), offsetof(NxModApi, get_interface) + sizeof(NxModGetInterfaceFn));
     CHECK_EQ(offsetof(NxModApi, get_interface), sizeof(NxModApiV5));
     // The version-4 tail is still where existing mods read it.
     CHECK_EQ(offsetof(NxModApi, add_panel), offsetof(NxModApiV5, add_panel));

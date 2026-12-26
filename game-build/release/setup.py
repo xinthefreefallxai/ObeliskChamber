@@ -41,7 +41,7 @@ EXE = 'ObeliskChamber'
 INI = 'ObeliskChamber.ini'
 EXEFS_FILES = ['main', 'sdk', 'subsdk0', 'subsdk1', 'subsdk2', 'rtld']
 # the launcher's SHADER_TRANSLATOR_VERSION (setup.rs) and fefw_build.py's: the three are kept equal
-SHADER_TRANSLATOR_VERSION = 5
+SHADER_TRANSLATOR_VERSION = 6
 
 
 def say(kind, *parts):
@@ -325,7 +325,15 @@ def build_id(main):
     return h[0x40:0x54].hex() if len(h) == 0x54 and h[:4] == b'NSO0' else None
 
 
+def supported_builds():
+    """(main's build IDs this release builds, their version names for messages) from dump_hashes.json, as fefw_build.py hash_builds reads it."""
+    d = read_json(os.path.join(HERE, 'dump_hashes.json')) or {}
+    builds = d.get('builds') or ([d] if 'main_build_id' in d else [])
+    return [b['main_build_id'].lower() for b in builds], ' or '.join(b.get('version', '') for b in builds)
+
+
 def check_candidate(kind, version, d, want_id, want_version):
+    """want_id: the build ID main must have, or a list of the accepted ones; empty: any."""
     exefs, romfs = os.path.join(d, 'exefs'), os.path.join(d, 'romfs')
     checks = [('exefs/%s' % n, os.path.isfile(os.path.join(exefs, n))) for n in EXEFS_FILES]
     checks.append(('romfs/', os.path.isdir(romfs)))
@@ -333,7 +341,7 @@ def check_candidate(kind, version, d, want_id, want_version):
         bid = build_id(os.path.join(exefs, 'main'))
         checks.append(('exefs/main is decrypted', bid is not None))
         if bid is not None and want_id:
-            checks.append(('supported version (%s)' % want_version, bid == want_id.lower()))
+            checks.append(('supported version (%s)' % want_version, bid in ([want_id.lower()] if isinstance(want_id, str) else want_id)))
     return {'kind': kind, 'version': version, 'path': d, 'exefs': exefs, 'romfs': romfs, 'ok': all(ok for _, ok in checks), 'checks': checks}
 
 
@@ -872,8 +880,7 @@ def step_ini(inst):
 
 def resolve(args, inst_dir):
     """The dump to use: (Install, the .nup to unpack or None, whether that unpack is still to do)."""
-    want = read_json(os.path.join(HERE, 'dump_hashes.json')) or {}
-    want_id, want_version = want.get('main_build_id', ''), want.get('version', '')
+    want_id, want_version = supported_builds()
     given = os.path.abspath(args.game)
     nup = given if os.path.isfile(given) and given.lower().endswith('.nup') else None
     if os.path.isfile(given) and nup is None:

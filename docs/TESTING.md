@@ -188,6 +188,13 @@ scene of several worse: run again), `gain`, `leans` (needs a second batch or the
 fps), `noise`, or `not exact` when the screenshots (tools/perf/shot_diff.py) differ beyond run-to-run noise. From the third pair on it
 stops early on `worse` (it cannot merge; more runs only cost time), and with `--stop-on-gain` on `gain`.
 
+Pictures are never assumed to match. When a side has no screenshots, or the sides share no screenshot name, the report's "pictures"
+line reads `NOT CHECKED: <why>` (also when every shot was unjudged: sizes differ or no second run), the reasons say `PICTURES NOT CHECKED`, and `combine` answers `pictures not checked` instead of
+merging. Each batch's summary also records its identity (SHA-256 of both exes, commit, profile, route file hash, cold-cache mode, GPU
+driver): `combine` reads batches as the same A/B only when the exe and route hashes match within one PC (each PC builds its own exe, so hashes are not compared across PCs), and notes a changed driver. A scene longer than the gauge's
+ring (65,535 frames, about 9 minutes at 120 fps) is flagged `truncated` in the run record and named in the reasons: its fps and hitch
+counts cover the last frames only (the scene_end event carries `scene_frames` and `truncated`; `combine` answers `scene truncated` instead of merging), while the render-thread ms per frame now divide by all the scene's frames.
+
 Two builds: `build-cache <release folder> --name <name>` copies the folder's exe and DLLs to `work\builds\<name>\` (never rebuilding
 the run folder), and `--exe-a build:<name>` / `--exe-b build:<name>` run them.
 

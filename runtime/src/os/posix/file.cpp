@@ -90,6 +90,20 @@ bool file_flush(File* f) {
         if (errno != EINTR) return false;
     return true;
 }
+SyncResult file_sync_path(const std::string& path, unsigned long* code) {
+    *code = 0;
+    const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        *code = static_cast<unsigned long>(errno);
+        return SyncResult::NotOpened;
+    }
+    int r;
+    do r = fsync(fd); while (r != 0 && errno == EINTR);
+    const int err = r == 0 ? 0 : errno;
+    close(fd);
+    *code = static_cast<unsigned long>(err);
+    return r == 0 || err == EINVAL || err == ENOTSUP || err == ENOSYS || err == EROFS ? SyncResult::Ok : SyncResult::Failed;
+}
 bool file_replace(const std::string& from, const std::string& to) {
     if (rename(from.c_str(), to.c_str()) != 0) return false;
     // the rename is in the folder's data: sync the folder so that it survives a power loss (the WRITE_THROUGH of Windows)

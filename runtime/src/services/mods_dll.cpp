@@ -34,6 +34,7 @@
 #include "nxrt/memory.h"
 #include "nxrt/mod_api.h"
 #include "nxrt/mod_interfaces.h"
+#include "nxrt/mod_notice.h"
 #include "nxrt/mod_panels.h"
 #include "nxrt/services_api.h"
 #include "services_internal.h"
@@ -176,6 +177,12 @@ void api_log(const NxModApi* api, int level, const char* text) {
     case 2: NXLOG_I(kTag, "%s: %s", name.c_str(), t); break;
     default: NXLOG_D(kTag, "%s: %s", name.c_str(), t); break;
     }
+}
+
+// version 7: an on-screen notice in the mod's name (nxrt/mod_notice.h; from EmblemWeave by XiØN, commit 2edf96c, GPL-3.0-or-later)
+void api_notice(const NxModApi* api, int level, const char* text) {
+    const std::string name = mod_name(api);
+    ::nxrt::modnotice::post(name.c_str(), level, text);
 }
 
 uint32_t track(uint32_t id) {
@@ -474,6 +481,7 @@ void file_replace(const NxModFile* file, const void* data, uint64_t size) {
 
 // Takes back what a declining mod registered: its hooks, frame callbacks, functions and file edits.
 void withdraw(Mod* m) {
+    ::nxrt::modnotice::release_owner(m->name);   // its queued notices go with it
     for (uint32_t id : m->hooks) hook_remove(id);
     m->hooks.clear();
     std::lock_guard<std::mutex> lk(st().mu);
@@ -678,6 +686,7 @@ void load_one(const std::string& mod, const std::filesystem::path& mod_dir, cons
     m->api.add_panel = reinterpret_cast<int (*)(const char*, NxModPanelFn, void*)>(&modapi::list_or_panel);
     m->api.panel_visible = &api_panel_visible;
     m->api.get_interface = &nxrt::nxmod::get_interface;   // version 6 (nxrt/mod_interfaces.h)
+    m->api.notice = &api_notice;                           // version 7 (nxrt/mod_notice.h)
     m->init = init;
     m->dir = u8(mod_dir);
     m->status = rec;

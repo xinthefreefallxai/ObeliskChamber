@@ -29,6 +29,7 @@
 #else
 #include "nxrt/os/proc.h"
 #endif
+#include "nxrt/os/file.h"
 
 
 namespace nxrt::services {
@@ -458,6 +459,7 @@ uint64_t language_code_u64(Language l) {
 }
 
 std::string romfs_dir() { return config_get_str("fs", "romfs", "game/romfs"); }
+std::string romfs_patch_dir() { return config_get_str("fs", "romfs_patch", ""); }
 
 std::string save_dir() {
     std::string d = config_get_str("fs", "save_dir", "");
@@ -478,12 +480,15 @@ bool is_hex_id(const std::string& s) {
     return s.size() == 16 && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c) != 0; });
 }
 // A mod's own on / off switches: <mod>/mod.ini with the lines "romfs = on|off" and "exefs = on|off" (also 1 / 0, true / false, yes /
-// no). A missing file or line means on. The game's mod menu writes it (mods_set); tools/build's Set up reads the exefs line too.
+// no; spaces ignored, quotes around the value too). A missing file or line means on. The game's mod menu writes it (mods_set); tools/build's Set up reads the exefs line too.
 void read_mod_state(const std::filesystem::path& dir, bool* romfs_on, bool* exefs_on) {
     *romfs_on = *exefs_on = true;
     std::ifstream f(child_ci(dir, "mod.ini"));
     std::string line;
+    bool first = true;
     while (f && std::getline(f, line)) {
+        if (first && line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);   // a UTF-8 BOM (Notepad), as Set up reads it
+        first = false;
         std::string k, v;
         bool value = false;
         for (char ch : line) {
@@ -491,6 +496,10 @@ void read_mod_state(const std::filesystem::path& dir, bool* romfs_on, bool* exef
             if (ch == '=' && !value) value = true;
             else if (!std::isspace(static_cast<unsigned char>(ch))) (value ? v : k) += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         }
+        // one pair of matching quotes around the value is dropped ("off" is off), as Set up (fefw_build.py mod_ini_value) and the
+        // launcher (mods.rs read_state) read it; shared cases: runtime/tests/data/mod_ini_switches.txt
+        if (v.size() >= 2 && v.front() == v.back() && (v.front() == '"' || v.front() == '\'')) v = v.substr(1, v.size() - 2);
+        if (!value) continue;   // a line without '=' ("exefs # later") changes nothing, as the launcher and Set up skip it
         const bool off = v == "off" || v == "0" || v == "false" || v == "no";
         if (k == "romfs") *romfs_on = !off;
         if (k == "exefs") *exefs_on = !off;
@@ -507,16 +516,25 @@ bool exefs_patch_file(const std::filesystem::path& p) {
     const std::string e = lower_ascii(std::string(ext.begin(), ext.end()));
     return e == ".ips" || e == ".ips32" || e == ".pchtxt";
 }
-void find_mods(const std::filesystem::path& dir, const std::string& name, int depth, std::vector<ModInfo>& out) {
+// `aoc_id`: a DLC data id whose title folder is searched too (0: only the game's); `title`: the title folder above `dir`, 0 when none.
+void find_mods(const std::filesystem::path& dir, const std::string& name, int depth, std::vector<ModInfo>& out, uint64_t aoc_id = 0,
+               uint64_t title = 0) {
     namespace stdfs = std::filesystem;
     std::error_code ec;
-    const bool romfs = stdfs::is_directory(child_ci(dir, "romfs"), ec), exefs = stdfs::is_directory(child_ci(dir, "exefs"), ec);
+    // romfslite/ and romfs_ext/ make a mod too, as on Eden (file_sys/patch_manager.cpp lists them as LayeredFS / ExtLayeredFS)
+    // [fs] romfs_ext = false: the two folders are not read and do not make a mod, as before
+    static const bool ext_on = config_get_bool("fs", "romfs_ext", true);
+    const bool lite = ext_on && stdfs::is_directory(child_ci(dir, "romfslite"), ec), ext = ext_on && stdfs::is_directory(child_ci(dir, "romfs_ext"), ec);
+    const bool romfs = stdfs::is_directory(child_ci(dir, "romfs"), ec) || lite || ext, exefs = stdfs::is_directory(child_ci(dir, "exefs"), ec);
     if (depth > 0 && (romfs || exefs)) {
         ModInfo m;
         m.name = name;
         m.dir = u8str(dir);
         m.has_romfs = romfs;
+        m.has_romfslite = lite;
+        m.has_romfs_ext = ext;
         m.has_exefs = exefs;
+        m.title = title;
         if (exefs) m.exefs_patches = exefs_patch_files(u8str(child_ci(dir, "exefs")));
         read_mod_state(dir, &m.romfs_on, &m.exefs_on);
         out.push_back(std::move(m));
@@ -530,8 +548,12 @@ void find_mods(const std::filesystem::path& dir, const std::string& name, int de
             if (!sub.empty() && sub[0] != '.') NXLOG_I("mods", "%s%s%s is off (its name starts with %c)", name.c_str(), name.empty() ? "" : "/", sub.c_str(), sub[0]);
             continue;
         }
-        if (is_hex_id(sub) && std::strtoull(sub.c_str(), nullptr, 16) != profile().program_id) continue;   // another title's mods
-        find_mods(e.path(), name.empty() ? sub : name + "/" + sub, depth + 1, out);
+        uint64_t t = title;
+        if (is_hex_id(sub)) {
+            t = std::strtoull(sub.c_str(), nullptr, 16);
+            if (t != profile().program_id && (aoc_id == 0 || t != aoc_id)) continue;   // another title's mods
+        }
+        find_mods(e.path(), name.empty() ? sub : name + "/" + sub, depth + 1, out, aoc_id, t);
     }
 }
 }  // namespace
@@ -553,13 +575,13 @@ bool exefs_patch_files(const std::string& exefs_dir) {
     return false;
 }
 
-std::vector<ModInfo> mods_list() {
+std::vector<ModInfo> mods_list(uint64_t aoc_id) {
     std::vector<ModInfo> out;
     std::error_code ec;
     const std::filesystem::path root = std::filesystem::u8path(mods_dir());
     if (mods_dir().empty() || !std::filesystem::is_directory(root, ec)) return out;
     try {
-        find_mods(root, "", 0, out);
+        find_mods(root, "", 0, out, aoc_id);
     } catch (const std::exception& e) {   // the iterators' increment throws on an I/O error despite ec; boot must not end over the mods folder
         NXLOG_W("mods", "reading %s stopped: %s", mods_dir().c_str(), e.what());
     }
@@ -567,14 +589,48 @@ std::vector<ModInfo> mods_list() {
     return out;
 }
 
+// Lines other than romfs and exefs (a mod's own "patch_rules = recomp", which Set up reads) are kept below the two, as they were;
+// the launcher's Mods page writes the file the same way (launcher/src-tauri/src/mods.rs mod_ini_with_parts).
 bool mods_set(const std::string& dir, bool romfs_on, bool exefs_on, std::string* err) {
     const std::filesystem::path file = child_ci(std::filesystem::u8path(dir), "mod.ini");
-    std::ofstream f(file, std::ios::trunc);
-    f << "# Written by the game's mod menu. on = this part of the mod is used, off = it is left out.\n"
-      << "romfs = " << (romfs_on ? "on" : "off") << "\n"
-      << "exefs = " << (exefs_on ? "on" : "off") << "\n";
-    f.flush();
-    if (!f) {
+    std::vector<std::string> keep;
+    {
+        std::ifstream in(file);
+        std::string line;
+        while (in && std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (keep.empty() && line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+            const size_t lead = line.find_first_not_of(" \t");
+            if (lead != std::string::npos && line.compare(lead, 16, "# Written by the") == 0) continue;
+            std::string k;
+            for (char ch : line) {
+                if (ch == '#' || ch == ';' || ch == '=') break;
+                if (!std::isspace(static_cast<unsigned char>(ch))) k += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            if ((k == "romfs" || k == "exefs") && line.find('=') != std::string::npos && line.find('=') < line.find_first_of("#;")) continue;
+            keep.push_back(line);
+        }
+    }
+    // through mod.ini.tmp (the launcher's name for it, never copied by an install), so a failed write leaves the old file whole
+    const std::filesystem::path tmp = std::filesystem::u8path(dir) / "mod.ini.tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc | std::ios::binary);
+        f << "# Written by the game's mod menu. on = this part of the mod is used, off = it is left out.\n"
+          << "romfs = " << (romfs_on ? "on" : "off") << "\n"
+          << "exefs = " << (exefs_on ? "on" : "off") << "\n";
+        for (const std::string& l : keep) f << l << "\n";
+        f.flush();
+        if (!f) {
+            f.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            if (err) *err = "cannot write " + u8str(tmp);
+            return false;
+        }
+    }
+    if (!os::file_replace(u8str(tmp), u8str(file))) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
         if (err) *err = "cannot write " + u8str(file);
         return false;
     }
@@ -582,15 +638,27 @@ bool mods_set(const std::string& dir, bool romfs_on, bool exefs_on, std::string*
 }
 
 // The mods that take part in this run: a part switched off in the mod's mod.ini is left out as if its folder were not there.
-std::vector<RomfsMod> installed_mods() {
+std::vector<RomfsMod> installed_mods(uint64_t aoc_id) {
     std::vector<RomfsMod> out;
-    for (const ModInfo& m : mods_list()) {
+    for (const ModInfo& m : mods_list(aoc_id)) {
         const bool romfs = m.has_romfs && m.romfs_on, exefs = m.has_exefs && m.exefs_on;
         if (m.has_romfs && !m.romfs_on) NXLOG_I("mods", "%s: romfs is off (mod.ini)", m.name.c_str());
         if (m.has_exefs && !m.exefs_on) NXLOG_I("mods", "%s: exefs is off (mod.ini)", m.name.c_str());
         if (!romfs && !exefs) continue;
         const std::filesystem::path dir = std::filesystem::u8path(m.dir);
-        out.push_back({m.name, romfs ? u8str(child_ci(dir, "romfs")) : std::string(), exefs, exefs ? u8str(child_ci(dir, "exefs")) : std::string()});
+        std::error_code ec;
+        RomfsMod r;
+        r.name = m.name;
+        r.romfs = romfs && std::filesystem::is_directory(child_ci(dir, "romfs"), ec) ? u8str(child_ci(dir, "romfs")) : std::string();
+        r.has_exefs = exefs;
+        r.exefs = exefs ? u8str(child_ci(dir, "exefs")) : std::string();
+        r.title = m.title;
+        // [fs] romfs_ext (off switch, default on): the romfslite/ and romfs_ext/ folders, as Eden reads them; off leaves them out as before
+        if (romfs) {   // has_romfslite / has_romfs_ext are false under [fs] romfs_ext = false (find_mods)
+            if (m.has_romfslite) r.romfslite = u8str(child_ci(dir, "romfslite"));
+            if (m.has_romfs_ext) r.romfs_ext = u8str(child_ci(dir, "romfs_ext"));
+        }
+        out.push_back(std::move(r));
     }
     return out;
 }

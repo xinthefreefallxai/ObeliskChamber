@@ -318,6 +318,16 @@ the upstream NOTICE, including its MIT-licensed Ryujinx/Ryuhdr heritage and the 
 credits, is reproduced in `third_party/renhdrum/NOTICE` and shipped as `licenses/NOTICE.RenHDrum.txt`. The build recipe and
 both hashes are in `third_party/renhdrum/SHA256SUMS`.
 
+## Recomp Achievements 1.2, events part (Recomp Achievements License 1.0; rcheevos and cJSON, MIT)
+
+Files: `third_party/recomp_achievements/` (unmodified copies from https://github.com/elripalda/RecompAchievements, commit
+3b95f14d195a56e24cc12608d52b408398bd561a: `rl_achievements.h`, `rl_achievements.c`, `rl_internal.h`, cJSON, and rcheevos' `include`,
+`src/runtime` and `src/util`). Copyright (c) 2026 Ripalda. Compiled into the runtime (`games/ObeliskChamber/ObeliskChamber_achieve.cpp`,
+`[fefw] achievements`) to send achievement events to RecompLauncher. Its licence lets a game released under the GPL use it under the
+GPL instead of its own terms; it gives no permission for launchers, so our launcher does not use it. Licence texts:
+`third_party/recomp_achievements/LICENSE`, `third_party/recomp_achievements/third_party/rcheevos/LICENSE` (RetroAchievements) and
+`third_party/recomp_achievements/third_party/cjson/LICENSE` (Dave Gamble and cJSON contributors).
+
 ## NVIDIA DLSS (nvngx_dlss.dll, not shipped)
 
 `nvngx_dlss.dll` (NVIDIA DLSS Super Resolution 310.9.16) is under the NVIDIA RTX SDKs LICENSE (v. March 14, 2024; https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt, a copy is `licenses/LICENSE.NVIDIA-RTX-SDKs.txt` in the release). That licence requires redistributors to pass on terms at least as protective as its own and forbids any use that subjects the SDK to a licence requiring it to be redistributable at no charge (section 4e), which does not fit a GPL-3.0 package, so this repository does not contain the file and this project neither distributes nor downloads it. The DLSS SDK itself (NGX static library) is not used.

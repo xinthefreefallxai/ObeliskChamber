@@ -4,7 +4,19 @@ This guide is for people who make mods for Fire Emblem: Fortune's Weave and want
 data mods, code patches and code mods (DLLs): where they go, how the game loads them, what a code mod can do, and the limits.
 Players who only want to install mods need [PLAYING.md](PLAYING.md#mods).
 
-The game must be at update 131072 (main build ID `DB93B0125F4850601D61C3EDDE012F8EB2ECFE77`).
+Two versions of the game are supported: update **1.2.0** (main build ID `BDE67CF40E0FE77113188F3AA9D01DD545C6B536`) and update
+**131072** (main build ID `DB93B0125F4850601D61C3EDDE012F8EB2ECFE77`). See [Two game versions](#two-game-versions).
+
+**New in 0.5.0 for mod makers:**
+- Update 1.2.0 beside 131072, each with its own mods folder: `mods` for 1.2.0, `mods-131072` for 131072 ([2](#2-mod-folders)).
+- Code patches are read as Eden reads them, with a `mod.ini` line for mods made for fefw-recomp or EmblemWeave
+  ([4](#4-code-patches-ips-and-pchtxt)).
+- `romfslite/`, `romfs_ext/` (`.stub` and `.ips`) and mods for DLC files ([3](#3-data-mods-romfs)).
+- Patches for `sdk`, `subsdk0`..`subsdk2` and `rtld`, initial values in `.bss`, whole replaced code files, and mod code that
+  jumps from one code file into another as on Eden ([4](#4-code-patches-ips-and-pchtxt)).
+- Mod code reached through an edited pointer or a built address is compiled, and code Set up can't find runs in an interpreter
+  instead of stopping the game ([4](#4-code-patches-ips-and-pchtxt)).
+- An SD card folder for mods that save files there ([10](#10-settings-that-affect-mods), `[fs] sd_card`).
 
 ## Contents
 1. [How Obelisk Chamber runs the game](#1-how-obelisk-chamber-runs-the-game)
@@ -29,7 +41,7 @@ What that means for mods:
   has to run again. The launcher tells them when.
 - **Data mods and DLL code mods need no rebuild.** They are read at each start.
 - **Guest memory is at the same addresses as on the console.** A game pointer can be used directly from a DLL. The modules sit
-  at fixed addresses:
+  at fixed addresses, the same on both game versions:
 
   | Module | Address |
   |---|---|
@@ -45,22 +57,49 @@ What that means for mods:
 Mods made for Eden and the other yuzu-family emulators, and for the fefw-recomp and EmblemWeave PC ports, are meant to work
 here unchanged. The DLL interface is shared with those two ports, so a code mod can target all three.
 
+### Two game versions
+
+The player's dump decides the version; with both, Set up asks which to build. What differs for mods:
+- **Main's code moved in 1.2.0.** Most functions are unchanged but sit at other addresses, and some of the game's objects grew.
+  An address, offset or byte check written for one version is wrong on the other.
+- **Each version has its own mods folder** ([2](#2-mod-folders)). Mods are never copied between them, so players install a mod
+  once for each version they play.
+- **Code patches and sites are matched by build ID.** One mod folder can carry a patch for each version side by side
+  (`DB93B012....ips` and `BDE67CF4....ips`, or two `.pchtxt` files with different `@nsobid-` lines, or two `.sites` files); the
+  one for the other version is skipped. A patch for only one version simply does nothing on the other.
+- **The other code files didn't change.** Update 1.2.0 brings a new `main` only; a dump of just the files 1.2.0 changed is used
+  with the player's 131072 `sdk`, `subsdk0`..`subsdk2` and `rtld`. Patches for those files carry their own build IDs, so the same
+  one applies on both versions.
+- **Data files:** 1.2.0 changed about 3,000 RomFS files. Data mods are laid over the version's own files, so a replacement file
+  made from 131072's copy can undo 1.2.0's changes to it. `romfs_ext/` patches and `edit_file` edits apply to the file as it is
+  on that version.
+- **DLLs** load on both versions. There is no build ID in `NxModApi`: check a few bytes at known addresses in `nxmod_init` (and
+  `nxmod_early` for file edits, [5.2](#52-start-up)) and pick that version's addresses, or decline.
+- **1.2.0's add-on content** isn't out yet and isn't supported yet.
+
 ## 2. Mod folders
 
-Mods go in the `mods` folder next to the launcher, in the layout emulators use:
+Mods go in the `mods` folder next to the launcher for update 1.2.0, or `mods-131072` for update 131072 (the launcher's
+**Open mods folder** opens the one for the version set up). They use the layout emulators use:
 
 ```
 mods/
   My Mod/
     romfs/        data files, laid over the game's
+    romfslite/    more data files, under this mod's romfs/ (Atmosphere and Eden read it too)
+    romfs_ext/    <path>.stub removes a game file or folder, <path>.ips patches a game file (as on Eden)
     exefs/        code patches (.ips, .ips32, .pchtxt), hook sites (.sites), code mods (.dll)
-    mod.ini       optional: which parts are on
+    mod.ini       optional: which parts are on, and how its code patches are read
 ```
 
-- Any folder up to four levels below `mods/` that holds `romfs/` or `exefs/` is a mod. So `mods/<name>/`,
+Below, `mods/` means the folder for the version being played. Coming from 0.4.x, whose `mods` folder held 131072's mods, the
+launcher moves that folder to `mods-131072` once (an existing `mods-131072` is left alone, and nothing is deleted).
+
+- Any folder up to four levels below `mods/` that holds `romfs/`, `romfslite/`, `romfs_ext/` or `exefs/` is a mod. So `mods/<name>/`,
   `mods/contents/<title id>/<name>/` and pack folders such as `mods/My Pack/<name>/` all work. A mod's own subfolders are not
   searched for more mods.
-- A folder named after another game's 16-digit title ID is skipped.
+- A folder named after another game's 16-digit title ID is skipped. A folder named after one of this game's DLC data IDs holds mods
+  for that DLC (see [3](#3-data-mods-romfs)).
 - Code patches may sit in subfolders of `exefs/`. `.sites` and `.dll` files must be directly in `exefs/`.
 - One mod can have all the kinds at once, for example an emulator patch and an Obelisk Chamber DLL side by side.
 
@@ -72,7 +111,10 @@ mods/
   exefs = off
   ```
   `on`/`off`, `1`/`0`, `true`/`false` and `yes`/`no` all work. A missing file or line means on. The title screen's
-  **DLC / Mods** menu and the launcher's **Mods** page write this file.
+  **DLC / Mods** menu and the launcher's **Mods** page write this file; they change only these two lines and keep the rest (such as
+  `patch_rules`, [4](#4-code-patches-ips-and-pchtxt)). When the launcher installs a new version of a mod, the player's two
+  switches stay and the new version's other lines replace the old ones (a `patch_rules` line stays when the new version's
+  `mod.ini` has none).
 
 When a change takes effect:
 
@@ -84,7 +126,7 @@ When a change takes effect:
 | Removing a `.sites` mod or site, or switching the mod off | Next start (sites left in the build do nothing without a hook) |
 
 ### Load order
-- **Data files:** when two mods have the same file, the mod whose folder path sorts first by name bytes wins, as on Eden. Upper
+- **Data files:** when two mods have the same file, the mod whose name sorts first by name bytes wins, as on Eden (a mod in a title ID folder, `mods/contents/<title id>/X`, sorts by its own name `X`, as in Eden's `load/<title id>/X`). Upper
   case comes before lower case (`A` before `a`). Players can control the order with prefixes such as `01-`, `02-`. The
   launcher's Mods page shows clashes and can reorder mods for the player, which renames the folders to `NN-name`.
 - **Code patches:** applied in name order ignoring case, and where two mods write the same bytes the later one wins.
@@ -97,6 +139,19 @@ When a change takes effect:
 - Two mods that change the same file are not merged: one file wins (see [Load order](#load-order)). If your mod adds rows to a
   shared table, consider a DLL with `edit_file` instead ([5.4](#54-the-api-by-version)): several mods can edit the same file in
   turn, each seeing the previous result.
+- `romfslite/` is a second data folder, laid under the same mod's `romfs/`: where both have a file, `romfs/` wins.
+- `romfs_ext/` changes files instead of replacing them, as on Eden. `romfs_ext/Data/x.bin.stub` (any content) takes
+  `Data/x.bin` out of the game's files, and `romfs_ext/Data.stub` takes the whole `Data` folder out, also files other mods add
+  there. `romfs_ext/Data/x.bin.ips` patches `Data/x.bin` as the data mods left it, with an IPS or IPS32 patch whose offsets count
+  from the start of that file. As on Eden, a patch with a record past the end of the file, a cut-off record or no end marker is
+  not applied at all (the game log says why), an RLE record is cut at the end of the file, and nothing makes a file longer.
+  A stub from any mod counts; where two mods have an `.ips` for the same file, the mod that would win a clash (see
+  [Load order](#load-order)) is used. A code mod's `edit_file` sees the file after the `.ips`. Files over 256 MiB are not
+  patched. `[fs] romfs_ext = false` leaves both folders out.
+- **DLC files:** as on Eden, a mod in a folder named after a DLC's data ID (`mods/<data id>/<name>/romfs`, or under
+  `mods/contents/<data id>/`) is laid over that DLC's files; `romfslite/` and `romfs_ext/` work there too. The game's own mods
+  don't change DLC files, and a DLC mod's `exefs/` is not used. Code mods' `edit_file` does not see DLC files.
+  `[fs] dlc_mods = false` serves DLC files as dumped.
 - Reads of low memory that nothing is mapped at return 0 and writes there are dropped, as on the emulators. Some emulator mods
   rely on this without knowing it (for example a table that keeps a stale offset).
 
@@ -104,24 +159,84 @@ When a change takes effect:
 
 Patches go in `exefs/`, as for an emulator.
 
-- **Only patches for `main` are used.** An `.ips` or `.ips32` file counts when its file name is main's build ID
-  (`DB93B0125F4850601D61C3EDDE012F8EB2ECFE77.ips`, optionally followed by zeros up to 64 digits). A `.pchtxt` counts when its
-  `@nsobid-` line matches. Patches for `sdk`, `subsdk*` or other game versions are skipped.
+- **Patches are matched by build ID, as on Eden.** An `.ips` or `.ips32` file counts when its file name, up to the first dot,
+  is the build ID of one of the game's code files: `main` (`BDE67CF40E0FE77113188F3AA9D01DD545C6B536.ips` on 1.2.0,
+  `DB93B0125F4850601D61C3EDDE012F8EB2ECFE77.ips` on 131072, optionally followed by zeros up to 64 digits; `<id>.v2.ips` counts
+  too), `sdk`, `subsdk0`..`subsdk2` or `rtld`. A `.pchtxt` counts when its last
+  `@nsobid-` line matches one of them. Patches for other game versions are skipped. Everything below applies to each file, with
+  that file's own offsets; code caves and `.bss` values work in every file. Mods read with `patch_rules = recomp` (below) patch
+  `main` only, as fefw-recomp and EmblemWeave do. Some `sdk` functions are replaced by Obelisk Chamber's own code (graphics,
+  DLSS, some locks), so a patch there is built in but has no effect. `[mods] module_patches = false` uses `main`'s patches only,
+  as before.
+- **Whole files** (`exefs/main`, `exefs/sdk`, `exefs/subsdk0`..`subsdk2`, `exefs/rtld`, as on Eden's LayeredExeFS): when two
+  mods ship the same file, the first mod by name wins (as Eden sorts them), and IPS / pchtxt patches apply on top. Obelisk Chamber is built for
+  the game's own code, so a whole file is used only when it is the same build as the game's (same build ID): Set up applies the
+  bytes it changes as patches of that mod, checked like any patch. A file of another build, or a code file the game doesn't have
+  (`subsdk3`..`subsdk9`, as exlaunch plugins use), leaves the mod out with a note; so does a file that can't be read. A longer
+  segment counts as the file's own bytes, and other patches may write over it. A file whose data and `.bss` end past the game's
+  makes that file's image longer, and one with a smaller `.bss` makes it shorter, as on Eden (Set up sizes the `.bss` first); with
+  `[mods] cross_file_jumps` the code files after it then sit where Eden would put them.
+  `main.npdm` is not read. Mods read with `patch_rules = recomp` don't use whole files. With `[mods] module_patches = false`
+  a mod that ships a whole `sdk`, `subsdk*` or `rtld` is left out. `[mods] layered_exefs = false` ignores whole files.
+- **Code that spans files, as on an emulator:** Eden loads the code files back to back (rtld, main, subsdk0..2, sdk), so a mod
+  made on it can branch, or build an address with ADR / ADRP, from its code in one file into code it put in another (the padding
+  after another file's code, or that file's data). Obelisk Chamber gives each file its own place in memory, so Set up reads such a
+  jump as Eden would place the files and the translator sends it to the right place here; code a mod put in a file's data is
+  translated too, when a branch from mod code reaches it (from that branch to its first `B`, `BR` or `RET`). Code reached only
+  through a register (`BR` / `BLR` to an address the mod computes, a table of routines, a stored pointer) is not translated; when
+  the game gets there it runs it in an interpreter, slower but as an emulator would (`[mods] interp_fallback`). Absolute pointers stored in data are not moved (they
+  would not survive Eden's own address choice either). The layout is Eden's on PC; mods tuned on Android Eden with NCE, or with
+  program arguments set, may assume other distances. `[mods] cross_file_jumps = false` turns this off.
 - **Offsets:** IPS offsets count from the start of the NSO file, so the code starts at `0x100`. pchtxt addresses are read the
   same way: a pchtxt written in memory offsets needs `@flag offset_shift 0x100`.
-- **pchtxt syntax** (IPSwitch): `@nsobid-<id>`, `@flag offset_shift`, `@enabled` / `@disabled` blocks, `@stop`,
-  `@little-endian` / `@big-endian` (accepted, but bytes are written as typed, as on Eden), values as quoted strings or hex. Lines before the first `@enabled` / `@disabled` apply.
+- **pchtxt syntax** (IPSwitch), read as Eden reads it: `@nsobid-<id>`, `@flag offset_shift`, `@enabled` / `@disabled` blocks,
+  `@stop`, `@little-endian` / `@big-endian` (accepted, but bytes are written as typed), values as `"strings"`, `'strings'` or hex.
+  - `@flag offset_shift` is a C number: `0x100` is hex, `100` is decimal, `0100` octal. Write the `0x`.
+  - A value written in spaced groups (`1F 20 03 D5`) writes only its last group, as on Eden. Write bytes without spaces.
+  - Lines before the first `@enabled` / `@disabled` are not applied.
+  - Inside a block every line is a patch, so a title there whose first word and last group read as hex (`Add Money 50`) writes
+    bytes (here `50` at `0xADD`), as on Eden. Put titles above the block's `@enabled` or after `//`.
+  - A lone `/` or a `#` starts a comment; in strings `\n`, `\t` and the like are control codes and any other escaped character is
+    itself.
+
+  Set up prints a note wherever one of these rules changes what a line does, and the game's log repeats it at each start.
+- **A mod made for fefw-recomp or EmblemWeave:** put this line in the mod's `mod.ini` and its patches are read their way (groups
+  joined, lines before a block applied, `offset_shift` always hex, the build ID of an `.ips` name ending at its last dot, and a
+  record outside main leaves the mod out):
+  ```ini
+  patch_rules = recomp
+  ```
+  `patch_rules = emulator` reads the mod as the emulators do even when the player set `[mods] patch_rules = recomp` for every mod. Nothing in a pchtxt or IPS file says which reader it was made for, so the line is the mod's way to say
+  it. When Set up reads a mod the Eden way and finds lines Eden reads differently, its note suggests this line. Ship it in your
+  mod's folder; emulators ignore `mod.ini`. Patches are built into the game by Set up, so after adding or changing the line run
+  **Set up** again (the launcher asks for it, as for any changed patch).
+- **Initial values in `.bss`:** a patch may write into main's `.bss`, the zeroed memory after the data segment (up to the end
+  of the image, rounded to 4 KiB). As on Eden, those bytes then start with the patch's values instead of zero. Set up builds them
+  into the data segment. Mods read with `patch_rules = recomp` can't do this (the mod is left out, as before);
+  `[mods] bss_patches = false` turns it off for every mod.
 - **Code caves:** a patch may write into the padding after main's code or read-only data, up to the next 4 KiB page. Set up grows
-  the segment so the new code is compiled in. Reach the cave with a `B` or `BL` from your patch: the translator finds code by the
-  branches that lead to it. Two mods can't use the same padding.
+  the segment so the new code is compiled in. Two mods can't use the same padding.
+- **Finding your code:** new code in main's code segment (a cave after it, or the zero padding between the game's functions) is
+  compiled when your patch leads to it: a `B` or `BL`; a pointer in main pointing at it (for example a virtual function or callback
+  pointer you edited); an `ADR`, or an `ADRP` followed within 8 instructions by an `ADD` of the same register, that makes its
+  address; or an `LDR` of an 8-byte literal holding its address or its offset in main (`ldr x16, =target` then `br x16`). For the
+  last two the address must start your code or follow a `ret`, `br` or `b`. Code reached only another way (an `ADRP` + `LDR`, an
+  address computed at run time) is not compiled, and calling it stops the game with "indirect call to an address that is not a known
+  function". The padding after read-only data is for data only: code there is never compiled.
+
+As on Eden, bytes a patch writes below offset `0x100` are not written; past the end of main (its data and zeroed memory, to
+the page) a pchtxt record is skipped or cut, and an `.ips` file with a record that reaches past it is not applied. Set up and
+the game's log note each case. Malformed lines (a title line in a block, odd-length hex) are passed over or refused rather than
+written as Eden would.
 
 A mod is **left out whole**, with a note in Set up's output and the game's log, when one of its patches:
-- touches an instruction Obelisk Chamber hooks (any site in `recomp/games/fefw/main.sites`, or one another mod adds),
-- writes outside main's code, read-only data, data or cave padding, or below offset `0x100`,
+- touches an instruction Obelisk Chamber hooks (any site in `recomp/games/fefw/builds/<build ID>/main.sites` for the game's build, or one another mod adds),
+- writes inside a code file but outside its code, read-only data, data or cave padding (for example into its zeroed memory),
 - writes cave padding another mod already wrote,
 - or can't be read or parsed.
 
-The other mods still apply. The game's log says at each start which mods' patches are in the build.
+A mod with patches for several files (`main` and `sdk`, say) is left out of all of them when one is left out. The other mods
+still apply. The game's log says at each start which mods' patches are in the build.
 
 Functions your patch touches are translated in a simpler way that doesn't assume the usual calling convention, so hand-written
 patch code behaves as on an emulator.
@@ -182,7 +297,7 @@ Each mod gets its own copy of the `NxModApi` table, so `log` can name it.
 
 ### 5.3 Versions
 The table only grows. Check `api->version` against the version you need, and `api->size` before reading a later member. The
-current version is **6**.
+current version is **7**.
 
 For a mod that also runs on fefw-recomp and EmblemWeave, use versions 1 to 3 plus panels, and ask for anything newer by name
 with `get_interface` ([5.5](#55-named-interfaces)).
@@ -207,6 +322,7 @@ with `get_interface` ([5.5](#55-named-interfaces)).
 | 4 | `open_list(c, item, list)` | Opens a list screen in the game's own style from a game menu item's confirm handler: up to 3 tabs, a label, value and help line per row, callbacks for left/right/confirm/back. Your confirm callback answers 3 to close the list or 13 to keep it open and redraw; the menu item's own handler then answers the game 9 ("opened a screen") |
 | 5 | `add_panel(title, fn, user)`, `panel_visible()` | A settings panel in the Mods window (F8) and the in-game menu's Mods tab, drawn with `NxModUi` widgets: text, checkbox, sliders, button, separator, tree, tooltip |
 | 6 | `get_interface(api, name, version)` | Named interface tables ([5.5](#55-named-interfaces)) |
+| 7 | `notice(api, level, text)` | A short message on screen that goes away by itself (top right). Levels as `log`, plus 4 for success; 0 (error) shows 8 s and goes first, the others 3 to 6 s. Any thread. Up to 512 bytes and 4 lines; at most 8 waiting per mod. The same as EmblemWeave's and Trinity's version 7 |
 
 `open_list` and `add_panel` share one slot in the table. The runtime tells them apart by the first argument, so panels written for
 EmblemWeave work here too.
@@ -229,6 +345,14 @@ Obelisk Chamber answers:
 |---|---|---|
 | `nxp.nxmod` | 1 | The `NxModApi` table itself |
 | `obeliskchamber.list` | 1 | `open_list` (the list screen), as `NxModListApi`. NULL on the other ports |
+| `nxp.host` | 1 | Which runtime this is (`obelisk-chamber`), its versions, what it offers, and the language the game runs in (`en-US`, `ja-JP`, ...) |
+| `nxp.notice` | 1 | The same on-screen messages as `notice`, for plugins built on Trinity |
+| `nxp.input` | 1 | Take the player's input for your own screen (`hold` / `release`; the game gets none meanwhile), and read the pad and keyboard |
+| `nxp.capture` | 1 | Save the next frame shown as a PNG; returns an id you can ask the status of. Offered from the first frame on, not in `nxmod_early` |
+| `nxp.render` | 1 | Set contrast, saturation, black level and gamma for the whole picture while your mod wants them; clearing gives the player's own settings back. Exposure, shadows and highlights are refused here |
+| `nxp.graphics` | 1 | Read the output size, SDR or HDR, the upscaler, whether frame generation is on, and recent frame times |
+
+The `nxp.*` tables' layouts are Trinity's (`include/nxp/nxp.h`); details in `runtime/docs/MOD_INTERFACES.md`.
 
 `nxp.ui`, `nxp.settings`, `nxp.files` and `nxp.frame` are names shared between the PC ports of this game. Obelisk Chamber does
 not answer them itself; Trinity, a plugin layer that runs on all of these ports, provides them on top of `nxp.nxmod`.
@@ -238,7 +362,7 @@ not answer them itself; Trinity, a plugin layer that runs on all of these ports,
 A **site** is an instruction in main where the compiled game calls into the runtime, so hooks can run there. You can only hook an
 address that is a site: a hook registered anywhere else never runs (the log warns, and the launcher shows it).
 
-Obelisk Chamber's own sites are in `recomp/games/fefw/main.sites`, with comments saying what each one is for. A mod that needs
+Obelisk Chamber's own sites are in `recomp/games/fefw/builds/<build ID>/main.sites` (one folder per supported build of main), with comments saying what each one is for. A mod that needs
 other places adds its own sites.
 
 ### 6.1 The three kinds
@@ -269,7 +393,8 @@ entryhook 0x7101234560      # (placeholder address)
 ```
 
 - Only `inline`, `midhook` and `entryhook`, in lower case. Other kinds are skipped with a warning.
-- The `@nsobid` line is required and takes a space, unlike the `@nsobid-` of a pchtxt. Files for another build are skipped.
+- The `@nsobid` line is required and takes a space, unlike the `@nsobid-` of a pchtxt. Files for another build are skipped, so a
+  mod for both versions ships one `.sites` file for each, with that version's addresses (the example above is for 131072).
 - Addresses are absolute guest addresses in main, in hex, on an instruction (a multiple of 4).
 - A file without `@nsobid`, or a line that isn't `<kind> <hex address>`, stops Set up with a message naming the file and line,
   even in a file for another game version. For this version, an address outside main's code stops Set up too.
@@ -350,10 +475,13 @@ directly rather than through `NxModApi`.
 
 ## 9. What mods can't do yet
 
-- **Graphics:** there is no render or post-processing interface. A mod can't read the depth buffer, add a pass or capture the
-  frame.
-- **Audio and input:** no interface. A mod polls the keyboard itself or hooks the game's own input code.
-- **Other modules:** sites and patches work only in main, not in `sdk` or `subsdk*`.
+- **Graphics:** a mod can set the picture controls (`nxp.render`) and save a frame (`nxp.capture`), but can't read the depth
+  buffer or add its own pass.
+- **Audio:** no interface. Input: `nxp.input` lends the player's input and reads pad and keyboard, but has no mouse movement.
+- **Other modules:** hook sites work only in main. Code patches work in `sdk`, `subsdk0`..`subsdk2` and `rtld` too
+  ([4](#4-code-patches-ips-and-pchtxt)), but new code files (`subsdk3`..`subsdk9`, as exlaunch plugins use) are not loaded.
+- **Cheats:** emulator cheat files (`cheats/` folders) are not read.
+- **Mods on the SD card:** mods go in `mods/`; `sdmc/atmosphere/contents` is not searched.
 - **Hot reload:** DLLs load once per start; sites and patches need Set up.
 - **Threads:** a mod may create its own threads, but may call game functions only on the thread and `Ctx` a hook or `on_frame`
   gives it.
@@ -366,12 +494,21 @@ These go in `ObeliskChamber.ini`. The defaults suit almost every mod.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `[fs] mods` | `mods` | The mods folder for data mods and DLLs. Set up and the launcher always use the `mods` folder next to the launcher, so code patches and sites in a folder set here by hand are not applied |
+| `[fs] mods` | `mods` | The mods folder for data mods and DLLs. The launcher sets it to `mods` for update 1.2.0 and `mods-131072` for update 131072. Set up always uses that folder next to the launcher, so code patches and sites in a folder set here by hand are not applied |
 | `[fs] mod_priority` | `first` | Which data mod wins a clash: the one sorting first by name bytes, as on Eden. `last`: the one sorting last ignoring case |
 | `[fs] mod_name_case` | `ignore` | Being tested. `exact` matches file names exactly, as Eden does (a wrongly cased folder then becomes a separate folder the game never opens) |
 | `[fs] dll_mods` | `true` | Load code mods |
+| `[fs] dlc_mods` | `true` | Lay mods in a DLC's data ID folder over that DLC's files, as Eden does (see [3](#3-data-mods-romfs)). `false`: DLC files as dumped |
+| `[fs] romfs_ext` | `true` | Read mods' `romfslite/` and `romfs_ext/` folders as Eden does (see [3](#3-data-mods-romfs)). `false`: leave them out |
 | `[fs] mod_status` | `true` | Write `ObeliskChamber_mods.json` for the launcher's Mods page |
-| `[mods] exefs_order` | `lower` | Being tested. Order of code patches: by name ignoring case. `eden`: by name bytes, as Eden. Read by Set up |
+| `[fs] sd_card` | `true` | The game has an SD card: the folder `[fs] sd_card_dir` (default `sdmc` in the game folder), as Eden's `sdmc` folder. A mod that mounts the SD card (nn::fs::MountSdCard) reads and writes files there; to keep files a mod saved on Eden, copy that mod's own folder from Eden's `sdmc` into it (mods themselves still go in `mods/`, not `sdmc/atmosphere`). `false`: no SD card |
+| `[mods] bss_patches` | `true` | Patches that write main's `.bss` give it initial values, as on Eden (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
+| `[mods] module_patches` | `true` | Patches for `sdk`, `subsdk0`..`subsdk2` and `rtld` (by their build IDs) are applied as for `main`, as on Eden (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
+| `[mods] layered_exefs` | `true` | Whole `main` / `sdk` / `subsdk*` / `rtld` files in a mod's `exefs/` are used when they are the same build as the game's (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
+| `[mods] cross_file_jumps` | `true` | Jumps in mod code from one code file into another are read as Eden lays the files out, and mod code in a file's data is translated (see [4](#4-code-patches-ips-and-pchtxt)). Read by Set up |
+| `[mods] interp_fallback` | `true` | Mod code that Set up did not translate (reached by a computed jump, a table of routines, a return address a mod builds itself) runs in an interpreter instead of stopping the game; the log names each such address once (`[interp]`) |
+| `[mods] patch_rules` | `emulator` | How code patches are read: as Eden (see [4](#4-code-patches-ips-and-pchtxt)). `recomp`: as fefw-recomp and EmblemWeave. A mod's own `mod.ini` line `patch_rules = ...` wins for that mod. Read by Set up |
+| `[mods] exefs_order` | `ignore_case` | Being tested. Order of code patches: by name ignoring case. `case_sensitive`: by name bytes, as Eden. Read by Set up |
 | `[fefw] mod_menu` | `true` | The title screen's **DLC / Mods** menu |
 | `[gfx] mods_key` | `F8` | Key for the Mods window. Until a mod adds a panel, the key goes to the game and to mods that poll it |
 | `[memory] unmapped_access` | `zero` | Reads of unmapped low memory return 0 and writes are dropped, as on the emulators. `crash` crashes as on the console |

@@ -21,7 +21,7 @@ the game.
 - **60 or 120 fps**, at any resolution and render scale, with dynamic resolution if you want it.
 - **DLSS, FSR 3 and XeSS** upscaling, and **DLSS or FSR 3 frame generation**.
 - **HDR**, including the game's own HDR picture.
-- **Graphics presets from Low to Ultra**, plus fine control over shadows, reflections, ambient occlusion, crowds and scenery, and
+- **Graphics presets from Low to Ultra**, one for handheld PCs, plus fine control over shadows, reflections, ambient occlusion, crowds and scenery, and
   the console's Docked or Handheld quality.
 - **Shaders built ahead of time** and textures streamed in the background, for smooth play and short loads.
 
@@ -32,8 +32,10 @@ the game.
 ### Play your way
 - **Keyboard and mouse** through the game's own mouse controls (made for the Switch 2's mouse mode), with keys you can remap.
 - **Any controller**, with button prompts that match the one in your hands, and DualSense haptics (wired).
-- **5.1 surround** or stereo, and volume up to 200%.
+- **5.1 surround** or stereo, and volume up to 200%. As an option, 3D sounds can come from their own direction on 5.1 and Atmos
+  speakers.
 - Every language the game ships with, your DLC, and the game's photos saved to a folder.
+- **Update 1.2.0 or 131072:** set up either one, or both and switch between them. Each keeps its own saves and mods.
 
 ### Settings and saves inside the game
 - **Recomp Options** in the game's own **System** menu, styled like the game, or the **F1** overlay. Most settings change while
@@ -44,7 +46,8 @@ the game.
 - **A mod manager in the launcher:** install mods from a file or folder, set which one wins, switch parts on or off, and browse
   GameBanana if you turn it on.
 - **A Mods menu on the title screen** to switch mods on and off in game.
-- **Works with emulator mods:** RomFS mods in the usual folder layout, and `.ips` / `.pchtxt` code patches.
+- **Works with emulator mods** the way Eden reads them: RomFS mods in the usual folder layout, `.ips` / `.pchtxt` code patches,
+  mods made for Eden's code layout, and an SD card folder.
 - **Code mods as DLLs**, which can add their own menus and panels in the game.
 
 ### A launcher that does the work
@@ -64,10 +67,11 @@ the game.
   ([details](https://github.com/xinthefreefallxai/ObeliskChamber/blob/master/docs/PLAYING.md#requirements))
 - A graphics card with Vulkan 1.3 and an up-to-date driver (on NVIDIA, 621.47 or newer)
 - 16 GB of RAM and about 30 GB of free disk space
-- Your own decrypted dump of the game at update **131072** (a folder or a `.nup` file)
+- Your own decrypted dump of the game at update **131072** or **1.2.0** (a folder or a `.nup` file; an update dumped as only the
+  files it changed works together with your 131072 dump)
 - On Linux: Steam with Proton, umu-launcher or Wine to run the game
 
-**With RecompLauncher** (from the next release): open
+**With RecompLauncher:** open
 [Obelisk Chamber on RecompLauncher](https://recomplauncher.com/game/obeliskchamber), install it, pick your dump, and play.
 RecompLauncher builds the game for you the first time.
 

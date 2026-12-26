@@ -28,10 +28,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -54,7 +56,10 @@
 #include "nxrt/haptic.h"
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
+#include "nxrt/mod_notice.h"
+#include "nxrt/mod_nxp.h"
 #include "nxrt/nvn_backend.h"
+#include "nxrt/os/proc.h"
 #include "nxrt/os/thread.h"
 #include "nxrt/os/time.h"
 #include "nxrt/overlay.h"
@@ -592,9 +597,111 @@ bool jc2_owns_clicks() {
     return device_only && st.engine && ctx_in_play(st.engine->context()) && hid::jc2_mouse_engaged();
 }
 
+// The game gets no player input: the menu or the on-screen keyboard is open (Overlay::blocks_game, which also covers a mod's
+// nxp.input hold), or a mod holds the input with no overlay made (headless, overlay off).
+bool game_input_blocked(const G& st) { return st.overlay ? st.overlay->blocks_game() : ::nxrt::nxmod::nxp::input_captured(); }
+
+// ---- the screenshot key ([screenshot] key in controls.ini, F1 > Display) --------------------------------------------------------
+// The next presented frame is written as a PNG into the screenshots folder beside the exe (with HDR output: the picture clipped to SDR, no
+// HDR map or PFM beside it). The renderer takes one capture per frame: while a screenshot of the game, a test script or a mod waits to be
+// taken, a press takes none and the log says so. The PNG is encoded on a worker after the frame, so presses can follow each other; at most
+// kMaxShotsWriting wait for their files. A notice tells the player when a file is written; the overlay keeps the runtime's own notices out
+// of screenshots (overlay.cpp), so it is in neither this picture nor the next.
+constexpr size_t kMaxShotsWriting = 4;
+struct ShotState {
+    std::mutex mu;
+    std::vector<std::string> writing;   // the screenshot key's paths (UTF-8) whose files are not written yet
+};
+// On the heap and never freed: the PNG worker calls shot_done after wait_screenshot_writes may have returned, so this outlives static
+// destructors (as mod_notice.cpp does with its state).
+ShotState& shots() {
+    static ShotState* s = new ShotState;
+    return *s;
+}
+
+std::filesystem::path screenshots_dir() {
+    const std::string exe = nxrt::os::exe_path();
+    const std::filesystem::path dir = exe.empty() ? std::filesystem::current_path() : std::filesystem::path(std::u8string(exe.begin(), exe.end())).parent_path();
+    return dir / "screenshots";
+}
+
+void shot_done(bool ok, const std::string& path) {   // the renderer's completion hook: every capture path comes here, ours are kept
+    {
+        ShotState& st = shots();
+        std::lock_guard<std::mutex> lk(st.mu);
+        const auto it = std::find(st.writing.begin(), st.writing.end(), path);
+        if (it == st.writing.end()) return;
+        st.writing.erase(it);
+    }
+    const std::filesystem::path f(std::u8string(path.begin(), path.end()));
+    const std::u8string name = f.filename().u8string();
+    const std::string shown = "screenshots\\" + std::string(name.begin(), name.end());
+    if (ok) nxrt::modnotice::post(nxrt::modnotice::kHostOwner, nxrt::modnotice::kLevelSuccess, ("Screenshot saved: " + shown).c_str());
+    else nxrt::modnotice::post(nxrt::modnotice::kHostOwner, nxrt::modnotice::kLevelWarning, "The screenshot could not be saved (the log says why).");
+}
+
+void take_screenshot() {
+    G& st = g();
+    if (!st.renderer) return;
+    std::error_code ec;
+    const std::filesystem::path dir = screenshots_dir();
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        NXLOG_W(kTag, "screenshot key: cannot make the screenshots folder: %s", ec.message().c_str());
+        nxrt::modnotice::post(nxrt::modnotice::kHostOwner, nxrt::modnotice::kLevelWarning, "The screenshots folder could not be made (the log says why).");
+        return;
+    }
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t secs = std::chrono::system_clock::to_time_t(now);
+    const unsigned ms = static_cast<unsigned>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
+    std::tm t{};
+#ifdef _WIN32
+    localtime_s(&t, &secs);
+#else
+    localtime_r(&secs, &t);
+#endif
+    char name[64];
+    std::snprintf(name, sizeof name, "ObeliskChamber_%04d-%02d-%02d_%02d-%02d-%02d-%03u.png", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+                  t.tm_hour, t.tm_min, t.tm_sec, ms);
+    const std::u8string u8 = (dir / name).u8string();
+    const std::string path(u8.begin(), u8.end());
+    ShotState& ss = shots();
+    {
+        std::lock_guard<std::mutex> lk(ss.mu);
+        if (ss.writing.size() >= kMaxShotsWriting) {
+            NXLOG_I(kTag, "screenshot key: %zu screenshots are still being written; none taken", ss.writing.size());
+            return;
+        }
+        ss.writing.push_back(path);   // before the request: the hook may run as soon as the frame is taken
+    }
+    if (!st.renderer->request_screenshot_if_idle(path, false)) {
+        {
+            std::lock_guard<std::mutex> lk(ss.mu);
+            const auto it = std::find(ss.writing.begin(), ss.writing.end(), path);
+            if (it != ss.writing.end()) ss.writing.erase(it);
+        }
+        NXLOG_I(kTag, "screenshot key: another screenshot is waiting to be taken; none taken");
+        return;
+    }
+    NXLOG_I(kTag, "screenshot key: %s", path.c_str());
+}
+
+// The screenshot key, when it is not the menu's, the Mods window's or RenderDoc's key (those keep it).
+bool is_screenshot_key(const G& st, int32_t sc) {
+    const InputId& k = st.settings.shot.key;
+    if (k.kind != InKind::Key || sc != k.code || sc <= 0) return false;
+    if (!st.overlay) return true;
+    return sc != st.overlay->toggle_scancode() && sc != st.overlay->mods_scancode() && sc != st.overlay->capture_scancode();
+}
+
 void handle_event(const input::Event& e, uint64_t now) {
     G& st = g();
     using input::EventType;
+    // nxp.input readers (key_down): the keyboard as the player pressed it, whoever the input goes to
+    if (e.type == EventType::KeyDown && e.u.key.scancode >= 0)
+        nxrt::services::modapi::input_snapshot_key(static_cast<uint32_t>(e.u.key.scancode), true);
+    else if (e.type == EventType::KeyUp && e.u.key.scancode >= 0)
+        nxrt::services::modapi::input_snapshot_key(static_cast<uint32_t>(e.u.key.scancode), false);
     st.events++;
     // rebinding capture comes first: the page asked for the next input
     if (st.capture_state.load() == 1) {
@@ -624,8 +731,13 @@ void handle_event(const input::Event& e, uint64_t now) {
         if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) toggle_fps_counter();
         return;
     }
+    // The screenshot key: takes a screenshot and never reaches the game (press, repeat and release).
+    if ((e.type == EventType::KeyDown || e.type == EventType::KeyUp) && is_screenshot_key(st, e.u.key.scancode)) {
+        if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) take_screenshot();
+        return;
+    }
     if (st.overlay && st.overlay->handle_event(e)) return;
-    const bool menu_blocked = st.overlay && st.overlay->blocks_game();
+    const bool menu_blocked = game_input_blocked(st);
     if ((e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) || e.type == EventType::MouseButtonDown || e.type == EventType::MouseWheel)
         st.last_dev = LastDevice::KeyboardMouse;
     switch (e.type) {
@@ -696,6 +808,7 @@ void handle_event(const input::Event& e, uint64_t now) {
         case EventType::WindowFocusLost:
             NXLOG_I(kTag, "window lost the input focus (display %d)", platform::window_display());
             audio::set_muted(st.window && st.settings.audio.mute_unfocused);
+            nxrt::services::modapi::input_snapshot_clear();
             st.engine->release_all(now);
             st.mouse1 = false;
             st.jc2_buttons = 0;
@@ -726,6 +839,10 @@ void handle_event(const input::Event& e, uint64_t now) {
 void poll_pads(uint64_t now) {
     G& st = g();
     PadFrame pf;
+    // nxp.input readers (pad): the first open pad's axes and every pad's buttons, raw (before the player's mapping)
+    bool snapshot_connected = false;
+    uint32_t snapshot_buttons = 0;
+    int16_t snapshot_axes[6] = {};
     input::GamepadInfo infos[8];
     const size_t n = input::gamepad_list(infos, 8);
     bool have_six = false;
@@ -748,6 +865,11 @@ void poll_pads(uint64_t now) {
     for (size_t i = 0; i < n; ++i) {
         platform::GamepadRaw raw;
         if (!platform::gamepad_poll(infos[i].id, &raw)) continue;
+        if (!snapshot_connected) {
+            std::memcpy(snapshot_axes, raw.axes, sizeof(snapshot_axes));
+            snapshot_connected = true;
+        }
+        snapshot_buttons |= raw.buttons;
         hid::NpadInput tmp;
         map_pad(raw, st.settings.pad, &tmp);
         {   // a pressed button or a stick well off centre makes this the pad the prompts follow
@@ -756,7 +878,7 @@ void poll_pads(uint64_t now) {
                 st.last_dev = LastDevice::Pad;
                 st.last_pad_kind = static_cast<int>(infos[i].kind);
                 mm::pointer().on_other_input();
-                if (!(st.overlay && st.overlay->blocks_game())) hid::jc2_mouse_other_input();   // the last device used wins
+                if (!(game_input_blocked(st))) hid::jc2_mouse_other_input();   // the last device used wins
             }
         }
         if (look_ctx) tmp.right = adjust_look_stick(tmp.right, st.settings.pad);
@@ -776,6 +898,7 @@ void poll_pads(uint64_t now) {
         // The haptic backends drive the pad themselves; only the plain two-motor path goes through SDL here.
         if ((rumble_changed || rumble_refresh) && haptic::legacy_rumble()) platform::gamepad_rumble(infos[i].id, lo, hi, 250);
     }
+    nxrt::services::modapi::input_snapshot_pad(snapshot_buttons, snapshot_axes, snapshot_connected);
     if (rumble_changed || rumble_refresh) {
         st.rumble_lo = lo;
         st.rumble_hi = hi;
@@ -792,7 +915,7 @@ void poll_pads(uint64_t now) {
     }
     // The settings menu or the on-screen keyboard is open: the pad does not reach the game (the keyboard and mouse are held back the same way in
     // handle_event).
-    if (st.overlay && st.overlay->blocks_game()) {
+    if (game_input_blocked(st)) {
         static uint64_t s_held_logged = 0;   // test runs check this line: a new press while the menu is open is logged once
         if (const uint64_t fresh = raw_buttons & ~s_held_logged; fresh && tt::enabled())
             NXLOG_I(kTag, "menu open: pad buttons 0x%llx held back from the game (sent 0x%llx)", static_cast<unsigned long long>(raw_buttons),
@@ -947,7 +1070,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
         prompts_update(st.settings, pin);
     }
 
-    const bool overlay_visible = st.overlay && st.overlay->blocks_game();
+    const bool overlay_visible = game_input_blocked(st);
     if (overlay_visible && !st.overlay_was_visible) st.engine->release_all(now);
     st.overlay_was_visible = overlay_visible;
 
@@ -1255,7 +1378,8 @@ public:
         G& st = g();
         if (!st.overlay || id.kind != InKind::Key) return false;
         const int mods = st.overlay->mods_scancode();   // the Mods window's key (0 = SDL_SCANCODE_UNKNOWN: none)
-        return id.code == st.overlay->toggle_scancode() || (mods != 0 && id.code == mods);
+        const int rdoc = st.overlay->capture_scancode();   // RenderDoc's capture key while [gfx] renderdoc is on (0: none)
+        return id.code == st.overlay->toggle_scancode() || (mods != 0 && id.code == mods) || (rdoc != 0 && id.code == rdoc);
     }
 };
 Host g_host;
@@ -1328,6 +1452,7 @@ extras::Settings merge_env(const extras::Settings& from_file) {
     if (config_has("hdr", "gt_tonemap")) r.hdr.gt_tonemap = env.hdr.gt_tonemap;
     if (config_has("hdr", "sdr_gamma")) r.hdr.sdr_gamma = env.hdr.sdr_gamma;
     if (config_has("hdr", "ui_nits")) r.hdr.ui_nits = env.hdr.ui_nits;
+    if (config_has("hdr", "gamut_expand")) r.hdr.gamut_expand = env.hdr.gamut_expand;
     if (config_has("upscale", "mode")) r.upscale.mode = env.upscale.mode;
     if (config_has("upscale", "sharpness")) r.upscale.sharpness = env.upscale.sharpness;
     if (config_has("upscale", "dlss_preset")) r.upscale.dlss_preset = env.upscale.dlss_preset;
@@ -1339,14 +1464,17 @@ extras::Settings merge_env(const extras::Settings& from_file) {
     if (config_has("upscale", "frame_generation")) r.upscale.frame_generation = env.upscale.frame_generation;
     if (config_has("latency", "mode")) r.latency.mode = env.latency.mode;
     if (config_has("latency", "log_timings")) r.latency.log_timings = env.latency.log_timings;
-    // [picture]: a preset or any of the four keys in mpr.ini / the environment replaces the file's picture controls as a whole
+    // [picture]: a preset or any of the colour and tone keys in mpr.ini / the environment replaces the file's picture controls as a whole
     if (config_has("picture", "preset") || config_has("picture", "contrast") || config_has("picture", "saturation") || config_has("picture", "black") ||
-        config_has("picture", "gamma")) {
-        const int cb = r.picture.colour_blind;   // the colour-blind filter is its own choice, kept unless its own keys are set
+        config_has("picture", "gamma") || config_has("picture", "exposure") || config_has("picture", "shadows") || config_has("picture", "highlights") ||
+        config_has("picture", "highlight_saturation")) {
+        const int cb = r.picture.colour_blind;   // the colour-blind filter and dither are their own choices, kept unless their own keys are set
         const double cbs = r.picture.colour_blind_strength;
+        const bool dither = r.picture.dither;
         r.picture = env.picture;
-        r.picture.colour_blind = cb, r.picture.colour_blind_strength = cbs;
+        r.picture.colour_blind = cb, r.picture.colour_blind_strength = cbs, r.picture.dither = dither;
     }
+    if (config_has("picture", "dither")) r.picture.dither = env.picture.dither;
     if (config_has("picture", "colour_blind")) r.picture.colour_blind = env.picture.colour_blind;
     if (config_has("picture", "colour_blind_strength")) r.picture.colour_blind_strength = env.picture.colour_blind_strength;
     return r;
@@ -1454,6 +1582,21 @@ void place_window(G& st) {
 
 void attach_graphics_now(G& st, bool overlay) {
     if (st.renderer) tt::set_screenshot_provider(&screenshot_provider, nullptr);
+    if (st.renderer) {
+        gfx::nxp_capture_bind_renderer(st.renderer);   // nxp.capture: the presented frame as a PNG, with a request id and a status
+        gfx::nxp_render_bind_renderer(st.renderer);    // nxp.graphics: output size and kind
+        st.renderer->set_player_capture_done_hook(&shot_done);   // the screenshot key's notice
+        const InputId& sk = st.settings.shot.key;   // the frame rate hotkey is handled first; bindings on the same key never fire
+        if (sk.kind == InKind::Key) {
+            const std::string name = input_name(sk);
+            if (st.settings.fps.key == sk) NXLOG_W(kTag, "[screenshot] key %s is also the [fps] key: it flips the counter and takes no screenshot", name.c_str());
+            for (const Binding& b : st.settings.bindings)
+                if (b.in == sk) {
+                    NXLOG_W(kTag, "[screenshot] key %s is also bound to a game action in controls.ini: it takes screenshots, the action never fires", name.c_str());
+                    break;
+                }
+        }
+    }
     if (st.renderer) {
         st.limiter.set_pre_frame_hook(&pre_frame, nullptr);
         if (!st.renderer->headless()) st.renderer->set_present_mode(present_mode_for(st.settings.display));
@@ -1584,6 +1727,15 @@ void stop() {
         st.dirty = false;
     }
     st.limiter.set_pre_frame_hook(nullptr, nullptr);
+    if (st.renderer) gfx::nxp_capture_unbind_renderer(st.renderer);   // fails queued captures, stops offering nxp.capture
+    if (st.renderer) st.renderer->set_player_capture_done_hook(nullptr);
+    {
+        std::lock_guard<std::mutex> lk(shots().mu);
+        shots().writing.clear();   // a press whose file is still being written gets no notice; the next play mode starts with none in flight
+    }
+    ::nxrt::nxmod::nxp::graphics_bind(nullptr);                        // nxp.graphics no longer reads the renderer
+    ::nxrt::nxmod::nxp::input_release_all();                           // a mod's input hold does not outlive play mode
+    ::nxrt::services::modapi::input_snapshot_clear();
     st.started = false;
 }
 

@@ -156,7 +156,7 @@ def _worse(rows):
     return bad_scenes, bad_run, len(scenes)
 
 
-def verdict(rows, shots_differ=None):
+def verdict(rows, shots_differ=None, pictures_unchecked=''):
     """The merge rule's reading of one batch: (word, reasons).
 
     Judged on the merge rule's numbers only: each scene's mean fps and 1% low, the whole run's load time and hitches (worst frame,
@@ -166,8 +166,12 @@ def verdict(rows, shots_differ=None):
     worse with the ranges apart (run it again); "gain": nothing worse and a scene's mean fps or 1% low better with the ranges apart;
     "leans": every scene's mean fps median is at least A's (a second batch or machine must lean the same way before it counts, and
     the change needs a measured benefit besides fps); "noise": none of these. Pictures that differ make it "not exact" whatever the
-    numbers say, unless the change is meant to look different (the PR has to say so)."""
+    numbers say, unless the change is meant to look different (the PR has to say so). Pictures that were never compared (no
+    screenshots on a side, none in common) are named in the reasons: that is "not checked", never "exact"; the word stays the
+    numbers' word and combine_batches refuses to merge on it."""
     reasons = []
+    if pictures_unchecked:
+        reasons.append('PICTURES NOT CHECKED (%s): the batch is not shown exact' % pictures_unchecked)
     if shots_differ:
         reasons.append('pictures differ beyond run-to-run noise: %s' % ', '.join(shots_differ[:5]))
     bad_scenes, bad_run, n_scenes = _worse(rows)

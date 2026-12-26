@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Fire Emblem: Fortune's Weave: output and render size (notes/resolution.md). Offsets are in main of update 131072.
+// Fire Emblem: Fortune's Weave: output and render size (notes/resolution.md). Offsets are in main of update 131072 (1.2.0's in ObeliskChamber_build.h).
 //
 // The game picks one of six render configs once at boot (0x1818350) and applies it once (0x64a660): DLSS output size, render size (half
 // per side) and shadow-map size. The configs are built at 0xaa8f90 as std::shared_ptrs at 0x223e0b0 (16 bytes each); the data is the
@@ -9,10 +9,11 @@
 // The window textures are 3840x2160 (the graphics object's seed size, 0x18102a4), the cap for the output; the window crop is
 // min(output, display size), so the vi answer must give 2160p for outputs above 1440p (the docked default does).
 //
-// [fefw] output = console | 720p | 1080p | 1440p | 2160p | 4k | window | WxH     (console: each config keeps its own)
+// [fefw] output = screen | console | 720p | 1080p | 1440p | 2160p | 4k | window | WxH     (console: each config keeps its own)
 // [fefw] ultrawide = auto | off                                                   (auto: an output wider than 16:9 keeps its shape,
 //                                                                                  ObeliskChamber_wide.cpp; a narrower one gets 16:9 inside it)
 // [fefw] render_ratio = 0 (the config's own, 0.5) | 0.25..1.0 per side            (1.0: DLAA)
+//                       handheld: 540 lines as the console's handheld mode, at least half per side (ObeliskChamber_presets.h)
 // [fefw] render = WxH                                                              (wins over render_ratio)
 // [fefw] shadow_size = 0 (the config's) | 512..8192                                (shadow-map base size)
 // [fefw] quality = console | docked                                                (docked: config 0's quality fields in every config)
@@ -30,6 +31,8 @@
 // the pool is placed exactly where it was before. 0 = off: such targets get offset -1 (the back end still backs them, but texture objects over
 // one of them cannot share its image), and above 1440p output the render is capped at half per side.
 #include "ObeliskChamber_game.h"
+#include "ObeliskChamber_build.h"
+#include "ObeliskChamber_presets.h"
 
 #include "nxrt/gfx_tuning.h"
 
@@ -64,7 +67,7 @@ namespace {
 
 constexpr const char* kTag = "fefw";
 constexpr const char* kGetScale = "_ZN2nn2oe23GetCurrentGraphicsScaleEv";
-constexpr uint64_t kConfigs = 0x223e0b0;   // 6 x std::shared_ptr<config>
+const auto& kConfigs = g_build.res.kConfigs;   // 6 x std::shared_ptr<config>
 constexpr int kConfigCount = 6;
 // Configs 0 to 2 are the docked ones, 3 to 5 the handheld ones. The handheld ones differ from the docked in a few quality fields (a user's
 // log: +0x10 shadow size 1536 for 2048, +0x30 0.75 for 1, +0x34 1 for 0, +0x58 0.7 for 1, +0x64 0.8 for 1, +0x78 1 for 0): what the console
@@ -79,8 +82,8 @@ constexpr int kMaxW = 3840, kMaxH = 2160;
 // graphics object (render +0x3408/+0x340c, output +0x3410/+0x3414), and the next task, 0x64a660 (priority 326), sees pending != current
 // (+0x33f8..+0x3404), waits for the GPU, frees and rebuilds the render targets and sets the upscaler up again (0x1913b40). So the host
 // rewrites the configs' render size and sets that byte; the rest is the game's.
-constexpr uint64_t kSettingsChanged = 0x22ab001;
-constexpr uint64_t kGraphicsGot = 0x216a050;    // -> the global that holds the graphics object (0x1813ff4)
+const auto& kSettingsChanged = g_build.res.kSettingsChanged;
+const auto& kGraphicsGot = g_build.res.kGraphicsGot;   // -> the global that holds the graphics object (0x1813ff4)
 constexpr uint64_t kCurRender = 0x33f8;         // in the graphics object: the render size in force (w, h)
 
 struct Res {
@@ -89,6 +92,7 @@ struct Res {
     int out_w = 0, out_h = 0;      // 0: the config's own
     int render_w = 0, render_h = 0;
     double ratio = 0;              // 0: the config's own
+    bool handheld_ratio = false;   // [fefw] render_ratio = handheld: from each config's output height
     int shadow = 0;
     bool docked_quality = false;
     bool handheld_quality = false; // [fefw] quality = handheld: the first handheld config's quality fields in every config
@@ -373,12 +377,30 @@ void window_output(int* w, int* h, bool wide) {
     *h = fh & ~1;
 }
 
+// The size of the display the window is on, fitted the same way. Cut to multiples of 4, so half of it is even on every display (the SSAO
+// pass works on 2x2 blocks). Unknown display: left alone (the console's size).
+void screen_output(int* w, int* h, bool wide) {
+    int pw = 0, ph = 0;
+    if (!platform::desktop_pixel_size(&pw, &ph) || pw <= 0 || ph <= 0) {
+        NXLOG_W(kTag, "[fefw] output = screen: the display's size is not known: console");
+        return;
+    }
+    if (!(wide && wide_aspect(pw, ph))) {
+        const int fw = std::min(pw, ph * 16 / 9);
+        pw = fw;
+        ph = fw * 9 / 16;
+    }
+    *w = pw & ~3;
+    *h = ph & ~3;
+}
+
 // The options that can change while the game runs (res_live_apply): render size, shadow-map size and quality.
 void read_live_options(Res& r) {
     double ratio = config_get_double("fefw", "render_ratio", 0.0);
     for (const double f : {1.0 / 3.0, 2.0 / 3.0})   // 0.33 / 0.67 mean thirds (1440p -> 1706x960, as the console's config 2)
         if (std::fabs(ratio - f) < 0.006) ratio = f;
-    r.ratio = ratio > 0 ? std::clamp(ratio, 0.25, 1.0) : 0;
+    r.handheld_ratio = render_ratio_is_handheld(config_get_str("fefw", "render_ratio", "0"));
+    r.ratio = !r.handheld_ratio && ratio > 0 ? std::clamp(ratio, 0.25, 1.0) : 0;
     r.render_w = r.render_h = 0;
     parse_wxh(config_get_str("fefw", "render", ""), &r.render_w, &r.render_h);
     const int64_t sh = config_get_int("fefw", "shadow_size", 0);
@@ -397,6 +419,7 @@ void read_options(Res& r) {
     else if (o == "1440p") r.out_w = 2560, r.out_h = 1440;
     else if (o == "2160p" || o == "4k") r.out_w = 3840, r.out_h = 2160;
     else if (o == "window") window_output(&r.out_w, &r.out_h, wide);
+    else if (o == "screen") screen_output(&r.out_w, &r.out_h, wide);
     else if (o != "console" && !o.empty() && !parse_wxh(o, &r.out_w, &r.out_h)) NXLOG_W(kTag, "[fefw] output = %s is not known: console", o.c_str());
     if (wide && r.out_w > 0 && wide_aspect(r.out_w, r.out_h)) {
         // [fefw] ultrawide: the shape is kept within the 3840x2160 window textures (5120x1440 -> 3840x1080; the window scales it up)
@@ -445,7 +468,7 @@ void read_options(Res& r) {
     }
 }
 
-bool any_option(const Res& r) { return r.out_w > 0 || r.ratio > 0 || r.render_w > 0 || r.shadow > 0 || r.docked_quality || r.handheld_quality || !r.sets.empty(); }
+bool any_option(const Res& r) { return r.out_w > 0 || r.ratio > 0 || r.handheld_ratio || r.render_w > 0 || r.shadow > 0 || r.docked_quality || r.handheld_quality || !r.sets.empty(); }
 
 uint64_t config_data(const Res& r, int i) {
     uint64_t p = 0;
@@ -495,9 +518,10 @@ void apply(Res& r) {
         }
         int32_t ow = r.out_w > 0 ? r.out_w : v[0], oh = r.out_h > 0 ? r.out_h : v[1];
         int32_t rw = v[2], rh = v[3];
+        const double ratio = r.handheld_ratio ? handheld_render_ratio(oh) : r.ratio;
         if (r.render_w > 0) rw = r.render_w, rh = r.render_h;
-        else if (r.ratio > 0)   // even sizes: the SSAO pass works on 2x2 blocks
-            rw = 2 * static_cast<int32_t>(std::lround(ow * r.ratio / 2)), rh = 2 * static_cast<int32_t>(std::lround(oh * r.ratio / 2));
+        else if (ratio > 0)   // even sizes: the SSAO pass works on 2x2 blocks
+            rw = 2 * static_cast<int32_t>(std::lround(ow * ratio / 2)), rh = 2 * static_cast<int32_t>(std::lround(oh * ratio / 2));
         else if (r.out_w > 0) rw = (ow + 1) / 2, rh = (oh + 1) / 2;
         rw = std::clamp(rw, 64, ow);
         rh = std::clamp(rh, 64, oh);
@@ -734,6 +758,7 @@ void res_install(uint64_t base) {
     module_override_symbol(kGetScale);
     NXLOG_I(kTag, "render size: output %s, render %s, shadow %s%s", r.out_w > 0 ? (std::to_string(r.out_w) + "x" + std::to_string(r.out_h)).c_str() : "console",
             r.render_w > 0 ? (std::to_string(r.render_w) + "x" + std::to_string(r.render_h)).c_str()
+            : r.handheld_ratio ? "handheld (540 lines, at least half)"
             : r.ratio > 0  ? ("x" + std::to_string(r.ratio)).c_str()
                            : "console (half)",
             r.shadow > 0 ? std::to_string(r.shadow).c_str() : "console", r.docked_quality ? ", docked quality" : r.handheld_quality ? ", handheld quality" : "");

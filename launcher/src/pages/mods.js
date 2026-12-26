@@ -411,12 +411,12 @@ export async function render(el, ctx) {
   function introText(patches) {
     const first = snap.priority === 'first';
     let s = t(first ? 'mods.introFirst' : 'mods.introLast');
-    const eden = snap.exefs_order === 'eden';
+    const caseSensitive = snap.exefs_order === 'case_sensitive';
     if (patches) {
-      s += ` ${t(first ? 'mods.patchOrderFirst' : 'mods.patchOrderLast', { how: t(eden ? 'mods.patchOrderEden' : 'mods.patchOrderLower') })}`;
+      s += ` ${t(first ? 'mods.patchOrderFirst' : 'mods.patchOrderLast', { how: t(caseSensitive ? 'mods.patchOrderCaseSensitive' : 'mods.patchOrderIgnoreCase') })}`;
       // the list sorts by name bytes with `first` and ignoring case with `last`: with the other patch order, names that differ
       // only in upper and lower case can be patched in another order than the list shows
-      if (first !== eden) s += ` ${t('mods.patchOrderCase')}`;
+      if (first !== caseSensitive) s += ` ${t('mods.patchOrderCase')}`;
     }
     return s;
   }

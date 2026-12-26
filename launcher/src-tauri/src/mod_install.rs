@@ -38,6 +38,9 @@ const MAX_FILES: usize = 100_000;
 const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB unpacked
 const MAX_NAME: usize = 100;
 const STAGE_PREFIX: &str = ".oc-install-";
+/// The folders that make a folder a mod, as on Eden (file_sys/patch_manager.cpp): data layers romfs/ and romfslite/, romfs_ext/ (.stub
+/// removes a file, .ips patches one) and exefs/.
+const MOD_PARTS: &[&str] = &["romfs", "romfslite", "romfs_ext", "exefs"];
 const MAX_DEPTH: usize = 5;
 /// What a mod may hold besides romfs/ and exefs/ (a local folder is not bound by the unpack limits above, and it is copied).
 const EXTRA_MAX_FILES: u64 = 20_000;
@@ -385,12 +388,43 @@ fn child_ci(dir: &Path, want: &str) -> Option<PathBuf> {
     })
 }
 
-/// A mod's folder: it holds romfs/ or exefs/ (any case), or unpacking left one out of it for a clash in case (so that install
+/// The DLC a mod found at `rel` in a source is for: the last folder of its path named after one of the game's DLC data IDs
+/// (upper case), as the game reads mods/<data id>/<name>/. Install puts such a mod in mods/<data id>/, not at the top of mods/.
+fn dlc_dir_of(rel: &str) -> Option<String> {
+    rel.split('/')
+        .filter(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        .filter(|s| u64::from_str_radix(s, 16).is_ok_and(crate::setup::is_dlc_id))
+        .last()
+        .map(|s| s.to_ascii_uppercase())
+}
+
+/// The mod folders directly in `dir` by their plain name (no `-`/`_` off prefix, no NN- order prefix, lower case) -> folder name.
+fn installed_in(dir: &Path) -> Vec<(String, String)> {
+    fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.'))
+                .map(|n| (crate::mods::strip_order_prefix(n.trim_start_matches(['-', '_'])).to_ascii_lowercase(), n))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// mods/<data id>/ for a DLC's mods: an existing folder of that ID in any case (the game reads either), else the upper-case name.
+fn dlc_folder(mods_dir: &Path, id: &str) -> PathBuf {
+    fs::read_dir(mods_dir)
+        .ok()
+        .and_then(|rd| rd.flatten().find(|e| e.path().is_dir() && e.file_name().to_string_lossy().eq_ignore_ascii_case(id)).map(|e| e.path()))
+        .unwrap_or_else(|| mods_dir.join(id))
+}
+
+/// A mod's folder: it holds romfs/, romfslite/, romfs_ext/ or exefs/ (any case; Eden reads all four), or unpacking left one out of it for a clash in case (so that install
 /// names the clash instead of the mod not being listed). `key` is the folder's path in the source, folded (see Clashes).
 fn is_mod(d: &Path, key: &str, clashes: &Clashes) -> bool {
-    child_ci(d, "romfs").is_some()
-        || child_ci(d, "exefs").is_some()
-        || clashes.get(key).is_some_and(|left| left.iter().any(|n| matches!(fold(n).as_str(), "ROMFS" | "EXEFS")))
+    MOD_PARTS.iter().any(|p| child_ci(d, p).is_some())
+        || clashes.get(key).is_some_and(|left| left.iter().any(|n| matches!(fold(n).as_str(), "ROMFS" | "ROMFSLITE" | "ROMFS_EXT" | "EXEFS")))
 }
 
 /// The mods inside a source (rel, folder, the index of the mod it is inside): folders holding romfs/ or exefs/ (is_mod), up to 5
@@ -416,14 +450,15 @@ fn find_mods(root: &Path, clashes: &Clashes) -> Vec<(String, PathBuf, Option<usi
             if n.starts_with('.') || n == "__MACOSX" {
                 continue;
             }
-            if here && (n.eq_ignore_ascii_case("romfs") || n.eq_ignore_ascii_case("exefs")) {
+            if here && MOD_PARTS.iter().any(|p| n.eq_ignore_ascii_case(p)) {
                 continue;
             }
             // inside a mod, only what its install copies (not Windows-hidden folders either)
             if inner.is_some() && is_hidden(&e, false) {
                 continue;
             }
-            if n.len() == 16 && n.bytes().all(|c| c.is_ascii_hexdigit()) && u64::from_str_radix(&n, 16).ok() != Some(crate::setup::PROGRAM_ID) {
+            // another title's ID folder is skipped; the game's own and its DLC data IDs (mods for a DLC, mods/<data id>/<name>) are read
+            if n.len() == 16 && n.bytes().all(|c| c.is_ascii_hexdigit()) && !u64::from_str_radix(&n, 16).is_ok_and(|id| id == crate::setup::PROGRAM_ID || crate::setup::is_dlc_id(id)) {
                 continue;
             }
             let r = if rel.is_empty() { n.clone() } else { format!("{rel}/{n}") };
@@ -474,6 +509,18 @@ fn suggest(dir: &Path, rel: &str, stem: &str) -> String {
 /// folders of sessions that are not open any more and half-copied new mods are removed; a mod that was being replaced
 /// (`.oc-install-old-<pid>-<n>-<name>`) gets its name back if no folder took it, else is removed.
 fn clean_stale(mods_dir: &Path) {
+    clean_stale_in(mods_dir);
+    // a DLC's mods are installed in mods/<data id>/ (install), with their staging folders there
+    let Ok(rd) = fs::read_dir(mods_dir) else { return };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.len() == 16 && u64::from_str_radix(&n, 16).is_ok_and(crate::setup::is_dlc_id) && e.path().is_dir() {
+            clean_stale_in(&e.path());
+        }
+    }
+}
+
+fn clean_stale_in(mods_dir: &Path) {
     let open: Vec<PathBuf> = with_sessions(|s| s.values().filter_map(|x| x.staging.clone()).collect());
     let Ok(rd) = fs::read_dir(mods_dir) else { return };
     for e in rd.flatten() {
@@ -551,26 +598,21 @@ fn inspect_with(mods_dir: &Path, source: &Path, remote: Option<Remote>) -> Resul
     }
     // installed top-level folders by their plain name (no `-`/`_` off prefix, no NN- order prefix): installing a mod of that name
     // again replaces that folder, under its own name, so its place in the order and its on / off stay
-    let installed: Vec<(String, String)> = fs::read_dir(mods_dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.path().is_dir())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| !n.starts_with('.'))
-                .map(|n| (crate::mods::strip_order_prefix(n.trim_start_matches(['-', '_'])).to_ascii_lowercase(), n))
-                .collect()
-        })
-        .unwrap_or_default();
+    let installed = installed_in(mods_dir);
     let mut candidates = Vec::new();
     for (rel, dir, inside) in found {
         let plain = suggest(&dir, &rel, &stem);
-        let same = installed.iter().find(|(p, _)| *p == plain.to_ascii_lowercase()).map(|(_, n)| n.clone());
+        let same = match dlc_dir_of(&rel) {
+            // a DLC's mod goes in mods/<data id>/: the same plain name there (off or numbered too) is the same mod
+            Some(d) => installed_in(&dlc_folder(mods_dir, &d)).into_iter().find(|(p, _)| *p == plain.to_ascii_lowercase()).map(|(_, n)| n),
+            None => installed.iter().find(|(p, _)| *p == plain.to_ascii_lowercase()).map(|(_, n)| n.clone()),
+        };
         let name = same.clone().unwrap_or(plain);
         // what install copies and the game uses (a mod it cannot install shows its counts too: install gives the reason)
         let p = plan(&dir, &fold(&rel), &clashes);
         candidates.push(Candidate {
             exists: same.is_some(),
-            has_romfs: child_ci(&dir, "romfs").is_some(),
+            has_romfs: ["romfs", "romfslite", "romfs_ext"].iter().any(|p| child_ci(&dir, p).is_some()),
             has_exefs: child_ci(&dir, "exefs").is_some(),
             patches: p.patches,
             dlls: p.dlls,
@@ -745,7 +787,7 @@ impl Plan {
                 let lower = name.to_string_lossy().to_lowercase();
                 // at the top, the parts and the files the launcher or the player reads are kept whatever their Windows attribute
                 let read_by_name = part == Part::Top
-                    && (lower == "romfs" || lower == "exefs" || META_FILES.contains(&lower.as_str()) || README_FILES.contains(&lower.as_str()));
+                    && (MOD_PARTS.contains(&lower.as_str()) || META_FILES.contains(&lower.as_str()) || README_FILES.contains(&lower.as_str()));
                 if (filtered && is_hidden(&e, read_by_name)) || (part == Part::Top && TEMP_FILES.contains(&lower.as_str())) {
                     continue;
                 }
@@ -790,11 +832,12 @@ impl Plan {
             }
             let k = first.lower.as_str();
             let (to, sub_part) = match part {
-                Part::Top if k == "romfs" || k == "exefs" => {
+                Part::Top if MOD_PARTS.contains(&k) => {
                     if !first.dir {
                         continue; // a file named romfs: not a part, left out as before
                     }
-                    (PathBuf::from(k), if k == "romfs" { Part::Romfs } else { Part::Exefs })
+                    // romfslite/ and romfs_ext/ are data parts like romfs/: copied whole, outside the extras budget
+                    (PathBuf::from(k), if k == "exefs" { Part::Exefs } else { Part::Romfs })
                 }
                 Part::Top if META_FILES.contains(&k) => {
                     if first.dir {
@@ -811,7 +854,7 @@ impl Plan {
                 let dirs: Vec<PathBuf> = group.iter().map(|x| x.path.clone()).collect();
                 let sub_key = if key.is_empty() { first.key.clone() } else { format!("{key}/{}", first.key) };
                 self.dirs.push(to.clone());
-                let variant = sub_part == Part::Extra && dirs.iter().any(|d| child_ci(d, "romfs").is_some() || child_ci(d, "exefs").is_some());
+                let variant = sub_part == Part::Extra && dirs.iter().any(|d| MOD_PARTS.iter().any(|p| child_ci(d, p).is_some()));
                 self.in_variant += variant as u32;
                 self.walk(&dirs, &to, &sub_key, sub_part, clashes);
                 self.in_variant -= variant as u32;
@@ -856,7 +899,7 @@ impl Plan {
         }
         if self.extra_files > max_files || self.extra_bytes > max_bytes {
             return Err(format!(
-                "it holds {} files / {} MB besides romfs and exefs (the limit is {max_files} files / {} MB): not installed. Put it into mods/ by hand if it should be.",
+                "it holds {} files / {} MB besides romfs, romfslite, romfs_ext and exefs (the limit is {max_files} files / {} MB): not installed. Put it into mods/ by hand if it should be.",
                 self.extra_files,
                 self.extra_bytes / 1_000_000,
                 max_bytes / 1_000_000
@@ -905,7 +948,13 @@ fn install_one(mods_dir: &Path, plan: &Plan, name: &str, meta: Option<&Meta>) ->
         }
         if target.exists() {
             if target.join("mod.ini").is_file() {
-                fs::copy(target.join("mod.ini"), tmp.join("mod.ini")).map_err(|e| format!("Could not keep mod.ini: {e}"))?;
+                // the player's romfs / exefs switches stay; the new version's own lines (patch_rules) replace the old ones when it
+                // ships a mod.ini (the player's patch_rules stays when it has none), else the old file is kept whole
+                match fs::read(tmp.join("mod.ini")) {
+                    Ok(new) => fs::write(tmp.join("mod.ini"), crate::mods::merged_mod_ini(&new, &target)),
+                    Err(_) => fs::copy(target.join("mod.ini"), tmp.join("mod.ini")).map(|_| ()),
+                }
+                .map_err(|e| format!("Could not keep mod.ini: {e}"))?;
             }
             let old = mods_dir.join(format!("{STAGE_PREFIX}old-{}-{}-{name}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             fs::rename(&target, &old).map_err(|e| format!("Could not replace {name} (is a file of it open?): {e}"))?;
@@ -948,14 +997,15 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
         if name != p.name.trim() {
             return Err(format!("\"{}\" cannot be a folder name: try \"{name}\".", p.name));
         }
-        if !seen.insert(name.to_ascii_lowercase()) {
+        let dlc = dlc_dir_of(&p.rel);
+        if !seen.insert((dlc.clone(), name.to_ascii_lowercase())) {
             return Err(format!("Two mods would both be named {name}."));
         }
         let rel = if p.rel.is_empty() { PathBuf::new() } else { safe_rel(&p.rel).ok_or("That mod is not in the source.")? };
         let key = fold(&rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"));
         // inside another picked or not picked mod (a variant): the download's page describes the outer mod, not this one
         let inner = rel.ancestors().skip(1).any(|a| is_mod(&root.join(a), &fold(&a.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")), &clashes));
-        names.push((name, root.join(rel), key, inner));
+        names.push((name, root.join(rel), key, inner, dlc));
     }
     let mut done = Vec::new();
     let mut needs_setup = false;
@@ -964,7 +1014,7 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
     // a later pick cannot fail for that after earlier ones are in); the total is what install_one copies, for the progress bar
     let mut plans = Vec::new();
     let mut total = 0u64;
-    for (name, src, key, _) in &names {
+    for (name, src, key, _, _) in &names {
         if !is_mod(src, key, &clashes) {
             return Err(format!("{name}: that mod is not in the source any more."));
         }
@@ -974,10 +1024,19 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
         plans.push(p);
     }
     set_progress("install", 0, total);
-    for ((name, _, _, inner), p) in names.iter().zip(&plans) {
+    for ((name, _, _, inner, dlc), p) in names.iter().zip(&plans) {
         // Set up has to build the game again for exefs patches (not for a patch-like file elsewhere in the mod)
-        needs_setup |= p.patches > 0;
-        install_one(mods_dir, p, name, if *inner { None } else { meta.as_ref() }).map_err(|e| if done.is_empty() { e } else { format!("{e} ({} installed before it)", done.len()) })?;
+        needs_setup |= p.patches > 0 && dlc.is_none();
+        // a DLC's mod: in mods/<data id>/ (the game lays it over that DLC's files; a DLC mod's exefs/ is not used)
+        let dir = match dlc {
+            Some(d) => {
+                let dir = dlc_folder(mods_dir, d);
+                fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+                dir
+            }
+            None => mods_dir.to_path_buf(),
+        };
+        install_one(&dir, p, name, if *inner { None } else { meta.as_ref() }).map_err(|e| if done.is_empty() { e } else { format!("{e} ({} installed before it)", done.len()) })?;
         done.push(name.clone());
     }
     cancel_locked(session);
@@ -1101,6 +1160,53 @@ mod tests {
     }
 
     #[test]
+    fn a_dlc_mod_installs_under_its_data_id_folder() {
+        let g = tmp("dlc");
+        let mods = g.join("mods");
+        let src = g.join("src");
+        let dlc = format!("{:016x}", crate::setup::PROGRAM_ID + 0x1001);   // lower case in the source
+        let other = "0100000000010000";                                      // another title: skipped
+        fs::create_dir_all(src.join(&dlc).join("Outfit/romfs/Data")).unwrap();
+        fs::write(src.join(&dlc).join("Outfit/romfs/Data/a.bin"), b"1").unwrap();
+        fs::create_dir_all(src.join(other).join("Else/romfs")).unwrap();
+        fs::write(src.join(other).join("Else/romfs/b.bin"), b"2").unwrap();
+        let pv = inspect(&mods, &src).unwrap();
+        assert_eq!(pv.candidates.len(), 1, "only the DLC's mod is offered");
+        let r = install(&mods, &pv.session, &[Pick { rel: pv.candidates[0].rel.clone(), name: "Outfit".into() }]).unwrap();
+        assert!(!r.needs_setup);
+        assert!(mods.join(dlc.to_ascii_uppercase()).join("Outfit/romfs/Data/a.bin").is_file());
+        assert!(!mods.join("Outfit").exists(), "not at the top of mods/");
+        // installing it again finds it there, also when switched off by name
+        let pv = inspect(&mods, &src).unwrap();
+        assert!(pv.candidates[0].exists);
+        let up = mods.join(dlc.to_ascii_uppercase());
+        fs::rename(up.join("Outfit"), up.join("-Outfit")).unwrap();
+        let pv = inspect(&mods, &src).unwrap();
+        assert!(pv.candidates[0].exists);
+        assert_eq!(pv.candidates[0].name, "-Outfit");
+        // a launcher that closed half way left a replaced copy in the DLC folder: it gets its name back
+        fs::rename(up.join("-Outfit"), up.join(format!("{STAGE_PREFIX}old-1-2-Outfit"))).unwrap();
+        let _ = inspect(&mods, &src).unwrap();
+        assert!(up.join("Outfit").is_dir());
+        let _ = fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn romfslite_and_romfs_ext_install_as_data_parts() {
+        let g = tmp("lite");
+        let mods = g.join("mods");
+        let src = g.join("src");
+        fs::create_dir_all(src.join("RomfsLite/Data")).unwrap();
+        fs::write(src.join("RomfsLite/Data/.hidden.bin"), b"1").unwrap();
+        fs::create_dir_all(src.join("romfs_ext/Data")).unwrap();
+        fs::write(src.join("romfs_ext/Data/a.bin.stub"), b"").unwrap();
+        install_folder(&mods, &src, "L").unwrap();
+        assert_eq!(names_in(&mods.join("L")), vec!["romfs_ext", "romfslite"]);
+        assert!(mods.join("L/romfslite/Data/.hidden.bin").is_file(), "a data part keeps every file, as romfs/ does");
+        let _ = fs::remove_dir_all(&g);
+    }
+
+    #[test]
     fn the_launchers_own_names_are_files_or_the_install_fails_cleanly() {
         let g = tmp("meta");
         let mods = g.join("mods");
@@ -1146,6 +1252,14 @@ mod tests {
         assert!(fs::read_to_string(mods.join("Mm/mod.ini")).unwrap().contains("romfs = off"));
         assert_eq!(fs::read_to_string(mods.join("Mm/settings.ini")).unwrap(), "shipped");
         assert!(!mods.join("Mm/runtime.dat").exists() && !mods.join("Mm/old.txt").exists());
+        // a new version that ships its own mod.ini: its patch_rules line comes in, the player's romfs = off stays
+        go("dl3", &[("M/romfs/a.bin", b"3"), ("M/mod.ini", b"romfs = on\npatch_rules = recomp\n")]);
+        let ini = fs::read_to_string(mods.join("Mm/mod.ini")).unwrap();
+        assert!(ini.contains("romfs = off") && !ini.contains("romfs = on") && ini.contains("patch_rules = recomp"), "{ini}");
+        // the next version's mod.ini has no patch_rules: the line the mod had stays
+        go("dl4", &[("M/romfs/a.bin", b"4"), ("M/mod.ini", b"; settings\n")]);
+        let ini = fs::read_to_string(mods.join("Mm/mod.ini")).unwrap();
+        assert!(ini.contains("romfs = off") && ini.contains("patch_rules = recomp") && ini.contains("; settings"), "{ini}");
         let _ = fs::remove_dir_all(&g);
     }
 

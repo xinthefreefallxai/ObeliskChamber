@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Fire Emblem: Fortune's Weave: per-frame amounts kept at their real speed at 60 and 120 fps ([fefw] frame_fixes, big win #15). Offsets are in
-// main of update 131072 (build DB93B012...); the sites are in recomp/games/fefw/main.sites.
+// main of update 131072 (build DB93B012...; 1.2.0's are in ObeliskChamber_build.h); the sites are in recomp/games/fefw/builds/<build ID>/main.sites.
 //
 // Gameplay was made for 30 fps. [fefw] fps60 / fps120 raise the game's target (ObeliskChamber_play.cpp) and its time manager then steps the
 // game clock by real time, but many systems add a fixed amount per frame (a 1/30 s step, a +0.1, a x0.95 easing): at 60 they run twice as
@@ -32,6 +32,7 @@
 // [fefw] frame_fixes = 1 (default; the menu changes it live) and [fefw] frame_fixes_skip = a comma list of groups to leave alone: dt, shader,
 // physics, cloth, quake, anim, map, ui, text. At 30 fps every hook leaves the game's values as they are.
 #include "ObeliskChamber_game.h"
+#include "ObeliskChamber_build.h"
 
 #include <algorithm>
 #include <atomic>
@@ -66,51 +67,66 @@ enum class Rule : uint8_t {
     Force,   // the cloth step's gravity: x s^2 ([fefw] cloth_gravity = accel) or the factor that keeps the settled position (match)
 };
 
+// Each site is a movk (the hook is at the next instruction): its offset is in the build table (g_build.frame.kMovkOffs, in the order of
+// kMovk below; each line's comment gives the 131072 offsets).
 struct MovkSite {
-    uint32_t off;        // the movk; the hook is at the next instruction
     uint8_t reg;
     uint32_t bits;       // the 32-bit constant mov + movk made
     Rule rule;
     Group group;
 };
 
+const auto& kMovkOffs = g_build.frame.kMovkOffs;
 constexpr MovkSite kMovk[] = {
     // the per-frame dt fallback 1/30 (0x3d08ab86)
-    {0x107ead8, 9, 0x3d08ab86, Rule::Mul, kDt}, {0x1080498, 8, 0x3d08ab86, Rule::Mul, kDt}, {0x10804c8, 9, 0x3d08ab86, Rule::Mul, kDt},
-    {0x1084ee4, 8, 0x3d08ab86, Rule::Mul, kDt}, {0x1087654, 8, 0x3d08ab86, Rule::Mul, kDt}, {0x1089590, 8, 0x3d08ab86, Rule::Mul, kDt},
-    {0x10896a4, 8, 0x3d08ab86, Rule::Mul, kDt}, {0x1089844, 8, 0x3d08ab86, Rule::Mul, kDt}, {0x1089a60, 9, 0x3d08ab86, Rule::Mul, kDt},
-    {0x10ad644, 8, 0x3d08ab86, Rule::Mul, kDt}, {0x1121a5c, 11, 0x3d08ab86, Rule::Mul, kDt}, {0x1121ab0, 8, 0x3d08ab86, Rule::Mul, kDt},
-    {0x11271d8, 9, 0x3d08ab86, Rule::Mul, kDt}, {0x1128580, 9, 0x3d08ab86, Rule::Mul, kDt}, {0x1129e04, 9, 0x3d08ab86, Rule::Mul, kDt},
-    {0x113ed6c, 10, 0x3d08ab86, Rule::Mul, kDt}, {0x113edb4, 8, 0x3d08ab86, Rule::Mul, kDt},
-    {0x0ab248c, 8, 0x3d08ab85, Rule::Mul, kShader},     // shader time per frame
-    {0x0da1f48, 9, 0x3d088889, Rule::Mul, kPhysics},    // PhysX async step 1/30
-    {0x14cfdbc, 8, 0x3d088889, Rule::Mul, kPhysics},    // PhysX sync step
-    {0x0a687e4, 8, 0xbc888889, Rule::Force, kCloth},    // cloth gravity per step
-    {0x112bfc8, 9, 0x3f733333, Rule::Pow, kAnim},       // CustomModifier_Auto x0.95 per frame
-    {0x112c010, 9, 0x3f733333, Rule::Pow, kAnim},
-    {0x11e62c0, 9, 0x3f4ccccd, Rule::Div, kAnim},       // CharacterBuilder hold frames
-    {0x133fd18, 8, 0x3ecccccd, Rule::Ease, kMap},       // map marker glide lerp 0.4
-    {0x159b814, 8, 0x3dcccccd, Rule::Mul, kUi},         // ProcHeader +0.1
-    {0x16665e8, 8, 0x41855555, Rule::Mul, kUi},         // UnitMake timers +16.667 ms per frame
-    {0x17cc0e8, 8, 0x41855555, Rule::Mul, kUi}, {0x17cea74, 8, 0x41855555, Rule::Mul, kUi}, {0x17cee40, 8, 0x41855555, Rule::Mul, kUi},
-    {0x16a8ef8, 8, 0x3dcccccd, Rule::Mul, kUi},         // BGM marquee +0.1 px per frame
-    {0x16a8f40, 8, 0x3dcccccd, Rule::Mul, kUi},
-    {0x17cf378, 10, 0xbf19999a, Rule::Mul, kUi},        // avatar turntable acceleration
-    {0x17cf474, 10, 0xbf19999a, Rule::Mul, kUi},
+    {9, 0x3d08ab86, Rule::Mul, kDt}, {8, 0x3d08ab86, Rule::Mul, kDt}, {9, 0x3d08ab86, Rule::Mul, kDt},   // 0x107ead8 0x1080498 0x10804c8
+    {8, 0x3d08ab86, Rule::Mul, kDt}, {8, 0x3d08ab86, Rule::Mul, kDt}, {8, 0x3d08ab86, Rule::Mul, kDt},   // 0x1084ee4 0x1087654 0x1089590
+    {8, 0x3d08ab86, Rule::Mul, kDt}, {8, 0x3d08ab86, Rule::Mul, kDt}, {9, 0x3d08ab86, Rule::Mul, kDt},   // 0x10896a4 0x1089844 0x1089a60
+    {8, 0x3d08ab86, Rule::Mul, kDt}, {11, 0x3d08ab86, Rule::Mul, kDt}, {8, 0x3d08ab86, Rule::Mul, kDt},   // 0x10ad644 0x1121a5c 0x1121ab0
+    {9, 0x3d08ab86, Rule::Mul, kDt}, {9, 0x3d08ab86, Rule::Mul, kDt}, {9, 0x3d08ab86, Rule::Mul, kDt},   // 0x11271d8 0x1128580 0x1129e04
+    {10, 0x3d08ab86, Rule::Mul, kDt}, {8, 0x3d08ab86, Rule::Mul, kDt},   // 0x113ed6c 0x113edb4
+    {8, 0x3d08ab85, Rule::Mul, kShader},   // 0x0ab248c: shader time per frame
+    {9, 0x3d088889, Rule::Mul, kPhysics},   // 0x0da1f48: PhysX async step 1/30
+    {8, 0x3d088889, Rule::Mul, kPhysics},   // 0x14cfdbc: PhysX sync step
+    {8, 0xbc888889, Rule::Force, kCloth},   // 0x0a687e4: cloth gravity per step
+    {9, 0x3f733333, Rule::Pow, kAnim},   // 0x112bfc8: CustomModifier_Auto x0.95 per frame
+    {9, 0x3f733333, Rule::Pow, kAnim},   // 0x112c010
+    {9, 0x3f4ccccd, Rule::Div, kAnim},   // 0x11e62c0: CharacterBuilder hold frames
+    {8, 0x3ecccccd, Rule::Ease, kMap},   // 0x133fd18: map marker glide lerp 0.4
+    {8, 0x3dcccccd, Rule::Mul, kUi},   // 0x159b814: ProcHeader +0.1
+    {8, 0x41855555, Rule::Mul, kUi},   // 0x16665e8: UnitMake timers +16.667 ms per frame
+    {8, 0x41855555, Rule::Mul, kUi}, {8, 0x41855555, Rule::Mul, kUi}, {8, 0x41855555, Rule::Mul, kUi},   // 0x17cc0e8 0x17cea74 0x17cee40
+    {8, 0x3dcccccd, Rule::Mul, kUi},   // 0x16a8ef8: BGM marquee +0.1 px per frame
+    {8, 0x3dcccccd, Rule::Mul, kUi},   // 0x16a8f40
+    {10, 0xbf19999a, Rule::Mul, kUi},   // 0x17cf378: avatar turntable acceleration
+    {10, 0xbf19999a, Rule::Mul, kUi},   // 0x17cf474
 };
+static_assert(sizeof(kMovk) / sizeof(kMovk[0]) == sizeof(kMovkOffs) / sizeof(kMovkOffs[0]), "a movk offset per site");
 
 // The other sites (the hook address; what each does is at its function below).
-constexpr uint32_t kClothPhase = 0xa686ec, kClothBlend = 0xa68738, kClothDamp = 0xa687f4, kClothWind = 0xa68994, kClothPull = 0xa68a9c;
-constexpr uint32_t kQuakeStart = 0x11ea5cc, kQuakeEnd = 0x11eb084;
-constexpr uint32_t kTextStep = 0x115d330;           // entry hook: (x0 = the talk window's text, w1 = letters to add) -> w0 finished
-constexpr uint32_t kIllusion = 0x112291c, kLookAt = 0x10d7324;
-constexpr uint32_t kMapAngle = 0x133fb94, kMapHeight = 0x133feb8, kMapTimer = 0xf3a968;
-constexpr uint32_t kSubsteps = 0x14cf5dc;
-constexpr uint32_t kMarqueeSpeed = 0x16a8d6c, kMarqueeDelay = 0x16a8d78, kMarqueeLerp = 0x16a8ef8;
-constexpr uint32_t kTurnRelease[] = {0x17cf3fc, 0x17cf444, 0x17cf540, 0x17cf580};   // after `fmov s2, #6.0`
-constexpr uint32_t kTurnAngle[] = {0x17cf418, 0x17cf498, 0x17cf55c, 0x17cf5a4};     // after `ldr s1, [x19, #0xd4]`
+const auto& kClothPhase = g_build.frame.kClothPhase;
+const auto& kClothBlend = g_build.frame.kClothBlend;
+const auto& kClothDamp = g_build.frame.kClothDamp;
+const auto& kClothWind = g_build.frame.kClothWind;
+const auto& kClothPull = g_build.frame.kClothPull;
+const auto& kQuakeStart = g_build.frame.kQuakeStart;
+const auto& kQuakeEnd = g_build.frame.kQuakeEnd;
+const auto& kTextStep = g_build.frame.kTextStep;   // entry hook: (x0 = the talk window's text, w1 = letters to add) -> w0 finished
+const auto& kIllusion = g_build.frame.kIllusion;
+const auto& kLookAt = g_build.frame.kLookAt;
+const auto& kMapAngle = g_build.frame.kMapAngle;
+const auto& kMapHeight = g_build.frame.kMapHeight;
+const auto& kMapTimer = g_build.frame.kMapTimer;
+const auto& kSubsteps = g_build.frame.kSubsteps;
+const auto& kMarqueeSpeed = g_build.frame.kMarqueeSpeed;
+const auto& kMarqueeDelay = g_build.frame.kMarqueeDelay;
+const auto& kMarqueeLerp = g_build.frame.kMarqueeLerp;
+const auto& kTurnRelease = g_build.frame.kTurnRelease;   // after `fmov s2, #6.0`
+const auto& kTurnAngle = g_build.frame.kTurnAngle;   // after `ldr s1, [x19, #0xd4]`
 // The game's own target stores into the graphics object (+0x1dc): gameplay 30, the title and menus 60 (`mov w9, #...` before each).
-constexpr uint32_t kStoreGameplay = 0x7bf1c0, kStoreMenuA = 0x652960, kStoreMenuB = 0x66af3c;
+const auto& kStoreGameplay = g_build.frame.kStoreGameplay;
+const auto& kStoreMenuA = g_build.frame.kStoreMenuA;
+const auto& kStoreMenuB = g_build.frame.kStoreMenuB;
 
 struct State {
     uint64_t base = 0x7100000000ull;
@@ -286,8 +302,9 @@ int hook_quake(::Ctx* c, uint64_t, void*) {
         s.quake_rest.store(fn, std::memory_order_relaxed);
         qs = fn ? 1 : -1;
         s.quake_state.store(qs, std::memory_order_release);
-        if (fn) NXLOG_I(kTag, "frame-rate fixes: the cutscene quake runs on 30 Hz ticks (f_11eb084 found)");
-        else NXLOG_W(kTag, "frame-rate fixes: no f_11eb084 in this build (main.sites midhook 0x71011eb084): the cutscene quake runs every frame");
+        if (fn) NXLOG_I(kTag, "frame-rate fixes: the cutscene quake runs on 30 Hz ticks (f_%x found)", kQuakeEnd);
+        else NXLOG_W(kTag, "frame-rate fixes: no f_%x in this build (main.sites midhook 0x%llx): the cutscene quake runs every frame", kQuakeEnd,
+                     static_cast<unsigned long long>(s.base + kQuakeEnd));
     }
     if (qs < 0) return 0;
     s.quake_rest.load(std::memory_order_relaxed)(c);          // the function from the block's end, as when the block has nothing to do; it returns from the function
@@ -422,7 +439,9 @@ uint32_t parse_skip(const std::string& list) {
 // no cry (at 120 a quarter). The callback is only ever called through its std::function, so it is wrapped through the function table
 // (no hook site needed): the step it reads is divided by s for the call (the 30 fps step for the same clock speed) and put back after.
 // Checked on a PC at 120 fps: the cry is asked for at t = 0.968, as at 30. [fefw] diag_voice (off) logs each death's first wait and how it ended.
-constexpr uint32_t kDieCb = 0x1085350, kVoiceBusy = 0x100100, kUnitTableGot = 0x216b488;
+const auto& kDieCb = g_build.frame.kDieCb;
+const auto& kVoiceBusy = g_build.frame.kVoiceBusy;
+const auto& kUnitTableGot = g_build.frame.kUnitTableGot;
 GuestFn g_die_cb_orig = nullptr;
 bool g_voice_log = false;
 std::atomic<bool> g_die_cb_tried{false};
@@ -501,7 +520,7 @@ void die_cb_try_install() {
 // table: between 30 Hz steps it is not called at all, and on a step it is called with the clock frames since the last one
 // ([+0x48] + 0x68, frames of 1/59.94 s; put back after the call), so every skeleton is called once per 30 Hz step, as at 30 fps.
 // Checked on a PC at 60 fps (Fortuna's lines). Group anim: off with the frame-rate fixes, and with [fefw] frame_fixes_skip = anim.
-constexpr uint32_t kSpineManager = 0x1940d60;
+const auto& kSpineManager = g_build.frame.kSpineManager;
 GuestFn g_spine_orig = nullptr;
 std::mutex g_spine_mu;
 std::unordered_map<uint64_t, float> g_spine_acc;   // manager -> clock frames since its last 30 Hz step; under g_spine_mu
@@ -546,7 +565,7 @@ void spine_mgr_wrap(::Ctx* c) {
 // The in-between `AnimationState::update(0.0001)` with no apply, which caused #205's half-closed lids, is no longer made. Head and body
 // curves move smoothly at 60 and 120; blinks and mouth shapes are image swaps and look the same. Calls with less than 1 ms of time (a
 // paused clock's 0, the manager's own 0.0001 for a new skeleton) are left to the game's own path, as at 30 fps; no frame is that short.
-constexpr uint32_t kSpinePose = 0x1947e20;
+const auto& kSpinePose = g_build.frame.kSpinePose;
 void hook_spine_pose(::Ctx* c, uint64_t, void*) {
     State& s = st();
     const float nominal = c->v[8].f[0];
@@ -591,10 +610,11 @@ void frame_install(uint64_t base) {
     size_t n = 0;
     if (s.portrait_smooth) {
         n += hook_add_inline(base + kSpinePose, &hook_spine_pose) ? 1 : 0;
-        NXLOG_I(kTag, "[fefw] portrait_smooth = 1: talk portraits (Spine) posed every frame once the site 0x1947e20 (main.sites) runs; "
-                      "the line 'portrait_smooth: 1 portrait poses' confirms it, without it they stay at 30 Hz steps");
+        NXLOG_I(kTag, "[fefw] portrait_smooth = 1: talk portraits (Spine) posed every frame once the site 0x%x (main.sites) runs; "
+                      "the line 'portrait_smooth: 1 portrait poses' confirms it, without it they stay at 30 Hz steps", kSpinePose);
     }
-    for (const MovkSite& m : kMovk) n += hook_add_inline(base + m.off + 4, &hook_movk, const_cast<MovkSite*>(&m)) ? 1 : 0;
+    for (size_t i = 0; i < sizeof(kMovk) / sizeof(kMovk[0]); ++i)
+        n += hook_add_inline(base + kMovkOffs[i] + 4, &hook_movk, const_cast<MovkSite*>(&kMovk[i])) ? 1 : 0;
     struct { uint32_t off; InlineHookFn fn; } const items[] = {
         {kClothPhase, hook_cloth_phase}, {kClothBlend, hook_cloth_blend}, {kClothDamp, hook_cloth_damp}, {kClothWind, hook_cloth_wind},
         {kClothPull, hook_cloth_pull}, {kIllusion, hook_illusion}, {kLookAt, hook_look_at}, {kMapAngle, hook_map_angle},

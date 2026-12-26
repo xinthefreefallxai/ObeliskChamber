@@ -28,6 +28,8 @@ typedef struct FefwRtModules {
     const struct NxModule *rtld, *main, *sdk, *subsdk0, *subsdk1, *subsdk2;
     const uint32_t *rtld_abi, *main_abi, *sdk_abi, *subsdk0_abi, *subsdk1_abi, *subsdk2_abi;
     uint32_t cpu_needs;    // FEFW_CPU_* of the build (FEFW_CPU_NEEDS_FMA_BUILD when an older stub left it out)
+    const char* main_build;   // main's build ID the game code was lifted from (40 upper-case hex digits; an older stub leaves it out):
+                              // fefw_rt.dll refuses to start another main with it
 } FefwRtModules;
 
 int fefw_rt_main(int argc, char** argv, const FefwRtModules* mods);

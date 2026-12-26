@@ -116,6 +116,18 @@ uint32_t crash_exceptions_reported();
 // thread, handled by the crash handler's report, then _exit(fallback_exit_code) when nothing ended the process. Does not return.
 [[noreturn]] void crash_raise_guest(uint32_t code, uint32_t fallback_exit_code);
 
+// ---- minidumps ([diag] minidump, src/diag/minidump.cpp) ----------------------------------------------------------------
+// [diag] minidump = small (default off): the crash handler and the freeze watchdog also write a Windows minidump beside their report.
+// Read once; the first call logs the "on" line (crash_install calls it at start).
+bool minidump_enabled();
+// The dump path without ".dmp": report_path without its extension, or, when report_path is empty, the exe path without its extension
+// followed by exe_suffix ("_crash", "_freeze").
+std::string minidump_base(const std::string& report_path, const char* exe_suffix);
+// Writes <base>.dmp (earlier ones move to <base>.1.dmp and <base>.2.dmp) from a helper thread, waiting up to 15 s. exception_pointers
+// (EXCEPTION_POINTERS*) and tid name the faulting thread; null and 0 for a freeze. Logs the outcome under log_tag. Does nothing when the
+// switch is off or another dump is being written. True when a dump was written.
+bool minidump_write(const char* base, void* exception_pointers, unsigned long tid, const char* log_tag);
+
 // ---- sampling profiler (S34) -----------------------------------------------------------------------------------------
 // `[prof] sample_hz` > 0 starts a thread that samples every registered thread's host stack, weighted by the CPU cycles the thread used; the
 // folded stacks are written at shutdown to `[prof] sample_out`. The label (a scene name set by the test script) is the first field of each stack.

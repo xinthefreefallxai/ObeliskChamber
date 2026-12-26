@@ -271,6 +271,18 @@ endif()
 # fefw_hle.cpp's culling tests follow the lifted code's fused multiply-adds: the lifted libraries of this build are compiled with -mfma
 # (recomp/games/fefw/CMakeLists.txt), so this file is too; without it each of them would be a call into the CRT's fmaf.
 set_source_files_properties(src/fefw_hle.cpp PROPERTIES COMPILE_OPTIONS "-mfma")
+# fefw_hle.cpp's addresses of main are those of the build the libraries were lifted from (src/fefw_hle_build.h): its build ID, which the
+# lift writes beside them (recomp/games/fefw/CMakeLists.txt). Libraries lifted before that file existed are update 131072's.
+set(FEFW_MAIN_BUILD "DB93B0125F4850601D61C3EDDE012F8EB2ECFE77")
+if(EXISTS "${FEFW_LIB_DIR}/main.build")
+    file(STRINGS "${FEFW_LIB_DIR}/main.build" FEFW_MAIN_BUILD LIMIT_COUNT 1)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${FEFW_LIB_DIR}/main.build")
+else()
+    message(WARNING "fefw: no ${FEFW_LIB_DIR}/main.build (libraries lifted before it existed, or not lifted yet): fefw_hle.cpp takes update "
+                    "131072's addresses. Configure again after a lift of another build.")
+endif()
+# on the whole target: fefw_main.cpp reads kMainBuild from the same header, to refuse another build's main at start-up
+target_compile_definitions(fefw PRIVATE "FEFW_BUILD_${FEFW_MAIN_BUILD}")
 # The target and this folder keep the name fefw (build scripts and build folders point at them); the program is ObeliskChamber.exe.
 set_target_properties(fefw PROPERTIES OUTPUT_NAME "ObeliskChamber")
 target_include_directories(fefw PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

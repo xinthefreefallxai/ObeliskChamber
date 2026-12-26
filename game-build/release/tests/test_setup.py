@@ -240,6 +240,19 @@ class DumpTests(unittest.TestCase):
         c, _ = S.scan_dump(self.tmp, GOOD, 'update 131072')
         self.assertEqual((c['kind'], c['version']), ('update', '131072'))
 
+    def test_every_build_of_dump_hashes_is_accepted(self):
+        ids, names = S.supported_builds()
+        self.assertGreaterEqual(len(ids), 2)
+        for b in ids:
+            self.mk('updates', b[:4], bid=b)
+            c, _ = S.scan_dump(self.tmp, ids, names)
+            self.assertEqual(c['version'], b[:4])
+            shutil.rmtree(os.path.join(self.tmp, 'updates'))
+        self.mk(bid=OTHER)
+        with self.assertRaises(S.Fail) as cm:
+            S.scan_dump(self.tmp, ids, names)
+        self.assertIn(names, str(cm.exception))
+
     def test_version_order_is_numeric_and_descending(self):
         self.assertEqual(sorted(['9', '131072', 'b', '10', 'a'], key=S.version_key), ['131072', '10', '9', 'b', 'a'])
 

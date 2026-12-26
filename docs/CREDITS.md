@@ -136,9 +136,18 @@ The idea and its findings; our own code, written here.
 - metrist38's **fefw-recomp**: the Steam Deck, integrated-GPU and Proton fixes and two texture fixes of 0.3.5 (#307); the launcher's
   mod manager, installer and mod browser (their #272, #273, #275, #286, #287, #289, #291); the RomFS check, the texture leak fix,
   Windows N support, the out-of-memory report, small fixes and native culling on by default (0.3.4).
-- **EmblemWeave** by XiØN: mod API version 6's `get_interface`; and EmblemWeave PR #146 by moistman7: the build's transcoder check.
+- **EmblemWeave** by XiØN: mod API version 6's `get_interface`; mod API version 7's on-screen notices and the shared `nxp.host`, `nxp.notice`, `nxp.input`, `nxp.capture`, `nxp.render` and `nxp.graphics` interfaces (EmblemWeave 2edf96c, GPL-3.0-or-later); and EmblemWeave PR #146 by moistman7: the build's transcoder check.
 - **Eden** (GPL-3.0): how unmapped memory, RomFS clashes and code patches are handled.
+- **Eden** and **Eglantine** (GPL-3.0-or-later): how mods are loaded, read and matched for the emulator mod parity work (code
+  patch rules, RomFS patches, add-on mods, the module layout and the SD card); behaviour only, no code taken.
+- **sigmabeta** (Eder Bastos, their #384, brought in as #409): the FSR 4 device features on RDNA 4 and the residency feedback barrier.
+- **Ryujinx** TextureScaling: the idea behind host-side dynamic resolution (`[nvn] dynres_host`).
 - **TCMalloc**: the design idea behind the small-allocation slots (no code).
+- **xc2-recomp** (PR 215): lifting only the functions a mod changes into a DLL that is swapped in at game start; **N64: Recompiled**
+  (N64ModernRuntime): jumping over a compiled function's start; **MinHook**: jump blocks near the code. The ideas behind mod swap
+  (`"mod_swap"` in `build_options.json`), no code.
+- The **Super Ultrawide 32:9** mod for this game (no licence stated, so ideas only): moving the HUD's panes where their global matrix is
+  built (`[fefw] ultrawide_hud`), and a checklist of ultrawide places to look at. No code or tables taken.
 - The Intel players on issue #81, whose logs and test runs made the Intel fixes possible.
 - **Mi-Kel** ([EmblemWeave #71](https://github.com/XiONDiGiTaL/EmblemWeave/pull/71)): the code mods' panels (the Mods window on
   F8 and the menu's Mods tab, `add_panel`, `panel_visible`, the `NxModUi` widgets). Ported from that pull request (GPL-3.0, as here)
@@ -183,8 +192,12 @@ The idea and its findings; our own code, written here.
   (MIT or public domain), ISPC (BSD-3-Clause).
 - AMD FidelityFX / FSR SDK headers (MIT), NVIDIA Image Scaling (MIT), NVIDIA Streamline headers (MIT). No AMD or NVIDIA binaries
   are included; FSR and DLSS files are not distributed.
+- [Recomp Achievements](https://github.com/elripalda/RecompAchievements) by Ripalda (its own licence, which lets open-source games use it
+  under theirs), with [rcheevos](https://github.com/RetroAchievements/rcheevos) and cJSON inside it (MIT): RecompLauncher achievements.
 - [RenHDrum](https://github.com/trzz1214/RenHDrum) (MIT or Apache-2.0): the DualSense haptics library (`renhdrum.dll`).
 - [Kenney input prompts](https://kenney.nl/assets/input-prompts) (CC0), DejaVu fonts, [Tauri](https://tauri.app), [Lucide](https://lucide.dev) icons (ISC).
+- [Trinity](https://github.com/XiONDiGiTaL/Trinity) (XiØN, MIT): the launcher's Trinity page and the bundled Trinity Core, the shared
+  plugin layer for EmblemWeave, fefw-recomp and ObeliskChamber (`launcher/src/trinity/`, `plugins/TrinityCore/`).
 
 Licence texts: `runtime/THIRD_PARTY_NOTICES.md`, `recomp/THIRD_PARTY.md`, `tools/*/licenses/`, `tools/textures/THIRD_PARTY.md` and the
 licence files inside `runtime/third_party/`. All of these licences are compatible with the GPL-3.0 this project is released under.

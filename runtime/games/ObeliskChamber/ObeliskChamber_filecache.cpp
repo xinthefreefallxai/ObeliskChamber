@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Fortune's Weave: the game's file cache. Offsets are in main of update 131072 (claude/Memory_Game_Heaps_And_How_Others_Do_It_2026-11-22.md).
+// Fortune's Weave: the game's file cache. Offsets in comments are main of update 131072, 1.2.0's in ObeliskChamber_build.h
+// (claude/Memory_Game_Heaps_And_How_Others_Do_It_2026-11-22.md).
 //
 // The game's memory set-up (0x651d80) sizes its heaps from a table at 0x21a6778 of 32-byte entries {name, flag, size, create}; the File entry's
 // size (0x21a67a8) is "the rest" of the budget (min(available - 128 MiB, 8664 MiB) - 3896 MiB = 4768 MiB on the PC, as on a console). It is not a
@@ -12,6 +13,7 @@
 //                                     it checks its room (the nine readers in 0x632000..0x658000), so the new budget holds from then on; the
 //                                     other heaps keep their sizes)
 #include "ObeliskChamber_game.h"
+#include "ObeliskChamber_build.h"
 
 #include <algorithm>
 #include <atomic>
@@ -30,12 +32,12 @@ namespace nxrt::games::ObeliskChamber {
 namespace {
 
 constexpr const char* kTag = "fefw.filecache";
-constexpr uint64_t kFileBudget = 0x21a67a8;     // u64: the File entry's size in the heap table, written by the set-up
+const auto& kFileBudget = g_build.filecache.kFileBudget;   // u64: the File entry's size in the heap table, written by the set-up
 constexpr uint64_t kTableDefault = 4000ull << 20;   // the File entry in the file, before the set-up
-constexpr uint64_t kFileUsed = 0x2206790;       // u64: bytes the file cache holds (GetSizeOf of each block)
-constexpr uint64_t kBudgetStore = 0x651fcc;     // `str x8, [x21, #0x28]` (x21 = table + 8): the computed File budget is stored
+const auto& kFileUsed = g_build.filecache.kFileUsed;   // u64: bytes the file cache holds (GetSizeOf of each block)
+const auto& kBudgetStore = g_build.filecache.kBudgetStore;   // `str x8, [x21, #0x28]` (x21 = table + 8): the computed File budget is stored
 constexpr uint32_t kBudgetStoreWord = 0xf90016a8u;   // checked: the table and the code are this build's
-constexpr uint64_t kUsedAdd = 0x657378;         // `ldaddal x0, x9, [x8]` on kFileUsed in the allocation wrapper
+const auto& kUsedAdd = g_build.filecache.kUsedAdd;   // `ldaddal x0, x9, [x8]` on kFileUsed in the allocation wrapper
 constexpr uint32_t kUsedAddWord = 0xf8e00109u;
 
 struct State {
@@ -75,7 +77,7 @@ void cache_thread(int period_s) {
         uint32_t a = 0, b = 0;
         if (mem::is_mapped(s.base + kUsedAdd, 4)) std::memcpy(&a, reinterpret_cast<const void*>(s.base + kUsedAdd), 4);
         if (mem::is_mapped(s.base + kBudgetStore, 4)) std::memcpy(&b, reinterpret_cast<const void*>(s.base + kBudgetStore), 4);
-        NXLOG_W(kTag, "main's code is not update 131072's at the file cache counter (0x%08x) or the budget store (0x%08x): no file cache lines, "
+        NXLOG_W(kTag, "main's code is not the expected one at the file cache counter (0x%08x) or the budget store (0x%08x): no file cache lines, "
                 "[fefw] file_cache_mb ignored", a, b);
         return;
     }

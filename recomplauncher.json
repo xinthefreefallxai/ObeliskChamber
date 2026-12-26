@@ -20,7 +20,7 @@
     {
       "id": "game",
       "role": "game",
-      "label": "Your own decrypted dump of Fire Emblem: Fortune's Weave (Nintendo Switch 2) at update 131072: its .nup package, or the folder that has exefs and romfs directly in it (for a dump kept as base/ and updates/, pick the .nup instead). Optional DLC goes in a dlc folder inside that folder. A folder dump stays where it is and the game reads it while you play, so keep it there.",
+      "label": "Your own decrypted dump of Fire Emblem: Fortune's Weave (Nintendo Switch 2) at update 131072 or 1.2.0: its .nup package, or the folder that has exefs and romfs directly in it (for a dump kept as base/ and updates/, pick the .nup instead). Optional DLC goes in a dlc folder inside that folder. A folder dump stays where it is and the game reads it while you play, so keep it there.",
       "formats": [
         {
           "type": "file",
@@ -31,10 +31,7 @@
         {
           "type": "folder"
         }
-      ],
-      "check": {
-        "nup_build_id": "db93b0125f4850601d61c3edde012f8eb2ecfe77"
-      }
+      ]
     }
   ],
   "prepare": {
@@ -61,10 +58,14 @@
     ]
   },
   "saves": [
+    "{install}/save-131072",
     "{install}/save"
   ],
   "folders": {
     "saves": [
+      {
+        "path": "{install}/save-131072"
+      },
       {
         "path": "{install}/save"
       }
@@ -77,6 +78,9 @@
     "mods": [
       {
         "path": "{install}/mods"
+      },
+      {
+        "path": "{install}/mods-131072"
       }
     ]
   },
@@ -111,7 +115,7 @@
     {
       "id": "preset",
       "label": "Graphics preset",
-      "help": "Sets render scale, shadow map size, quality and the four detail settings together. Medium is the console's picture. Output resolution and the upscaler are not changed.",
+      "help": "Sets render scale, shadow map size, quality and the four detail settings together. Medium is the console's picture; Handheld is for handheld PCs. Output resolution and the upscaler are not changed.",
       "group": "Picture",
       "defaults": {
         "fefw/render_ratio": "0",
@@ -136,6 +140,18 @@
           }
         },
         {
+          "label": "Handheld",
+          "set": {
+            "fefw/render_ratio": "handheld",
+            "fefw/shadow_size": "0",
+            "fefw/quality": "handheld",
+            "fefw/reflections": "reduced",
+            "fefw/ambient_occlusion": "0",
+            "fefw/crowd_detail": "full",
+            "fefw/scenery_detail": "reduced"
+          }
+        },
+        {
           "label": "Medium (console)",
           "set": {
             "fefw/render_ratio": "0",
@@ -151,7 +167,7 @@
           "label": "High",
           "set": {
             "fefw/render_ratio": "0.67",
-            "fefw/shadow_size": "4096",
+            "fefw/shadow_size": "2048",
             "fefw/quality": "docked",
             "fefw/reflections": "full",
             "fefw/ambient_occlusion": "1",
@@ -163,7 +179,7 @@
           "label": "Ultra",
           "set": {
             "fefw/render_ratio": "1.0",
-            "fefw/shadow_size": "8192",
+            "fefw/shadow_size": "2048",
             "fefw/quality": "docked",
             "fefw/reflections": "full",
             "fefw/ambient_occlusion": "1",
@@ -176,12 +192,18 @@
     {
       "id": "output",
       "label": "Output resolution",
-      "help": "The size the game draws its picture, menus and effects at, not the size of the window. For an ultrawide monitor pick its size and keep Ultrawide on Auto. Applies at the next start.",
+      "help": "The size the game draws its picture, menus and effects at, not the size of the window. Screen resolution follows the display the game starts on, ultrawide too (keep Ultrawide on Auto). Applies at the next start.",
       "group": "Picture",
       "defaults": {
         "fefw/output": "console"
       },
       "choices": [
+        {
+          "label": "Screen resolution",
+          "set": {
+            "fefw/output": "screen"
+          }
+        },
         {
           "label": "Console (docked 1440p)",
           "set": {
@@ -334,6 +356,12 @@
           "label": "100% (native, sharpest)",
           "set": {
             "fefw/render_ratio": "1.0"
+          }
+        },
+        {
+          "label": "Handheld (540p, at least 50%)",
+          "set": {
+            "fefw/render_ratio": "handheld"
           }
         }
       ]

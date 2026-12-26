@@ -7,6 +7,7 @@ A case or an A/B side names a build as "build:<name>"; anything else is a path t
 """
 import datetime
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -22,6 +23,18 @@ def git_commit(repo=REPO):
         return subprocess.run(['git', '-C', repo, 'rev-parse', '--short=10', 'HEAD'], capture_output=True, text=True,
                               timeout=30).stdout.strip()
     except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def file_sha256(path):
+    """The first 16 hex digits of a file's SHA-256, or '' when it can't be read (a path that is a name, a missing file)."""
+    try:
+        h = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for blk in iter(lambda: f.read(1 << 20), b''):
+                h.update(blk)
+        return h.hexdigest()[:16]
+    except OSError:
         return ''
 
 

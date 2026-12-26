@@ -128,6 +128,8 @@ uint64_t language_code_u64(Language l);  // the same string as the little-endian
 // The host folder game data is served from ([fs] romfs, default "game/romfs" relative to the working directory, resolved at first
 // use) and the folder save data lives in ([fs] save_dir, default %APPDATA%\<game save folder>\save, nxrt/game.h).
 std::string romfs_dir();
+// [fs] romfs_patch: an update's RomFS of only the files it changed or added, laid over romfs_dir() (fs.cpp rom_image); "" when none
+std::string romfs_patch_dir();
 // [fs] prescan (C1): start reading the RomFS folder and the RomFS mods' folders on a background thread (services/fs.cpp). Once [fs] romfs
 // is final; a no-op after the first call or with prescan = false.
 void start_romfs_prescan();
@@ -143,11 +145,15 @@ bool read_romfs_file(const std::string& path, std::vector<uint8_t>& out, uint64_
 struct ModInfo {
     std::string name;    // path below the mods folder, '/'-separated
     std::string dir;     // the mod's host folder (UTF-8)
-    bool has_romfs = false, has_exefs = false;
+    bool has_romfs = false, has_exefs = false;   // has_romfs: romfs/, romfslite/ or romfs_ext/ (the data part, switched as one)
+    bool has_romfslite = false, has_romfs_ext = false;
     bool romfs_on = true, exefs_on = true;
     bool exefs_patches = false;   // exefs/ or a folder in it holds .ips / .ips32 / .pchtxt patches (applied by Set up, not at start)
+    uint64_t title = 0;   // the 16-hex-digit title folder the mod sits under (mods/<id>/..., mods/contents/<id>/...), 0 when none
 };
-std::vector<ModInfo> mods_list();
+// The game's mods. With an add-on content (DLC) data id: also those under a folder named by that data id (mods/<data id>/<name>/,
+// mods/contents/<data id>/<name>/), marked by ModInfo::title; fs.cpp aoc_image lays only those over that DLC's files, as Eden does.
+std::vector<ModInfo> mods_list(uint64_t aoc_id = 0);
 // Whether an exefs/ folder (UTF-8) holds patch files Set up applies: .ips, .ips32 or .pchtxt, in it or in a folder below it (not one
 // whose name starts with '.'), as fefw_build.py exefs_files and EmblemWeave's patches.rs find them.
 bool exefs_patch_files(const std::string& exefs_dir);

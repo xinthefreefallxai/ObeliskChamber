@@ -19,6 +19,7 @@
 #include <immintrin.h>
 #endif
 #include <nxrecomp/ctx.h>
+#include "fefw_hle_build.h"   // the addresses of main for the build being compiled
 #include "zstd.h"
 
 namespace {
@@ -509,11 +510,11 @@ using cu8 = const volatile uint8_t;
 template <class T> inline T gld(uint64_t a) { T v; memcpy(&v, reinterpret_cast<const void*>(a), sizeof v); return v; }
 template <class T> inline void gst(uint64_t a, T v) { memcpy(reinterpret_cast<void*>(a), &v, sizeof v); }
 
-constexpr uint64_t kCullTypeKey = 0x710223e038ull;      // the game's static culler type key (pointer) and, 16 bytes on, its init guard
-constexpr uint64_t kCullTypeGuard = 0x710223e048ull;
-constexpr uint64_t kCullPartsMin = 0x71021a7538ull;     // float: the half-extent below which an object skips part selection
-constexpr uint64_t kPickParts = 0x7101977f90ull;        // part selection (records, part count), lifted
-constexpr uint64_t kZeroFill = 0x7101a43dd0ull;         // the game's memset
+constexpr uint64_t kCullTypeKey = fefw_build::kCullTypeKey;      // the game's static culler type key (pointer) and, 16 bytes on, its init guard
+constexpr uint64_t kCullTypeGuard = fefw_build::kCullTypeGuard;
+constexpr uint64_t kCullPartsMin = fefw_build::kCullPartsMin;     // float: the half-extent below which an object skips part selection
+constexpr uint64_t kPickParts = fefw_build::kPickParts;        // part selection (records, part count), lifted
+constexpr uint64_t kZeroFill = fefw_build::kZeroFill;         // the game's memset
 
 inline void guest_call(Ctx* c, uint64_t fn) {
     c->x[8] = fn;
@@ -695,10 +696,10 @@ constexpr PassInfo kPassA = {0x260, 0x278, 0x11, 4 * 8}, kPassB = {0x280, 0x298,
 constexpr uint64_t kRemoveSlot = 9 * 8;                  // called on every component when the object is being removed
 constexpr int kStateRunning = 2, kStateRemoving = 3;     // states 1 and 3 stop the parent chain
 
-constexpr uint64_t kObjUpdateCommon = 0x7100a9da20ull;   // the object's own update, run before its components in passes A and B
-constexpr uint64_t kObjUpdateB = 0x7100a9e1e0ull;        // pass B's extra step
-constexpr uint64_t kObjQueueRemoval = 0x7100a9a4e0ull;   // (manager, object)
-constexpr uint64_t kRemovalLock = 0x71021a7560ull, kLock = 0x7101a41ed0ull, kUnlock = 0x7101a41ee0ull;
+constexpr uint64_t kObjUpdateCommon = fefw_build::kObjUpdateCommon;   // the object's own update, run before its components in passes A and B
+constexpr uint64_t kObjUpdateB = fefw_build::kObjUpdateB;        // pass B's extra step
+constexpr uint64_t kObjQueueRemoval = fefw_build::kObjQueueRemoval;   // (manager, object)
+constexpr uint64_t kRemovalLock = fefw_build::kRemovalLock, kLock = fefw_build::kLock, kUnlock = fefw_build::kUnlock;
 
 int object_passes_mode() {
     static int mode = -1;
@@ -1127,7 +1128,7 @@ int lod_pick_mode() {
     return v;
 }
 
-constexpr uint64_t kLodModels = 0x71021703f0ull;   // the address of the pointer to the models' LOD records (112 bytes each)
+constexpr uint64_t kLodModels = fefw_build::kLodModels;   // the address of the pointer to the models' LOD records (112 bytes each)
 
 [[noreturn]] void lod_unknown(const char* what, uint32_t v) {
     fprintf(stderr, "fefw_hle: LOD level pick: unknown %s %u (the game aborts here too)\n", what, v);
@@ -1374,7 +1375,7 @@ int g3d_euler_mode() {
     return v;
 }
 
-constexpr uint64_t kG3dCosTable = 0x710216a1c8ull, kG3dSinTable = 0x710216a1d0ull;   // addresses of the pointers to the two tables
+constexpr uint64_t kG3dCosTable = fefw_build::kG3dCosTable, kG3dSinTable = fefw_build::kG3dSinTable;   // addresses of the pointers to the two tables
 
 // FRINTN on four lanes (to nearest, ties to even; NaN stays NaN).
 inline __m128 v_rint(__m128 x) {
@@ -1759,7 +1760,7 @@ int job_groups_mode() {   // 2 (one component per claim) by default since 0.4.1;
 }
 int job_stats_mode() { static int m = -1; return job_groups_mode() ? env_mode("FEFW_HLE_JOB_STATS", &m) : 0; }
 
-constexpr uint64_t kJobContextRef = 0x7102170440ull;   // GOT slot holding the address of g_job_context (a pointer to the JobContext)
+constexpr uint64_t kJobContextRef = fefw_build::kJobContextRef;   // GOT slot holding the address of g_job_context (a pointer to the JobContext)
 
 inline uint64_t now_ns() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -1975,10 +1976,10 @@ int32_t pos3d_camera_age() {
     return t == 0 ? -1 : static_cast<int32_t>(std::min<int64_t>(now - t, INT32_MAX));
 }
 
-constexpr uint64_t kWaveSoundVtable = 0x7101fbced8ull;
-constexpr uint64_t kSequenceSoundVtable = 0x7101fbc3f0ull;
-constexpr uint64_t kStreamSoundVtable = 0x7101fbc848ull;
-constexpr uint64_t kSound3DManagerAmbientUpdate = 0x7100277f50ull;
+constexpr uint64_t kWaveSoundVtable = fefw_build::kWaveSoundVtable;
+constexpr uint64_t kSequenceSoundVtable = fefw_build::kSequenceSoundVtable;
+constexpr uint64_t kStreamSoundVtable = fefw_build::kStreamSoundVtable;
+constexpr uint64_t kSound3DManagerAmbientUpdate = fefw_build::kSound3DManagerAmbientUpdate;
 
 // Each renderer voice of one atk Voice (1 or 2 channels), with the sound's listener-space position.
 void pos3d_voice(uint64_t voice, const float* l, uint32_t kind) {

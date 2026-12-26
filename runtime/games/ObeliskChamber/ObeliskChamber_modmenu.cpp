@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "ObeliskChamber_game.h"
+#include "ObeliskChamber_build.h"
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
@@ -28,7 +29,9 @@
 namespace nxrt::games::ObeliskChamber {
 namespace {
 constexpr const char* kTag = "fefw.modmenu";
-constexpr uint64_t kVtShop = 0x20c46d8, kGetText = 0x1718dc0, kShopA = 0x16d7330;
+const auto& kVtShop = g_build.modmenu.kVtShop;
+const auto& kGetText = g_build.modmenu.kGetText;
+const auto& kShopA = g_build.modmenu.kShopA;
 constexpr int kSlotText = 2, kSlotACall = 25;
 constexpr uint32_t kOpened = 9, kRefused = 1, kRedraw = 13, kNothing = 0;
 const char kLabel[] = "DLC / Mods";

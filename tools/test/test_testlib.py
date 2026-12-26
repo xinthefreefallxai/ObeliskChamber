@@ -464,6 +464,30 @@ class Combine(unittest.TestCase):
         self.assertEqual(testrun.combine_batches([self.b('too few runs'), self.b('gain')])[0], 'too few runs')
         self.assertEqual(testrun.combine_batches([self.b('no runs'), self.b('gain')])[0], 'invalid batch')
 
+    def test_unchecked_pictures_and_identity(self):
+        import testrun
+        a = self.b('gain')
+        a[0]['head']['pictures'] = 'NOT CHECKED: no screenshots from either side'
+        self.assertEqual(testrun.combine_batches([a, self.b('gain', 'desktop')])[0], 'pictures not checked')
+        c, d = self.b('gain'), self.b('gain')
+        c[0]['head']['identity'] = {'exe_a_sha': '1', 'exe_b_sha': '2'}
+        d[0]['head']['identity'] = {'exe_a_sha': '1', 'exe_b_sha': '3'}
+        self.assertEqual(testrun.combine_batches([c, d])[0], 'unlike batches')   # same PC, another exe
+        e, f = self.b('gain', 'desktop'), self.b('gain', 'laptop')
+        e[0]['head']['identity'] = {'exe_a_sha': '1', 'exe_b_sha': '2'}
+        f[0]['head']['identity'] = {'exe_a_sha': '5', 'exe_b_sha': '6'}   # each PC builds its own exe
+        self.assertEqual(testrun.combine_batches([e, f])[0], 'merges on a clear gain')
+        g = self.b('noise')
+        g[0]['head']['pictures'] = 'NOT CHECKED: x'
+        self.assertEqual(testrun.combine_batches([g, self.b('noise', 'desktop')])[0], 'no merge')
+        h = self.b('gain')
+        h[0]['head']['truncated_scenes'] = ['on walk']
+        self.assertEqual(testrun.combine_batches([h, self.b('gain', 'desktop')])[0], 'scene truncated')
+
+    def test_verdict_names_unchecked_pictures(self):
+        word, reasons = abstats.verdict([], None, 'neither side has screenshots')
+        self.assertTrue(any('PICTURES NOT CHECKED' in r for r in reasons))
+
     def test_sandbox_controls_copy(self):
         import tempfile
         from testlib import sandbox
@@ -489,6 +513,36 @@ class Combine(unittest.TestCase):
         self.assertIn('vsync = 0', text)
         with open(os.path.join(run, 'controls.ini')) as f:
             self.assertIn('menu_cursor = 1', f.read())
+        shutil.rmtree(d)
+
+    def test_sandbox_saves_follow_the_version(self):
+        import tempfile
+        from testlib import sandbox
+        d = tempfile.mkdtemp()
+        run = os.path.join(d, 'run')
+        os.makedirs(os.path.join(run, 'exefs'))
+        with open(os.path.join(run, 'ObeliskChamber.ini'), 'w') as f:
+            f.write('[fs]\nexefs = exefs\n')
+        os.makedirs(os.path.join(d, 'saves', 'account'))
+        with open(os.path.join(d, 'saves', 'account', 'a.meta'), 'w') as f:
+            f.write('x')
+        cfg = {'base_ini': os.path.join(run, 'ObeliskChamber.ini'), 'saves': os.path.join(d, 'saves'), 'run_dir': run}
+        h = bytearray(0x60)
+        h[:4] = b'NSO0'
+        h[0x40:0x54] = bytes.fromhex(sandbox.BUILD_131072)
+        with open(os.path.join(run, 'exefs', 'main'), 'wb') as f:
+            f.write(h)
+        _, save = sandbox.make(cfg, os.path.join(d, 'case'))    # 131072: the test saves in save-131072, the game is given save
+        self.assertTrue(os.path.isfile(os.path.join(save + '-131072', 'account', 'a.meta')))
+        self.assertFalse(os.path.exists(save))
+        self.assertTrue(os.path.isfile(save + sandbox.LAYOUT_MARKER))  # marked: the game moves nothing
+        h[0x40] = 0                                             # the newest update (or unknown): save itself
+        with open(os.path.join(run, 'exefs', 'main'), 'wb') as f:
+            f.write(h)
+        _, save = sandbox.make(cfg, os.path.join(d, 'case'))
+        self.assertTrue(os.path.isfile(os.path.join(save, 'account', 'a.meta')))
+        self.assertFalse(os.path.exists(save + '-131072'))
+        self.assertEqual(list(sandbox.snapshot(save)), ['account/a.meta'])
         shutil.rmtree(d)
 
     def test_too_few_runs(self):

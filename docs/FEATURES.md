@@ -32,7 +32,7 @@ still here: see [what Goldoire's fefw-recomp gives players](CREDITS.md#the-origi
   and the render thread's Vulkan calls run on a worker (much of it from Stephen Jayakar's fork, see [CREDITS.md](CREDITS.md)).
 
 ### Picture
-- **Graphics presets** (Low / Medium / High / Ultra) in the launcher, the F1 menu and Recomp Options, including the game's own
+- **Graphics presets** (Low / Handheld / Medium / High / Ultra) in the launcher, the F1 menu and Recomp Options, including the game's own
   reflections, ambient occlusion, crowd and scenery detail.
 - **The game's own HDR picture** (`[hdr] mode = native`): its 10-bit frames go to an HDR display unchanged. In the runtime's own
   HDR mode (`on` / `auto`), the game's tone curve can be extended to your display's peak instead (`[hdr] gt_tonemap`).
@@ -40,13 +40,16 @@ still here: see [what Goldoire's fefw-recomp gives players](CREDITS.md#the-origi
   shape, and the world map's dots and routes staying on the map.
 - **DLSS writes straight into the game's output**, a DLSS model choice that applies live, and dynamic resolution that lowers the
   render size only where it gains frame rate.
+- A **screenshot key** (F12; on or off in F1 > Display, another key in `controls.ini`): pictures go to the `screenshots` folder next to the game.
 - A **Handheld** quality choice beside Docked, stereo or 5.1 sound, and fixes for **Intel GPUs**, and for **Steam Deck** and
   other integrated GPUs (from metrist38's fefw-recomp; not tested on our side).
 
 ### Modding
 - Emulator-style **code patches** (`.ips`, IPS32, `.pchtxt`, including code caves) are built into the game at Set up.
 - **DLL mods** can add hook sites of their own, give the game functions to call, edit data files as they load, and show list
-  screens and panels in the game's style. The mod interface (version 6) is shared with EmblemWeave, so a mod's panel works in both.
+  screens and panels in the game's style. The mod interface (version 7) is shared with EmblemWeave and Trinity's plugin layer, so a
+  mod's panel works in both games' ports. Code mods can also show short on-screen messages, take the controls for their own
+  screen, save a screenshot and set the picture controls.
 - The launcher's mod installer keeps every file a mod brings, and offers a mod's optional variants.
 
 ### Launcher
@@ -79,7 +82,7 @@ Release by release: [docs/releases](releases) (0.3.0 onwards; earlier notes are 
 - **DLC / Mods** on the title screen: every mod listed on a RomFS tab and an ExeFS tab, switched on or off there
 
 **Picture and performance**
-- **Graphics presets** (Low / Medium / High / Ultra) in the launcher, the F1 menu and Recomp Options. Low also turns down the game's
+- **Graphics presets** (Low / Handheld / Medium / High / Ultra) in the launcher, the F1 menu and Recomp Options. Low also turns down the game's
   own reflections, ambient occlusion, crowd and scenery detail (`[fefw] reflections`, `ambient_occlusion`, `crowd_detail`,
   `scenery_detail`), which edit the game's graphics settings files as they load
 - **Frame-rate fixes** (`[fefw] frame_fixes`): at 60 and 120 fps, capes, hair, physics, cutscene camera shake, animation eases, map
@@ -124,6 +127,8 @@ Release by release: [docs/releases](releases) (0.3.0 onwards; earlier notes are 
 **For people who build it themselves**
 - Profile-guided optimisation and ThinLTO for the game code, a profile-guided runtime, and per-PC build tuning
   (`build_options.json`); see [docs/PGO.md](PGO.md)
+- Mod swap (`"mod_swap": true` in `build_options.json`, off by default): what mods change in the game's code is built into a small DLL
+  that is put in place when the game starts, so Set up after a mod change builds that DLL instead of the game
 - A release runtime (`fefw_rt.dll`) built with a profile and ThinLTO; the game code itself stays a general build
 - Repeatable performance runs: scripted routes, an A/B runner and a report ([docs/PERF_ROUTES.md](PERF_ROUTES.md))
 - A CI build of the runtime on every change, and a runtime test suite that passes in full

@@ -152,7 +152,7 @@ Settings builtin_settings() {
     return s;
 }
 
-enum class Sec { None, Unknown, Meta, Mouse, Pad, PadMap, Timing, Display, Audio, Hdr, Upscale, Latency, Picture, Prompts, Fps, Switch, Aim, Camera, Tweaks, Bindings };
+enum class Sec { None, Unknown, Meta, Mouse, Pad, PadMap, Timing, Display, Audio, Hdr, Upscale, Latency, Picture, Prompts, Fps, Screenshot, Switch, Aim, Camera, Tweaks, Bindings };
 
 // The factory-defaults revision this build writes ([meta] defaults_rev) and the factory bindings an older controls.ini does not have: the
 // game's (play_types.h GameDefaults).
@@ -176,6 +176,7 @@ const char* sec_label(Sec s) {
         case Sec::Picture: return "[picture]";
         case Sec::Prompts: return "[prompts]";
         case Sec::Fps: return "[fps]";
+        case Sec::Screenshot: return "[screenshot]";
         case Sec::Switch: return "[switch]";
         case Sec::Aim: return "[aim]";
         case Sec::Camera: return "[camera]";
@@ -392,6 +393,21 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
             if (k == "detail") return set_int(0, 2, &s->fps.detail);
             if (k == "in_screenshots") return set_bool(&s->fps.in_screenshots);
             break;
+        case Sec::Screenshot:
+            if (k == "key") {
+                InputId id;
+                if (trim(v).empty() || lower(trim(v)) == "none") {
+                    s->shot.key = InputId{};   // no screenshot key
+                    return true;
+                }
+                if (!parse_input(v, &id) || id.kind != InKind::Key) {
+                    *msg = "key must be a keyboard key name (F12, F11 ...) or none, got '" + v + "'";
+                    return false;
+                }
+                s->shot.key = id;
+                return true;
+            }
+            break;
         case Sec::PadMap: {
             PadSrc src;
             if (!parse_pad_src(k, &src)) break;   // unknown pad button name: a warning
@@ -536,6 +552,7 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
                 }
                 return set_real(1.8, 2.6, &h.sdr_gamma);
             }
+            if (k == "gamut_expand") return set_real(0.0, 1.0, &h.gamut_expand);
             break;
         }
         case Sec::Upscale: {
@@ -605,6 +622,11 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
             if (k == "saturation") return set_real(0.0, 2.0, &c.saturation);
             if (k == "black") return set_real(-0.5, 0.25, &c.black);
             if (k == "gamma") return set_real(0.5, 2.0, &c.gamma);
+            if (k == "exposure") return set_real(-2.0, 2.0, &c.exposure);
+            if (k == "shadows") return set_real(-1.0, 1.0, &c.shadows);
+            if (k == "highlights") return set_real(-1.0, 1.0, &c.highlights);
+            if (k == "highlight_saturation") return set_real(0.0, 2.0, &c.highlight_saturation);
+            if (k == "dither") return set_bool(&c.dither);
             if (k == "colour_blind") {
                 const int i = extras::colour_blind_index(lower(v));
                 if (i < 0) {
@@ -653,6 +675,7 @@ Sec fixed_sec(const std::string& key) {
     if (key == "picture") return Sec::Picture;
     if (key == "prompts") return Sec::Prompts;
     if (key == "fps") return Sec::Fps;
+    if (key == "screenshot") return Sec::Screenshot;
     if (key == "aim") return Sec::Aim;
     if (key == "camera") return Sec::Camera;
     if (key == "tweaks") return Sec::Tweaks;
@@ -1015,6 +1038,7 @@ std::string format_settings(const Settings& s) {
     kv("gt_tonemap", flag(s.extras.hdr.gt_tonemap));
     kv("sdr_gamma", s.extras.hdr.sdr_gamma > 0 ? num_exact(s.extras.hdr.sdr_gamma) : std::string("srgb"));
     kv("ui_nits", num_exact(s.extras.hdr.ui_nits));
+    kv("gamut_expand", num_exact(s.extras.hdr.gamut_expand));
 
     o += "\n[upscale]\n";
     kv("mode", kUpscaleWords[static_cast<int>(s.extras.upscale.mode)]);
@@ -1037,6 +1061,11 @@ std::string format_settings(const Settings& s) {
     kv("saturation", num_exact(s.extras.picture.saturation));
     kv("black", num_exact(s.extras.picture.black));
     kv("gamma", num_exact(s.extras.picture.gamma));
+    kv("exposure", num_exact(s.extras.picture.exposure));
+    kv("shadows", num_exact(s.extras.picture.shadows));
+    kv("highlights", num_exact(s.extras.picture.highlights));
+    kv("highlight_saturation", num_exact(s.extras.picture.highlight_saturation));
+    kv("dither", flag(s.extras.picture.dither));
     kv("colour_blind", extras::colour_blind_word(s.extras.picture.colour_blind));
     kv("colour_blind_strength", num_exact(s.extras.picture.colour_blind_strength));
     o += "\n[prompts]\n";
@@ -1048,6 +1077,9 @@ std::string format_settings(const Settings& s) {
     kv("corner", corner_name(s.fps.corner));
     kv("detail", std::to_string(s.fps.detail));
     kv("in_screenshots", flag(s.fps.in_screenshots));
+
+    o += "\n[screenshot]\n";
+    kv("key", s.shot.key.kind == InKind::Key ? input_name(s.shot.key) : std::string("none"));
 
     o += "\n[switch]\n";
     for (int a = 1; a < kActCount; ++a) {   // every action except none

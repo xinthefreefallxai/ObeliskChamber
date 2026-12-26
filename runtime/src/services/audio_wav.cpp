@@ -112,6 +112,7 @@ public:
     uint32_t positional_channels() override { return inner_->positional_channels(); }  // the bus isn't in the WAV file
     void write_positional(const float* bus, uint32_t frames, uint32_t channels) override { inner_->write_positional(bus, frames, channels); }
     bool has_device_clock() const override { return inner_->has_device_clock(); }
+    bool device_playing() override { return inner_->device_playing(); }
     const char* name() const override { return name_.c_str(); }
 
     SinkStats stats() override {

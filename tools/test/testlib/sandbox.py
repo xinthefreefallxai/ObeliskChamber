@@ -82,17 +82,24 @@ def make(cfg, case_dir, ini_edits=None, saves=True):
     for k, v in (ini_edits or {}).items():
         sec, key = k.split('.', 1)
         text = ini_set(text, sec, key, v)
-    # always a save folder of the run's own: the test saves, or empty with saves=False (a first start), never the PC's real one
+    # always a save folder of the run's own: the test saves, or empty with saves=False (a first start), never the PC's real one. The
+    # game is given `save`; update 131072 uses save-131072 beside it, the newest update `save` itself, with the marker file save.layout
+    # beside them (fefw_main.cpp version_saves): the test saves go into the folder of the version under test (used_save_dir)
     save_dir = os.path.join(case_dir, 'save')
-    if os.path.exists(save_dir):
-        shutil.rmtree(save_dir)
+    for d in (save_dir, save_dir + '-1.2.0', save_dir + OLD_SUFFIX):
+        if os.path.exists(d):
+            shutil.rmtree(d)
+    os.makedirs(case_dir, exist_ok=True)
+    with open(save_dir + LAYOUT_MARKER, 'w', encoding='utf-8') as f:   # the new layout already: the game moves nothing
+        f.write('save = update 1.2.0, save-131072 = update 131072\n')
+    used = used_save_dir(cfg, save_dir, text)
     if saves:
         src = cfg['saves']
         if not os.path.isdir(src):
             raise FileNotFoundError('test saves not found: %s (machine.json "saves")' % src)
-        shutil.copytree(src, save_dir, ignore=shutil.ignore_patterns('README.txt'))
+        shutil.copytree(src, used, ignore=shutil.ignore_patterns('README.txt'))
     else:
-        os.makedirs(save_dir)
+        os.makedirs(used)
     # the game's ini names the save folder too: the environment wins over it, and the ini copy says the same
     text = ini_set(text, 'fs', 'save_dir', save_dir.replace('\\', '/'))
     if 'play.controls' not in (ini_edits or {}):
@@ -103,6 +110,33 @@ def make(cfg, case_dir, ini_edits=None, saves=True):
     with open(ini, 'w', encoding='utf-8') as f:
         f.write(text)
     return ini, save_dir
+
+
+LAYOUT_MARKER = '.layout'                             # beside the folder (fefw_main.cpp kLayoutMarker)
+OLD_SUFFIX = '-131072'
+BUILD_131072 = 'DB93B0125F4850601D61C3EDDE012F8EB2ECFE77'
+
+
+def main_build(cfg, ini_text):
+    """main's build ID (upper-case hex) in the ini's [fs] exefs (relative to the run folder; default exefs), '' when it cannot be read."""
+    run_dir = cfg.get('run_dir') or os.path.dirname(cfg['base_ini'])
+    ex = (_ini_get(ini_text, 'fs', 'exefs') or 'exefs').strip() or 'exefs'
+    main = os.path.join(ex if os.path.isabs(ex) else os.path.join(run_dir, ex), 'main')
+    try:
+        with open(main, 'rb') as f:
+            h = f.read(0x54)
+    except OSError:
+        return ''
+    return h[0x40:0x54].hex().upper() if len(h) == 0x54 and h[:4] == b'NSO0' else ''
+
+
+def used_save_dir(cfg, save_dir, ini_text=None):
+    """The save folder the game uses when given `save_dir`: save_dir-131072 for update 131072, save_dir itself for the newest update
+    (and an unknown build), as fefw_main.cpp version_saves."""
+    if ini_text is None:
+        with open(cfg['base_ini'], encoding='utf-8', errors='replace') as f:
+            ini_text = f.read()
+    return save_dir + OLD_SUFFIX if main_build(cfg, ini_text) == BUILD_131072 else save_dir
 
 
 def snapshot(folder):

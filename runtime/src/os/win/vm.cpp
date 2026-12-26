@@ -93,6 +93,8 @@ bool vm_prot_at(const void* addr, Prot* out) {
 }
 bool vm_readable(const void* p, size_t n) { return !IsBadReadPtr(p, n); }
 
+void vm_flush_code(void* addr, size_t size) { FlushInstructionCache(GetCurrentProcess(), addr, size); }
+
 uint32_t vm_last_error() { return GetLastError(); }
 bool vm_error_is_out_of_memory(uint32_t err) {
     return err == ERROR_COMMITMENT_LIMIT || err == ERROR_NOT_ENOUGH_MEMORY || err == ERROR_COMMITMENT_MINIMUM;

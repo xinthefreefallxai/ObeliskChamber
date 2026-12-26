@@ -71,6 +71,15 @@ namespace SpirvHarness
 
             // ---- float arithmetic
             Op("fadd", b => { b.A("FADD", "", R(0), R(5), NegR(6)); b.A("FADD", "SAT", R(1), AbsR(5), F(0.25f)); b.A("FADD", "FTZ.RZ", R(2), R(5), C(3, 0x8)); b.A("FADD", "", R(3), R(5), I(1)); });
+            // directed rounding (.RZ/.RM/.RP): the nearest result stepped one ulp by the sign of its exact error (AmpereEmit RoundDirected)
+            Op("round_fmul", b => { b.A("FMUL", "FTZ.RZ", R(0), R(5), R(6)); b.A("FMUL", "RM", R(1), R(5), F(0.1f)); b.A("FMUL", "RP.SAT", R(2), NegR(5), R(6)); });
+            Op("round_ffma", b => { b.A("FFMA", "RZ", R(0), R(5), R(6), R(7)); b.A("FFMA", "RM", R(1), R(5), F(3f), NegR(7)); b.A("FFMA", "RP", R(2), R(5), R(6), R(8)); });
+            Op("round_fadd", b => { b.A("FADD", "FTZ.RM", R(0), R(5), R(6)); b.A("FADD", "RP", R(1), R(5), NegR(7)); b.A("FADD", "RZ", R(2), R(5), F(1e-8f)); });
+            Op("round_f2h", b => { b.A("F2F", "F16.F32.RZ", R(0), R(5)); b.A("F2FP", "PACK_AB.RM", R(1), R(5), R(6)); b.A("F2FP", "MERGE_C.RP", R(2), R(6), R(7));
+                b.A("FMUL", "M8.RZ", R(3), R(5), R(6)); });
+            Op("round_i2f", b => { b.A("I2FP", "F32.U32.RZ", R(0), R(9)); b.A("I2FP", "F32.S32.RM", R(1), R(10)); b.A("I2F", "RP", R(2), R(9)); b.A("I2F", "U32.RZ", R(3), R(10)); });
+            Op("round_fadd_zero", b => { b.A("FADD", "FTZ.RM", R(0), R(255), R(5)); b.A("FADD", "RM", R(1), NegR(6), R(255)); b.A("FADD", "RZ", R(2), R(255), R(7)); });
+            Op("round_i2f_up", b => { b.A("I2FP", "F32.U32.RP", R(0), R(9)); b.A("FMUL", "RZ", R(1), R(5), F(0.15915494f)); b.A("FFMA", "RZ", R(2), R(5), F(1e-30f), R(6)); });
             Op("fmul", b => { int r = 0; foreach (string m in new[] { "", "M2", "M4", "M8", "D2", "D4", "D8", "SAT" }) b.A("FMUL", m, R(11 + r++), R(5), R(6));
                 b.A("FADD", "", R(0), R(11), R(12)); b.A("FADD", "", R(1), R(13), R(14)); b.A("FADD", "", R(2), R(15), R(16)); b.A("FADD", "", R(3), R(17), R(18)); });
             Op("ffma", b => { b.A("FFMA", "", R(0), R(5), R(6), R(7)); b.A("FFMA", "SAT", R(1), NegR(5), F(3f), AbsR(7)); b.A("FFMA", "FTZ", R(2), R(5), C(3, 0x4), R(8)); });
@@ -227,6 +236,10 @@ namespace SpirvHarness
             // IPA.PASS of a perspective input times 1 / w (Volta's attr/w) is the input again
             Op("perspective_roundtrip", b => { b.A("IPA", "PASS", R(16), A(0x7c)); b.A("IPA", "PASS", R(15), A(0x90)); b.A("MUFU", "RCP", R(16), R(16)); b.A("FMUL", "", R(0), R(15), R(16)); b.A("FMUL", "", R(1), R(16), R(15));
                 b.A("IPA", "PASS", R(17), A(0x78)); b.A("MUFU", "RCP", R(17), R(17)); b.A("FMUL", "", R(2), R(15), R(17)); b.A("FMUL", "", R(3), R(15), R(5)); b.A("FMUL", "", R(3), R(3), R(16)); });
+            // the same with the rounding mode the game's compiler writes: no rounding code may stay behind, in either operand order
+            Op("perspective_roundtrip_rz", b => { b.A("IPA", "PASS", R(16), A(0x7c)); b.A("IPA", "PASS", R(15), A(0x90)); b.A("MUFU", "RCP", R(16), R(16)); b.A("FMUL", "FTZ.RZ", R(0), R(16), R(15)); b.A("FMUL", "RZ", R(1), R(15), R(16)); });
+            // an FFMA's error calculation needs the rounded product itself, so that product is not folded
+            Op("perspective_roundtrip_ffma", b => { b.A("IPA", "PASS", R(16), A(0x7c)); b.A("IPA", "PASS", R(15), A(0x90)); b.A("MUFU", "RCP", R(16), R(16)); b.A("FFMA", "RZ", R(0), R(16), R(15), R(5)); b.A("F2F", "F16.F32.FTZ.RP", R(1), R(5)); });
             Op("cmp_of_cmp", b => { b.A("FSETP", "GT.AND", P(1), PT, R(5), R(6), PT); b.A("ISETP", "NE.U32.AND", P(2), PT, P(1), RZr(), PT); b.A("ISETP", "NE.AND", P(3), PT, RZr(), P(1), PT);
                 b.A("VOTE", "ALL", P(4), P(0)); b.A("ISETP", "NE.AND", P(5), PT, P(4), I(0), PT); for (int p = 2; p <= 5; p++) b.A("SEL", "", R(p - 2), I(1), I(0), P(p)); });
             Op("perspective_other", b => { b.A("IPA", "CONSTANT", R(15), A(0x90)); b.A("FMUL", "", R(16), R(15), R(5)); b.A("IPA", "PASS", R(17), A(0x7c)); b.A("MUFU", "RCP", R(17), R(17)); b.A("FMUL", "", R(0), R(16), R(17)); });

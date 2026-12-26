@@ -219,6 +219,10 @@ void barrier(VkCommandBuffer cmd, VkImage img, const ImageState& from, const Ima
 }
 
 const ImageState kUndefined = {VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0};
+// [gfx] validation_fixes: a swapchain image just acquired. Its layout change must wait at the stage the acquire semaphore is waited on
+// (COLOR_ATTACHMENT_OUTPUT, end_frame's submit), or it can run before the presentation engine has finished reading the image
+// (SyncVal SYNC-HAZARD-WRITE-AFTER-READ; the fix the Vulkan synchronization examples give for swapchain acquire).
+const ImageState kAcquired = {VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
 const ImageState kColorAtt = {VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT};
 const ImageState kTransferSrc = {VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT};
@@ -347,6 +351,7 @@ struct Renderer::Impl {
     Device* dev = nullptr;
     RendererDesc desc;
     bool headless = false;
+    bool validation_fixes = false;   // [gfx] validation_fixes (read at create)
 
     PresentMode requested = PresentMode::Fifo, active = PresentMode::Fifo;
     std::vector<VkPresentModeKHR> supported_modes;
@@ -393,11 +398,26 @@ struct Renderer::Impl {
 
     // pending capture
     // set by the thread that asks for a screenshot, read by end_frame and by capture_pending() (overlay, presenting thread)
+    // The slot (cap_path, cap_out, cap_w, cap_h, cap_req) is under cap_mu: requests come from other threads (shot thread, test
+    // scripts, nxp.capture) while end_frame takes it. cap_pending is true while a request waits in the slot or a frame's capture
+    // is in progress (capture_pending(), read without the lock).
+    std::mutex cap_mu;
+    bool cap_req = false;
     std::atomic<bool> cap_pending{false};
     std::string cap_path;
+    bool cap_hdr_extras = true;   // the request in the slot also writes the HDR map and PFM (false: the player's screenshot key)
     std::vector<uint8_t>* cap_out = nullptr;
     uint32_t* cap_w = nullptr;
     uint32_t* cap_h = nullptr;
+    std::function<void(bool, const std::string&)> cap_done;   // nxp.capture completion, called on the PNG writer thread; under cap_done_mu
+    std::function<void(bool, const std::string&)> cap_done_player;   // the player's screenshot key (play mode); under cap_done_mu
+    std::mutex cap_done_mu;
+    std::function<void(bool, const std::string&)> done_hook() {
+        std::lock_guard<std::mutex> lk(cap_done_mu);
+        if (!cap_done_player) return cap_done;
+        if (!cap_done) return cap_done_player;
+        return [a = cap_done, b = cap_done_player](bool ok, const std::string& path) { a(ok, path); b(ok, path); };
+    }
 
     RendererStats st;
 
@@ -887,6 +907,8 @@ std::unique_ptr<Renderer> Renderer::create(Device& dev, const RendererDesc& desc
     if (!cfg_pm.empty() && !parse_present_mode(cfg_pm.c_str(), &pm)) NXLOG_W(kTag, "unknown [gfx] present_mode '%s'", cfg_pm.c_str());
     s.requested = pm;
     s.headless = dev.headless();
+    s.validation_fixes = config_get_bool("gfx", "validation_fixes", false);
+    if (s.validation_fixes) NXLOG_I(kTag, "[gfx] validation_fixes on: acquired swapchain images wait at colour output; copies to unresolved addresses are skipped");
     s.headless_w = desc_in.headless_width;
     s.headless_h = desc_in.headless_height;
     s.decide_output();
@@ -1002,7 +1024,7 @@ bool Renderer::begin_frame(FrameInfo* out) {
         vkCmdWriteTimestamp2(slot.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.queries, 0);
     }
     Impl::Target& t = s.targets[idx];
-    barrier(slot.cmd, t.image, kUndefined, kColorAtt);
+    barrier(slot.cmd, t.image, s.validation_fixes && !s.headless ? kAcquired : kUndefined, kColorAtt);
 
     s.cur_image = idx;
     s.info = FrameInfo{slot.cmd, t.image, t.view, s.format, s.extent, s.cur_slot, idx, s.frame_number, s.kind != extras::OutputKind::Sdr8};
@@ -1019,16 +1041,50 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     Impl::Target& t = s.targets[s.cur_image];
     if (s.overlay) s.overlay(s.info);
 
-    const bool capturing = s.cap_pending.load(std::memory_order_acquire) && (s.headless || s.capture_supported);
+    // A requested capture this frame cannot serve is resolved here as failed and its slot given back: left pending it would keep
+    // capture_pending() set (every later request refused, a mod's nxp.capture id pending for good) and wait_screenshot_writes()
+    // waiting at exit. The hook runs last so its caller can queue the next capture. (From EmblemWeave by XiØN, commit 2edf96c, GPL-3.0.)
+    // This frame takes the request out of the slot (under cap_mu); a request made meanwhile waits in the slot for the next frame.
+    std::string shot_path;
+    bool shot_hdr_extras = true;
+    std::vector<uint8_t>* shot_out = nullptr;
+    uint32_t* shot_w = nullptr;
+    uint32_t* shot_h = nullptr;
+    bool requested = false;
+    if (s.cap_pending.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(s.cap_mu);
+        if (s.cap_req) {
+            shot_path = std::move(s.cap_path);
+            s.cap_path.clear();
+            shot_hdr_extras = s.cap_hdr_extras;
+            s.cap_hdr_extras = true;
+            shot_out = s.cap_out;
+            shot_w = s.cap_w;
+            shot_h = s.cap_h;
+            s.cap_out = nullptr;
+            s.cap_w = s.cap_h = nullptr;
+            s.cap_req = false;
+            requested = true;
+        }
+    }
+    auto finish_slot = [&s] {   // capture_pending() stays set only for a request that arrived during this frame
+        std::lock_guard<std::mutex> lk(s.cap_mu);
+        s.cap_pending.store(s.cap_req, std::memory_order_release);
+    };
+    auto abandon_capture = [&](const char* why) {
+        finish_slot();
+        NXLOG_E(kTag, "%s", why);
+        if (shot_path.empty()) return;
+        g_png_writes.fetch_sub(1);
+        if (auto hook = s.done_hook()) hook(false, shot_path);
+    };
+    const bool capturing = requested && (s.headless || s.capture_supported);
+    if (requested && !capturing) abandon_capture("screenshot skipped: the presented image cannot be read back");
     Buffer cap;
     const uint32_t w = s.extent.width, h = s.extent.height;
     const uint32_t bpp = s.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u;
-    if (capturing) {
-        if (s.dev->create_buffer(static_cast<VkDeviceSize>(w) * h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUse::Readback, &cap, "screenshot") != VK_SUCCESS) {
-            NXLOG_E(kTag, "screenshot buffer allocation failed");
-            if (!s.cap_path.empty()) g_png_writes.fetch_sub(1);
-        }
-    }
+    if (capturing && s.dev->create_buffer(static_cast<VkDeviceSize>(w) * h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUse::Readback, &cap, "screenshot") != VK_SUCCESS)
+        abandon_capture("screenshot buffer allocation failed");
     if (cap) {
         barrier(slot.cmd, t.image, kColorAtt, kTransferSrc);
         VkBufferImageCopy2 region = {VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
@@ -1211,8 +1267,8 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             std::vector<uint8_t> map;
             extras::HdrCaptureStats cs;
             if (extras::decode_hdr_capture(cf, raw.data(), w, h, hs.paper_white_nits, &lin, &px, &map, &cs)) {
-                if (!s.cap_path.empty()) {
-                    std::string base = s.cap_path;
+                if (!shot_path.empty() && shot_hdr_extras) {
+                    std::string base = shot_path;
                     if (base.size() > 4 && base.compare(base.size() - 4, 4, ".png") == 0) base.resize(base.size() - 4);
                     save_png_rgba(base + ".hdrmap.png", map.data(), w, h);
                     extras::write_pfm(base + ".pfm", lin, w, h, hs.paper_white_nits / 100.0f);
@@ -1227,21 +1283,21 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
                 for (size_t i = 0; i < px.size(); i += 4) std::swap(px[i], px[i + 2]);
             for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
         }
-        if (!s.cap_path.empty()) {
+        if (!shot_path.empty()) {
             // the PNG encode takes seconds: write it on a worker so the frame is not held up (wait_screenshot_writes before exit)
-            std::thread([path = s.cap_path, data = s.cap_out ? px : std::move(px), w, h]() {
-                if (save_png_rgba(path, data.data(), w, h)) NXLOG_I(kTag, "screenshot %ux%u written to %s", w, h, path.c_str());
+            auto done_hook = s.done_hook();   // copied: the worker outlives this frame
+            std::thread([path = shot_path, data = shot_out ? px : std::move(px), w, h, done_hook = std::move(done_hook)]() {
+                const bool ok = save_png_rgba(path, data.data(), w, h);
+                if (ok) NXLOG_I(kTag, "screenshot %ux%u written to %s", w, h, path.c_str());
                 save_screenshot_thumb(path, data.data(), w, h);
                 g_png_writes.fetch_sub(1);
+                if (done_hook) done_hook(ok, path);   // last: the caller may queue the next capture here
             }).detach();
         }
-        if (s.cap_out) *s.cap_out = std::move(px);
-        if (s.cap_w) *s.cap_w = w;
-        if (s.cap_h) *s.cap_h = h;
-        s.cap_pending.store(false, std::memory_order_relaxed);
-        s.cap_path.clear();
-        s.cap_out = nullptr;
-        s.cap_w = s.cap_h = nullptr;
+        if (shot_out) *shot_out = std::move(px);
+        if (shot_w) *shot_w = w;
+        if (shot_h) *shot_h = h;
+        finish_slot();
         s.st.screenshots++;
     }
 }
@@ -1289,20 +1345,56 @@ uint32_t Renderer::image_count() const { return static_cast<uint32_t>(impl_->tar
 uint32_t Renderer::frames_in_flight() const { return impl_->desc.frames_in_flight; }
 bool Renderer::headless() const { return impl_->headless; }
 
+// Puts a path into the screenshot slot (under cap_mu). Counted in g_png_writes until the worker has written the file
+// (wait_screenshot_writes); a request that replaces one not yet taken counts once, and the replaced requester is told it failed
+// through the completion hook, called after the lock.
 void Renderer::request_screenshot(const std::string& png_path) {
-    g_png_writes.fetch_add(1);   // until the worker has written the file (wait_screenshot_writes)
-    impl_->cap_path = png_path;
-    impl_->cap_pending.store(true, std::memory_order_release);   // after the path is set: end_frame reads the path once it sees the flag
+    Impl& s = *impl_;
+    std::string replaced;
+    {
+        std::lock_guard<std::mutex> lk(s.cap_mu);
+        if (s.cap_req && !s.cap_path.empty()) replaced = s.cap_path;
+        else g_png_writes.fetch_add(1);
+        s.cap_path = png_path;
+        s.cap_hdr_extras = true;
+        s.cap_req = true;
+        s.cap_pending.store(true, std::memory_order_release);
+    }
+    if (replaced.empty() || replaced == png_path) return;
+    NXLOG_W(kTag, "a screenshot request replaced one not yet taken");
+    if (auto hook = s.done_hook()) hook(false, replaced);
+}
+
+bool Renderer::request_screenshot_if_idle(const std::string& png_path, bool hdr_extras) {
+    Impl& s = *impl_;
+    std::lock_guard<std::mutex> lk(s.cap_mu);
+    if (s.cap_pending.load(std::memory_order_relaxed)) return false;   // a request waits or a capture is in progress
+    g_png_writes.fetch_add(1);
+    s.cap_path = png_path;
+    s.cap_hdr_extras = hdr_extras;
+    s.cap_req = true;
+    s.cap_pending.store(true, std::memory_order_release);
+    return true;
 }
 
 void Renderer::capture_next_frame(std::vector<uint8_t>* rgba, uint32_t* width, uint32_t* height) {
+    std::lock_guard<std::mutex> lk(impl_->cap_mu);
     impl_->cap_out = rgba;
     impl_->cap_w = width;
     impl_->cap_h = height;
+    impl_->cap_req = true;
     impl_->cap_pending.store(true, std::memory_order_release);
 }
 
 bool Renderer::capture_pending() const { return impl_->cap_pending.load(std::memory_order_relaxed); }
+void Renderer::set_capture_done_hook(std::function<void(bool, const std::string&)> hook) {
+    std::lock_guard<std::mutex> lk(impl_->cap_done_mu);
+    impl_->cap_done = std::move(hook);
+}
+void Renderer::set_player_capture_done_hook(std::function<void(bool, const std::string&)> hook) {
+    std::lock_guard<std::mutex> lk(impl_->cap_done_mu);
+    impl_->cap_done_player = std::move(hook);
+}
 
 RendererStats Renderer::stats() const { return impl_->st; }
 void Renderer::wait_idle() { impl_->dev->wait_idle(); }

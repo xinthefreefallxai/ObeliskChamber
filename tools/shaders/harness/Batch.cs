@@ -97,8 +97,9 @@ namespace SpirvHarness
             public IEnumerable<string> Unfinished => Begun.Where(h => !Results.ContainsKey(h));
         }
 
-        // Lines that do not parse (a line cut short by a crash) are skipped.
-        static JournalState ReadJournal(string path, bool parseResults)
+        // Lines that do not parse (a line cut short by a crash or a power cut) are skipped, so their block is translated again. So is a
+        // block whose last result keeps a .spv that is not in outDir (or is empty): the runtime would draw without it.
+        static JournalState ReadJournal(string path, string outDir)
         {
             JournalState s = new();
             if (!File.Exists(path)) return s;
@@ -111,7 +112,6 @@ namespace SpirvHarness
                 int tab = line.IndexOf('\t', 7);
                 if (tab < 0) continue;
                 string hash = line[7..tab];
-                if (!parseResults) { s.Results[hash] = null; continue; }
                 try
                 {
                     Result r = JsonSerializer.Deserialize<Result>(line[(tab + 1)..], JournalJson);
@@ -119,7 +119,15 @@ namespace SpirvHarness
                 }
                 catch (JsonException) { }
             }
+            foreach (string h in s.Results.Where(kv => KeepsSpv(kv.Value.Status) && !SpvPresent(outDir, kv.Key)).Select(kv => kv.Key).ToList())
+                s.Results.Remove(h);
             return s;
+        }
+
+        static bool SpvPresent(string outDir, string hash)
+        {
+            FileInfo f = new(Path.Combine(outDir, hash + ".spv"));
+            return f.Exists && f.Length > 0;
         }
 
         // Appends whole lines, flushed to the OS each time: they survive the process dying right after.
@@ -157,7 +165,8 @@ namespace SpirvHarness
 
         static void DeleteSpv(string outDir, string hash)
         {
-            try { File.Delete(Path.Combine(outDir, hash + ".spv")); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            foreach (string f in new[] { hash + ".spv", hash + ".spv.tmp" })
+                try { File.Delete(Path.Combine(outDir, f)); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
 
         static bool KeepsSpv(string status) => status is "ok" or "ok-retry" or "invalid";
@@ -180,7 +189,7 @@ namespace SpirvHarness
                 catch (ArgumentException) { return 3; }   // already gone
             }
             Directory.CreateDirectory(c.OutDir);
-            HashSet<string> done = ReadJournal(c.JournalPath, false).Results.Keys.ToHashSet();
+            HashSet<string> done = ReadJournal(c.JournalPath, c.OutDir).Results.Keys.ToHashSet();
             List<Job> jobs = LoadBatchJobs(c).Where(j => !done.Contains(j.Hash) && (c.Only == null || j.Hash == c.Only)).ToList();
             // Test hook (not documented for players): FEFW_HARNESS_TEST_CRASH=<hash>[,<hash>...] kills the worker on those
             // blocks the way a native crash would; "<hash>~" only when it is not alone (--only), i.e. a crash that does not repeat.
@@ -206,8 +215,11 @@ namespace SpirvHarness
                     else r = new Result { Status = "timeout", Error = $"no result after {Timeout.TotalSeconds} s" };
                     if (spv != null)
                     {
+                        // written beside it and renamed: a .spv the runtime finds is always whole (it loads any <hash>.spv)
                         string spvPath = Path.Combine(c.OutDir, job.Hash + ".spv");
-                        File.WriteAllBytes(spvPath, spv);
+                        string tmpPath = spvPath + ".tmp";
+                        File.WriteAllBytes(tmpPath, spv);
+                        File.Move(tmpPath, spvPath, overwrite: true);
                         if (c.Validate)
                         {
                             r.ValError = RunSpirvVal(c.SpirvVal, c.TargetEnv, spvPath);
@@ -250,7 +262,7 @@ namespace SpirvHarness
                 File.WriteAllText(c.JournalPath, header + "\n");
             }
 
-            JournalState state = ReadJournal(c.JournalPath, false);
+            JournalState state = ReadJournal(c.JournalPath, c.OutDir);
             int Done() => state.Results.Keys.Count(wanted.Contains);
             if (Done() > 0) Console.WriteLine($"{Done()} blocks already translated (journal.tsv): resuming");
 
@@ -259,12 +271,12 @@ namespace SpirvHarness
             progress.Report(Done(), force: true);
             int jobsN = c.Jobs, stalls = 0, runs = 0;
             // the budget counts crashes of earlier (resumed) runs too
-            int crashed = ReadJournal(c.JournalPath, true).Results.Values.Count(r => r.Status == "crash" && wanted.Contains(r.Hash));
+            int crashed = state.Results.Values.Count(r => r.Status == "crash" && wanted.Contains(r.Hash));
             while (Done() < jobs.Count)
             {
                 int before = Done();
                 int exit = RunWorker(args, jobsN, null, restarted: runs++ > 0, progress, before);
-                state = ReadJournal(c.JournalPath, false);
+                state = ReadJournal(c.JournalPath, c.OutDir);
                 if (exit == 0 && Done() >= jobs.Count) break;
                 List<string> suspects = state.Unfinished.Where(wanted.Contains).ToList();
                 Console.WriteLine(exit == 0
@@ -273,7 +285,7 @@ namespace SpirvHarness
                 foreach (string h in suspects)
                 {
                     int e = RunWorker(args, 1, h, restarted: true, progress, Done());
-                    state = ReadJournal(c.JournalPath, false);
+                    state = ReadJournal(c.JournalPath, c.OutDir);
                     if (state.Results.ContainsKey(h)) continue;
                     crashed++;
                     Job job = jobs.First(j => j.Hash == h);
@@ -284,7 +296,7 @@ namespace SpirvHarness
                     };
                     DeleteSpv(c.OutDir, h);
                     using (JournalWriter w = new(c.JournalPath)) w.Done(r);
-                    state.Results[h] = null;
+                    state.Results[h] = r;
                     Console.WriteLine($"block {h} ({job.Group}) crashed the translator; the game draws without it");
                     progress.Report(Done());
                     if (crashed > c.CrashBudget)
@@ -306,7 +318,7 @@ namespace SpirvHarness
             progress.Report(Done(), force: true);
 
             // results.tsv and summary.txt from the journal (the last row of a block wins)
-            List<Result> all = ReadJournal(c.JournalPath, true).Results.Values.Where(r => wanted.Contains(r.Hash)).ToList();
+            List<Result> all = ReadJournal(c.JournalPath, c.OutDir).Results.Values.Where(r => wanted.Contains(r.Hash)).ToList();
             Dictionary<string, Job> byHash = jobs.ToDictionary(j => j.Hash);
             foreach (Result r in all)
             {
@@ -318,7 +330,7 @@ namespace SpirvHarness
             }
             all = all.OrderBy(r => r.Group).ThenBy(r => r.Hash).ToList();
             WriteResults(Path.Combine(c.OutDir, "results.tsv"), all);
-            string summary = Summarize(all, total.Elapsed, c.TargetEnv);
+            string summary = Summarize(all, total.Elapsed, c.Validate ? c.TargetEnv : null);
             int crashes = all.Count(r => r.Status == "crash");
             if (crashes > 0) summary = $"crash: {crashes} blocks crashed the translator process; they have no SPIR-V and the game draws without them\n" + summary;
             File.WriteAllText(Path.Combine(c.OutDir, "summary.txt"), summary);
@@ -332,7 +344,8 @@ namespace SpirvHarness
         static void StartOver(string outDir)
         {
             try { File.Delete(Path.Combine(outDir, JournalName)); } catch (IOException) { }
-            foreach (string f in Directory.EnumerateFiles(outDir, "*.spv")) try { File.Delete(f); } catch (IOException) { }
+            foreach (string f in Directory.EnumerateFiles(outDir, "*.spv").Concat(Directory.EnumerateFiles(outDir, "*.spv.tmp")))
+                try { File.Delete(f); } catch (IOException) { }
             string full = Path.GetFullPath(outDir).TrimEnd('\\', '/');
             string parent = Path.GetDirectoryName(full);
             if (parent != null && Directory.Exists(parent))

@@ -175,6 +175,20 @@ NXTEST(all_entry_points_registered) {
     for (const char* name : kNames) CHECK_MSG(is_implemented(name), name);
 }
 
+// The size the replay binds a uniform block with (nvn_cmd.h).
+NXTEST(uniform_bind_size_rounds_up) {
+    const uint64_t a = 0x7F0012345600ull;   // a multiple of 256
+    CHECK_EQ(uniform_bind_size(a, 0), 0u);
+    CHECK_EQ(uniform_bind_size(a, 1), 256u);
+    CHECK_EQ(uniform_bind_size(a, 24), 256u);
+    CHECK_EQ(uniform_bind_size(a, 256), 256u);
+    CHECK_EQ(uniform_bind_size(a, 257), 512u);
+    CHECK_EQ(uniform_bind_size(a, 896), 1024u);
+    CHECK_EQ(uniform_bind_size(a, 65536), 65536u);
+    CHECK_EQ(uniform_bind_size(a + 0xF0, 16), 16u);    // ends on a multiple of 256
+    CHECK_EQ(uniform_bind_size(a + 0xF0, 24), 272u);   // never past the next one
+}
+
 NXTEST(state_objects_recorded_by_value) {
     setup();
     check_state_copy<NVNblendState>(abi::proc<PFNNVNCOMMANDBUFFERBINDBLENDSTATEPROC>("nvnCommandBufferBindBlendState"), Op::BindBlend, 0x5A);

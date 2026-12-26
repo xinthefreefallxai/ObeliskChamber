@@ -20,6 +20,7 @@
 #include "ObeliskChamber_presets.h"
 
 #include <algorithm>
+#include <utility>
 #include <atomic>
 #include <chrono>
 #include <array>
@@ -39,6 +40,7 @@
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
+#include "nxrt/audio_post.h"
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
 #include "nxrt/cpu_info.h"
@@ -125,6 +127,7 @@ void live_hitch() {   // the summary period is the thread's argument: start it a
 constexpr IniKey kIni[] = {
     {"fefw", "output", "console", Norm::Text, true, "output size"},
     {"fefw", "ultrawide", "auto", Norm::Text, true, "ultrawide"},
+    {"fefw", "ultrawide_hud", "centre", Norm::Text, true, "ultrawide HUD"},
     {"fefw", "render_ratio", "0", Norm::Number, false, "render scale", live_scale},
     {"fefw", "render", "", Norm::Text, false, "fixed render size", live_scale},
     {"fefw", "shadow_size", "0", Norm::Number, false, "shadow resolution", live_rebuild},
@@ -177,8 +180,11 @@ std::string normalized(const IniKey& k, const std::string& v) {
     switch (k.norm) {
         case Norm::Bool: return (l == "1" || l == "true" || l == "yes" || l == "on") ? "1" : "0";
         case Norm::Number: {
+            char* end = nullptr;
+            const double d = std::strtod(l.c_str(), &end);
+            if (end == l.c_str() && !l.empty()) return l;   // a word: render_ratio = handheld is not 0
             char buf[32];
-            std::snprintf(buf, sizeof buf, "%g", std::atof(l.c_str()));
+            std::snprintf(buf, sizeof buf, "%g", d);
             return buf;
         }
         default: return l;
@@ -203,7 +209,7 @@ struct Menu {
     double notice_until = 0;
     std::vector<std::string> monitors;
     double monitors_at = -1e9;
-    std::vector<std::string> audio_devices;
+    std::vector<std::pair<std::string, std::string>> audio_devices;   // (endpoint id, shown name)
     bool audio_loaded = false;
     // Experimental page: each feature as it was at start (restart notes), and the feature waiting for "Yes" on its first tick
     std::map<std::string, std::string> exp_boot;
@@ -588,6 +594,21 @@ void display_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
         ImGui::TextUnformatted(key.empty() ? tr("none") : key.c_str());
         end_rows();
     }
+    section("Screenshots");
+    if (begin_rows("shot")) {
+        play::ScreenshotSettings& sh = m.edit.shot;
+        bool on = sh.key.kind == play::InKind::Key;
+        row(m, "Screenshot key", When::Live, "Saves a picture in the screenshots folder next to the game. Steam's overlay also uses F12.");
+        if (check(m, "##shot_on", &on)) {
+            sh.key = on ? play::InputId{play::InKind::Key, play::kScancodeF12} : play::InputId{};
+            apply(host, m);
+        }
+        row(m, "Key", When::Info, "[screenshot] key in controls.ini.");
+        const std::string key = on ? play::input_name(sh.key) : std::string();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(key.empty() ? tr("none") : key.c_str());
+        end_rows();
+    }
 }
 
 // ---- Graphics ---------------------------------------------------------------------------------------------------------------------------
@@ -627,9 +648,12 @@ const OutputList& output_list() {
 }
 constexpr const char* kWideNames[] = {"Auto (outputs wider than 16:9)", "Off (16:9, stretched)"};
 constexpr const char* kWideVals[] = {"auto", "off"};
+constexpr const char* kHudNames[] = {"Centre (with the menus)", "Edges of the screen", "Edges of a 21:9 area"};
+constexpr const char* kHudVals[] = {"centre", "edges", "21:9"};
 constexpr const char* kRatioNames[] = {"Game default (half per side)", "33% (ultra performance)", "50% (performance)", "59% (balanced)",
-                                       "67% (quality)", "75%", "85%", "98% (near native)", "100% (native: anti-aliasing only)"};
-constexpr const char* kRatioVals[] = {"0", "0.33", "0.5", "0.59", "0.67", "0.75", "0.85", "0.98", "1.0"};
+                                       "67% (quality)", "75%", "85%", "98% (near native)", "100% (native: anti-aliasing only)",
+                                       "Handheld (540p, at least half per side)"};
+constexpr const char* kRatioVals[] = {"0", "0.33", "0.5", "0.59", "0.67", "0.75", "0.85", "0.98", "1.0", "handheld"};
 constexpr const char* kShadowNames[] = {"Game default (2048 docked)", "1024", "1536", "2048", "3072", "4096", "6144", "8192"};
 constexpr const char* kShadowVals[] = {"0", "1024", "1536", "2048", "3072", "4096", "6144", "8192"};
 constexpr const char* kQualityNames[] = {"Console (handheld configs keep their cuts)", "Docked quality in every config",
@@ -680,6 +704,12 @@ void output_size(const std::string& v, bool wide, int* w, int* h) {
             *w = fw & ~1;
             *h = (fw * 9 / 16) & ~1;
         }
+    } else if (o == "screen") {
+        platform::desktop_pixel_size(w, h);
+        if (*w > 0 && *h > 0) {
+            if (!(wide && wide_aspect(*w, *h))) *w = std::min(*w, *h * 16 / 9), *h = *w * 9 / 16;
+            *w &= ~3, *h &= ~3;
+        }
     } else std::sscanf(o.c_str(), "%dx%d", w, h);
     if (wide && *w > 0 && *h > 0 && static_cast<double>(*w) * 9.0 * 1.01 < static_cast<double>(*h) * 16.0) *h = (*w * 9 / 16) & ~1;
     if (wide && wide_aspect(*w, *h) && (*w > 3840 || *h > 2160)) {   // the shape within the 3840x2160 window textures
@@ -696,8 +726,10 @@ void preset_row(Menu& m) {
     for (int i = 0; i < 7; ++i) keys[i] = ini_key("fefw", kPresetKeys[i]);
     row(m, "Graphics preset", When::Live,
         "Sets Render scale, Shadow resolution, Quality and the four detail rows below together. Low: 50% render, 1024 shadows, handheld "
-        "effects, reduced reflections, no ambient occlusion, simpler crowds and scenery (the detail rows apply at the next start). Medium: the "
-        "console's picture (the defaults). High: 67% render, 4096 shadows, docked effects. Ultra: native render (DLAA), 8192 shadows, docked "
+        "effects, reduced reflections, no ambient occlusion, simpler crowds and scenery (the detail rows apply at the next start). "
+        "Handheld: for a handheld PC, 3D at 540p like the console's own handheld mode (75% of a 720p output, 50% of 1080p; larger outputs stay at 50%, so more than 540p), 1536 shadows, "
+        "handheld effects, reduced reflections, no ambient occlusion, simpler scenery. Medium: the "
+        "console's settings (the defaults). High: 67% render, docked effects. Ultra: native render (DLAA), docked "
         "effects. Changing one of them afterwards shows Custom. Output size and the upscaler are not touched.");
     for (const IniKey* k : keys)
         if (env_locked(*k)) return;
@@ -718,6 +750,7 @@ void preset_row(Menu& m) {
 void wide_notes() {
     int ow = 0, oh = 0;
     const bool wide_on = lower(ini_now(*ini_key("fefw", "ultrawide"))) != "off";
+    if (!wide_on && lower(ini_now(*ini_key("fefw", "output"))) == "screen") return;   // fitted to 16:9 then, not stretched
     output_size(ini_now(*ini_key("fefw", "output")), true, &ow, &oh);   // true: the shape as asked for
     const bool out_wide = ow > 0 && oh > 0 && wide_aspect(ow, oh);
     int mw = 0, mh = 0;
@@ -752,9 +785,10 @@ void resolution_group(Menu& m) {
             const std::string v = lower(ini_now(out));
             const char* cur = v == "4k" ? "2160p" : v.c_str();
             row(m, "Output size", When::Restart,
-                "The size the game renders its picture, UI and post effects at (its DLSS output), not the window's size. For an ultrawide "
-                "monitor pick a 21:9 or 32:9 size, or This monitor, and keep Ultrawide on Auto; Borderless fullscreen (Display) then fills the "
-                "screen. Up to 3840 x 2160; a larger size keeps its shape and is drawn smaller. The window scales it (Display > Scaling to the window).");
+                "The size the game renders its picture, UI and post effects at (its DLSS output), not the window's size. Screen Resolution "
+                "follows the display the game starts on. For an ultrawide monitor pick that or a 21:9 or 32:9 size, and keep Ultrawide on "
+                "Auto; Borderless fullscreen (Display) then fills the screen. Up to 3840 x 2160; a larger size keeps its shape "
+                "and is drawn smaller. The window scales it (Display > Scaling to the window).");
             if (!env_locked(out)) {
                 const OutputList& ol = output_list();
                 const int n = static_cast<int>(ol.vals.size());
@@ -772,10 +806,15 @@ void resolution_group(Menu& m) {
                       "(16:10) gets the 16:9 picture letterboxed. Off: the game's 16:9 picture is stretched to a wide output.",
                       kWideNames, kWideVals, 2);
         wide_notes();
+        ini_combo_row(m, *ini_key("fefw", "ultrawide_hud"), "Ultrawide HUD",
+                      "With Ultrawide on a wider than 16:9 output: where the HUD goes. Centre keeps it in the 16:9 area with the menus. Edges "
+                      "moves the battle map's unit and terrain windows, the minimaps, the gauges and the button guides out to the screen's "
+                      "sides; menus, dialogs and talk stay centred. Edges of a 21:9 area keeps them closer together on a 32:9 screen.",
+                      kHudNames, kHudVals, 3);
         ini_combo_row(m, *ini_key("fefw", "render_ratio"), "Render scale",
                       "The 3D render size per side as a share of the output; the game's upscaler (Graphics > Upscaler) fills the rest. "
                       "100% renders at the output size and only anti-aliases; 98% looks nearly the same and was a little faster at 4K with DLSS.",
-                      kRatioNames, kRatioVals, 9);
+                      kRatioNames, kRatioVals, static_cast<int>(std::size(kRatioVals)));
         {
             ini_combo_row(m, *ini_key("nvn", "dynres"), "Dynamic resolution",
                           "Lowers the 3D render size in 10% steps when the frame rate stays under the target below, and raises it again "
@@ -852,7 +891,8 @@ void resolution_group(Menu& m) {
     int ow = 0, oh = 0;
     const bool wide_next = lower(ini_now(*ini_key("fefw", "ultrawide"))) != "off";
     output_size(ini_now(*ini_key("fefw", "output")), wide_next, &ow, &oh);
-    const double ratio = std::atof(ini_now(*ini_key("fefw", "render_ratio")).c_str());
+    const std::string ratio_text = ini_now(*ini_key("fefw", "render_ratio"));
+    const double ratio = render_ratio_is_handheld(ratio_text) ? handheld_render_ratio(oh) : std::atof(ratio_text.c_str());
     if (ow > 0 && oh > 0) {
         int rw = ratio > 0 ? 2 * static_cast<int>(std::lround(ow * std::clamp(ratio, 0.25, 1.0) / 2)) : (ow + 1) / 2;
         int rh = ratio > 0 ? 2 * static_cast<int>(std::lround(oh * std::clamp(ratio, 0.25, 1.0) / 2)) : (oh + 1) / 2;
@@ -988,10 +1028,10 @@ void hdr_group(UiHost& host, Menu& m) {
         row(m, "Highlight boost", When::Live, "0 keeps the SDR look, 1 lets highlights reach the peak, 2 pushes them further.");
         if (slider(m, "##hb", &h.highlight_boost, 0.0, 2.0, 0.1, "%.2f")) apply(host, m);
         // [hdr] gt_tonemap, sdr_gamma: the SDR-extended HDR by moistman7 in fefw-recomp (8c190fc, 27d07ad)
-        row(m, "SDR tone map to peak", When::Restart, "On and Auto: the game's SDR tone curve with its shoulder at the display's peak, so shadows and mid-tones keep the SDR look and highlights reach the peak. Off shows the SDR picture at paper white.");
+        row(m, "Highlights to peak", When::Restart, "HDR On and Auto only. Off: the brightest thing on screen (sun, fire, magic) is no brighter than a white menu. On: those highlights go up to your display's peak brightness, while dark and middle tones look the same as before. Native doesn't need it.");
         if (check(m, "##gt", &h.gt_tonemap)) apply(host, m);
         pending_note(h.gt_tonemap != m.boot.extras.hdr.gt_tonemap, m.boot.extras.hdr.gt_tonemap ? "On" : "Off");
-        row(m, "SDR range gamma", When::Live, "How the SDR range is decoded in HDR: the sRGB curve, or a power of 2.2 like a TV shows the console (deeper shadows).");
+        row(m, "Shadow depth", When::Live, "HDR On and Auto only. sRGB curve: dark areas look a little lifted and greyish. 2.2 (TV): dark areas as deep as a Switch shows them on a TV. Bright areas don't change.");
         {
             constexpr const char* kGammaNames[] = {"sRGB curve", "2.2 (TV)"};
             int gi = h.sdr_gamma <= 0 ? 0 : h.sdr_gamma == 2.2 ? 1 : -1;
@@ -1001,11 +1041,13 @@ void hdr_group(UiHost& host, Menu& m) {
             }
         }
         // [hdr] ui_nits (by moistman7 in fefw-recomp)
-        row(m, "UI brightness", When::Live, "Nits of the white of menus, text and the HUD, apart from the 3D scene; 0 = the same as paper white. Needs the SDR tone map to peak.");
+        row(m, "UI brightness", When::Live, "Nits of the white of menus, text and the HUD, apart from the 3D scene; 0 = the same as paper white. Needs Highlights to peak.");
         if (slider(m, "##ui", &h.ui_nits, 0, 500, 10, h.ui_nits <= 0 ? "same as paper white" : "%.0f nits")) {
             if (h.ui_nits > 0 && h.ui_nits < 40) h.ui_nits = 40;
             apply(host, m);
         }
+        row(m, "Wider colour", When::Live, "0 keeps the game's colours; up to 1 lets strongly saturated colours reach past them on a wide-colour HDR display. Greys and skin stay. HDR from the SDR picture only (not Native).");
+        if (slider(m, "##ge", &h.gamut_expand, 0.0, 1.0, 0.05, "%.2f")) apply(host, m);
         end_rows();
     }
     const extras::HdrState hs = extras::hdr_state();
@@ -1035,7 +1077,7 @@ void picture_group(UiHost& host, Menu& m) {
         int preset = c.controls_neutral() ? 0 : -1;
         extras::PictureSettings vivid;
         extras::picture_preset("vivid", &vivid);
-        if (c.contrast == vivid.contrast && c.saturation == vivid.saturation && c.black == vivid.black && c.gamma == vivid.gamma) preset = 1;
+        if (c.contrast == vivid.contrast && c.saturation == vivid.saturation && c.black == vivid.black && c.gamma == vivid.gamma && c.tone_neutral()) preset = 1;
         constexpr const char* kPresets[] = {"Neutral", "Vivid"};
         if (combo(m, "##pp", &preset, kPresets, 2, "Custom")) {
             extras::picture_preset(preset == 0 ? "neutral" : "vivid", &c);
@@ -1046,13 +1088,22 @@ void picture_group(UiHost& host, Menu& m) {
         const S rows[] = {{"Contrast", "##ct", &c.contrast, 0.5, 1.5, 0.05, "%.2f", "Spreads the tones from mid grey; 1 is the game's own."},
                           {"Saturation", "##sa", &c.saturation, 0.0, 2.0, 0.05, "%.2f", "Colour intensity; 0 is grey, 1 the game's own."},
                           {"Black level", "##bl", &c.black, -0.5, 0.25, 0.01, "%.2f", "Below 0 pulls dark tones to black, above 0 lifts them."},
-                          {"Gamma", "##gm", &c.gamma, 0.5, 2.0, 0.05, "%.2f", "Mid-tone brightness: above 1 brightens."}};
+                          {"Gamma", "##gm", &c.gamma, 0.5, 2.0, 0.05, "%.2f", "Mid-tone brightness: above 1 brightens."},
+                          {"Exposure", "##ex", &c.exposure, -2.0, 2.0, 0.1, "%.1f stops", "Brightness of the whole picture in camera stops; bright parts roll off instead of clipping. 0 is the game's own."},
+                          {"Shadows", "##sh", &c.shadows, -1.0, 1.0, 0.05, "%.2f", "Above 0 brightens dark tones, below 0 deepens them; black, mid-tones and highlights stay."},
+                          {"Highlights", "##hi", &c.highlights, -1.0, 1.0, 0.05, "%.2f", "Above 0 brightens bright tones, below 0 tames them; shadows and mid-tones stay."},
+                          {"Highlight colour", "##hs", &c.highlight_saturation, 0.0, 2.0, 0.05, "%.2f", "Below 1 bright tones fade toward white, above 1 they keep more colour."}};
         for (const S& s : rows) {
             row(m, s.label, When::Live, s.help);
             bool d = false;
             const bool commit = slider(m, s.id, s.v, s.lo, s.hi, s.step, s.fmt, &d);
             if (d || commit) extras::set_picture_live(c);   // shows while dragged
             if (commit) apply(host, m);
+        }
+        row(m, "Dither", When::Live, "Fine grain of one code value against banding in smooth gradients such as skies and fog. Only where the colours were worked on (HDR, or any setting above).");
+        if (check(m, "##di", &c.dither)) {
+            extras::set_picture_live(c);
+            apply(host, m);
         }
         end_rows();
     }
@@ -1260,22 +1311,31 @@ void audio_page(UiHost& host, Menu& m) {
         if (check(m, "##mute", &a.mute_unfocused)) apply(host, m);
 
         if (!m.audio_loaded) {
+            // Stored by endpoint id (two devices with one name stay apart); a repeated name gets " (2)".
             m.audio_devices.clear();
-            for (const audio::OutputDevice& dev : audio::list_output_devices())
-                if (!dev.name.empty()) m.audio_devices.push_back(dev.name);
+            std::vector<std::string> seen;
+            for (const audio::OutputDevice& dev : audio::list_output_devices()) {
+                if (dev.id_utf8.empty()) continue;
+                const std::string name = dev.name.empty() ? std::string("Output device") : dev.name;
+                const int same = 1 + static_cast<int>(std::count(seen.begin(), seen.end(), name));
+                seen.push_back(name);
+                m.audio_devices.emplace_back(dev.id_utf8, same > 1 ? name + " (" + std::to_string(same) + ")" : name);
+            }
             m.audio_loaded = true;
         }
         row(m, "Output device", When::Live, "Where the sound plays. A change opens the new device within a second.");
         std::vector<const char*> names = {"System default"};
-        for (const std::string& s : m.audio_devices) names.push_back(s.c_str());
+        for (const auto& d : m.audio_devices) names.push_back(d.second.c_str());
         int idx = a.device.empty() || a.device == "default" ? 0 : -1;
-        for (size_t i = 0; i < m.audio_devices.size(); ++i)
-            if (a.device == m.audio_devices[i]) idx = static_cast<int>(i) + 1;
-        if (combo(m, "##dev", &idx, names.data(), static_cast<int>(names.size()), a.device.c_str())) {
-            a.device = idx == 0 ? "default" : m.audio_devices[static_cast<size_t>(idx - 1)];
+        for (size_t i = 0; i < m.audio_devices.size() && idx < 0; ++i)   // the id, or a name stored by an older version
+            if (a.device == m.audio_devices[i].first || a.device == m.audio_devices[i].second) idx = static_cast<int>(i) + 1;
+        if (combo(m, "##dev", &idx, names.data(), static_cast<int>(names.size()), "Not connected")) {
+            a.device = idx <= 0 ? "default" : m.audio_devices[static_cast<size_t>(idx - 1)].first;
             apply(host, m);
         }
         end_rows();
+        const std::string playing = audio::output_status();   // the route the output takes now, and why spatial isn't playing if so
+        if (!playing.empty()) ImGui::TextDisabled(tr("Playing through: %s"), playing.c_str());
     }
 }
 

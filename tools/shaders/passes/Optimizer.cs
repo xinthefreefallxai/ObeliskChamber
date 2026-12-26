@@ -151,7 +151,11 @@ namespace Nx.Shaders.Passes
             return true;
         }
 
-        /// <summary>UnpackHalf2x16 of a PackHalf2x16 is the packed source it selects.</summary>
+        /// <summary>
+        /// UnpackHalf2x16 of a PackHalf2x16 is the packed source it selects, when that source is a half-precision value already. The
+        /// pair rounds a float to half precision (GLSL.std.450 PackHalf2x16), so for any other float the fold would drop that rounding:
+        /// a TEX .F16 result of a 32-bit float texture is rounded on the console (a value below the smallest half reads as zero).
+        /// </summary>
         private static bool FoldUnpacks(Operation pack)
         {
             bool changed = false;
@@ -163,12 +167,38 @@ namespace Nx.Shaders.Passes
             {
                 if (use is Operation { Inst: IrOp.UnpackHalf2x16 } unpack && unpack.GetSource(0) == dest)
                 {
-                    unpack.TurnIntoCopy(unpack.Index == 1 ? high : low);
+                    Operand half = unpack.Index == 1 ? high : low;
+                    if (!IsHalfExact(half, 4))
+                    {
+                        continue;
+                    }
+
+                    unpack.TurnIntoCopy(half);
                     changed = true;
                 }
             }
 
             return changed;
+        }
+
+        /// <summary>
+        /// The float is a half-precision value (packing it to half and back gives the same bits): a constant that is one, the result
+        /// of an UnpackHalf2x16, or a select between such values. depth bounds the walk through selects.
+        /// </summary>
+        private static bool IsHalfExact(Operand value, int depth)
+        {
+            if (value.Type == OperandType.Constant)
+            {
+                float f = value.AsFloat();
+                return float.IsNaN(f) || (float)(System.Half)f == f;
+            }
+
+            return value.AsgOp switch
+            {
+                Operation { Inst: IrOp.UnpackHalf2x16 } => true,
+                Operation { Inst: IrOp.ConditionalSelect } sel => depth > 0 && IsHalfExact(sel.GetSource(1), depth - 1) && IsHalfExact(sel.GetSource(2), depth - 1),
+                _ => false,
+            };
         }
 
         /// <summary>
@@ -218,44 +248,55 @@ namespace Nx.Shaders.Passes
         }
 
         /// <summary>
-        /// "(input * gl_FragCoord.w) * (1.0 / gl_FragCoord.w)" (perspective correction undone) becomes the input.
+        /// "(input * gl_FragCoord.w) * (1.0 / gl_FragCoord.w)" (perspective correction undone), in either order, becomes the input. With
+        /// a rounding mode (the game's compiler writes FMUL.RZ) the rounded result becomes the input as well: the product stands for
+        /// the console's own interpolation, and there is no rounding error left to correct.
         /// </summary>
         private static void RemovePerspectiveDivideRoundTrip(BasicBlock block)
         {
             foreach (INode node in block.Operations)
             {
-                if (node is not Operation { Inst: IrOp.FP32 | IrOp.Multiply } operation)
+                if (node is not Operation { Inst: IrOp.FP32 | IrOp.Multiply, KeepProduct: false } operation)
                 {
                     continue;
                 }
 
-                if (operation.GetSource(0).AsgOp is not Operation { Inst: IrOp.FP32 | IrOp.Multiply } inputTimesW)
+                Operand input = PerspectiveRoundTripInput(operation.GetSource(0), operation.GetSource(1)) ??
+                                PerspectiveRoundTripInput(operation.GetSource(1), operation.GetSource(0));
+
+                if (input == null)
                 {
                     continue;
                 }
 
-                Operand input = inputTimesW.GetSource(0);
-
-                if (!IrUtil.IsInputLoad(input.AsgOp) || !IrUtil.IsInputLoad(inputTimesW.GetSource(1).AsgOp, IoVariable.FragmentCoord, 3))
+                // unused: an earlier sweep may have unlinked it already
+                if (operation.RoundedResult is Operation rounded && !DestHasNoUses(rounded))
                 {
-                    continue;
-                }
-
-                if (operation.GetSource(1).AsgOp is not Operation { Inst: IrOp.FP32 | IrOp.Divide } reciprocal)
-                {
-                    continue;
-                }
-
-                Operand one = reciprocal.GetSource(0);
-
-                if (one.Type != OperandType.Constant || one.AsFloat() != 1.0f ||
-                    !IrUtil.IsInputLoad(reciprocal.GetSource(1).AsgOp, IoVariable.FragmentCoord, 3))
-                {
-                    continue;
+                    rounded.TurnIntoCopy(input);
                 }
 
                 operation.TurnIntoCopy(input);
             }
+        }
+
+        /// <summary>The input, when the factors are "input * gl_FragCoord.w" and "1.0 / gl_FragCoord.w"; otherwise null.</summary>
+        private static Operand PerspectiveRoundTripInput(Operand product, Operand inverse)
+        {
+            if (product.AsgOp is not Operation { Inst: IrOp.FP32 | IrOp.Multiply } inputTimesW ||
+                inverse.AsgOp is not Operation { Inst: IrOp.FP32 | IrOp.Divide } reciprocal)
+            {
+                return null;
+            }
+
+            Operand input = inputTimesW.GetSource(0);
+            Operand one = reciprocal.GetSource(0);
+
+            return IrUtil.IsInputLoad(input.AsgOp) &&
+                   IrUtil.IsInputLoad(inputTimesW.GetSource(1).AsgOp, IoVariable.FragmentCoord, 3) &&
+                   one.Type == OperandType.Constant && one.AsFloat() == 1.0f &&
+                   IrUtil.IsInputLoad(reciprocal.GetSource(1).AsgOp, IoVariable.FragmentCoord, 3)
+                ? input
+                : null;
         }
 
         /// <summary>Unlinks the node from its block and clears its sources; source nodes left without uses lose their use-list

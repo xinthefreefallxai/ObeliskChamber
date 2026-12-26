@@ -77,6 +77,9 @@ fn launcher_options(cfg: &mut Config) {
     let Ok(own) = serde_json::from_str::<Config>(&text) else { return };
     cfg.jobs = own.jobs;
     cfg.runner = own.runner;
+    // the Setup page's choices for a dump of more than one version: the version, and a patch dump's base game files (dump.rs)
+    cfg.game_build = own.game_build;
+    cfg.base_dump_dir = own.base_dump_dir;
 }
 
 /// Prints the last progress line again every few minutes while a step prints nothing (the lift of main runs for a long time without a
@@ -159,6 +162,11 @@ pub fn run(args: &[String]) -> i32 {
         Ok(p) => p,
         Err(e) => return fail(&e),
     };
+    // each update's own saves and mods (layout.rs): the folders of the layout before change once, before Set up reads the mods
+    match crate::saves::flip_folders_or_stop(&p.game_dir) {
+        Ok(lines) => lines.iter().for_each(|l| say(l)),
+        Err(e) => return fail(&e),
+    }
 
     // A new release runs this step again: when the game in the folder is already built for it, there is nothing to do but the paths
     // (unless the lighting edit's tools failed last time: then Set up runs, and only that step has work).

@@ -28,13 +28,15 @@
 #include "nxrt/log.h"
 #include "nxrt/os/fault.h"
 
+#include "ObeliskChamber_build.h"
+
 namespace nxrt::games::ObeliskChamber {
 
 namespace {
 
 constexpr const char* kTag = "fefw.atkrx";
-constexpr uint64_t kSetOutputReceiver = 0x2a8b00;   // voice SetOutputReceiver(voice, receiver, type)
-constexpr uint64_t kVoiceStart = 0x2a76b0;          // voice start(voice)
+const auto& kSetOutputReceiver = g_build.atkprobe.kSetOutputReceiver;   // voice SetOutputReceiver(voice, receiver, type)
+const auto& kVoiceStart = g_build.atkprobe.kVoiceStart;   // voice start(voice)
 constexpr int kMaxLines = 20000;                    // log lines in all; then the probe only counts
 
 std::atomic<int> g_lines{0};

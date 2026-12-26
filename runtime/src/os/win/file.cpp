@@ -114,6 +114,20 @@ OpenError file_open_error(unsigned long* code) {
     return OpenError::Other;
 }
 bool file_flush(File* f) { return FlushFileBuffers(f->h) != 0; }
+SyncResult file_sync_path(const std::string& path, unsigned long* code) {
+    const std::wstring w = win::widen(path);
+    HANDLE h = CreateFileW(w.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        *code = GetLastError();
+        return SyncResult::NotOpened;
+    }
+    bool ok = FlushFileBuffers(h) != 0;
+    const DWORD err = ok ? 0 : GetLastError();
+    if (!ok && (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED)) ok = true;
+    CloseHandle(h);
+    *code = err;
+    return ok ? SyncResult::Ok : SyncResult::Failed;
+}
 bool file_replace(const std::string& from, const std::string& to) {
     const std::wstring a = win::widen(from), b = win::widen(to);
     return MoveFileExW(a.c_str(), b.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;

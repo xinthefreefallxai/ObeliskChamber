@@ -460,6 +460,8 @@ def main():
     global ZSTD_TOOL
     ap = argparse.ArgumentParser()
     ap.add_argument('--romfs', required=True)
+    ap.add_argument('--romfs-patch', help="an update's RomFS of only the files it changed or added, laid over --romfs: its file "
+                                          "wins at the same path (case ignored), as the runtime's [fs] romfs_patch")
     ap.add_argument('--main')
     ap.add_argument('--exefs', help='ExeFS folder: its sdk/subsdk NSOs are searched for CUDA kernels')
     ap.add_argument('--out', required=True)
@@ -468,16 +470,19 @@ def main():
     ap.add_argument('--progress', action='store_true', help='print "scan: <done> <total>" lines while scanning')
     a = ap.parse_args()
     ZSTD_TOOL = find_zstd_tool(a.zstd)
-    paths = []
-    ktgl = os.path.join(a.romfs, 'motor_asset_re')
-    for r, _, fs in os.walk(a.romfs):
-        for f in fs:
-            low = f.lower()
-            low_nz = low[:-4] if low.endswith('.zst') else low
-            p = os.path.join(r, f)
-            if (low.endswith(('.fdata', '.file')) and p.startswith(ktgl)) or low_nz.endswith(BNSH_FILES):
-                paths.append(p)
-    paths.sort(key=lambda p: os.path.relpath(p, a.romfs).replace(os.sep, '/'))
+    by_rel = {}                      # RomFS path (lower case) -> (host file, RomFS path): the patch's file replaces the base's
+    for root in [a.romfs] + ([a.romfs_patch] if a.romfs_patch else []):
+        ktgl = os.path.join(root, 'motor_asset_re')
+        for r, _, fs in os.walk(root):
+            for f in fs:
+                low = f.lower()
+                low_nz = low[:-4] if low.endswith('.zst') else low
+                p = os.path.join(r, f)
+                if (low.endswith(('.fdata', '.file')) and p.startswith(ktgl)) or low_nz.endswith(BNSH_FILES):
+                    rel = os.path.relpath(p, root).replace(os.sep, '/')
+                    by_rel[rel.lower()] = (p, rel)
+    files = sorted(by_rel.values(), key=lambda pr: pr[1])
+    paths = [p for p, _ in files]
     for sub in ('code', 'ctrl', 'glslc'):
         os.makedirs(os.path.join(a.out, sub), exist_ok=True)
     exefs = []
@@ -489,7 +494,7 @@ def main():
     occ = collections.Counter()
     rows, progs, kernels = [], [], []
     with ProcessPoolExecutor(a.jobs, initializer=_init_worker, initargs=(ZSTD_TOOL,)) as ex:
-        futs = [ex.submit(scan_file, p, a.out, os.path.relpath(p, a.romfs).replace(os.sep, '/')) for p in paths]
+        futs = [ex.submit(scan_file, p, a.out, rel) for p, rel in files]
         if a.main:
             futs.append(ex.submit(scan_main, a.main, a.out))
         kfuts = [ex.submit(scan_exefs_nso, p, a.out) for p in exefs]

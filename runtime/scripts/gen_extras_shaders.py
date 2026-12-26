@@ -40,7 +40,9 @@ layout(push_constant) uniform PushConstants {
                  // frame (paper white / output white, 1 without [hdr] ui_nits), z: gamut expansion 0..1 ([hdr] gamut_expand; 0 = off),
                  // w: dither step = one code value of the target (1/1023 for 10-bit, 1/255 for 8-bit; 0 = no dither)
     vec4 cb;     // colour-blind filter ([picture] colour_blind): x type (0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia), y strength 0..1,
-                 // z: 1 = the source is the game's own PQ picture (BT.2020, [hdr] mode = native), filtered on its decoded light
+                 // z: 1 = the source is the game's own PQ picture (BT.2020, [hdr] mode = native): every control works on its decoded light
+    vec4 tone;   // tone controls on linear light ([picture] exposure, shadows, highlights, highlight_saturation): x exposure in stops,
+                 // y shadows -1..1, z highlights -1..1, w highlight saturation 0..2 (neutral 0, 0, 0, 1: the step is skipped)
 } pc;
 
 // Colour-blind filter on linear BT.709 RGB: daltonization (Fidaner, Lin and Ozguven, "Analysis of Color Blindness", 2005; technique only).
@@ -76,11 +78,14 @@ vec3 srgb_eotf_cb(vec3 x) {
 
 // Picture controls on a display-encoded signal (0..1 in SDR; above 1 for HDR highlights): black level, contrast around mid grey, saturation
 // around the Rec. 709 luma of the signal, then gamma. White (1.0) stays where it is for the black level and the gamma.
-vec3 picture(vec3 c) {
+// lw: the luma weights of the signal's primaries (BT.709, or BT.2020 for the game's own PQ picture).
+const vec3 Y709 = vec3(0.2126, 0.7152, 0.0722);
+const vec3 Y2020 = vec3(0.2627, 0.6780, 0.0593);
+vec3 picture(vec3 c, vec3 lw) {
     float b = pc.adj.z;
     c = b < 0.0 ? (c + b) / (1.0 + b) : b + c * (1.0 - b);
     c = (c - 0.5) * pc.adj.x + 0.5;
-    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float l = dot(c, lw);
     c = vec3(l) + (c - vec3(l)) * pc.adj.y;
     return pow(max(c, vec3(0.0)), vec3(1.0 / pc.adj.w));
 }
@@ -111,20 +116,55 @@ vec3 pq_decode(vec3 e) {
     return 10000.0 * pow(max(p - vec3(PQ_C1), vec3(0.0)) / (vec3(PQ_C2) - PQ_C3 * p), vec3(1.0 / PQ_M1));
 }
 
-// The colour-blind filter on the game's own PQ picture (BT.2020): decoded to light, the shift worked out on BT.709 primaries (the
+// The colour-blind filter on the game's own PQ picture (BT.2020), decoded to light (nits): the shift worked out on BT.709 primaries (the
 // matrices' space) and added back in BT.2020, so colours past BT.709 the filter does not move are kept. The filter is linear, so
 // working in nits instead of 0..1 changes nothing.
-vec3 colour_assist_pq(vec3 pq) {
+vec3 colour_assist_2020(vec3 n) {
     int t = int(pc.cb.x + 0.5);
-    if (t < 1 || t > 3) return pq;
-    vec3 n = pq_decode(pq);
+    if (t < 1 || t > 3) return n;
     vec3 l709 = vec3(dot(vec3(1.660491, -0.587641, -0.072850), n),
                      dot(vec3(-0.124550, 1.132900, -0.008349), n),
                      dot(vec3(-0.018151, -0.100579, 1.118730), n));
     vec3 d = colour_shift(l709, colour_sim(t), t);
     vec3 d2020 = vec3(dot(vec3(0.6274, 0.3293, 0.0433), d), dot(vec3(0.0691, 0.9195, 0.0114), d), dot(vec3(0.0164, 0.0880, 0.8956), d));
-    return pq_encode(max(n + d2020, vec3(0.0)));
+    return max(n + d2020, vec3(0.0));
 }
+
+// Tone controls on linear light (our own; the kind of controls RenoDX and in-depth HDR menus offer, worked out on the finished picture).
+// unit: paper white in rgb's units (the 1.0 of the game's SDR range); lim: the brightest the output can show, in rgb's units (unit for SDR,
+// the peak for HDR). Order: exposure (a plain gain in stops), then shadows and highlights as gains on the luminance's distance from mid grey
+// (0.18 of paper white) in stops: shadows act fully from 5 stops below mid grey and fade out at mid grey, highlights start at mid grey
+// and act fully from 2.5 stops above it (SDR white), up to 1 stop each way; all three scale the three channels together, so hues stay and
+// black stays black. Highlight saturation moves the colours that reach a quarter of paper white and above toward (0) or away from (2) their
+// luminance. Last, when the controls can brighten the picture past lim (the largest gain they give the top of the range is above 1),
+// everything from 60% of lim up is eased (extended Reinhard on the largest channel, the hue kept) so the old top lands on lim instead of
+// clipping; with no gain past lim the picture below lim is left as the controls made it.
+vec3 tone(vec3 rgb, vec3 lw, float unit, float lim) {
+    vec3 c = rgb / unit;
+    float top = lim / unit;
+    c *= exp2(pc.tone.x);
+    float y = dot(max(c, vec3(0.0)), lw);
+    if (y > 1e-7) {
+        float s = log2(y / 0.18);
+        float k = pc.tone.y * (1.0 - smoothstep(-5.0, 0.0, s)) + pc.tone.z * smoothstep(0.0, 2.5, s);
+        c *= exp2(k);
+        y *= exp2(k);
+        float hs = mix(1.0, pc.tone.w, smoothstep(0.25, 1.0, y));
+        c = vec3(y) + (c - vec3(y)) * hs;
+    }
+    float L = exp2(pc.tone.x + pc.tone.z);   // the old top's new height, in units of top (the gains rise with the luminance, so the top is the most)
+    if (L > 1.0001) {
+        float knee = 0.6 * top;
+        float m = max(c.r, max(c.g, c.b));
+        if (m > knee) {
+            float x = (m - knee) / (top - knee), xl = (L * top - knee) / (top - knee);
+            float e = x * (1.0 + x / (xl * xl)) / (1.0 + x);   // 0 -> 0 with slope 1, xl -> 1
+            c *= (knee + e * (top - knee)) / m;
+        }
+    }
+    return c * unit;
+}
+bool tone_on() { return any(notEqual(pc.tone, vec4(0.0, 0.0, 0.0, 1.0))); }
 
 // HDR output: the game's colour targets decode with the sRGB curve, but on the console its picture is shown by a TV, which displays the
 // SDR signal on a power curve (about 2.2). Re-decode each channel's SDR range with that power so shadows sit where the console puts them
@@ -154,18 +194,25 @@ vec3 to_bt2020(vec3 rgb, float amount) {
     vec3 wide = vec3(dot(vec3(0.753833, 0.198597, 0.047570), c),
                      dot(vec3(0.045744, 0.941777, 0.012479), c),
                      dot(vec3(-0.001210, 0.017601, 0.983608), c));
-    const vec3 Y2020 = vec3(0.2627, 0.6780, 0.0593);
     float ye = dot(Y2020, exact), yw = dot(Y2020, wide);
     if (yw > 1e-6) wide *= ye / yw;
     return mix(exact, max(wide, vec3(0.0)), w);
 }
 
 // Triangular-PDF noise of +-1 code value from the pixel position (a fixed pattern, so a still picture does not shimmer): breaks the
-// visible steps of a smooth gradient into fine grain once the signal is quantised to the target's 10 (or 8) bits.
+// visible steps of a smooth gradient into fine grain once the signal is quantised to the target's 10 (or 8) bits. The two uniform values
+// come from an integer hash (pcg3d, Jarzynski and Olano, "Hash Functions for GPU Rendering", JCGT 2020; technique only), which gives the
+// same bits on every GPU, where sin() of large arguments loses precision differently per driver.
+uvec3 pcg3d(uvec3 v) {
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return v;
+}
 vec3 dither(vec3 c, float step) {
-    vec2 p = floor(gl_FragCoord.xy);
-    float a = fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
-    float b = fract(sin(dot(p, vec2(39.3468, 11.1353))) * 24634.6345);
+    uvec3 h = pcg3d(uvec3(uvec2(gl_FragCoord.xy), 0u));
+    float a = float(h.x >> 8u) * (1.0 / 16777216.0), b = float(h.y >> 8u) * (1.0 / 16777216.0);
     return c + (a + b - 1.0) * step;
 }
 
@@ -183,14 +230,31 @@ void main() {
 
     int mode = int(pc.p.x + 0.5);
     bool adjust = pc.p.w > 0.5;
-    if (mode >= 2) rgb = display_gamma(rgb);
-    if (pc.cb.x > 0.5 && pc.cb.z > 0.5) rgb = colour_assist_pq(rgb);   // the game's own PQ picture, copied (mode 0)
-    else if (adjust && pc.cb.x > 0.5) rgb = mode == 0 ? srgb_oetf(colour_assist(srgb_eotf_cb(rgb))) : colour_assist(rgb);   // mode 0: sRGB bytes
-    if (adjust && mode >= 2) rgb = pow(picture(pow(max(rgb, vec3(0.0)), vec3(1.0 / 2.2))), vec3(2.2));   // HDR: on a 2.2 power curve
+    bool tones = tone_on();
+    if (pc.cb.z > 0.5) {
+        // the game's own PQ picture (BT.2020, copied: mode 0): decoded to nits, worked on, encoded again; untouched when nothing is set
+        if (tones || pc.cb.x > 0.5 || adjust) {
+            float pw = max(pc.p.y, 1.0);
+            vec3 n = pq_decode(rgb);
+            if (tones) n = tone(n, Y2020, pw, max(pc.p.z, pw));
+            if (pc.cb.x > 0.5) n = colour_assist_2020(n);
+            if (adjust) n = pw * pow(picture(pow(max(n / pw, vec3(0.0)), vec3(1.0 / 2.2)), Y2020), vec3(2.2));   // on a 2.2 power curve, like HDR
+            rgb = pq_encode(n);
+        }
+    } else {
+        if (mode >= 2) rgb = display_gamma(rgb);
+        if (tones) {
+            if (mode == 0) rgb = srgb_oetf(tone(srgb_eotf_cb(rgb), Y709, 1.0, 1.0));   // sRGB bytes
+            else if (mode == 1) rgb = tone(rgb, Y709, 1.0, 1.0);
+            else rgb = tone(rgb, Y709, max(pc.g.y, 1e-4), pc.p.z / max(pc.p.y, 1.0));   // HDR: paper white is G, the peak is peak / output white
+        }
+        if (adjust && pc.cb.x > 0.5) rgb = mode == 0 ? srgb_oetf(colour_assist(srgb_eotf_cb(rgb))) : colour_assist(rgb);   // mode 0: sRGB bytes
+        if (adjust && mode >= 2) rgb = pow(picture(pow(max(rgb, vec3(0.0)), vec3(1.0 / 2.2)), Y709), vec3(2.2));   // HDR: on a 2.2 power curve
+    }
     vec3 outc;
     if (mode == 1) {
         outc = srgb_oetf(rgb);
-        if (adjust) outc = clamp(picture(outc), 0.0, 1.0);
+        if (adjust) outc = clamp(picture(outc, Y709), 0.0, 1.0);
     } else if (mode == 2) {
         // scene-linear BT.709 with 1.0 = paper white -> BT.2020 -> nits, limited to the peak, then PQ
         vec3 r2020 = to_bt2020(rgb, pc.g.z);
@@ -205,10 +269,10 @@ void main() {
         }
         outc = min(rgb * pc.p.y, vec3(pc.p.z)) / 80.0;   // scRGB: 1.0 = 80 nits, limited to the peak like HDR10
     } else {
-        outc = rgb;                  // mode 0 (and any other value): the texel unchanged
-        if (adjust) outc = clamp(picture(outc), 0.0, 1.0);
+        outc = rgb;                  // mode 0 (and any other value): the texel unchanged (the PQ picture: as worked on above)
+        if (adjust && pc.cb.z < 0.5) outc = clamp(picture(outc, Y709), 0.0, 1.0);
     }
-    if (pc.g.w > 0.0 && (mode == 1 || mode == 2)) outc = clamp(dither(outc, pc.g.w), 0.0, 1.0);
+    if (pc.g.w > 0.0 && mode <= 2) outc = clamp(dither(outc, pc.g.w), 0.0, 1.0);   // the runtime sets a step only when the colours were worked on
     o_color = vec4(outc, 1.0);
 }
 """
@@ -412,7 +476,7 @@ HEADER = """// GENERATED by scripts/gen_extras_shaders.py: do not edit
 // kOutEncodeFrag: fragment shader for a graphics pipeline that writes the swapchain (or the frame image).
 //   Descriptors: set 0, binding 0, COMBINED_IMAGE_SAMPLER (sampler2D u_src), fragment stage. The source is a linear-filtered
 //     game picture; the same sampler setup as the present pass.
-//   Push constants: 112 bytes, VK_SHADER_STAGE_FRAGMENT_BIT.
+//   Push constants: 128 bytes, VK_SHADER_STAGE_FRAGMENT_BIT.
 //     offset 0   vec4 pic   picture rectangle in destination UV: x, y, w, h (0, 0, 1, 1 when the picture fills the target)
 //     offset 16  vec4 crop  source crop in texels: x, y, w, h
 //     offset 32  vec4 src   x, y: whole source size in texels; z: 1 = flip the picture vertically, 0 = no flip
@@ -428,16 +492,25 @@ HEADER = """// GENERATED by scripts/gen_extras_shaders.py: do not edit
 //                           w: 1 = apply the picture controls of adj, 0 = the plain encode above
 //     offset 64  vec4 adj   picture controls, x contrast, y saturation, z black level b, w gamma g, on the display-encoded signal c
 //                           (modes 0 and 1: the output signal, clamped to [0,1] after; modes 2 and 3: rgb^(1/2.2) before the encode,
-//                           ^2.2 after): c = b < 0 ? (c + b) / (1 + b) : b + c (1 - b); c = (c - 0.5) x + 0.5;
-//                           c = l + (c - l) y with l the Rec. 709 luma of c; c = max(c, 0)^(1/g)
+//                           ^2.2 after; a PQ source (cb.z): (nits / paper white)^(1/2.2) of the decoded picture, then back):
+//                           c = b < 0 ? (c + b) / (1 + b) : b + c (1 - b); c = (c - 0.5) x + 0.5;
+//                           c = l + (c - l) y with l the luma of c (Rec. 709; BT.2020 for a PQ source); c = max(c, 0)^(1/g)
 //     offset 80  vec4 g     x: modes 2 and 3, the SDR display gamma ([hdr] sdr_gamma): each channel at or below paper white is
 //                             re-decoded with this power instead of the sRGB curve (0 = unchanged); y: scene gain (1);
-//                             z: gamut expansion (0 = the exact BT.709 to BT.2020 conversion); w: dither step (0 = off).
-//                             By moistman7 in fefw-recomp (27d07ad, GPL-3.0); this runtime sets only x.
-//     offset 96  vec4 cb    colour-blind filter: x type (0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia), y strength, z PQ source
-//                           0..1; on linear RGB (mode 0: sRGB-decoded first, encoded again after), before the picture controls:
+//                             z: modes 2 and 3, gamut expansion 0..1 ([hdr] gamut_expand; 0 = the exact BT.709 to BT.2020
+//                             conversion); w: dither step, one code value of the target ([picture] dither; modes 0 to 2; 0 = off).
+//                             By moistman7 in fefw-recomp (27d07ad, GPL-3.0); z and w were unused until [hdr] gamut_expand and
+//                             [picture] dither (the dither's hash is now an integer one, see dither()).
+//     offset 96  vec4 cb    colour-blind filter: x type (0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia), y strength 0..1;
+//                           on linear RGB (mode 0: sRGB-decoded first, encoded again after), before the picture controls:
 //                           daltonization (Fidaner, Lin and Ozguven 2005) with the Machado et al. 2009 simulation matrices,
-//                           rgb += strength * shift(rgb - simulated(rgb)).
+//                           rgb += strength * shift(rgb - simulated(rgb)). z: 1 = the source is the game's own PQ picture (BT.2020,
+//                           mode 0): the tone controls, the filter and the picture controls work on its decoded light and it is
+//                           encoded again; with none of them set it is copied unchanged. w: unused.
+//     offset 112 vec4 tone  tone controls on linear light, before the colour-blind filter: x exposure (stops), y shadows,
+//                           z highlights (-1..1 each), w highlight saturation (0..2); neutral (0, 0, 0, 1) skips the step. See
+//                           tone() in the GLSL: gains in stops by the luminance's distance from mid grey, then a roll-off to the
+//                           output's limit (white in SDR, the peak in HDR) when the controls can brighten past it.
 //   Output: location 0, vec4, alpha always 1. Letterbox bars are (0, 0, 0, 1) in every mode.
 //
 // kOverlayCompositeFrag: fragment shader that draws the ImGui overlay on an HDR swapchain image. Used with kOutVert.

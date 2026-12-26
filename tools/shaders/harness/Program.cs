@@ -499,11 +499,13 @@ namespace SpirvHarness
         // Group messages that differ only in numbers ("Attribute offset 0x3A0 ..." etc.) so the summary stays short.
         static string Normalize(string s) => Regex.Replace(Regex.Replace(s, @"0x[0-9A-Fa-f]+", "0x#"), @"\b\d+\b", "#");
 
+        // targetEnv: null when spirv-val did not run (--no-val)
         static string Summarize(List<Result> all, TimeSpan elapsed, string targetEnv)
         {
             StringBuilder sb = new();
             int stagesTotal = all.Sum(r => r.Stages);
-            sb.AppendLine($"blocks {all.Count} (stages using them: {stagesTotal}), {elapsed.TotalSeconds:F0} s, spirv-val --target-env {targetEnv}");
+            sb.AppendLine($"blocks {all.Count} (stages using them: {stagesTotal}), {elapsed.TotalSeconds:F0} s, " +
+                          (targetEnv != null ? $"spirv-val --target-env {targetEnv}" : "spirv-val not run (--no-val)"));
             sb.AppendLine();
             sb.AppendLine("status        blocks   stages   (per stage kind)");
             foreach (var g in all.GroupBy(r => r.Status).OrderByDescending(g => g.Count()))

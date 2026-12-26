@@ -50,7 +50,14 @@ def write_ab(out_dir, head, rows_md, word, reasons, runs, shots, stats=None):
     lines = ['# A/B: %s against %s on %s' % (nb, na, head.get('machine')), '', head.get('time', ''), '',
              '- **%s**: `%s` (exe `%s`)' % (na, head.get('a') or '(the ini as it is)', head.get('exe_a')),
              '- **%s**: `%s` (exe `%s`)' % (nb, head.get('b') or '(the ini as it is)', head.get('exe_b')),
-             '- route `%s`, save slot %s' % (head.get('route'), head.get('save_slot')), '']
+             '- route `%s`, save slot %s' % (head.get('route'), head.get('save_slot')),
+             '- pictures: **%s**' % head.get('pictures', '?')]
+    ident = head.get('identity') or {}
+    if ident:
+        lines.append('- identity: exe %s / %s, commit %s, profile %s, route %s, GPU driver %s' % (
+            ident.get('exe_a_sha') or '?', ident.get('exe_b_sha') or '?', ident.get('commit') or '?', ident.get('profile') or '?',
+            ident.get('route_sha') or '?', ident.get('driver') or '?'))
+    lines.append('')
     if head.get('stopped'):
         lines += ['Stopped early: ' + head['stopped'], '']
     if head.get('route_notes'):

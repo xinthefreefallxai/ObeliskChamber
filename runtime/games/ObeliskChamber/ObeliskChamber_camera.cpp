@@ -11,10 +11,11 @@
 //   0xd3f76c  `ldr x19, [sp, #0x18]`   s0 = the multiplier, just before the return: times the factor of the device this call read
 // The hooks touch only s0 and a flag of the calling thread; a call reads one setting before the return on the same thread.
 // No hook is installed while both factors are 1 (the game runs as it is); the first factor other than 1 installs them, at start or when a
-// menu changes it, and they stay until the game ends (a factor back at 1 multiplies by nothing). Each hook site's word is checked first:
-// another build of the game installs nothing.
+// menu changes it, and they stay until the game ends (a factor back at 1 multiplies by nothing). The hook sites' words are checked at the
+// first hook call: at start the game's main is not mapped yet. On another build of the game the hooks do nothing.
 // With the Camera Speed mod also installed both apply (the factors multiply): the log says so once.
 #include "ObeliskChamber_game.h"
+#include "ObeliskChamber_build.h"
 
 #include <algorithm>
 #include <atomic>
@@ -34,31 +35,32 @@ namespace nxrt::games::ObeliskChamber {
 namespace {
 
 constexpr const char* kTag = "fefw";
-constexpr uint64_t kSpeedFn = 0xd3f5a0;    // the camera rotate speed function: `pacibsp`
-constexpr uint64_t kAtPad = 0xd3f5b4;      // `mov w0, #4`
-constexpr uint64_t kAtMouse = 0xd3f6b8;    // `mov w0, #5`
-constexpr uint64_t kAtReturn = 0xd3f76c;   // `ldr x19, [sp, #0x18]`
-constexpr uint64_t kMouseTop = 0xd3f6e0;   // `fmov s0, #1.5`: part of the mouse mapping, checked with the sites
+const auto& kSpeedFn = g_build.camera.kSpeedFn;   // the camera rotate speed function: `pacibsp`
+const auto& kAtPad = g_build.camera.kAtPad;   // `mov w0, #4`
+const auto& kAtMouse = g_build.camera.kAtMouse;   // `mov w0, #5`
+const auto& kAtReturn = g_build.camera.kAtReturn;   // `ldr x19, [sp, #0x18]`
+const auto& kMouseTop = g_build.camera.kMouseTop;   // `fmov s0, #1.5`: part of the mouse mapping, checked with the sites
 
 struct Word {
     uint64_t off;
     uint32_t word;
 };
-constexpr Word kWords[] = {{kSpeedFn, 0xd503237fu}, {kAtPad, 0x52800080u}, {kAtMouse, 0x528000a0u}, {kAtReturn, 0xf9400ff3u}, {kMouseTop, 0x1e2f1000u}};
 
 std::atomic<float> g_pad{1.0f}, g_mouse{1.0f};
 std::atomic<uint64_t> g_calls{0};
 std::mutex g_mu;                 // install / remove
 uint64_t g_base = 0;
-bool g_checked = false, g_match = false;
+std::atomic<int> g_state{0};     // the sites' words: 0 not checked yet, 1 as expected, -1 other code
 uint32_t g_ids[3] = {};
 thread_local bool t_mouse = false;
 
 void at_pad(::Ctx*, uint64_t, void*) { t_mouse = false; }
 void at_mouse(::Ctx*, uint64_t, void*) { t_mouse = true; }
+bool ready();
 void at_return(::Ctx* c, uint64_t addr, void*) {
     const bool mouse = t_mouse;
     t_mouse = false;
+    if (!ready()) return;
     const float k = (mouse ? g_mouse : g_pad).load(std::memory_order_relaxed);
     if (k != 1.0f) c->v[0].f[0] *= k;
     if (g_calls.fetch_add(1, std::memory_order_relaxed) == 0) {
@@ -75,29 +77,34 @@ float clamp_factor(double v) {
     return std::fabs(c - 1.0) < 1e-6 ? 1.0f : static_cast<float>(c);
 }
 
-bool build_matches() {
-    if (g_checked) return g_match;
-    g_checked = true;
-    g_match = g_base != 0;
+bool build_matches(uint64_t base) {
+    const Word kWords[] = {{kSpeedFn, 0xd503237fu}, {kAtPad, 0x52800080u}, {kAtMouse, 0x528000a0u}, {kAtReturn, 0xf9400ff3u}, {kMouseTop, 0x1e2f1000u}};
     for (const Word& w : kWords) {
-        const uint64_t a = g_base + w.off;
+        const uint64_t a = base + w.off;
         uint32_t have = 0;
-        if (!g_match || !mem::is_mapped(a, 4)) {
-            g_match = false;
-            break;
-        }
+        if (!mem::is_mapped(a, 4)) return false;
         std::memcpy(&have, reinterpret_cast<const void*>(a), 4);
-        if (have != w.word) g_match = false;
+        if (have != w.word) return false;
     }
-    if (!g_match) NXLOG_W(kTag, "camera speed: this build of the game has other code at the camera's speed function: the setting does nothing");
-    return g_match;
+    return true;
+}
+
+// Called from a hook, so the game's main is mapped and running.
+bool ready() {
+    const int s = g_state.load(std::memory_order_acquire);
+    if (s) return s > 0;
+    const bool ok = build_matches(g_base);
+    int none = 0;
+    if (g_state.compare_exchange_strong(none, ok ? 1 : -1, std::memory_order_acq_rel) && !ok)
+        NXLOG_W(kTag, "camera speed: this build of the game has other code at the camera's speed function: the setting does nothing");
+    return ok;
 }
 
 // The hooks, once a factor is not 1 (g_mu held).
 void ensure_hooks() {
     if (g_ids[0] || !g_base) return;
     if (g_pad.load() == 1.0f && g_mouse.load() == 1.0f) return;
-    if (!build_matches()) return;
+    if (!kSpeedFn || !kAtPad || !kAtMouse || !kAtReturn) return;   // not mapped for this version of the game
     g_ids[0] = hook_add_inline(g_base + kAtPad, &at_pad);
     g_ids[1] = hook_add_inline(g_base + kAtMouse, &at_mouse);
     g_ids[2] = hook_add_inline(g_base + kAtReturn, &at_return);
@@ -105,7 +112,7 @@ void ensure_hooks() {
 
 void log_state(const char* when) {
     NXLOG_I(kTag, "camera speed %s: stick x%.2f, mouse x%.2f on top of the game's Camera Speed settings%s", when,
-            static_cast<double>(g_pad.load()), static_cast<double>(g_mouse.load()), g_ids[0] ? "" : " (nothing hooked: both are 1)");
+            static_cast<double>(g_pad.load()), static_cast<double>(g_mouse.load()), g_state.load() < 0 ? " (no effect: other code in this build of the game)" : g_ids[0] ? "" : " (nothing hooked)");
 }
 
 }  // namespace
@@ -138,7 +145,7 @@ void camera_remove() {
         id = 0;
     }
     g_base = 0;
-    g_checked = g_match = false;
+    g_state.store(0);
 }
 
 }  // namespace nxrt::games::ObeliskChamber

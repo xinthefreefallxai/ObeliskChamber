@@ -86,6 +86,15 @@ char g_raw_path[1024] = {};
 HANDLE g_heap_watch_event = nullptr;
 constexpr DWORD kHeapWatchMs = 10000;
 const char* g_failure_what = nullptr;   // the header of a C runtime failure report (report_runtime_failure)
+// [diag] minidump: the dump path without ".dmp", worked out at install time ("" = switch off). Written after the text report, before
+// terminating: TerminateProcess ends the process before Windows Error Reporting could write one of its own.
+char g_dump_base[1024] = {};
+
+void write_minidump(EXCEPTION_RECORD* rec, CONTEXT* cx, DWORD tid) {
+    if (!g_dump_base[0]) return;
+    EXCEPTION_POINTERS ep{rec, cx};
+    minidump_write(g_dump_base, &ep, tid, "crash");
+}
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((format(printf, 2, 3)))
@@ -289,6 +298,8 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
     }
 
     if (rec->ExceptionCode == kTrapCode) append_bad_call(out, gctx);
+    if (const uint64_t ipc = interp_current_pc())
+        appendf(out, "guest interpreter ([mods] interp_fallback) was at guest pc 0x%llx on this thread\n", static_cast<unsigned long long>(ipc));
 
     // Guest frame chain: lr of the Ctx, then the return address of every frame reachable through x29.
     if (!gctx) {
@@ -424,6 +435,7 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     emit(build_report(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId()));
+    write_minidump(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId());
     if (g_terminate) TerminateProcess(GetCurrentProcess(), g_exit_code);
     leave_handler();
     return EXCEPTION_CONTINUE_SEARCH;
@@ -431,6 +443,7 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
 
 DWORD WINAPI overflow_thread(LPVOID) {
     emit(build_report(&g_ov_rec, &g_ov_ctx, g_ov_tid));
+    write_minidump(&g_ov_rec, &g_ov_ctx, g_ov_tid);
     if (g_terminate) TerminateProcess(GetCurrentProcess(), g_exit_code);
     return 0;
 }
@@ -493,6 +506,8 @@ LONG heap_corruption(EXCEPTION_POINTERS* ep) {
     const std::string path = g_path_given ? g_path : default_report_path();
     if (!path.empty()) write_file(path, text);
     emit(text);
+    // no minidump here: dbghelp allocates on the damaged process heap, and the text report is what this path must get out
+    if (g_dump_base[0]) NXLOG_E("crash", "minidump: skipped (heap corruption: writing one would use the damaged heap); the report above is all there is");
     if (g_terminate) TerminateProcess(GetCurrentProcess(), g_exit_code);
     leave_handler();
     return EXCEPTION_CONTINUE_SEARCH;
@@ -508,6 +523,7 @@ void report_runtime_failure(const char* what, DWORD code) {
     enter_handler();
     g_failure_what = what;
     emit(build_report(&rec, &cx, GetCurrentThreadId()));
+    write_minidump(&rec, &cx, GetCurrentThreadId());
     if (g_terminate) TerminateProcess(GetCurrentProcess(), g_exit_code);
     g_failure_what = nullptr;
     leave_handler();
@@ -594,6 +610,9 @@ void crash_install(const CrashOptions& opt) {
     {
         const std::string p = g_path_given ? g_path : default_report_path();
         std::snprintf(g_raw_path, sizeof g_raw_path, "%s", p.size() < sizeof g_raw_path ? p.c_str() : "");
+        // [diag] minidump: beside the report (<report without extension>.dmp), or <exe>_crash.dmp when there is no report file
+        const std::string d = minidump_enabled() ? minidump_base(p, "_crash") : std::string();
+        std::snprintf(g_dump_base, sizeof g_dump_base, "%s", d.size() < sizeof g_dump_base ? d.c_str() : "");
     }
     if (g_installed) return;
     if (g_terminate && !g_heap_watch_event) {

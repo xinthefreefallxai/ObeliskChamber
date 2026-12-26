@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "audio_gap_fade.h"
+#include "nxrt/audio_post.h"
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
 #include "nxrt/log.h"
@@ -49,13 +50,13 @@ constexpr DWORD kChannelMask71 = 0x63F;
 // [audio] upmix = 7.1 (off by default): the game's 5.1 mix on a 7.1 device. XAudio2's own matrix sends the 5.1 back channels to the
 // back speakers only and leaves the side speakers silent; this spreads each surround channel over its side and back speaker at equal
 // power (0.7071 each), and passes the front, centre and LFE through. Any other device layout is left to XAudio2.
-void apply_upmix_71(IXAudio2SourceVoice* source, IXAudio2MasteringVoice* master, uint32_t channels) {
+bool apply_upmix_71(IXAudio2SourceVoice* source, IXAudio2MasteringVoice* master, uint32_t channels) {
     const std::string want = config_get_str("audio", "upmix", "off");
-    if (want != "7.1") return;
+    if (want != "7.1") return false;
     if (channels != 6) {
         NXLOG_I("audio", "xaudio2: [audio] upmix = 7.1 needs the game's 5.1 mix ([audio] channels = 6); playing %u channels as they are",
                 channels);
-        return;
+        return false;
     }
     DWORD mask = 0;
     XAUDIO2_VOICE_DETAILS details{};
@@ -63,7 +64,7 @@ void apply_upmix_71(IXAudio2SourceVoice* source, IXAudio2MasteringVoice* master,
     if (FAILED(master->GetChannelMask(&mask)) || mask != kChannelMask71 || details.InputChannels != 8) {
         NXLOG_I("audio", "xaudio2: [audio] upmix = 7.1: the device is not 7.1 (mask 0x%lx, %u channels); left to Windows",
                 static_cast<unsigned long>(mask), details.InputChannels);
-        return;
+        return false;
     }
     // Rows: device channels in mask order (FL FR FC LFE BL BR SL SR); columns: the 5.1 source (FL FR FC LFE BL BR).
     constexpr float g = 0.70710678f;
@@ -74,9 +75,10 @@ void apply_upmix_71(IXAudio2SourceVoice* source, IXAudio2MasteringVoice* master,
     const HRESULT hr = source->SetOutputMatrix(master, 6, 8, m);
     if (FAILED(hr)) {
         NXLOG_W("audio", "xaudio2: [audio] upmix = 7.1: SetOutputMatrix failed (0x%08lx); left to Windows", static_cast<unsigned long>(hr));
-        return;
+        return false;
     }
     NXLOG_I("audio", "xaudio2: 7.1 upmix on (5.1 surrounds spread over the side and back speakers)");
+    return true;
 }
 
 std::string to_utf8(const std::wstring& w) {
@@ -125,6 +127,7 @@ public:
     uint32_t write(const int16_t* pcm, uint32_t frames) override;
     uint32_t queued_frames() override;
     bool has_device_clock() const override { return true; }   // SamplesPlayed is the device's own clock
+    bool device_playing() override;                           // a voice is open and the engine reported no lost device
     const char* name() const override { return "xaudio2"; }
     SinkStats stats() override;
 
@@ -182,6 +185,7 @@ private:
     Callback callback_;
     EngineCallback engine_callback_;
     std::atomic<bool> lost_{false};        // the engine reported a critical error since open()
+    bool logged_no_devices_ = false;       // open() found no endpoint and said so (said again only after a device was seen)
     uint32_t want_rate_ = 0, want_channels_ = 0;   // the format the caller opened (0: closed by the caller)
     bool follow_default_ = false;          // opened on the default endpoint: follow it when it moves
     std::wstring opened_default_id_;       // the default endpoint when the device was opened
@@ -193,6 +197,7 @@ private:
     uint32_t rate_ = 48000;
     float applied_volume_ = 1.0f;     // the volume last set on the source voice (write thread)
     BoostLimiter boost_;               // volume above 1.0 (write thread)
+    PostState post_;                   // audio_post state (write thread)
 
     std::mutex mu_;                   // guards slots_ (write, queued_frames and the callback)
     std::mutex voice_mu_;             // keeps source_ alive while queued_frames() reads it from another thread (the stats logger);
@@ -228,10 +233,10 @@ private:
 };
 
 bool XAudio2Sink::open(uint32_t sample_rate, uint32_t channels) {
-    // With gap_fades the start-up probe (audio_sink.cpp) leaves the device open; the first real open at the same format, before any
-    // frame was written, keeps it instead of closing and opening it again (two opens at start can be heard as a click). Later opens
-    // (device follow, a reopen by audren/audout) close and open as always.
-    if (fades_ && source_ && !lost_.load() && frames_written_.load() == 0 && sample_rate == rate_ && channels == channels_ &&
+    // The start-up probe (audio_sink.cpp) leaves the device open; the first real open at the same format, before any frame was
+    // written, keeps it instead of closing and opening it again (two opens at start can be heard as a click). Later opens (device
+    // follow, a reopen by audren/audout) close and open as always.
+    if (source_ && !lost_.load() && frames_written_.load() == 0 && sample_rate == rate_ && channels == channels_ &&
         config_get_str("audio", "device", "default") == opened_want_ && !(follow_default_ && default_output_id() != opened_default_id_)) {
         return true;   // (a default endpoint that moved since the probe is opened again here, not a second later by follow_device)
     }
@@ -258,6 +263,16 @@ bool XAudio2Sink::open(uint32_t sample_rate, uint32_t channels) {
     want_rate_ = sample_rate;
     want_channels_ = channels;
     lost_.store(false);
+    // No active endpoint at all (nothing plugged in): fail before creating an engine, logging it once until a device shows up, since
+    // the caller tries again (follow_device once a second, the renderer's device every second; audio_sink.cpp keeps this sink at start).
+    const std::vector<OutputDevice> devices = list_output_devices();
+    if (devices.empty() && default_output_id().empty()) {   // (an enumeration error alone still tries the default device below)
+        if (!logged_no_devices_) NXLOG_W("audio", "xaudio2: no active output endpoints; looking again every second");
+        logged_no_devices_ = true;
+        teardown();
+        return false;
+    }
+    logged_no_devices_ = false;
     HRESULT hr = XAudio2Create(&engine_, 0, XAUDIO2_DEFAULT_PROCESSOR);
     if (FAILED(hr)) {
         NXLOG_W("audio", "xaudio2: XAudio2Create failed (0x%08lx)", static_cast<unsigned long>(hr));
@@ -267,7 +282,6 @@ bool XAudio2Sink::open(uint32_t sample_rate, uint32_t channels) {
 
     engine_callback_.owner = this;
     engine_->RegisterForCallbacks(&engine_callback_);
-    const std::vector<OutputDevice> devices = list_output_devices();
     log_devices(devices);
     opened_want_ = config_get_str("audio", "device", "default");
     const std::wstring device_id = pick_device(devices, opened_want_);
@@ -279,11 +293,13 @@ bool XAudio2Sink::open(uint32_t sample_rate, uint32_t channels) {
         return engine_->CreateMasteringVoice(&master_, XAUDIO2_DEFAULT_CHANNELS, XAUDIO2_DEFAULT_SAMPLERATE, 0, id, nullptr,
                                              AudioCategory_GameEffects);
     };
+    bool fell_back = false;   // the chosen device failed: the default plays
     hr = create_master(device_id.empty() ? nullptr : device_id.c_str());
     if (FAILED(hr) && !device_id.empty()) {
         NXLOG_W("audio", "xaudio2: the chosen output device failed (CreateMasteringVoice 0x%08lx); using the default device",
                 static_cast<unsigned long>(hr));
         hr = create_master(nullptr);
+        fell_back = true;
     }
     if (FAILED(hr)) {
         NXLOG_W("audio", "xaudio2: no audio output device (CreateMasteringVoice 0x%08lx)", static_cast<unsigned long>(hr));
@@ -331,10 +347,32 @@ bool XAudio2Sink::open(uint32_t sample_rate, uint32_t channels) {
         teardown();
         return false;
     }
-    apply_upmix_71(source_, master_, channels);
+    const bool upmixed = apply_upmix_71(source_, master_, channels);
     applied_volume_ = std::min(effective_volume(), 1.0f);
     source_->SetVolume(applied_volume_);
     boost_ = BoostLimiter{};
+    post_ = PostState{};
+    set_output_roles(roles_for(channels), channels);
+
+    // What plays, for Recomp Options and the overlay; and a warning when Windows mixes the device at another rate than the game's
+    // (44.1 kHz is common): Windows then resamples everything the game plays.
+    XAUDIO2_VOICE_DETAILS mdetails{};
+    master_->GetVoiceDetails(&mdetails);
+    std::string dev_name;
+    for (const OutputDevice& d : devices)
+        if ((device_id.empty() || fell_back) ? d.is_default : d.id == device_id) dev_name = d.name;
+    char status[160];
+    std::snprintf(status, sizeof status, "XAudio2, %s%s, %s", channels == 6 ? "5.1" : "stereo", upmixed ? " to 7.1" : "",
+                  dev_name.empty() ? "default device" : dev_name.c_str());
+    set_output_status(status);
+    if (mdetails.InputSampleRate != sample_rate) {
+        NXLOG_W("audio", "xaudio2: Windows mixes this device at %u Hz, the game plays %u Hz: Windows resamples it. Set the device to %u Hz "
+                "in Windows Sound settings (device Properties > Advanced) for the cleanest sound", mdetails.InputSampleRate, sample_rate,
+                sample_rate);
+        char rate_note[200];
+        std::snprintf(rate_note, sizeof rate_note, "%s (device at %.1f kHz)", status, mdetails.InputSampleRate / 1000.0);
+        set_output_status(rate_note);
+    }
 
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -439,6 +477,7 @@ uint32_t XAudio2Sink::write(const int16_t* pcm, uint32_t frames) {
             apply_boost(boosted_in_.data(), frames, channels_, effective_volume(), rate_, boost_);
         }
         if (mono()) apply_mono(boosted_in_.data(), frames, channels_);   // before the hold, so a faded tail is mono too
+        apply_post_s16(boosted_in_.data(), frames, channels_, rate_, post_);   // [audio] night_mode, balance, levels... (live; off: untouched)
         const uint32_t ready = fade_.push(boosted_in_.data(), frames, staged_);
         const uint32_t sent = ready ? submit(staged_.data(), ready, true) : 0;
         accepted = frames - std::min(frames, ready - sent);  // what didn't fit in the voice counts as dropped
@@ -483,6 +522,7 @@ uint32_t XAudio2Sink::submit(const int16_t* pcm, uint32_t frames, bool boosted) 
             std::memcpy(s.pcm.data(), pcm + static_cast<size_t>(accepted) * ch, static_cast<size_t>(n) * ch * sizeof(int16_t));
             if (!boosted) apply_boost(s.pcm.data(), n, static_cast<uint32_t>(ch), boost, rate_, boost_);
             if (!boosted && mono()) apply_mono(s.pcm.data(), n, static_cast<uint32_t>(ch));   // [audio] mono (live); write() did it on the fade path
+            if (!boosted) apply_post_s16(s.pcm.data(), n, static_cast<uint32_t>(ch), rate_, post_);   // after mono: balance and the speaker test stay
         }
 
         XAUDIO2_BUFFER buf{};
@@ -563,6 +603,12 @@ void XAudio2Sink::note_queue_frames(bool playing) noexcept {
         while (q < low && !queue_low_frames_.compare_exchange_weak(low, q, std::memory_order_relaxed)) {
         }
     }
+}
+
+bool XAudio2Sink::device_playing() {
+    if (lost_.load(std::memory_order_relaxed)) return false;
+    std::lock_guard<std::mutex> vl(voice_mu_);
+    return source_ != nullptr;
 }
 
 uint32_t XAudio2Sink::queued_frames() {

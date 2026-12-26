@@ -16,6 +16,7 @@
 // The registry is header-only, so programs that do not link the runtime library (the launcher) use it too.
 #pragma once
 #include <cstdint>
+#include <string>
 
 namespace nxrt {
 namespace services { struct TitleProfile; }
@@ -89,5 +90,14 @@ inline const Info& info() {
     const Info* g = current();
     return g ? *g : none;
 }
+
+// The build ID of the title's main NSO (its header's 32 bytes at +0x40, upper-case hex), set by the game exe's boot code before play mode
+// starts, so a game module with several supported builds can take the addresses of the one that runs. "" when not set.
+inline std::string& main_build_id_slot() {
+    static std::string slot;
+    return slot;
+}
+inline void set_main_build_id(const std::string& hex) { main_build_id_slot() = hex; }
+inline const std::string& main_build_id() { return main_build_id_slot(); }
 
 }  // namespace nxrt::game

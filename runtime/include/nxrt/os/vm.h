@@ -30,6 +30,10 @@ bool vm_protect(void* addr, size_t size, Prot prot, Prot* old = nullptr);
 // Releases a whole reservation made by vm_reserve (base and size as returned/passed there).
 bool vm_release(void* base, size_t size);
 
+// After code was written into executable pages: makes sure no stale instructions run (FlushInstructionCache; Linux __builtin___clear_cache,
+// nothing on x86-64).
+void vm_flush_code(void* addr, size_t size);
+
 struct VmInfo {
     void* base;        // start of the run of pages around the queried address that share state and protection
     size_t size;       // length of that run

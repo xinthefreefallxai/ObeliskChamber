@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Fire Emblem: Fortune's Weave: the graphics presets (Low, Medium, High, Ultra) and the output sizes the menus offer.
+// Fire Emblem: Fortune's Weave: the graphics presets (Low, Handheld, Medium, High, Ultra) and the output sizes the menus offer.
 //
 // A preset is not a key of its own: picking one writes seven ObeliskChamber.ini keys, and the preset shown is the one whose seven values
 // the file holds now ("Custom" when none matches). So a file edited by hand, the launcher, the F1 menu and Recomp Options always agree.
@@ -7,18 +7,29 @@
 //
 //            [fefw] render_ratio   [fefw] shadow_size   [fefw] quality
 //   Low      0.5 (half per side)   1024                 handheld (the handheld config's lighter shadows and effects)
-//   Medium   0 (the game's own)    0 (the game's own)   console       = the defaults: the console's picture
-//   High     0.67                  4096                 docked
-//   Ultra    1.0 (native, DLAA)    8192                 docked
+//   Handheld handheld (below)      0 (the game's own)   handheld      (so 1536: the handheld config's shadow size)
+//   Medium   0 (the game's own)    0 (the game's own)   console       = the defaults: the console's settings
+//   High     0.67                  2048                 docked
+//   Ultra    1.0 (native, DLAA)    2048                 docked
+//
+// No preset goes above 2048 shadows (Kai, Dec 22 2026): 4096 and 8192 cost a lot for what they show, so they are the player's own choice.
 //
 // and the graphics data (ObeliskChamber_detail.cpp, applies at the next start):
 //            [fefw] reflections    ambient_occlusion    crowd_detail    scenery_detail
 //   Low      reduced (8 rays)      0                    reduced         reduced
+//   Handheld reduced (8 rays)      0                    full            reduced
 //   others   full                  1                    full            full
 //
-// The launcher has the same table (launcher/src/pages/settings.js PRESETS) and runtime/docs/config/game-options.md describes it: keep the three in step.
+// Handheld is for handheld PCs. The console's handheld mode draws the 3D picture at 960x540 and upscales it to 1080p; render_ratio = handheld
+// does that on any output (handheld_render_ratio): 75% on a 720p output (a Steam Deck's screen), 50% on 1080p and larger ones. Its crowds stay
+// full: the reduced ones gave lower 1% lows in our desktop test (Dec 2026, 3 runs a side). Not measured on a handheld yet.
+//
+// The launcher has the same table (launcher/src/pages/settings.js PRESETS) and runtime/docs/config/game-options.md describes it,
+// and recomplauncher.json (the preset setting) writes the same values: keep the four in step.
+// The launcher's first Set up on a handheld writes the Handheld row too (HANDHELD_PRESET in launcher/src-tauri/src/settings.rs).
 #pragma once
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -40,10 +51,17 @@ struct GraphicsPreset {
 };
 inline constexpr GraphicsPreset kGraphicsPresets[] = {
     {"Low", "0.5", "1024", "handheld", "reduced", "0", "reduced", "reduced"},
+    {"Handheld", "handheld", "0", "handheld", "reduced", "0", "full", "reduced"},
     {"Medium", "0", "0", "console", "full", "1", "full", "full"},
-    {"High", "0.67", "4096", "docked", "full", "1", "full", "full"},
-    {"Ultra", "1.0", "8192", "docked", "full", "1", "full", "full"},
+    {"High", "0.67", "2048", "docked", "full", "1", "full", "full"},
+    {"Ultra", "1.0", "2048", "docked", "full", "1", "full", "full"},
 };
+// [fefw] render_ratio = handheld: the render size per side as a share of an output `out_h` lines high. 540 lines, never under half the output.
+inline double handheld_render_ratio(int out_h) { return out_h > 0 ? std::clamp(540.0 / out_h, 0.5, 1.0) : 0.5; }
+inline bool render_ratio_is_handheld(std::string v) {
+    for (char& c : v) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    return v == "handheld";
+}
 // The seven keys a preset writes, in the order of GraphicsPreset's fields after the name.
 inline constexpr const char* kPresetKeys[7] = {"render_ratio", "shadow_size", "quality", "reflections", "ambient_occlusion", "crowd_detail",
                                                "scenery_detail"};
@@ -65,6 +83,11 @@ inline bool same_bool(std::string a, const char* b) {
     const bool on = !(a == "0" || a == "false" || a == "off" || a == "no");
     return on == (b[0] == '1');
 }
+// A render scale: a number, or the word handheld (which is not the number 0).
+inline bool same_ratio(const std::string& a, const char* b) {
+    const bool ha = render_ratio_is_handheld(a), hb = render_ratio_is_handheld(b);
+    return ha || hb ? ha == hb : same_number(a, b);
+}
 }  // namespace preset_detail
 
 // The preset ObeliskChamber.ini holds now, -1 for none (Custom).
@@ -76,7 +99,7 @@ inline int graphics_preset_current() {
     const std::string crowd = config_get_str("fefw", "crowd_detail", "full"), scenery = config_get_str("fefw", "scenery_detail", "full");
     for (int i = 0; i < kGraphicsPresetCount; ++i) {
         const GraphicsPreset& p = kGraphicsPresets[i];
-        if (preset_detail::same_number(ratio, p.render_ratio) && preset_detail::same_number(shadow, p.shadow_size) &&
+        if (preset_detail::same_ratio(ratio, p.render_ratio) && preset_detail::same_number(shadow, p.shadow_size) &&
             preset_detail::same_text(quality, p.quality) && preset_detail::same_text(refl, p.reflections) &&
             preset_detail::same_bool(ao, p.ambient_occlusion) && preset_detail::same_text(crowd, p.crowd_detail) &&
             preset_detail::same_text(scenery, p.scenery_detail))
@@ -90,11 +113,12 @@ inline int graphics_preset_current() {
 // the 3D view; above 3840 x 2160 the shape is kept and drawn smaller (ObeliskChamber_res.cpp), and the window scales it up.
 struct OutputChoice {
     const char* value;   // [fefw] output
-    const char* shape;   // "16:9", "21:9", "32:9", "" (console, window)
+    const char* shape;   // "16:9", "21:9", "32:9", "" (screen, console, window)
     const char* size;    // "2560 x 1080"
     const char* note;    // "" or what it is drawn at
 };
 inline constexpr OutputChoice kOutputChoices[] = {
+    {"screen", "", "Screen Resolution", "your display's size, any shape"},   // first: what a new install and Restore Defaults use
     {"console", "", "Console", "the game's choice: 1440p docked"},
     {"720p", "16:9", "1280 x 720", ""},
     {"1080p", "16:9", "1920 x 1080", ""},

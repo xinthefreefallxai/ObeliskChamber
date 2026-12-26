@@ -485,6 +485,146 @@ NXTEST(copy_mode_is_exact) {
     CHECK_EQ(mismatch, 0ull);
 }
 
+// ---- 4b: tone controls (exposure, shadows, highlights, highlight saturation) on an SDR encode; dither leaves a plain copy alone --------
+
+// CPU copy of tone() in scripts/gen_extras_shaders.py (SDR: unit 1, limit 1).
+static void tone_ref(float* c, const float t[4]) {
+    auto ss = [](float a, float b, float x) {
+        const float u = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
+        return u * u * (3.0f - 2.0f * u);
+    };
+    for (int i = 0; i < 3; ++i) c[i] *= std::exp2(t[0]);
+    float y = 0.2126f * std::max(c[0], 0.0f) + 0.7152f * std::max(c[1], 0.0f) + 0.0722f * std::max(c[2], 0.0f);
+    if (y > 1e-7f) {
+        const float s = std::log2(y / 0.18f);
+        const float k = t[1] * (1.0f - ss(-5.0f, 0.0f, s)) + t[2] * ss(0.0f, 2.5f, s);
+        for (int i = 0; i < 3; ++i) c[i] *= std::exp2(k);
+        y *= std::exp2(k);
+        const float hs = 1.0f + (t[3] - 1.0f) * ss(0.25f, 1.0f, y);
+        for (int i = 0; i < 3; ++i) c[i] = y + (c[i] - y) * hs;
+    }
+    const float L = std::exp2(t[0] + t[2]);
+    if (L > 1.0001f) {
+        const float knee = 0.6f, m = std::max(c[0], std::max(c[1], c[2]));
+        if (m > knee) {
+            const float x = (m - knee) / (1.0f - knee), xl = (L - knee) / (1.0f - knee);
+            const float e = x * (1.0f + x / (xl * xl)) / (1.0f + x);
+            for (int i = 0; i < 3; ++i) c[i] *= (knee + e * (1.0f - knee)) / m;
+        }
+    }
+}
+
+NXTEST(tone_controls_sdr) {
+    Rig r;
+    Teardown td{r};
+    if (!make_device(r)) {
+        nxtest::skip("no headless Vulkan device");
+        return;
+    }
+    if (!formats_supported(*r.dev, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM)) {
+        nxtest::skip("needed format not supported");
+        return;
+    }
+    const float vals[8][3] = {{0, 0, 0}, {0.01f, 0.01f, 0.01f}, {0.05f, 0.04f, 0.03f}, {0.18f, 0.18f, 0.18f},
+                              {0.5f, 0.3f, 0.1f}, {0.8f, 0.8f, 0.8f}, {1, 1, 1}, {1, 0.6f, 0.2f}};
+    const std::vector<uint8_t> src = pack_half_rgba(8, 8, [&](uint32_t x, uint32_t, float* v) {
+        for (int c = 0; c < 3; ++c) v[c] = vals[x % 8][c];
+    });
+    REQUIRE(upload_source(r, VK_FORMAT_R16G16B16A16_SFLOAT, 8, 8, src));
+    REQUIRE(make_dst(r, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 4));
+    const float sets[3][4] = {{1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.5f, -0.5f, 0.5f}, {-0.5f, -0.3f, 0.8f, 1.5f}};
+    for (const auto& t : sets) {
+        hdr::OutputParams p = base_params(r, 8, 8);
+        p.out = hdr::OutputKind::Sdr8;
+        p.src_linear = true;
+        p.picture = true;   // the colour controls stay neutral
+        for (int i = 0; i < 4; ++i) p.tone[i] = t[i];
+        std::vector<uint8_t> got;
+        CHECK_EQ(run_pass(r, p, &got), 1);
+        int max_diff = 0;
+        for (uint32_t x = 0; x < 8; ++x) {
+            float c[3];
+            for (int i = 0; i < 3; ++i) c[i] = quant_half(vals[x][i]);
+            tone_ref(c, t);
+            for (int i = 0; i < 3; ++i) {
+                const int want = static_cast<int>(std::lround(255.0f * hdr::srgb_oetf(std::clamp(c[i], 0.0f, 1.0f))));
+                max_diff = std::max(max_diff, std::abs(static_cast<int>(got[x * 4 + i]) - want));
+            }
+        }
+        std::printf("    tone %.1f %.1f %.1f %.1f: max byte difference vs the CPU reference %d\n", static_cast<double>(t[0]), static_cast<double>(t[1]),
+                    static_cast<double>(t[2]), static_cast<double>(t[3]), max_diff);
+        CHECK(max_diff <= 2);   // GPU exp2 / log2 / pow against the CPU's, then the sRGB encode's rounding
+    }
+    // exposure +1 stop: mid grey doubles, white is not pushed past 1 (it lands on 1, the roll-off's top), black stays 0
+    float g[3] = {0.18f, 0.18f, 0.18f}, w[3] = {1, 1, 1}, k[3] = {0, 0, 0};
+    const float up[4] = {1, 0, 0, 1};
+    tone_ref(g, up), tone_ref(w, up), tone_ref(k, up);
+    CHECK(std::fabs(g[0] - 0.36f) < 1e-4f);
+    CHECK(std::fabs(w[0] - 1.0f) < 1e-4f);
+    CHECK(k[0] == 0.0f);
+}
+
+NXTEST(dither_leaves_a_plain_copy_alone) {
+    Rig r;
+    Teardown td{r};
+    if (!make_device(r)) {
+        nxtest::skip("no headless Vulkan device");
+        return;
+    }
+    if (!formats_supported(*r.dev, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM)) {
+        nxtest::skip("needed format not supported");
+        return;
+    }
+    std::vector<uint8_t> src(8 * 8 * 4);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = (i % 4 == 3) ? 255 : static_cast<uint8_t>(i * 7);
+    REQUIRE(upload_source(r, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, src));
+    REQUIRE(make_dst(r, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 4));
+    hdr::OutputParams p = base_params(r, 8, 8);
+    p.out = hdr::OutputKind::Sdr8;
+    p.dither = true;   // no control set: the game's 8-bit picture has nothing between its code values
+    std::vector<uint8_t> got;
+    CHECK_EQ(run_pass(r, p, &got), 0);
+    size_t mismatch = 0;
+    for (size_t i = 0; i < src.size(); ++i)
+        if (got[i] != src[i]) ++mismatch;
+    CHECK_EQ(mismatch, 0ull);
+}
+
+// The game's own PQ picture ([hdr] mode = native) with the picture step on but every control neutral, and dither asked for: copied exactly.
+NXTEST(pq_copy_with_neutral_controls_is_exact) {
+    Rig r;
+    Teardown td{r};
+    if (!make_device(r)) {
+        nxtest::skip("no headless Vulkan device");
+        return;
+    }
+    if (!formats_supported(*r.dev, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32)) {
+        nxtest::skip("needed format not supported");
+        return;
+    }
+    std::vector<uint8_t> src(8 * 8 * 4);
+    uint32_t s = 777u;
+    for (size_t i = 0; i < src.size(); i += 4) {
+        s = s * 1664525u + 1013904223u;
+        const uint32_t word = (s & 0x3fffffffu) | 0xc0000000u;   // alpha 3 (opaque), three random 10-bit channels
+        std::memcpy(&src[i], &word, 4);
+    }
+    REQUIRE(upload_source(r, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 8, 8, src));
+    REQUIRE(make_dst(r, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 8, 8, 4));
+    hdr::OutputParams p = base_params(r, 8, 8);
+    p.out = hdr::OutputKind::Hdr10;
+    p.src_pq = true;
+    p.picture = true;   // e.g. only dither set elsewhere: nothing to work on
+    p.dither = true;
+    std::vector<uint8_t> got;
+    CHECK_EQ(run_pass(r, p, &got), 0);
+    size_t mismatch = 0;
+    for (size_t i = 0; i < src.size(); ++i)
+        if (got[i] != src[i]) ++mismatch;
+    std::printf("    pq copy: %zu of %zu bytes differ from the input\n", mismatch, src.size());
+    CHECK_EQ(mismatch, 0ull);
+}
+
 // ---- 5: FSR 1 upscales a gradient ---------------------------------------------------------------------------------------------------
 
 NXTEST(fsr1_upscales_a_gradient) {

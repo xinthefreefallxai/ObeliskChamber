@@ -32,6 +32,11 @@ bool file_flush(File*);                                     // writes the file's
 // Renames `from` over `to` (replacing it) and returns once the rename is durable (MoveFileExW with REPLACE_EXISTING | WRITE_THROUGH;
 // rename(2) and fsync of the folder). False on failure.
 bool file_replace(const std::string& from_utf8, const std::string& to_utf8);
+// Writes an existing file's data to the device, by path (a save commit, before it is decided). Ok also when the file system has no such
+// call (some network and virtual drives). NotOpened: it could not be opened for writing (held without write sharing, a read-only copy).
+// Failed: the flush itself failed (a write error). *code: the system's error (GetLastError / errno), 0 when there was none.
+enum class SyncResult { Ok, NotOpened, Failed };
+SyncResult file_sync_path(const std::string& utf8_path, unsigned long* code);
 // Creation, modification and access time of a file or folder, in seconds since 1970. On Linux the creation time is the birth time when the
 // file system reports it (statx), else the modification time.
 bool file_times(const std::string& utf8_path, int64_t* created, int64_t* modified, int64_t* accessed);

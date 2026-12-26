@@ -10,7 +10,9 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -19,10 +21,46 @@ namespace nxrt::services::fs {
 // Edits of files while the image is laid out (code mods, nxrt/mod_api.h edit_file). A file whose path `wants` accepts is read whole and
 // handed to `edit`; when that returns true the image serves the changed bytes from memory, with their new size. Paths are image
 // paths ("/GameData/Job.bin"). Files over max_size are left alone.
+// `removed` (optional) takes files and folders out of the merged tree before anything else, as a mod's romfs_ext/<path>.stub does on Eden
+// (file_sys/fsmitm_romfsbuild.cpp): it is asked for every entry below the root, with is_dir, and a folder it removes goes with all it holds.
 struct RomfsEdits {
     std::function<bool(const std::string& path)> wants;
     std::function<bool(const std::string& path, std::vector<uint8_t>& data)> edit;
+    std::function<bool(const std::string& path, bool is_dir)> removed;
     uint64_t max_size = 256ull << 20;
+};
+
+// Applies an IPS (PATCH ... EOF) or IPS32 (IPS32 ... EEOF) patch to `data` as Eden's PatchIPS does (file_sys/ips_layer.cpp, read in
+// Eglantine 42c222fd; GPL-3.0-or-later, rules only, no code): an empty file, a bad magic, a record offset past the end of the file, a
+// plain record that does not fit, a cut-off record or a missing end marker reject the whole patch; an RLE record is cut at the end of
+// the file. Never grows the file. False with *why set (data unchanged) when rejected.
+bool apply_ips_all_or_nothing(const std::vector<uint8_t>& ips, std::vector<uint8_t>& data, std::string* why);
+
+// The romfs_ext/ folders of the mods (Eden's ExtLayeredFS, file_sys/patch_manager.cpp and fsmitm_romfsbuild.cpp): a file
+// romfs_ext/<path>.stub takes the game's (or a mod's) file or folder <path> out of the RomFS, and romfs_ext/<path>.ips patches the file
+// <path> as it stands after the RomFS mods are laid over it. A stub of any mod counts; of two .ips for one file, the one added LAST is
+// used (add the mods in the order their RomFS folders are laid, so the mod whose file wins also wins here). Names match ignoring ASCII
+// case unless `exact` ([fs] mod_name_case = exact).
+class RomfsExt {
+public:
+    explicit RomfsExt(bool exact = false) : exact_(exact) {}
+    // Reads one mod's romfs_ext/ folder. -> (stubs, patches) found in it.
+    std::pair<size_t, size_t> add(const std::string& host_dir, const std::string& mod);
+    bool empty() const { return stubs_.empty() && ips_.empty(); }
+    bool removed(const std::string& path, bool is_dir) const;
+    bool has_ips(const std::string& path) const;
+    // Applies the .ips for `path`, if any. False (data unchanged) when there is none or it is rejected (logged).
+    bool patch(const std::string& path, std::vector<uint8_t>& data) const;
+
+private:
+    std::string key(const std::string& path) const;
+    bool exact_;
+    std::set<std::string> stubs_;
+    struct Ips {
+        std::wstring host;  // host path of the .ips file (\\?\ long-path form, as the tree scan opens files)
+        std::string mod;
+    };
+    std::map<std::string, Ips> ips_;
 };
 
 // [fs] prescan (C1, start-up): reads the trees of these host folders (the game's RomFS folder, the RomFS mods' folders) on a background
@@ -59,6 +97,7 @@ public:
         uint64_t data_offset = 0;                           // header.file_partition_ofs
         uint32_t overlay_files = 0;                         // files served from overlays (replaced or added)
         uint32_t edited_files = 0;                          // files served from memory after an edit (RomfsEdits)
+        uint32_t removed_files = 0;                         // files taken out by RomfsEdits::removed (romfs_ext stubs), in folders too
     };
     Stats stats() const;
     // Image offset and size of a file by its path inside the image ("/a/b.bin", case sensitive), for tests and logs. False when absent.
