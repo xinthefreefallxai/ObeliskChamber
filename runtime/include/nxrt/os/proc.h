@@ -20,6 +20,8 @@ void named_lock_release(NamedLock*);    // nullptr is allowed
 enum class Host : uint8_t { Windows, Wine, Linux };
 Host host_kind();
 
+uint64_t physical_memory_bytes();       // installed RAM (GlobalMemoryStatusEx ullTotalPhys / sysconf), 0 when unknown
+
 // ---- CPU topology and process-wide scheduling (kernel/cpu_limit.cpp, sched.cpp, host_place.cpp) ----
 // One physical core: the logical CPUs of its SMT siblings as a bit mask (bit n = logical CPU n, CPUs 0..63 only) and an efficiency
 // class (higher is faster: Windows EfficiencyClass; Linux: cores of a hybrid CPU ranked by their maximum frequency, 0 everywhere else).

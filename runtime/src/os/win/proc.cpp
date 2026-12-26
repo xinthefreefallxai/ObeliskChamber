@@ -91,4 +91,10 @@ Host host_kind() {
     return h;
 }
 
+uint64_t physical_memory_bytes() {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    return GlobalMemoryStatusEx(&ms) ? static_cast<uint64_t>(ms.ullTotalPhys) : uint64_t{0};
+}
+
 }  // namespace nxrt::os

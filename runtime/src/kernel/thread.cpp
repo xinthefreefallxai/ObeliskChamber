@@ -4,7 +4,7 @@
 // Pattern from SuperMarioWonderRecomp runtime/src/kernel.cpp new_thread / thread_main (MIT, Copyright (c) 2026 BelmanteGu) and
 // smo-recomp runtime/os/os_threads.c (thread start with console core model).
 // Linux: svcExitThread leaves the thread through os::thread_exit_current (a longjmp to the thread's start routine, like ExitThread it runs
-// no destructors).
+// no destructors); every host thread that runs guest code gets the fault handlers' alternate signal stack (os::fault_thread_init).
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -54,12 +54,17 @@ void finish_current(KThread& t) {
     t_self = nullptr;
 }
 
-// The host thread has run its last guest instruction: thread_join / kernel_reset wait for this. Before the keepalive is dropped (the
-// object may die with it). Linux only: Windows waits on the thread handle (os::thread_wait_exit), as before the port.
-void signal_host_done([[maybe_unused]] KThread& t) {
-#ifndef _WIN32
-    t.host_done.store(1, std::memory_order_release);
-    os::futex_wake_all(&t.host_done);
+// The host thread has run its last guest instruction: drops its reference to the thread object (which may die here), then wakes
+// thread_join / kernel_reset. In that order, so whoever waited can count on the reference being gone. The wake is Linux only: Windows
+// waits on the thread handle (os::thread_wait_exit), which is signalled later still.
+void release_keepalive([[maybe_unused]] KThread& t) {
+#ifdef _WIN32
+    t_keepalive.reset();
+#else
+    const std::shared_ptr<std::atomic<uint32_t>> done = t.host_done;   // from t: the adopted main thread has no keepalive
+    t_keepalive.reset();
+    done->store(1, std::memory_order_release);
+    os::futex_wake_all(done.get());
 #endif
 }
 
@@ -69,10 +74,10 @@ bool wait_host_done(KThread& t, uint32_t timeout_ms) {
     return os::thread_wait_exit(static_cast<os::Thread*>(t.host_handle), timeout_ms);
 #else
     const uint64_t start = os::time_ticks(), freq = os::time_frequency();
-    while (!t.host_done.load(std::memory_order_acquire)) {
+    while (!t.host_done->load(std::memory_order_acquire)) {
         const uint64_t waited_ms = (os::time_ticks() - start) * 1000 / freq;
         if (waited_ms >= timeout_ms) return false;
-        os::futex_wait(&t.host_done, 0, static_cast<uint32_t>(std::min<uint64_t>(timeout_ms - waited_ms, 1000)));
+        os::futex_wait(t.host_done.get(), 0, static_cast<uint32_t>(std::min<uint64_t>(timeout_ms - waited_ms, 1000)));
     }
     return true;
 #endif
@@ -84,6 +89,7 @@ void host_thread_main(void* param) {
     delete box;
     KThread* t = t_keepalive.get();
     t_self = t;
+    os::fault_thread_init();   // an alternate signal stack, so a fault on an exhausted guest stack can still be handled (no-op on Windows)
     t->host_tid = static_cast<uint32_t>(os::thread_current_id());
     log_set_thread_name(t->name.c_str());
     diag_register_thread(t->name.c_str(), &t->ctx, t->id);
@@ -92,8 +98,7 @@ void host_thread_main(void* param) {
     dispatch_call(&t->ctx, t->entry);
     NXLOG_D("thread", "%s returned from its entry function", t->name.c_str());
     finish_current(*t);
-    signal_host_done(*t);
-    t_keepalive.reset();
+    release_keepalive(*t);
 }
 
 }  // namespace
@@ -196,8 +201,7 @@ void thread_exit() {
     if (t) {
         NXLOG_D("thread", "%s exits (svcExitThread)", t->name.c_str());
         finish_current(*t);
-        signal_host_done(*t);
-        t_keepalive.reset();     // the object may die here: t must not be touched again
+        release_keepalive(*t);     // the object may die here: t must not be touched again
     }
     os::thread_exit_current();
 }
@@ -216,6 +220,7 @@ uint32_t main_thread_adopt(uint64_t stack_size, const char* name) {
     auto t = handle_as<KThread>(h);
     t->host_handle = os::thread_adopt_current();
     t->host_tid = static_cast<uint32_t>(os::thread_current_id());
+    os::fault_thread_init();
     t->started = true;
     t_self = t.get();
     log_set_thread_name(t->name.c_str());

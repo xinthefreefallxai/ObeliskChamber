@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "nxrt/os/fault.h"
 #include "nxrt/os/futex.h"
 #include "nxrt/os/thread.h"
 
@@ -83,6 +84,7 @@ thread_local jmp_buf* t_exit_jmp = nullptr;   // thread_exit_current's target: t
 
 void* thread_main(void* p) {
     Thread* t = static_cast<Thread*>(p);
+    fault_thread_init();
     t->tid.store(static_cast<uint32_t>(gettid_()));
     futex_wake_all(&t->tid);
     if (!t->name.empty()) thread_set_name(t->name.c_str());

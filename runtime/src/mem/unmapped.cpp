@@ -39,10 +39,18 @@
 // null object such as [x0 + 0x18]), every other register and the game's memory are untouched, and nothing of the host's is committed
 // or changed. Faults outside the lifted code, RIP-relative and segment-prefixed operands, and operands whose base register can't be
 // moved crash as before. Each guest instruction answered this way is logged once.
+//
+// Linux: the handler above is Windows-only (it edits the faulting thread's CONTEXT and single-steps with the trap flag). Linux keeps
+// the earlier handler on nxrt::os (a SIGSEGV / SIGBUS fault handler): a free granule below 4 GiB is mapped as zeroed, writable memory
+// and the access runs again; there is no one-instruction redirect, no write dropping, no [memory] unmapped_reserve_mb and no
+// [memory] unmapped_eden. The handler runs inside a signal handler and uses only atomics, mmap and the guest map's own lock; an
+// instruction fetch from an unmapped address (pc == address) is left alone, as the Windows handler leaves execute faults alone.
 #include "nxrt/memory.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -52,38 +60,18 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "nxrt/os/os.h"
 
 namespace nxrt::mem {
 namespace {
 
-constexpr const char* kTag = "mem";
-constexpr uint64_t kGranule = 0x10000, kLow = 0x10000, kHigh = 0x100000000ull;
-constexpr uint64_t kSpaceEnd = 0x8000000000ull;   // the guest's 39-bit address space (Eden: AddressSpaceContains)
-constexpr int kMaxGranules = 4096;
-
-struct Entry {
-    std::atomic<uint64_t> granule{0};   // 0: empty
-    uint64_t addr = 0, rip = 0;
-    bool write = false;
-    bool skip = false;       // slot taken by a mapping that failed: nothing to log
-    bool redirected = false; // answered by pointing one instruction at the zero block (granule stays 0: nothing mapped)
-    bool masked = false;     // [memory] unmapped_eden: a tagged address read at its low 48 bits, which the guest has mapped
-    std::atomic<bool> ready{false};
-};
-Entry g_entries[kMaxGranules];
-std::atomic<int> g_used{0};
-std::atomic<uint64_t> g_dropped{0}, g_kept_writable{0};   // writes dropped by a redirect; granules made writable past kDropLimit
-std::atomic<uint64_t> g_faults{0};
-std::atomic<bool> g_on{false};
-std::atomic<bool> g_eden{false};   // [memory] unmapped_eden: Eden's rules at every address (see unmapped_install)
-void* g_veh = nullptr;
-
-// ---- one-instruction base-register redirect (null page area and host reservations) ----
+// ---- the redirect's instruction decoder (null page area and host reservations; the redirect itself is Windows-only) ----
 
 // Only instructions on an allowlist are redirected: plain loads into a general register, compares and tests against memory, x87
 // loads and stores, SSE / AVX / AVX-512 instructions whose ModRM.reg names a vector register (loads and stores), and stores and
@@ -269,6 +257,52 @@ Operand decode_operand(const uint8_t* ip) {
 // (kStore with reg == base) is the moved pointer's old value: it must be put back like any other.
 bool keeps_base(const Operand& o) { return o.role == Role::kDest && o.reg == o.base; }
 
+// The memory operand's effective address from the registers (base + index * scale + disp); false if the decoder can't say.
+bool effective_address(const Operand& o, const uint64_t regs[16], uint64_t& ea) {
+    if (o.base < 0 || !o.ea_ok) return false;
+    ea = regs[o.base] + (o.index >= 0 ? regs[o.index] * uint64_t(o.scale) : 0) + static_cast<uint64_t>(o.disp);
+    return true;
+}
+bool canonical(uint64_t a) { return (a >> 47) == 0 || (a >> 47) == 0x1ffff; }
+
+}  // namespace
+
+int unmapped_base_register_for_test(const uint8_t* code) { return decode_operand(code).base; }
+bool unmapped_effective_address_for_test(const uint8_t* code, const uint64_t regs[16], uint64_t* ea) {
+    return effective_address(decode_operand(code), regs, *ea);
+}
+bool unmapped_keeps_base_for_test(const uint8_t* code) { const Operand o = decode_operand(code); return o.base >= 0 && keeps_base(o); }
+
+}  // namespace nxrt::mem
+
+#ifdef _WIN32
+namespace nxrt::mem {
+namespace {
+
+constexpr const char* kTag = "mem";
+constexpr uint64_t kGranule = 0x10000, kLow = 0x10000, kHigh = 0x100000000ull;
+constexpr uint64_t kSpaceEnd = 0x8000000000ull;   // the guest's 39-bit address space (Eden: AddressSpaceContains)
+constexpr int kMaxGranules = 4096;
+
+struct Entry {
+    std::atomic<uint64_t> granule{0};   // 0: empty
+    uint64_t addr = 0, rip = 0;
+    bool write = false;
+    bool skip = false;       // slot taken by a mapping that failed: nothing to log
+    bool redirected = false; // answered by pointing one instruction at the zero block (granule stays 0: nothing mapped)
+    bool masked = false;     // [memory] unmapped_eden: a tagged address read at its low 48 bits, which the guest has mapped
+    std::atomic<bool> ready{false};
+};
+Entry g_entries[kMaxGranules];
+std::atomic<int> g_used{0};
+std::atomic<uint64_t> g_dropped{0}, g_kept_writable{0};   // writes dropped by a redirect; granules made writable past kDropLimit
+std::atomic<uint64_t> g_faults{0};
+std::atomic<bool> g_on{false};
+std::atomic<bool> g_eden{false};   // [memory] unmapped_eden: Eden's rules at every address (see unmapped_install)
+void* g_veh = nullptr;
+
+// ---- one-instruction base-register redirect (null page area and host reservations): the decoder is above, shared ----
+
 DWORD64* context_register(CONTEXT* c, int r) {
     switch (r) {
     case 0: return &c->Rax; case 1: return &c->Rcx; case 2: return &c->Rdx; case 3: return &c->Rbx;
@@ -395,13 +429,6 @@ uint64_t ea_register(const CONTEXT* c, int r) {
     if (r == 4) return c->Rsp;
     return *context_register(const_cast<CONTEXT*>(c), r);
 }
-// The memory operand's effective address from the registers (base + index * scale + disp); false if the decoder can't say.
-bool effective_address(const Operand& o, const uint64_t regs[16], uint64_t& ea) {
-    if (o.base < 0 || !o.ea_ok) return false;
-    ea = regs[o.base] + (o.index >= 0 ? regs[o.index] * uint64_t(o.scale) : 0) + static_cast<uint64_t>(o.disp);
-    return true;
-}
-bool canonical(uint64_t a) { return (a >> 47) == 0 || (a >> 47) == 0x1ffff; }
 
 // [memory] unmapped_eden, an access at or above 4 GiB that faulted. Eden (Core::Memory::GetPointerImpl, src/core/memory.cpp) masks
 // every CPU access to its low 48 bits, then an address outside the 39-bit space or on an unmapped page reads 0 and a write is
@@ -630,16 +657,11 @@ void log_thread() {
 
 }  // namespace
 
-int unmapped_base_register_for_test(const uint8_t* code) { return decode_operand(code).base; }
 void unmapped_set_eden_for_test(bool on) { g_eden.store(on, std::memory_order_relaxed); }
 bool unmapped_knows_lifted_for_test(uint64_t host_fn) {
     const std::vector<uint64_t>* v = g_lifted.load(std::memory_order_acquire);
     return v && std::binary_search(v->begin(), v->end(), host_fn);
 }
-bool unmapped_effective_address_for_test(const uint8_t* code, const uint64_t regs[16], uint64_t* ea) {
-    return effective_address(decode_operand(code), regs, *ea);
-}
-bool unmapped_keeps_base_for_test(const uint8_t* code) { const Operand o = decode_operand(code); return o.base >= 0 && keeps_base(o); }
 
 void unmapped_install() {
     static std::atomic<bool> done{false};
@@ -722,3 +744,118 @@ void unmapped_release(uint64_t addr, uint64_t size) {
 }
 
 }  // namespace nxrt::mem
+
+#else
+
+namespace nxrt::mem {
+namespace {
+
+constexpr const char* kTag = "mem";
+constexpr uint64_t kGranule = 0x10000, kLow = 0x10000, kHigh = 0x100000000ull;
+constexpr int kMaxGranules = 4096;
+
+struct Entry {
+    std::atomic<uint64_t> granule{0};   // 0: empty
+    uint64_t addr = 0, rip = 0;
+    bool write = false;
+    std::atomic<bool> ready{false};
+};
+Entry g_entries[kMaxGranules];
+std::atomic<int> g_used{0};
+std::atomic<uint64_t> g_faults{0};
+std::atomic<bool> g_on{false};
+void* g_handler = nullptr;
+
+os::FaultAction on_fault(const os::FaultInfo& fi, void*) {
+    if (!g_on.load(std::memory_order_relaxed)) return os::FaultAction::Continue;
+    const uint64_t addr = fi.address;
+    if (addr < kLow || addr >= kHigh || fi.is_exec || !kernel::current_ctx()) return os::FaultAction::Continue;   // not a read or write
+    const uint64_t granule = addr & ~(kGranule - 1);
+    if (vm_query(granule).state != kMemFree) return os::FaultAction::Continue;   // not free for the guest
+    if (g_used.load(std::memory_order_relaxed) >= kMaxGranules) return os::FaultAction::Continue;
+    if (!os::vm_reserve(static_cast<uintptr_t>(granule), kGranule)) {
+        // not wholly free: someone's (or one of ours mapped by another thread just now: run again if it is accessible now)
+        os::Prot now = os::Prot::None;
+        return os::vm_prot_at(reinterpret_cast<void*>(granule), &now) && now != os::Prot::None ? os::FaultAction::Retry : os::FaultAction::Continue;
+    }
+    if (!os::vm_commit(reinterpret_cast<void*>(granule), kGranule, os::Prot::RW)) {
+        os::vm_release(reinterpret_cast<void*>(granule), kGranule);
+        return os::FaultAction::Continue;
+    }
+    const int slot = g_used.fetch_add(1, std::memory_order_relaxed);   // a slot only for a granule that was mapped (the log thread waits on each)
+    if (slot >= kMaxGranules) {
+        os::vm_release(reinterpret_cast<void*>(granule), kGranule);
+        return os::FaultAction::Continue;
+    }
+    Entry& e = g_entries[slot];
+    e.addr = addr;
+    e.rip = fi.pc;
+    e.write = fi.is_write;
+    e.granule.store(granule, std::memory_order_relaxed);
+    e.ready.store(true, std::memory_order_release);
+    g_faults.fetch_add(1, std::memory_order_relaxed);
+    return os::FaultAction::Retry;
+}
+
+void log_thread() {
+    int logged = 0;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const int n = std::min(g_used.load(std::memory_order_relaxed), kMaxGranules);
+        while (logged < n && g_entries[logged].ready.load(std::memory_order_acquire)) {
+            const Entry& e = g_entries[logged++];
+            const uint64_t fn = guest_function_of(e.rip);
+            NXLOG_W(kTag, "unmapped %s at 0x%llx (guest function f_%llx): answered as the emulators do, %s ([memory] unmapped_access = zero; "
+                    "a broken mod table is the usual cause)", e.write ? "write" : "read", static_cast<unsigned long long>(e.addr),
+                    static_cast<unsigned long long>(fn), e.write ? "the write kept in zeroed memory mapped there" : "it reads 0");
+        }
+        if (logged >= kMaxGranules) {
+            NXLOG_W(kTag, "unmapped accesses: %d granules mapped, the most there may be: further ones crash", kMaxGranules);
+            return;
+        }
+    }
+}
+
+}  // namespace
+
+void unmapped_install() {
+    static std::atomic<bool> done{false};
+    if (done.exchange(true)) return;
+    const std::string m = config_get_str("memory", "unmapped_access", "zero");
+    if (m != "zero") {
+        if (m != "crash") NXLOG_W(kTag, "[memory] unmapped_access = %s: not zero or crash, crash is used", m.c_str());
+        NXLOG_I(kTag, "unmapped guest accesses crash ([memory] unmapped_access = crash)");
+        return;
+    }
+    g_handler = os::fault_add_handler(0, on_fault);
+    if (!g_handler) {
+        NXLOG_W(kTag, "unmapped guest accesses: no exception handler: they crash");
+        return;
+    }
+    g_on.store(true, std::memory_order_relaxed);
+    std::thread(log_thread).detach();
+    NXLOG_I(kTag, "unmapped guest accesses below 4 GiB read 0, as on the yuzu-family emulators ([memory] unmapped_access = zero)");
+}
+
+// A fixed reservation (reserve_fixed) that overlaps granules mapped here takes them back first.
+void unmapped_release(uint64_t addr, uint64_t size) {
+    if (addr >= kHigh || g_used.load(std::memory_order_relaxed) == 0) return;
+    const int n = std::min(g_used.load(std::memory_order_relaxed), kMaxGranules);
+    for (int i = 0; i < n; ++i) {
+        uint64_t g = g_entries[i].granule.load(std::memory_order_relaxed);
+        const uint64_t was = g;
+        if (g && g < addr + size && g + kGranule > addr && g_entries[i].granule.compare_exchange_strong(g, 0)) {
+            g = was;
+            os::vm_release(reinterpret_cast<void*>(g), kGranule);
+            NXLOG_I(kTag, "unmapped accesses: the zeroed granule at 0x%llx given back (the guest maps there)", static_cast<unsigned long long>(g));
+        }
+    }
+}
+
+// The redirect is Windows-only: no handler state to set or ask here (the tests that need it skip on Linux).
+void unmapped_set_eden_for_test(bool) {}
+bool unmapped_knows_lifted_for_test(uint64_t) { return false; }
+
+}  // namespace nxrt::mem
+
+#endif
