@@ -35,6 +35,7 @@ struct Thread {
     Priority prio = Priority::Normal;
     void* stack_map = nullptr;        // stack mapping of a thread made with ThreadDesc::stack_below
     size_t stack_len = 0;
+    bool adopted = false;             // made by thread_adopt_current: the pthread belongs to whoever created it
 };
 
 namespace {
@@ -152,6 +153,10 @@ void thread_join(Thread* t) {
     release(t);
 }
 void thread_detach(Thread* t) {
+    if (t->adopted) {   // never pthread_detach it: its owner still joins it
+        release(t);
+        return;
+    }
     if (t->stack_map) {
         // not pthread_detach: the thread is joined (and its stack unmapped) by reap_stacks once it has ended
         {
@@ -189,6 +194,7 @@ Thread* thread_adopt_current() {
     Thread* t = new Thread;
     t->th = pthread_self();
     t->tid.store(static_cast<uint32_t>(gettid_()));
+    t->adopted = true;
     t->refs.store(1);   // only the caller owns it: thread_detach frees it
     return t;
 }

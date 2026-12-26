@@ -20,9 +20,9 @@ NXTEST(mismatch_returns_at_once) {
 NXTEST(timeout) {
     std::atomic<uint32_t> w{0};
     uint64_t t0 = time_ticks();
-    CHECK(!futex_wait(&w, 0, 50));
+    CHECK(!futex_wait(&w, 0, 100));
     uint64_t dt = time_ticks() - t0;
-    CHECK(dt >= time_frequency() / 25);   // at least ~40 ms
+    CHECK(dt >= time_frequency() / 20);   // at least 50 ms: a Windows wait may end a timer tick early
     CHECK(dt < time_frequency() * 2);
 }
 
@@ -49,7 +49,7 @@ NXTEST(wake_one_and_all) {
     CHECK_EQ(s.woke.load(), 0);
     s.word = 1;
     futex_wake_one(&s.word);
-    sleep_for_ms(30);
+    for (int i = 0; i < 2000 && s.woke.load() < 1; i++) sleep_for_ms(1);
     CHECK(s.woke.load() >= 1);
     futex_wake_all(&s.word);
     for (auto& x : t) thread_join(x);

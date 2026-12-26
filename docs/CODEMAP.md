@@ -504,7 +504,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `busy_mutex.cpp` (79) nn::os::LockBusyMutex as host code (S15, debug note 240).
 - `cpu_limit.cpp` (96) [sched] cpu_limit: the process held to N physical cores for performance tests (nxrt/cpu_limit.h).
 - `handles.cpp` (99) Kernel handle table (include/nxrt/kernel.h).
-- `host_place.cpp` (109) Placement of the runtime's own busy host threads next to the console core model (notes/threads.md).
+- `host_place.cpp` (106) Placement of the runtime's own busy host threads next to the console core model (notes/threads.md).
 - `kernel_internal.h` (49) Internal to src/kernel: state shared by thread.cpp, kernel_sync.cpp and svc_thread.cpp.
 - `kernel_sync.cpp` (805) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
 - `occupancy.cpp` (317) [kernel] occupancy = <seconds> (diagnostic, off by default;
@@ -547,7 +547,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `file.cpp` (124) nxrt::os files on Linux: open(2) with O_CLOEXEC, pread/pwrite looped over short transfers and EINTR, fsync, statx for the times.
 - `futex.cpp` (33) nxrt::os futex on Linux: the futex(2) syscall with FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE on the 32-bit word (relative timeout).
 - `proc.cpp` (174) nxrt::os processes on Linux: kill(pid, 0) for liveness, flock(2) on a file in the temp folder for the lock.
-- `thread.cpp` (223) nxrt::os threads on Linux: pthreads with an explicit stack size, names through pthread_setname_np (15 characters), priorities as nice values on the thread's kernel tid (setprior...
+- `thread.cpp` (229) nxrt::os threads on Linux: pthreads with an explicit stack size, names through pthread_setname_np (15 characters), priorities as nice values on the thread's kernel tid (setprior...
 - `time.cpp` (37) nxrt::os time on Linux: CLOCK_MONOTONIC in nanoseconds (frequency 1e9) and clock_nanosleep(TIMER_ABSTIME) for deadline sleeps.
 
 ## runtime/src/os/win
