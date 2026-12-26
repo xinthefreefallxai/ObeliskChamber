@@ -408,6 +408,15 @@ bool reserve_fixed(uint64_t addr, uint64_t size, const char* tag) {
     return true;
 }
 
+namespace {
+std::atomic<RestrictHook> g_restrict_hook{nullptr};
+}
+void set_restrict_hook(RestrictHook fn) { g_restrict_hook.store(fn, std::memory_order_release); }
+bool prepare_host_restrict(uint64_t addr, uint64_t size) {
+    const RestrictHook fn = g_restrict_hook.load(std::memory_order_acquire);
+    return !fn || !size || fn(addr, size);
+}
+
 bool release_fixed(uint64_t addr) {
     std::lock_guard lk(g_fixed_mu);
     auto it = g_fixed.find(addr);

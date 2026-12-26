@@ -4,6 +4,7 @@
 // transfer and physical memory views in the alias region. The address space and the Horizon vm map are in include/nxrt/memory.h.
 #include <windows.h>
 
+#include <atomic>
 #include <bit>
 
 #include <cstddef>
@@ -11,6 +12,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <vector>
 
 #include "nxrt/game.h"
@@ -172,6 +174,23 @@ void fail(::Ctx* c, const char* what, uint32_t rc, uint64_t a, uint64_t b, uint6
     svc_ret(c, rc);
 }
 
+// ---- pages the GPU still needs --------------------------------------------------------------------------------------------------
+// The calls below that take pages away ask mem::prepare_host_restrict first, before g_mu (it may wait for the render thread). Where it says a
+// memory pool still needs the pages, the call succeeds and the vm map shows what the guest asked for, but the host pages stay read-write:
+// the GPU's next submission would fail without them.
+void log_kept(const char* what, uint64_t addr, uint64_t size) {
+    static std::atomic<uint64_t> count{0};
+    const uint64_t n = count.fetch_add(1) + 1;
+    if ((n & (n - 1)) == 0)
+        NXLOG_W(kTag, "%s: a GPU memory pool still needs pages of [%llx, +%llx): they stay read-write on the host (%llu such calls so far)", what, U(addr),
+                U(size), U(n));
+}
+bool restrict_pages(uint64_t addr, uint64_t size, mem::Prot p, bool ready, const char* what) {
+    if (ready || p == mem::Prot::RW) return mem::protect(addr, size, p);
+    log_kept(what, addr, size);
+    return mem::protect(addr, size, mem::Prot::RW);
+}
+
 // ---- SetHeapSize (0x01) ------------------------------------------------------------------------------------------------------
 void set_heap_size(::Ctx* c) {
     const uint64_t size = reg(c, 1);
@@ -193,6 +212,7 @@ void set_heap_size(::Ctx* c) {
             return;
         }
     }
+    const bool ready = !mem::heap_exists() || mem::prepare_host_restrict(mem::kHeapBase + size, mem::kHeapMax - size);   // past the new end
     std::lock_guard lk(g_mu);
     if (!mem::heap_exists()) {
         if (!mem::heap_create(0)) {
@@ -206,7 +226,8 @@ void set_heap_size(::Ctx* c) {
         fail(c, "SetHeapSize (commit)", kernel::kOutOfMemory, size, old, 0);
         return;
     }
-    if (size < old && !mem::heap_decommit(size, old - size)) {
+    if (size < old && !ready) log_kept("SetHeapSize", mem::kHeapBase + size, old - size);
+    if (size < old && ready && !mem::heap_decommit(size, old - size)) {
         fail(c, "SetHeapSize (decommit)", kernel::kInvalidMemoryState, size, old, 0);
         return;
     }
@@ -235,6 +256,7 @@ void set_memory_permission(::Ctx* c) {
         fail(c, "SetMemoryPermission", kernel::kInvalidPermission, addr, size, perm);
         return;
     }
+    const bool ready = perm == kPermRW || mem::prepare_host_restrict(addr, size);
     std::lock_guard lk(g_mu);
     const bool inside = in_heap(addr, size, heap_now()) || in_stack(addr, size) || all_code_data(addr, size);
     if (!inside || !mem::is_mapped(addr, size) || overlaps_perm_locked(addr, size)) {
@@ -242,7 +264,7 @@ void set_memory_permission(::Ctx* c) {
         return;
     }
     const mem::Prot p = perm == 0 ? mem::Prot::None : (perm == kPermR ? mem::Prot::R : mem::Prot::RW);
-    if (!mem::protect(addr, size, p)) {
+    if (!restrict_pages(addr, size, p, ready, "SetMemoryPermission")) {
         fail(c, "SetMemoryPermission (protect)", kernel::kInvalidMemoryState, addr, size, perm);
         return;
     }
@@ -309,6 +331,7 @@ void map_memory(::Ctx* c) {
     static const uint16_t zid = ft::zone_id("MapMemory.pages");
     ft::Scope zs(zid, 1000000, static_cast<uint32_t>(size >> 12));
     uint64_t tq0 = ft::now_ns();
+    const bool ready = mem::prepare_host_restrict(src, size);
     std::lock_guard lk(g_mu);
     ft::event(ft::zone_id("mm.lock"), tq0, ft::now_ns(), 0); tq0 = ft::now_ns();
     // The source is heap memory or the .data/.bss of a loaded module (state CodeData): the SDK maps thread stacks that live in its
@@ -333,7 +356,7 @@ void map_memory(::Ctx* c) {
     ft::event(ft::zone_id("mm.commit"), tq0, ft::now_ns(), 0); tq0 = ft::now_ns();
     std::memcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), size);
     ft::event(ft::zone_id("mm.memcpy"), tq0, ft::now_ns(), 0); tq0 = ft::now_ns();
-    if (!mem::protect(src, size, mem::Prot::None)) {
+    if (!restrict_pages(src, size, mem::Prot::None, ready, "MapMemory")) {
         mem::decommit(dst, size);
         fail(c, "MapMemory (protect source)", kernel::kInvalidMemoryState, dst, src, size);
         return;
@@ -358,6 +381,12 @@ void unmap_memory(::Ctx* c) {
         fail(c, "UnmapMemory", kernel::kInvalidSize, dst, src, size);
         return;
     }
+    bool less = false;   // the source goes back to less than read-write
+    {
+        std::lock_guard lk(g_mu);
+        for (const MapRec& r : g_maps) less = less || (src >= r.src && src < r.src + r.size && r.src_perm != kPermRW);
+    }
+    const bool ready = !less || mem::prepare_host_restrict(src, size);
     std::lock_guard lk(g_mu);
     for (size_t i = 0; i < g_maps.size(); i++) {
         MapRec& r = g_maps[i];
@@ -374,7 +403,7 @@ void unmap_memory(::Ctx* c) {
         if (!mem::decommit(dst, size)) NXLOG_E(kTag, "UnmapMemory: decommit(%llx, %llx) failed", U(dst), U(size));
         if (r.src_perm != kPermRW) {   // the copy back needed it writable; the source had less (SetMemoryPermission before the map)
             const mem::Prot back = r.src_perm == 0 ? mem::Prot::None : (r.src_perm == kPermR ? mem::Prot::R : mem::Prot::RW);
-            if (back != mem::Prot::RW && !mem::protect(src, size, back)) NXLOG_E(kTag, "UnmapMemory: protect(%llx, %llx) failed", U(src), U(size));
+            if (back != mem::Prot::RW && !restrict_pages(src, size, back, ready, "UnmapMemory")) NXLOG_E(kTag, "UnmapMemory: protect(%llx, %llx) failed", U(src), U(size));
         }
         mem::vm_set(src, size, r.src_state, r.src_perm);
         mem::vm_set(dst, size, mem::kMemFree, 0);
@@ -613,6 +642,7 @@ void unmap_transfer_memory(::Ctx* c) {
 // Host side: one reservation per 64 KiB granule, its mapped pages in a 16-bit mask; pages are committed and decommitted individually
 // (fresh pages read as zero, like the kernel's cleared pages) and the granule is released when its last page goes.
 std::map<uint64_t, uint16_t> g_phys;   // granule base -> mask of the physical pages mapped in it (bit n = page n of the granule)
+std::map<uint64_t, uint16_t> g_phys_kept;   // pages of those granules unmapped by the guest and kept on the host (log_kept)
 constexpr uint64_t kGranule = mem::kAllocGranularity;
 constexpr uint64_t kGranulePages = kGranule / mem::kPage;
 static_assert(kGranulePages == 16, "the page mask of a granule is 16 bits");
@@ -634,6 +664,36 @@ GaugeHook gauge_physical_bytes("mem.physical_bytes", [] {   // MapPhysicalMemory
     for (const auto& kv : g_phys) n += static_cast<uint64_t>(std::popcount(kv.second)) * mem::kPage;
     return static_cast<int64_t>(n);
 });
+GaugeHook gauge_physical_kept_bytes("mem.physical_kept_bytes", [] {   // unmapped by the guest, kept for a GPU memory pool
+    std::lock_guard lk(g_mu);
+    uint64_t n = 0;
+    for (const auto& kv : g_phys_kept) n += static_cast<uint64_t>(std::popcount(kv.second)) * mem::kPage;
+    return static_cast<int64_t>(n);
+});
+
+// Frees the kept pages no GPU memory pool needs any more. Asked at the next map or unmap call, before it takes g_mu.
+void free_kept_pages() {
+    std::vector<uint64_t> granules;
+    {
+        std::lock_guard lk(g_mu);
+        for (const auto& kv : g_phys_kept) granules.push_back(kv.first);
+    }
+    for (const uint64_t g : granules) {
+        if (!mem::prepare_host_restrict(g, kGranule)) continue;
+        std::lock_guard lk(g_mu);
+        const auto kept = g_phys_kept.find(g);
+        const auto it = g_phys.find(g);
+        if (kept == g_phys_kept.end() || it == g_phys.end()) continue;
+        if (it->second == 0) {
+            VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE);
+            g_phys.erase(it);
+        } else {
+            for (uint64_t i = 0; i < kGranulePages; ++i)
+                if (kept->second & (1u << i)) VirtualFree(reinterpret_cast<void*>(g + i * mem::kPage), static_cast<SIZE_T>(mem::kPage), MEM_DECOMMIT);
+        }
+        g_phys_kept.erase(kept);
+    }
+}
 
 void map_physical_memory(::Ctx* c) {
     const uint64_t addr = reg(c, 0), size = reg(c, 1);
@@ -645,6 +705,7 @@ void map_physical_memory(::Ctx* c) {
         fail(c, "MapPhysicalMemory", kernel::kInvalidSize, addr, size, 0);
         return;
     }
+    free_kept_pages();
     std::lock_guard lk(g_mu);
     const uint64_t end = addr + size;
     if (end < addr || !in_map_region(addr, size)) {
@@ -687,6 +748,12 @@ void map_physical_memory(::Ctx* c) {
                 svc_ret(c, kernel::kOutOfMemory);
                 return;
             }
+            if (const auto kept = g_phys_kept.find(g); kept != g_phys_kept.end())   // still committed: fresh pages read as zero
+                for (uint64_t k = i; k < i + n; ++k)
+                    if (kept->second & (1u << k)) {
+                        std::memset(reinterpret_cast<void*>(g + k * mem::kPage), 0, mem::kPage);
+                        kept->second = static_cast<uint16_t>(kept->second & ~(1u << k));
+                    }
             mem::vm_set(a, n * mem::kPage, mem::kMemAlias, kPermRW);
             i += n - 1;
         }
@@ -706,6 +773,12 @@ void unmap_physical_memory(::Ctx* c) {
         fail(c, "UnmapPhysicalMemory", kernel::kInvalidSize, addr, size, 0);
         return;
     }
+    free_kept_pages();
+    std::set<uint64_t> needed;   // granules a GPU memory pool still needs
+    if (in_map_region(addr, size) && !mem::prepare_host_restrict(addr, size))
+        for (uint64_t g = addr & ~(kGranule - 1); g < addr + size; g += kGranule)
+            if (!mem::prepare_host_restrict(g, kGranule)) needed.insert(g);
+    if (!needed.empty()) log_kept("UnmapPhysicalMemory", addr, size);
     std::lock_guard lk(g_mu);
     const uint64_t end = addr + size;
     if (end < addr || !in_map_region(addr, size)) {
@@ -725,13 +798,26 @@ void unmap_physical_memory(::Ctx* c) {
     for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
         auto it = g_phys.find(g);
         if (it == g_phys.end()) continue;
-        const uint16_t drop = static_cast<uint16_t>(page_bits(g, addr, end) & it->second);
+        if (needed.contains(g)) {
+            const uint16_t keep = static_cast<uint16_t>(page_bits(g, addr, end) & it->second);
+            if (!keep) continue;
+            it->second = static_cast<uint16_t>(it->second & ~keep);
+            g_phys_kept[g] |= keep;
+            for (uint64_t i = 0; i < kGranulePages; ++i)
+                if (keep & (1u << i)) mem::vm_set(g + i * mem::kPage, mem::kPage, mem::kMemFree, 0);
+            continue;
+        }
+        const auto kept = g_phys_kept.find(g);
+        const uint16_t kept_bits = kept == g_phys_kept.end() ? uint16_t{0} : kept->second;
+        const uint16_t drop = static_cast<uint16_t>(page_bits(g, addr, end) & (it->second | kept_bits));
         if (!drop) continue;
         it->second = static_cast<uint16_t>(it->second & ~drop);
-        if (it->second == 0) {
+        if (kept_bits) kept->second = static_cast<uint16_t>(kept_bits & ~drop);
+        if (it->second == 0 && (kept_bits & ~drop) == 0) {
             VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE);
             mem::vm_set(g, kGranule, mem::kMemFree, 0);   // the granule's other pages were free already
             g_phys.erase(it);
+            if (kept != g_phys_kept.end()) g_phys_kept.erase(kept);
             continue;
         }
         for (uint64_t i = 0; i < kGranulePages; ++i)
@@ -790,6 +876,7 @@ void svc_memory_reset_for_tests() {
     g_windows.clear();
     for (auto& kv : g_phys) VirtualFree(reinterpret_cast<void*>(kv.first), 0, MEM_RELEASE);
     g_phys.clear();
+    g_phys_kept.clear();
     g_maps.clear();
     g_perm_locked.clear();
     g_heap_cur = 0;

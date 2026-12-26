@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/host_device.h"
 #include "nxrt/memory.h"
 #include "nxrt/diag.h"
 #include "nxrt/frame_limiter.h"
@@ -1947,6 +1948,10 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     }
     NXLOG_I(kTag, "NVN back end up on %s (%u submission slots, timeline semaphore, host-memory import %s)", dev.properties().deviceName, kSlots,
             dev.features().external_memory_host ? "available" : "NOT available");
+    // amdgpu looks an imported pool's pages up again at a submission and refuses it (device lost) when the process may no longer write them.
+    // Seen on AMD (fefw-recomp #288); Intel's Linux drivers may do the same, so they are included. NVIDIA's driver and Windows keep the pages
+    // pinned. Under Wine pools are imported at their own address, so a page the game protects counts.
+    if (nxrt::host_is_wine() && dev.properties().vendorID != 0x10de) nxrt::mem::set_restrict_hook(&pool_prepare_host_restrict);
     astc_gpu_start();   // [gfx] astc_gpu: its pipelines and self-test start now, on a thread of their own, so the first texture does not wait for them
     return true;
 }
@@ -1983,6 +1988,7 @@ void register_counter_gauges() {
 void tear_down() {
     std::lock_guard<std::mutex> lk(g_install_mu);
     if (!g) return;
+    nxrt::mem::set_restrict_hook(nullptr);
     for (const char* n : kCounterGauges) nxrt::gauge_unregister(n);
     Gpu* gp = g;
     run_on_render_thread([&] {

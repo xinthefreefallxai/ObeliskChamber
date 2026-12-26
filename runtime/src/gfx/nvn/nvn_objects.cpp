@@ -83,6 +83,16 @@ void pool_unregister(MemoryPool* p) {
     g_pool_gen.fetch_add(1, std::memory_order_release);
 }
 
+bool pool_registered_in(uint64_t addr, uint64_t size) {
+    std::shared_lock<std::shared_mutex> lk(g_pool_mu);
+    for (const auto& kv : g_pools) {
+        const MemoryPool* p = kv.second;
+        const uint64_t b = reinterpret_cast<uint64_t>(p->base);
+        if (!p->is_virtual && b && b < addr + size && addr < b + p->size) return true;
+    }
+    return false;
+}
+
 // Each thread keeps the pools it found (64 slots by the address's MiB), valid while no pool was registered or removed (g_pool_gen): the render thread looks up
 // the same few pools thousands of times a frame, and the map walk under the shared lock was ~7 % of its time (rt agent, notes/rt.md).
 // A pool's gpu_base and size are set before it is registered and never change. [nvn] pool_cache (default on).

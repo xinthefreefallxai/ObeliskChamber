@@ -52,6 +52,13 @@ bool commit(uint64_t addr, uint64_t size, Prot p = Prot::RW);   // MEM_COMMIT (i
 bool decommit(uint64_t addr, uint64_t size);
 bool protect(uint64_t addr, uint64_t size, Prot p);
 uint64_t alloc_kernel(uint64_t size, uint64_t align = kPage);   // committed RW memory from the kernel region (bump allocator)
+// Before guest pages lose access or go away (MapMemory's source, SetMemoryPermission, a shrinking heap, UnmapPhysicalMemory): the hook gives
+// back what the GPU still holds of finalized memory pools there. False: a pool still needs the pages, and they must stay readable and
+// writable. True without a hook. It may wait for the GPU and the render thread: call it with no lock held that they take.
+// Set by the NVN back end only where it matters (AMD and Intel under Wine / Proton, nvn_gpu_pool.cpp pool_prepare_host_restrict).
+using RestrictHook = bool (*)(uint64_t addr, uint64_t size);
+void set_restrict_hook(RestrictHook fn);
+bool prepare_host_restrict(uint64_t addr, uint64_t size);
 bool is_mapped(uint64_t addr, uint64_t size);                // every byte of the range is committed and accessible (VirtualQuery)
 // Marks a kernel-region block that stays committed read-write until exit (64 KiB granularity): is_mapped answers it without VirtualQuery.
 void kernel_mark_pinned(uint64_t addr, uint64_t size);
