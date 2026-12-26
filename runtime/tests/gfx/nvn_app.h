@@ -75,7 +75,7 @@ struct HostMem {
         section = nxrt::os::section_create(size);
         if (!section) return false;
         view = static_cast<uint8_t*>(nxrt::os::section_map(section, 0, size, 0, nxrt::os::Prot::RW));
-        return view != nullptr;
+        return view && nxrt::os::vm_commit(view, size, nxrt::os::Prot::RW);   // a section is only reserved on Windows (SEC_RESERVE)
     }
     void release() {
         if (view) nxrt::os::section_unmap(view, size);
