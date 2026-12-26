@@ -103,7 +103,11 @@ struct KThread : KObject {
     uint64_t core_mask = 1;             // console cores the thread may run on (bit n = core n)
     void* host_handle = nullptr;        // the host thread's os::Thread handle (owned by the thread object, freed by ~KThread); null until it starts
     uint32_t host_tid = 0;              // host thread id (os::thread_id)
-    std::atomic<uint32_t> host_done{0}; // 1 once the host thread has run its last guest instruction (thread_join waits on it)
+#ifndef _WIN32
+    // 1 once the host thread has run its last guest instruction and dropped its reference to this object (thread_join waits on it).
+    // Shared, not a member: the object may be freed before the flag is set.
+    std::shared_ptr<std::atomic<uint32_t>> host_done = std::make_shared<std::atomic<uint32_t>>(0);
+#endif
     bool started = false, cancel_sync = false;
     std::atomic<bool> exited{false};    // written under the kernel lock (thread_mark_exited), read under the thread-list lock and elsewhere
     std::atomic<bool> aged{false};      // starvation guard (starvation_guard.cpp): the host leaves this thread ready, so its yields keep the processor

@@ -189,7 +189,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `input_source.h` (144) Where the hid service gets its controller state from (S3c).
 - `ipc.h` (141) HIPC/CMIF service framework: sessions, domains, the service base class, the service registry, the `sm:` service manager and stub services that log every command and answer with ...
 - `jc2_mouse.h` (72) Switch 2 Joy-Con 2 mouse ("Nmouse" / "Jcms") from the PC mouse.
-- `kernel.h` (213) A small Horizon kernel: result codes, kernel objects and the handle table, guest threads (one host thread per guest thread, console core model), and the 19.2 MHz system tick.
+- `kernel.h` (217) A small Horizon kernel: result codes, kernel objects and the handle table, guest threads (one host thread per guest thread, console core model), and the 19.2 MHz system tick.
 - `log.h` (63) Leveled logging to a file (and optionally stderr).
 - `lowlat.h` (108) Low-latency modes (S14): NVIDIA Reflex through VK_NV_low_latency2 and AMD Anti-Lag 2 through VK_AMD_anti_lag.
 - `memguard.h` (42) Memory guard: a background thread polls the process's private commit (PrivateUsage);
@@ -529,7 +529,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `svc_ipc.cpp` (40) IPC SVCs: ConnectToNamedPort (0x1F), SendSyncRequest (0x21), SendSyncRequestWithUserBuffer (0x22).
 - `svc_memory.cpp` (901) Memory SVC group (include/nxrt/svc.h): heap, MapMemory/UnmapMemory, QueryMemory, permission and attribute calls, shared, transfer and physical memory views in the alias region.
 - `svc_thread.cpp` (279) Thread, event, synchronisation, time and diagnostic SVCs.
-- `thread.cpp` (315) Guest threads: one host thread per guest thread (nxrt::os threads: CreateThread on Windows, pthreads on Linux), a TLS region per thread (TPIDRRO_EL0) and a static TLS block (TPI...
+- `thread.cpp` (318) Guest threads: one host thread per guest thread (nxrt::os threads: CreateThread on Windows, pthreads on Linux), a TLS region per thread (TPIDRRO_EL0) and a static TLS block (TPI...
 - `thread_diag.cpp` (216) [kernel] thread_log (diagnostic, off by default): how a game sizes its thread pools.
 - `time.cpp` (68) System tick and high-resolution sleep. Pattern from smo-recomp runtime/os/os_threads.c sleep_ns and SuperMarioWonderRecomp kernel.cpp system_tick.
 
