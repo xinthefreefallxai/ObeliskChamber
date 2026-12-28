@@ -59,4 +59,7 @@ uint64_t svc_total_memory();
 // Helper for handlers.
 inline void svc_ret(::Ctx* c, uint32_t rc) { c->x[0] = rc; }
 
+// fn is called by svcExitProcess just before the process ends (the graphics shell is a library above this one). One function; any thread.
+void set_before_exit_process(void (*fn)());
+
 }  // namespace nxrt

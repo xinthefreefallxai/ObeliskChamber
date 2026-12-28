@@ -127,6 +127,7 @@ void defer_destroy_vk(std::function<void()> fn);
 void reap_vk(std::function<void()> fn);
 uint64_t completed_serial();      // cached timeline value; call poll_completed() for a fresh read
 uint64_t poll_completed();
+uint64_t flushed_serial();        // the last serial handed to the GPU; any thread
 uint64_t proven_completed();     // as poll_completed, but never a value that was signalled for a failed submission (nvn_proven.h). Render thread
 uint64_t current_serial();        // the serial of the submission being recorded (or the last one)
 

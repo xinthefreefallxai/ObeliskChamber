@@ -1121,6 +1121,7 @@ bool counters_ready() { return g != nullptr; }
 Counters* counters_if() { return g ? &g->ctr : nullptr; }
 uint64_t completed_serial() { return g ? g->completed.load() : 0; }
 uint64_t poll_completed() { return g ? read_completed() : 0; }
+uint64_t flushed_serial() { return g ? g->flushed_pub.load() : 0; }
 uint64_t proven_completed() { return g ? g->proven.done(read_completed()) : 0; }
 uint64_t current_serial() { return g ? (g->recording ? g->recording : g->submitted) : 0; }
 
