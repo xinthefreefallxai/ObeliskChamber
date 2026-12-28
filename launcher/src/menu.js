@@ -275,6 +275,13 @@ function onKeyDown(e) {
 
 // ----- controller -----
 const PAD = { 0: 'A', 1: 'B', 2: 'X', 3: 'Y', 4: 'L', 5: 'R', 9: '+', 12: 'up', 13: 'down', 14: 'left', 15: 'right' };
+const NINTENDO = { A: 'B', B: 'A', X: 'Y', Y: 'X' };
+let nintendoButtons = false;
+
+export function setNintendoButtons(enabled) {
+  nintendoButtons = !!enabled;
+}
+
 const REPEAT_FIRST = 380;
 const REPEAT_NEXT = 120;
 const held = {};
@@ -320,7 +327,8 @@ function poll(now) {
         delete held[name];
       } else if (!h) {
         held[name] = now + REPEAT_FIRST;
-        padAction(name);
+        // Track the physical button until release so saving a new layout cannot trigger a second action.
+        padAction(nintendoButtons ? NINTENDO[name] ?? name : name);
       } else if (now >= h && ['up', 'down', 'left', 'right'].includes(name)) {
         held[name] = now + REPEAT_NEXT;
         padAction(name);

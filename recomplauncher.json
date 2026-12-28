@@ -504,7 +504,7 @@
     {
       "id": "reflections",
       "label": "Reflections",
-      "help": "Reflections on floors and water. Reduced mostly helps in the hubs. Applies at the next start.",
+      "help": "Both scene renderers show nearby reflections in water from 1.2.0. Reduced limits each ray to 8 steps. Applies on restart.",
       "group": "Detail",
       "defaults": {
         "fefw/reflections": "full"

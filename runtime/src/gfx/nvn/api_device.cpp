@@ -29,11 +29,16 @@
 
 #include "nxrt/extras.h"
 #include "nxrt/game.h"
+#include "nxrt/kernel.h"
+#include "submit_timeline.h"
 #include "nvn_cmd.h"
 #include "nvn_gpu.h"
 #include "nvn_impl.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/own_reading.h"
+#include "nxrt/own_scene.h"
+#include "nxrt/own_takeover.h"
 
 namespace nxrt::nvn {
 namespace {
@@ -296,6 +301,7 @@ bool nvn2_sync_scope() {
 
 // Shared by nvnWindowAcquireTexture and nvnQueueAcquireTexture (the queue variant passes no sync object).
 NVNwindowAcquireTextureResult acquire_texture(be::Window* w, NVNsync* sync, int* index) {
+    if (own::draw_step_logged()) own::draw_step(false);
     if (!w) return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR;
     std::lock_guard<std::mutex> lk(w->lock);
     const int total = static_cast<int>(w->textures.size());
@@ -311,7 +317,16 @@ NVNwindowAcquireTextureResult acquire_texture(be::Window* w, NVNsync* sync, int*
     return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
 }
 
+// The end of the game's draw step, which presents on its only way out. What reads the game's scene beside it must be over, whether there is a picture or not.
+struct DrawStepEnd {
+    ~DrawStepEnd() {
+        if (own::reading_mode() != own::ReadingMode::Off) own::finish_readings(true);
+        if (own::draw_step_logged()) own::draw_step(true);
+    }
+};
+
 void nvnQueuePresentTexture(NVNqueue* queue, NVNwindow* window, int index) {
+    const DrawStepEnd end;
     if (!be::host_of<be::Queue>(queue)) return;
     be::Window* w = be::host_of<be::Window>(window);
     if (!w) return;
@@ -321,6 +336,7 @@ void nvnQueuePresentTexture(NVNqueue* queue, NVNwindow* window, int index) {
     }
     if (index < 4) w->present_serial[index].store(be::gpu::last_serial());
     be::gpu::present(w, index);
+    if (own::enabled()) own::frame_asked();
 }
 
 NVNqueueAcquireTextureResult nvnQueueAcquireTexture(NVNqueue* queue, NVNwindow* window, int* index) {
@@ -396,6 +412,13 @@ NVNsyncWaitResult nvnSyncWait(const NVNsync* sync, uint64_t timeout_ns) {
     if (!s || !s->armed.load()) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     const uint64_t serial = s->serial.load();
     if (serial == 0 || be::gpu::serial_done(serial)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    // Record the caller only for waits that reach the API.
+    if (gfx::timeline::recording()) {
+        const ::Ctx* ctx = kernel::current_ctx();
+        gfx::timeline::SyncSite site(serial, ctx ? ctx->x[30] : uint64_t{0}, timeout_ns);
+        return be::gpu::wait_serial(serial, timeout_ns) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED
+                                                        : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+    }
     return be::gpu::wait_serial(serial, timeout_ns) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED
                                                     : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
 }

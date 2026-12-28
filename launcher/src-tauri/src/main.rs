@@ -17,6 +17,7 @@ mod mods;
 mod nup;
 mod pipelines;
 mod play;
+mod preflight;
 mod prepare;
 mod saves;
 mod settings;
@@ -61,6 +62,8 @@ struct Config {
     runner: String,
     /// The launcher's own interface language ("en", "zh", or the code of a language pack in locales/). Empty: English.
     lang: String,
+    /// Use the Nintendo face button layout in launcher menus only.
+    nintendo_buttons: bool,
     /// Draw the launcher with the game's own menu art, read from the dump when the launcher starts (read_game_layout).
     game_art: bool,
     /// "Build pipelines before play" (pipelines.rs, S1): Play first builds the recorded pipelines when a build is due. Off unless ticked.
@@ -87,7 +90,46 @@ fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn load_config(app: &AppHandle) -> Config {
-    config_path(app).ok().and_then(|p| fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    config_path(app).ok().and_then(|p| read_config(&p).ok()).unwrap_or_default()
+}
+
+fn create_recovery(path: &Path, write: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut file = fs::File::create_new(path)?;
+    let result = write(&mut file);
+    if result.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+/// launcher.json, or the defaults when there is none. A file that does not parse is kept as launcher.json.bad before the defaults stand
+/// in for it, since the next save writes over it. An error (the file cannot be read, or not be kept) means: do not write it now.
+fn read_config(path: &Path) -> Result<Config, String> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    match serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)) {
+        Ok(c) => Ok(c),
+        Err(_) => {
+            use std::io::Write;
+            for n in 1..=9 {
+                let bad = path.with_extension(if n == 1 { "json.bad".to_string() } else { format!("json.bad{n}") });
+                match create_recovery(&bad, |file| file.write_all(&bytes).and_then(|_| file.sync_all())) {
+                    Ok(()) => return Ok(Config::default()),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if fs::read(&bad).is_ok_and(|old| old == bytes) {
+                            return Ok(Config::default());
+                        }
+                    }
+                    Err(e) => return Err(format!("cannot keep {}: {e}", bad.display())),
+                }
+            }
+            Err(format!("Cannot keep another recovery copy of {}. If .bad through .bad9 are full, move one aside and try again.", path.display()))
+        }
+    }
 }
 
 fn exe_dir() -> PathBuf {
@@ -237,20 +279,27 @@ struct Overview {
 }
 
 #[tauri::command]
-fn get_config(app: AppHandle) -> Config {
-    load_config(&app)
+fn get_config(app: AppHandle) -> Result<Config, String> {
+    // Pages can send this whole object back to save_config. Never give them defaults on a read error.
+    read_config(&config_path(&app)?)
 }
+
+// The UI and a finished pipeline build both update launcher.json through the same temporary file.
+static CONFIG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[tauri::command]
 fn save_config(app: AppHandle, mut config: Config) -> Result<(), String> {
     // The pages send the whole Config as it was when they opened. The pipeline-build fields are written in the background
     // (start_pipeline_build), so the copy on disk wins for them: an older copy would make the next Play build the pipelines again.
-    if let Some(disk) = config_path(&app).ok().and_then(|p| fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Config>(&t).ok()) {
+    let path = config_path(&app)?;
+    let _guard = CONFIG_WRITE.lock().unwrap();
+    let disk = read_config(&path).map_err(|e| format!("cannot save launcher settings: {e}"))?;
+    if path.is_file() {
         config.pipelines_driver = disk.pipelines_driver;
         config.pipelines_cold_log = disk.pipelines_cold_log;
     }
     let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    settings::write_atomic(&config_path(&app)?, &text).map_err(|e| format!("cannot save launcher settings: {e}"))
+    settings::write_atomic(&path, &text).map_err(|e| format!("cannot save launcher settings: {e}"))
 }
 
 /// The layout archives the launcher's "game art" look reads (launcher/src/gameart.js).
@@ -406,7 +455,7 @@ fn validate_dump(app: AppHandle, path: String, base: Option<String>, build: Opti
 
 #[tauri::command]
 fn save_dump(app: AppHandle, path: String, base: Option<String>, build: Option<String>) -> Result<dump::DumpReport, String> {
-    let mut cfg = with_choice(load_config(&app), base, build);
+    let mut cfg = with_choice(read_config(&config_path(&app)?)?, base, build);
     let report = scan_dump(&cfg, &path, &need_repo(&cfg)?);
     if report.chosen.is_none() {
         return Err(report.errors.join(" "));
@@ -419,7 +468,13 @@ fn save_dump(app: AppHandle, path: String, base: Option<String>, build: Option<S
 #[tauri::command]
 fn read_settings(app: AppHandle) -> Result<settings::SettingsDump, String> {
     let cfg = load_config(&app);
-    Ok(settings::read(&game_dir_of(&cfg, &need_repo(&cfg)?)))
+    let repo = need_repo(&cfg)?;
+    let version = scan_dump(&cfg, &cfg.dump_dir, &repo).scene_version();
+    let dir = game_dir_of(&cfg, &repo);
+    let exe = if package_tools().is_some() { dir.join("ObeliskChamber.exe") } else { setup::exe_path(&repo) };
+    let mut data = settings::read(&dir, version);
+    data.native_hooks = settings::native_hooks(&dir, &exe, data.game_version.as_deref());
+    Ok(data)
 }
 
 /// The GPU the game last ran on (settings::gpu_status), for the Experimental tab's vendor rows. None before the first run.
@@ -564,6 +619,7 @@ struct SetupStatus {
 fn setup_status(app: AppHandle, state: State<Arc<setup::Shared>>) -> SetupStatus {
     let cfg = load_config(&app);
     let mut progress = state.progress.lock().unwrap().clone();
+    progress.warnings = state.warnings.lock().unwrap().clone();
     if progress.state.is_empty() {
         progress.state = "idle".into();
     }
@@ -691,22 +747,29 @@ fn rebuild_game_code(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result
     setup::forget_build(&paths(&cfg)?)
 }
 
+fn remember_pipeline(path: &Path, driver: Option<String>, log_seen: u64, read: impl FnOnce(&Path) -> Result<Config, String>) {
+    let _guard = CONFIG_WRITE.lock().unwrap();
+    let Ok(mut c) = read(path) else { return };
+    if c.pipelines_cold_log == log_seen && driver.as_ref().map_or(true, |d| d == &c.pipelines_driver) {
+        return;
+    }
+    c.pipelines_cold_log = log_seen;
+    if let Some(d) = driver {
+        c.pipelines_driver = d;
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&c) {
+        let _ = settings::write_atomic(path, &text);
+    }
+}
+
 /// Runs ObeliskChamber.exe --build-pipelines (pipelines.rs); a finished build remembers the drivers it ran with.
 fn start_pipeline_build(app: &AppHandle, p: &setup::Paths, cfg: &Config, driver: Option<String>, force: bool, play_after: Option<bool>) -> Result<(), String> {
     let app2 = app.clone();
     let log_seen = pipelines::log_stamp(&p.game_dir);
     let remember = Box::new(move |st: &pipelines::BuildStatus| {
-        let mut c = load_config(&app2);
-        let before = (c.pipelines_driver.clone(), c.pipelines_cold_log);
-        c.pipelines_cold_log = log_seen;
-        // a skipped build is resumed at the next Play (pipelines::reasons); one that ended (done, ready, or an error) is for these drivers
-        if let Some(d) = driver.filter(|_| st.state != "stopped") {
-            c.pipelines_driver = d;
-        }
-        if (c.pipelines_driver.clone(), c.pipelines_cold_log) != before {
-            if let (Ok(text), Ok(path)) = (serde_json::to_string_pretty(&c), config_path(&app2)) {
-                let _ = settings::write_atomic(&path, &text);
-            }
+        if let Ok(path) = config_path(&app2) {
+            // A stopped build must resume on the next Play, so keep the previous driver.
+            remember_pipeline(&path, driver.filter(|_| st.state != "stopped"), log_seen, read_config);
         }
     });
     pipelines::start(app, &p.exe(), &p.game_dir, &exe_dir(), &cfg.runner, force, play_after, remember)
@@ -1138,6 +1201,13 @@ async fn mods_inspect(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path
     tauri::async_runtime::spawn_blocking(move || mod_install::inspect(&mods_dir, Path::new(&path))).await.map_err(|e| e.to_string())?
 }
 
+/// The installed folder each pick would replace, for the page to ask first.
+#[tauri::command]
+async fn mods_install_replaces(app: AppHandle, picks: Vec<mod_install::Pick>) -> Result<Vec<Option<String>>, String> {
+    let mods_dir = mods::mods_root(&mods_game_dir(&app)?);
+    tauri::async_runtime::spawn_blocking(move || mod_install::install_replaces(&mods_dir, &picks)).await.map_err(|e| e.to_string())
+}
+
 /// Installs the picked mods of an inspected source; `win`: the new mods are moved to the top of the order (they win clashes).
 #[tauri::command]
 async fn mods_install(app: AppHandle, state: State<'_, Arc<setup::Shared>>, session: String, picks: Vec<mod_install::Pick>, win: bool) -> Result<mod_install::Installed, String> {
@@ -1151,7 +1221,7 @@ async fn mods_install(app: AppHandle, state: State<'_, Arc<setup::Shared>>, sess
             order.extend(tops.into_iter().filter(|f| !done.names.contains(f)));
             // installed either way: a reorder that cannot be done is said, not an error of the install
             if let Err(e) = mods::reorder(&game_dir, &order) {
-                done.note = Some(e);
+                done.note = Some(done.note.map_or(e.clone(), |n| format!("{n} {e}")));
             }
         }
         Ok(done)
@@ -1387,6 +1457,10 @@ fn pid_alive(pid: u32) -> Option<bool> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == preflight::PROBE_ARG) {
+        preflight::probe_main();
+        return;
+    }
     if prepare::wanted(&args) {
         std::process::exit(prepare::run(&args));
     }
@@ -1479,6 +1553,7 @@ fn main() {
             mods_pick_folder,
             mods_inspect,
             mods_install,
+            mods_install_replaces,
             mods_cancel_install,
             mods_progress,
             mods_browse,
@@ -1501,6 +1576,84 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::page_url_ok;
+
+    #[test]
+    fn nintendo_buttons_are_opt_in_and_survive_a_restart() {
+        let mut cfg: super::Config = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.nintendo_buttons);
+        cfg.nintendo_buttons = true;
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(serde_json::from_str::<super::Config>(&saved).unwrap().nintendo_buttons);
+    }
+
+    #[test]
+    fn a_transient_read_error_cannot_reset_settings_after_a_pipeline_build() {
+        use super::{read_config, remember_pipeline};
+        use std::fs;
+        let d = std::env::temp_dir().join(format!("oc-pipeline-config-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("launcher.json");
+        let original = r#"{"game_dir":"keep", "pipelines_driver":"old"}"#;
+        fs::write(&path, original).unwrap();
+        let first = std::cell::Cell::new(true);
+        remember_pipeline(&path, Some("new".into()), 42, |p| {
+            if first.replace(false) { Err("busy".into()) } else { read_config(p) }
+        });
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        remember_pipeline(&path, None, 42, read_config);
+        let saved = read_config(&path).unwrap();
+        assert_eq!(saved.game_dir, "keep");
+        assert_eq!(saved.pipelines_driver, "old");
+        assert_eq!(saved.pipelines_cold_log, 42);
+        remember_pipeline(&path, Some("new".into()), 42, read_config);
+        let saved = read_config(&path).unwrap();
+        assert_eq!(saved.game_dir, "keep");
+        assert_eq!(saved.pipelines_driver, "new");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn failed_recovery_write_releases_only_its_own_slot() {
+        use std::io::Write;
+        let bad = std::env::temp_dir().join(format!("launcher-{}.json.bad", std::process::id()));
+        assert!(super::create_recovery(&bad, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("write failed"))
+        }).is_err());
+        assert!(!bad.exists());
+        std::fs::write(&bad, b"original").unwrap();
+        assert!(super::create_recovery(&bad, |_| panic!("must not overwrite")).is_err());
+        assert_eq!(std::fs::read(&bad).unwrap(), b"original");
+        std::fs::remove_file(bad).unwrap();
+    }
+
+    #[test]
+    fn a_broken_launcher_json_is_kept_before_defaults_stand_in() {
+        use super::read_config;
+        use std::fs;
+        let d = std::env::temp_dir().join(format!("oc-launcher-json-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("launcher.json");
+        fs::write(&path, "{ \"game_dir\": ").unwrap();
+        assert!(read_config(&path).is_ok());
+        assert_eq!(fs::read_to_string(d.join("launcher.json.bad")).unwrap(), "{ \"game_dir\": ");
+        for i in 2..=9 {
+            let broken = format!("broken {i}");
+            fs::write(&path, &broken).unwrap();
+            assert!(read_config(&path).is_ok());
+            assert!(read_config(&path).is_ok());
+            assert_eq!(fs::read_to_string(d.join(format!("launcher.json.bad{i}"))).unwrap(), broken);
+        }
+        fs::write(&path, "tenth").unwrap();
+        assert!(read_config(&path).is_err());
+        assert_eq!(fs::read_to_string(d.join("launcher.json.bad")).unwrap(), "{ \"game_dir\": ");
+        assert_eq!(fs::read_to_string(d.join("launcher.json.bad9")).unwrap(), "broken 9");
+        // there but unreadable (a folder in its place): an error, so nothing is written over it
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(read_config(&path).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn only_plain_https_pages_open() {

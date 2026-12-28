@@ -31,8 +31,8 @@ version). A module (main, sdk, ...) whose lifter inputs and compile inputs are t
 nor compiled again (lift_keys, kept_objects): a mod that only touches main leaves the other five as they are, and a release that
 changes the runtime alone only links. FEFW_BUILD_ALWAYS_LIFT=1 in the environment, or no done.json (the launcher's Rebuild moves
 it aside), lifts everything anyway.
-Deleting <game>/build/objcache makes the next build compile everything. --check compares <game>/build/done.json with this package's tools only (no
-dump check, well under a second) and prints one JSON line {"current": bool, "reason": text}; exit 0 current, 3 not.
+Deleting <game>/build/objcache makes the next build compile everything. --check compares <game>/build/done.json with this package's tools and with
+ObeliskChamber.exe itself (its hash; no dump check) and prints one JSON line {"current": bool, "reason": text}; exit 0 current, 3 not.
 
 Resumable: a module's lift counts once its marker file is written, an object once it is renamed into place (its name carries
 its own hash, so one damaged since is compiled again), so a stopped build continues where it stopped. A file named <game>/build/cancel stops it (the launcher's Pause).
@@ -40,16 +40,19 @@ Output for the launcher, one per line on stdout:  @progress <phase> <done> <tota
 Exit codes: 0 done, 1 error, 2 cancelled.
 """
 import argparse
+import bisect
 import hashlib
 import json
 import os
 import re
+from functools import lru_cache
 import shutil
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RECOMP = os.path.join(HERE, 'recomp')
@@ -65,6 +68,36 @@ LIFTER = ['nxrecomp', 'include/nxrecomp', 'games/fefw/CMakeLists.txt', 'games/fe
 
 
 FIRST_BUILD = 'DB93B0125F4850601D61C3EDDE012F8EB2ECFE77'   # update 131072: its build keeps the folders it always had (build_paths)
+RENDERER_RECORD_VERSION = 1  # bump when the builder changes how records are generated or linked
+HOOK_CHECK = Path(HERE) / 'check_renderer_hooks.py'
+if not HOOK_CHECK.is_file():   # source checkout
+    HOOK_CHECK = Path(HERE).parent / 'scripts' / HOOK_CHECK.name
+
+
+@lru_cache(maxsize=1)
+def renderer_checker():
+    # The packaged Python runs isolated. Load the checker shipped alongside this script.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('check_renderer_hooks', HOOK_CHECK)
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    return checker
+
+
+def checks_renderer():
+    return MAIN_BUILD in renderer_checker().BUILDS
+
+
+def renderer_unit(main, sites, folder):
+    """Verify the same shards compile_all will use, including when a paused lift is resumed."""
+    checker = renderer_checker()
+    calls, why = checker.verify(Path(main), MAIN_BUILD, sites, folder, TUNE['main_shards'])
+    record = checker.release_record(MAIN_BUILD, calls, why)
+    # The SDK header is outside the lifter's include tree. Bind its layout to this object's cache key.
+    header = sha256(os.path.join(SDK, 'fefw_rt_api.h'))
+    (folder / 'renderer_hooks.cpp').write_text('// ' + header + '\n' + record, encoding='utf-8')
+    progress('lift', 1, 1, '3D renderer hooks: %s' % (why or 'seven verified'))
+    return why or 'verified'
 
 
 def hash_builds():
@@ -307,6 +340,10 @@ class Fail(Exception):
     pass
 
 
+class Crashed(str):
+    """A compile error from the compiler itself (compile_all), as opposed to a file that could not be written."""
+
+
 class Cancelled(Exception):
     pass
 
@@ -353,6 +390,8 @@ def tool_stamp(variant, patch_stamp=None, sites_stamp=None):
     stamp = {'lifter': tree_hash(RECOMP, LIFTER), 'sites': tree_hash(RECOMP, [SITES]), 'sdk': tree_hash(SDK, SDK_FILES),
              'runtime': sha256(os.path.join(SDK, 'fefw_rt.lib')), 'cxxflags': cxxflags(variant), 'cpu': variant,
              'modules': [list(m) for m in MODULES]}
+    if checks_renderer():
+        stamp['renderer'] = [sha256(HOOK_CHECK), RENDERER_RECORD_VERSION]
     if patch_stamp:
         stamp['exefs_patches'] = patch_stamp
     if sites_stamp:
@@ -428,6 +467,9 @@ def check(game, variant, want_bid=None):
                                                                                    hash_build(bid)['version'])
         rules_by_mod = {}
         found, left_out, _ = collect_exefs_patches(game, bid, None, rules_by_mod)
+        main_patches = found  # other modules have their own offsets, and whole-file stamps contain hashes
+        mod_sites = collect_mod_sites(game, bid, code_range(os.path.join(game, 'exefs', 'main')))     # the main of the last Set up
+        mod_sites = sites_for_patches(mod_sites, main_patches, rules_by_mod)
         if module_patches(game):         # as main() adds them; the build IDs come from the NSOs the last Set up put in <game>/exefs
             for mname, (mp, mleft, mrules) in collect_module_patches(game, os.path.join(game, 'exefs')).items():
                 found = found + mp
@@ -436,12 +478,17 @@ def check(game, variant, want_bid=None):
         if layered_exefs(game):          # as main(): the whole files themselves are stamped
             found = found + layered_stamp(layered_picks(game, rules_by_mod), module_patches(game))
         patch_stamp = exefs_patch_stamp(found, left_out, rules_by_mod, bss_patches(game), cross_file_jumps_on(game))
-        sites_stamp = mod_sites_stamp(collect_mod_sites(game, bid))
+        sites_stamp = mod_sites_stamp(mod_sites)
     except Fail as e:
         return False, str(e)
     want = tool_stamp(variant, patch_stamp, sites_stamp)
     changed = [k for k in sorted(set(want) | set(done['tools'])) if done['tools'].get(k) != want.get(k)]
-    if changed == ['mod_sites'] and mod_sites_lifted(game, collect_mod_sites(game, bid), bid):
+    here = {addr for _, _, addr in mod_sites}
+    freed = [a for a in done.get('patch_blockers') or () if a not in here]     # a hook that kept a mod's patch out is gone
+    # A mod that prevented renderer verification needs a fresh check when its sites disappear.
+    if (changed == ['mod_sites'] and not freed
+            and (not checks_renderer() or done.get('renderer') in ('verified', 'function changed', 'missing hook'))
+            and mod_sites_lifted(game, mod_sites, bid, main_patches)):
         changed = []                     # mods only took sites away: the build still has every site the installed mods need
     if not swap_in_place(game, done.get('swap')):
         return False, 'the code of the installed mods is missing or damaged (mod_swap)'
@@ -456,6 +503,8 @@ def check(game, variant, want_bid=None):
                        else 'ObeliskChamber.exe is the compatible build; this processor runs the faster FMA3 build')
     if changed:
         return False, 'this release changes ' + ', '.join(changed)
+    if checks_renderer() and sha256(os.path.join(game, 'ObeliskChamber.exe')) != done.get('exe_sha256'):
+        return False, 'ObeliskChamber.exe does not match the last completed build'
     shaders = read_json(os.path.join(game, 'shader_cache', 'setup.json'))
     # an unfinished stamp (translate_shaders marks the shaders {"complete": false} while it works) has no translator_version: the
     # translation is only resumed, as when the stamp was deleted at that point before the per-version records, so the exe stays
@@ -1358,6 +1407,9 @@ def address_targets(text, ts, pc):
     return out
 
 
+PATCH_BLOCKERS = set()   # guest addresses of the mods' hook sites that kept another patch out (apply_exefs_patches)
+
+
 def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=None, bss=False, module=0, written=None):
     """Write the patches into the plain main NSO (uncompressed segments) and fix its header. Mod by mod: a mod with a patch that
     cannot be applied (outside main, on a main.sites site or one a mod adds, or in padding another mod already wrote) is left out whole
@@ -1380,7 +1432,7 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
     body = [bytearray(data[fo:fo + sz]) for fo, _, sz in segs]
     sites = site_addresses(module)
     for where, kind, addr in mod_sites:
-        sites.setdefault(addr - MODULES[0][2], '%s (%s)' % (kind, where))
+        sites.setdefault(addr - MODULES[0][2], (kind, where))
     owner = {}                           # memory offset -> file, for bytes patched so far
     cave_owner = {}                      # the same for bytes in a segment's padding: two mods there is an error, not "the later wins"
     caves = {}                           # mod name -> [lo, hi) it wrote in the padding after text
@@ -1415,8 +1467,21 @@ def apply_exefs_patches(main_path, patches, mod_sites=(), rules='recomp', notes=
                     break
                 a = next((a for a in range(off & ~3, end, 4) if a in sites), None)
                 if a is not None:
-                    problem = ('%s patches 0x%x, where this release has a main.sites %s site: the two cannot be combined. '
-                               'Remove the patch or ask for the site to be moved.' % (where, a, sites[a]))
+                    if isinstance(sites[a], tuple):      # a mod's own site
+                        kind, at = sites[a]
+                        PATCH_BLOCKERS.add(MODULES[0][2] + a)
+                        other = site_mod(at)
+                        problem = '%s patches 0x%x, where %s has a hook (%s): the two cannot be combined.' % (
+                            where, a, 'the same mod' if other == name else 'the mod %s' % other, '%s, %s' % (kind, at))
+                        if other != name and is_whole_file(where):
+                            problem += (' To use this whole file, move the hook mod out of the mods folder and choose '
+                                        'Set up > Rebuild the game code. The folder name above is from the last build.')
+                        elif other != name:
+                            problem += (' To use the patch, turn off the hook mod\'s ExeFS part and run Set up again. '
+                                        'The folder name above is from the last build.')
+                    else:
+                        problem = ('%s patches 0x%x, where this release has a main.sites %s site: the two cannot be combined. '
+                                   'Remove the patch or ask for the site to be moved.' % (where, a, sites[a]))
                     break
                 seg_end = segs[seg][1] + segs[seg][2]
                 if seg < 2:                  # .bss writes are ordinary bytes (the later mod wins), as on Eden; caves are not shared
@@ -1565,33 +1630,83 @@ def write_exefs_record(exefs, applied, left_out, unused, notes=()):
 # of the build stamp, so installing, updating or removing such a mod lifts again. The sites of a mod with exefs = off in mod.ini,
 # or switched off by a - or _ at the start of its folder name, are kept (as EmblemWeave's sites.rs keeps them): a site no hook is
 # attached to only passes through, so switching the mod on or off (the game's Mods menu, or renaming it) needs no Set up, only the
-# next start, like any DLL mod. The list main was lifted with is written next to ObeliskChamber.exe (ObeliskChamber.sites,
-# write_lifted_sites), so the runtime can tell a mod whose sites are missing from this build.
+# next start, unless the site would block a patch (sites_for_patches). A mod whose .sites file cannot be used has its sites
+# left out with a note. The list main was lifted
+# with is written next to ObeliskChamber.exe (ObeliskChamber.sites, write_lifted_sites), so the runtime can tell a mod whose sites are missing from this build.
 MOD_SITE_KINDS = ('inline', 'midhook', 'entryhook')
 WARNED_SITES = set()   # (file:line) of the sites of an unknown kind already reported (collect_mod_sites)
 
 
-def collect_mod_sites(game, build_id):
-    """The hook sites the installed mods add to main: [(file:line, kind, guest address)], in mod order."""
+def code_range(main_path, padding=False):
+    """[lo, hi) of main's code as memory offsets, from the header of the NSO at main_path (compressed or not); None when it cannot be
+    read. padding: up to the end of the last page, where a mod's patch may add code (segment_limit)."""
+    try:
+        with open(main_path, 'rb') as f:
+            head = f.read(0x1C)
+    except OSError:
+        return None
+    if len(head) < 0x1C or head[:4] != b'NSO0':
+        return None
+    lo, size = (int.from_bytes(head[o:o + 4], 'little') for o in (0x14, 0x18))
+    return lo, (lo + size + PAGE - 1) & ~(PAGE - 1) if padding else lo + size
+
+
+def drop_sites_outside(mod_sites, code, left_out=None):
+    """mod_sites without those of the mods that have a site outside main's code (code: code_range; None drops nothing). left_out gets
+    {mod name: why}."""
+    left = {}
+    for where, _, addr in mod_sites if code else ():
+        if not code[0] <= addr - MODULES[0][2] < code[1]:
+            left.setdefault(site_mod(where), "%s: 0x%x is outside main's code" % (where, addr))
+    if left_out is not None:
+        left_out.update(left)
+    return [s for s in mod_sites if site_mod(s[0]) not in left]
+
+
+def site_mod(where):
+    """The mod of a site's '<mod>/exefs/<file>:<line>'."""
+    return where.split('/exefs/')[0]
+
+
+def collect_mod_sites(game, build_id, code=None, left_out=None):
+    """The hook sites the installed mods add to main: [(file:line, kind, guest address)], in mod order. A mod with a .sites file for this
+    main that cannot be used (a line that is no site, an address outside main or outside `code`, a file without @nsobid) adds none
+    of its sites, as a mod with a broken patch is left out (collect_exefs_patches): it never stops Set up. left_out gets {mod name: why}.
+    The launcher has the same rule (launcher/src-tauri/src/setup.rs mod_sites)."""
     found = []
     for name, d in find_mod_dirs(mods_dir(game, build_id), include_off=True):
-        ex = os.path.join(d, 'exefs')
-        if not os.path.isdir(ex):        # exefs = off and a switched-off folder do not count here (see above)
-            continue
+        try:
+            found += one_mods_sites(name, d, build_id)
+        except Fail as e:
+            if left_out is not None:
+                left_out[name] = str(e)
+        except OSError as e:
+            if left_out is not None:
+                left_out[name] = 'cannot read %s/exefs: %s' % (name, e)
+    return drop_sites_outside(found, code, left_out)
+
+
+def one_mods_sites(name, d, build_id):
+    """collect_mod_sites for the mod `name` in folder d. Raises Fail for a file that cannot be used."""
+    found = []
+    ex = os.path.join(d, 'exefs')
+    if os.path.isdir(ex):                # exefs = off and a switched-off folder do not count here (see above)
         for f in sorted(os.listdir(ex), key=str.lower):
             if not f.lower().endswith('.sites') or not os.path.isfile(os.path.join(ex, f)):
                 continue
             where = '%s/exefs/%s' % (name, f)
             bid, recs, skipped = None, [], []
+            problem = no_bid = None      # the first bad line; it counts only once the build ID says the file is for this main
             text = open(os.path.join(ex, f), encoding='utf-8-sig', errors='replace').read()
-            for ln, line in enumerate(text.splitlines(), 1):
+            for ln, line in enumerate(text.split('\n'), 1):
                 t = line.split('#', 1)[0].split()
                 if not t:
                     continue
                 if t[0].lower() == '@nsobid':
-                    if len(t) != 2:
-                        raise Fail('%s:%d: @nsobid takes one build ID' % (where, ln))
-                    bid = t[1]
+                    if len(t) == 2:
+                        bid = t[1]
+                    else:
+                        no_bid = no_bid or '%s:%d: @nsobid takes one build ID' % (where, ln)
                     continue
                 if t[0] not in MOD_SITE_KINDS:
                     # A kind another port defines, or a later one: skipped with a warning (below, once the build ID matches) rather
@@ -1599,16 +1714,19 @@ def collect_mod_sites(game, build_id):
                     skipped.append((ln, t[0]))
                     continue
                 try:
-                    if len(t) != 2:
+                    if len(t) != 2 or not re.fullmatch('(0[xX])?[0-9a-fA-F]{1,16}', t[1]):
                         raise ValueError
                     addr = int(t[1], 16)
                 except ValueError:
-                    raise Fail('%s:%d: expected "<kind> <guest address in hex>"' % (where, ln))
+                    problem = problem or '%s:%d: expected "<kind> <guest address in hex>"' % (where, ln)
+                    continue
                 recs.append((ln, t[0], addr))
             if bid is None:
-                raise Fail('%s has no @nsobid line (the build ID of the main its sites are for)' % where)
+                raise Fail(no_bid or '%s has no @nsobid line (the build ID of the main its sites are for)' % where)
             if not bid_matches(bid, build_id):
                 continue                 # another version of the game
+            if problem:
+                raise Fail(problem)
             for ln, kind in skipped:     # stderr, once per run: --check prints one JSON line on stdout
                 key = (where, ln)
                 if key not in WARNED_SITES:
@@ -1620,6 +1738,27 @@ def collect_mod_sites(game, build_id):
                     raise Fail('%s:%d: 0x%x is not an instruction address in main (main is at 0x%x)' % (where, ln, addr, MODULES[0][2]))
                 found.append(('%s:%d' % (where, ln), kind, addr))
     return found
+
+
+def patched_sites(addresses, patches):
+    """Guest instruction addresses touched by main's patches, including writes to part of an instruction."""
+    sites = sorted(addresses)
+    hits = set()
+    if sites:
+        for _, _, records in patches:
+            for off, data in records:
+                start = MODULES[0][2] + off
+                hits.update(sites[bisect.bisect_left(sites, start & ~3):bisect.bisect_left(sites, start + len(data))])
+    return hits
+
+
+def sites_for_patches(sites, patches, rules_by_mod):
+    """Keep disabled mods' sites for quick switching unless they would block an enabled patch. collect_exefs_patches
+    records rules for every enabled exefs folder, including those with only hooks. Built-in sites always take priority."""
+    if not patches:
+        return sites
+    hits = patched_sites((a for _, _, a in sites), patches)
+    return [s for s in sites if s[2] not in hits or site_mod(s[0]) in rules_by_mod]
 
 
 def mod_sites_stamp(mod_sites):
@@ -1702,7 +1841,7 @@ def flags_warning(word_at, off, lo, hi):
 
 def write_sites(main_path, mod_sites, build):
     """The site list main is lifted with: main.sites itself when no mod adds sites, else build/main.sites = main.sites plus the
-    sites of the mods, each checked to lie in main's code."""
+    sites of the mods (all in main's code: drop_sites_outside)."""
     base = os.path.join(RECOMP, *SITES.split('/'))
     if not mod_sites:
         return base
@@ -1719,8 +1858,6 @@ def write_sites(main_path, mod_sites, build):
     lines = []
     for where, kind, addr in mod_sites:
         off = addr - MODULES[0][2]
-        if not text_off <= off < text_off + text_size:
-            raise Fail("%s: 0x%x is outside main's code" % (where, addr))
         if kind == 'midhook':
             why = flags_warning(word_at, off, text_off, text_off + text_size)
             if why:
@@ -1738,11 +1875,10 @@ def write_sites(main_path, mod_sites, build):
     return out
 
 
-def mod_sites_lifted(game, mod_sites, build_id):
+def mod_sites_lifted(game, mod_sites, build_id, patches=()):
     """Whether ObeliskChamber.sites (the list main was lifted with, write_lifted_sites) is for this main and has every site the
     installed mods add. Mod sites only add a call into the runtime at an instruction lifted as before, and a site no hook is
-    attached to passes through, so a build with more sites than the mods need is current: removing or switching off a mod with
-    .sites does not lift again (ranbinrang-rgb, fefw-recomp #88)."""
+    attached to passes through. Removing a site needs another lift only if it frees a patched instruction."""
     try:
         text = open(os.path.join(game, 'ObeliskChamber.sites'), encoding='utf-8').read()
     except OSError:
@@ -1759,7 +1895,17 @@ def mod_sites_lifted(game, mod_sites, build_id):
                 pass
     if bid is None or not bid_matches(bid, build_id):
         return False
-    return all((kind, addr) in have for _, kind, addr in mod_sites)
+    # A removed hook may have kept a whole mod's patches out of the last build, including builds from older releases.
+    wanted = {(kind, addr) for _, kind, addr in mod_sites}
+    if not wanted <= have:
+        return False
+    removed = {a for k, a in have if k in MOD_SITE_KINDS} - {a for _, a in wanted}
+    hits = patched_sites(removed, patches)
+    if not hits:
+        return True
+    # The lifted list also contains built-in hooks. These still block the patch even without the mod.
+    built_in = site_addresses()
+    return all(a - MODULES[0][2] in built_in for a in hits)
 
 
 def write_lifted_sites(game, sites, build_id):
@@ -1816,8 +1962,13 @@ class Runner:
         done = threading.Event()
         if idle:
             def watch():
+                seen = time.monotonic()
                 while not done.wait(5):
-                    if time.monotonic() - last[0] > idle:
+                    now = time.monotonic()
+                    if now - seen > SLEPT:   # the PC slept (Windows' clock counts that time): not the tool's silence
+                        last[0] = now
+                    seen = now
+                    if now - last[0] > idle:
                         stalled[0] = True
                         kill_tree(p)
                         return
@@ -1838,6 +1989,7 @@ class Runner:
 
 
 STALLED = 'stalled'
+SLEPT = 60      # seconds: a 5 s wait that took longer than this means the PC was asleep
 
 
 def descendants(pid):
@@ -2406,7 +2558,7 @@ def lift(runner, exefs, gen, jobs, sites, plain_ranges=None, layout=None, entrie
         if os.path.isdir(out):
             shutil.rmtree(out)
         os.makedirs(out)
-        cmd = [sys.executable, '-I', os.path.abspath(__file__), '--lift-one', json.dumps(args)]
+        cmd = [sys.executable, '-I', '-X', 'utf8', os.path.abspath(__file__), '--lift-one', json.dumps(args)]
         # the lifter's process pool has been seen to stop making progress at random on one PC (the same input lifts in seconds
         # when started again, and the output does not depend on the run): a lift that prints nothing for LIFT_IDLE seconds
         # is stopped and started again, LIFT_TRIES times in all
@@ -2452,6 +2604,38 @@ def free_memory():
         return m.avail if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else None
     except (AttributeError, OSError):
         return None
+
+
+GROW_SECS = 10   # how long a compiler that just started is taken to need to reach the memory it will use
+
+
+def owed_memory(per_job, starts, now):
+    """The memory the running compilers have yet to take: all of per_job for one that just started, none after GROW_SECS."""
+    return sum(per_job * max(0.0, 1 - (now - t) / GROW_SECS) for t in starts)
+
+
+# First errors that say what went wrong, and it was not the hardware: memory ran short (clang's exit code 541541187, Windows' and
+# Linux's words for it, Linux's out-of-memory killer), the disk was full, or another program held a file.
+NOT_THE_PC = ('541541187', 'out of memory', 'outofmemory', 'bad_alloc', 'not enough memory', 'paging file', '(exit -9)', 'no space',
+              'not enough space', 'disk full', 'access is denied', 'accessdenied', 'permission denied', 'used by another process')
+
+
+def retried_note(retried, total):
+    """What to say about files that failed to compile and built on the second try. retried: [(name, the first error)].
+    -> (log lines, the warning or None). Running short of memory is expected on small PCs; anything else is not: a compiler
+    crash that does not repeat is an early sign of unstable memory or processor settings."""
+    lines, odd = [], []
+    for name, err in retried:
+        lines.append('%s only compiled on the second try. The first time:' % name)
+        lines += ['  ' + l for l in err.splitlines()[:6]]
+        low = err.lower()
+        if not any(w in low for w in NOT_THE_PC):
+            odd.append(name)
+    if not odd:
+        return lines, None
+    return lines, ('%d of %d files of the game code only compiled on the second try (%s%s). That can mean this PC is unstable: '
+                   'check overclocking and memory settings (XMP / EXPO). setup.log has the errors.'
+                   % (len(odd), total, ', '.join(odd[:3]), ', ...' if len(odd) > 3 else ''))
 
 
 def pgo_gen_skip(src):
@@ -2547,6 +2731,8 @@ def lift_keys(exefs, sites, plain_ranges=None, layout=None, entries=None, facts=
         args = hashed_args(lift_args(name, exefs, '', 0, sites, plain_ranges, layout, entries, '' if facts else None))
         nso_path = os.path.join(exefs, nso)
         args[1] = sha256(nso_path) if os.path.isfile(nso_path) else None
+        if name == 'main' and checks_renderer():
+            args += [sha256(HOOK_CHECK), sha256(os.path.join(SDK, 'fefw_rt_api.h'))]
         keys[name] = hashlib.sha256(json.dumps(common + [args]).encode()).hexdigest()
     return keys
 
@@ -2564,6 +2750,11 @@ def kept_objects(cache, keys, shared):
         if not isinstance(m, dict) or m.get('lift') != keys[name] or not os.path.isdir(d):
             continue
         names = m.get('objects')
+        if name == 'main' and checks_renderer():
+            if not isinstance(names, list) or not m.get('renderer') or m.get('record') != renderer_units_key(keys[name], names, m['renderer']):
+                continue
+            if not all(isinstance(n, str) for n in names) or sum(n.startswith('renderer_hooks.') for n in names) != 1:
+                continue
         if names and isinstance(names, list) and set(names) <= {os.path.basename(p) for p in cached_objects(d).values()}:
             objects[name] = [os.path.join(d, n) for n in names]
     return objects
@@ -2583,10 +2774,18 @@ def modules_to_keep(build, cache, keys, shared):
     return {}
 
 
-def write_units(cache, keys, shared, objects):
+def renderer_units_key(lift, names, result):
+    """Keep the record with its exact set of compiled shards under the selected lift."""
+    return hashlib.sha256(json.dumps([lift, names, result]).encode()).hexdigest()
+
+
+def write_units(cache, keys, shared, objects, renderer):
     """Record what the objects of a finished build were made from (kept_objects)."""
-    write_json(os.path.join(cache, 'units.json'), {'format': UNITS_FORMAT, 'shared': shared, 'modules': {
-        n: {'lift': keys[n], 'objects': sorted(os.path.basename(p) for p in ps)} for n, ps in objects.items()}})
+    modules = {n: {'lift': keys[n], 'objects': sorted(os.path.basename(p) for p in ps)} for n, ps in objects.items()}
+    if checks_renderer() and 'main' in modules:
+        modules['main']['renderer'] = renderer
+        modules['main']['record'] = renderer_units_key(keys['main'], modules['main']['objects'], renderer)
+    write_json(os.path.join(cache, 'units.json'), {'format': UNITS_FORMAT, 'shared': shared, 'modules': modules})
 
 
 def compile_all(runner, gen, cache, jobs, env, variant, kept=None):
@@ -2631,11 +2830,13 @@ def compile_all(runner, gen, cache, jobs, env, variant, kept=None):
         name, src, stem = t
         tmp = stem + '.o.tmp'
         cmd = [ZIG, 'c++'] + cxxflags(variant) + ['-I', os.path.join(RECOMP, 'include'), '-I', os.path.dirname(src), '-c', src, '-o', tmp]
+        if os.path.basename(src) == 'renderer_hooks.cpp':
+            cmd += ['-I', SDK]
         if PGO['gen'] and pgo_gen_skip(src):     # see pgo_gen_skip
             cmd = [x for x in cmd if x not in ('-fprofile-generate',)]
         rc, tail = runner.run(cmd, env=env)
         if rc != 0:
-            return 'Compiling %s/%s failed (exit %d):\n%s' % (name, os.path.basename(src), rc, tail)
+            return Crashed('Compiling %s/%s failed (exit %d):\n%s' % (name, os.path.basename(src), rc, tail))
         try:
             o = '%s.%s.o' % (stem, sha256(tmp)[:12])
             replace_retry(tmp, o)
@@ -2651,19 +2852,22 @@ def compile_all(runner, gen, cache, jobs, env, variant, kept=None):
     # build runs gets the extra jobs, and one who opens something big gets fewer new ones (running jobs are never stopped).
     # At most one job is started per second, because a job that just started has not taken its memory yet.
     per_job = int(TUNE['job_gib'] * (1 << 30))   # build_options.json job_gib (the release: 2)
-    failed = []
+    failed = []                          # [(unit, its first error, or None when the compiler worked and the file system did not)]
     queue = list(todo)
     limited = False                      # the last start was held back by low memory
     with ThreadPoolExecutor(max_workers=jobs) as ex:
-        pending = {}
+        pending, started = {}, {}
         try:
             while queue or pending:
                 if queue and len(pending) < jobs:
                     avail = free_memory()
-                    held = bool(pending) and avail is not None and avail < per_job    # one job always runs, whatever the memory
+                    # one job always runs, whatever the memory
+                    held = (bool(pending) and avail is not None
+                            and avail - owed_memory(per_job, [started[f] for f in pending], time.monotonic()) < per_job)
                     if not held:
                         t = queue.pop(0)
-                        pending[ex.submit(one, t)] = t
+                        f = ex.submit(one, t)
+                        pending[f], started[f] = t, time.monotonic()
                     if held != limited:
                         limited = held
                         progress('compile', done, total, 'Compiling: %d of %d%s' % (done, total, ' (free memory is low, %d at a time)' % len(pending) if limited else ''))
@@ -2673,7 +2877,7 @@ def compile_all(runner, gen, cache, jobs, env, variant, kept=None):
                 for f in fin:
                     t = pending.pop(f)
                     if f.result():
-                        failed.append(t)
+                        failed.append((t, f.result() if isinstance(f.result(), Crashed) else None))
                         continue
                     done += 1
                     progress('compile', done, total, 'Compiling: %d of %d%s' % (done, total, ' (free memory is low, %d at a time)' % max(1, len(pending)) if limited else ''))
@@ -2681,12 +2885,22 @@ def compile_all(runner, gen, cache, jobs, env, variant, kept=None):
             for f in pending:
                 f.cancel()
             raise
-    for t in failed:                     # again one at a time with all the memory: only a failure here is real
+    retried = []
+    for t, first in failed:              # again one at a time with all the memory: only a failure here is real
         err = one(t)
         if err:
+            for l in retried_note(retried, total)[0]:     # what the earlier second tries said first
+                print(l, flush=True)
             raise Fail(err)
+        if first:
+            retried.append(('%s/%s' % (t[0], os.path.basename(t[1])), first))
         done += 1
         progress('compile', done, total, 'Compiling: %d of %d' % (done, total))
+    lines, warning = retried_note(retried, total)
+    for l in lines:
+        print(l, flush=True)
+    if warning:
+        say('warn', warning)
     return objects
 
 
@@ -2807,9 +3021,10 @@ def link(runner, objects, obj, game, env, variant, before_replace=None, before_r
         extra.append(o)
     tmp = os.path.join(obj, 'ObeliskChamber.exe')
     # FEFW_CPU_NEEDS: what fefw_rt.dll checks the processor for before the game starts (fefw_rt_api.h)
+    record = ['-DFEFW_RENDERER_RECORD=fefw_renderer_' + MAIN_BUILD] if checks_renderer() else []
     cmd = ([ZIG, 'c++', '-target', 'x86_64-windows-gnu', '-mcpu=x86_64+cx16', '-O1', '-fno-exceptions', '-fno-rtti', '-I', SDK,
             '-DFEFW_CPU_NEEDS=' + CPU_VARIANTS[variant]['needs'], '-DFEFW_BUILD_' + MAIN_BUILD] + (['-DFEFW_PGO_GEN'] if PGO['gen'] else []) +
-           [os.path.join(SDK, 'fefw_stub.cpp'), os.path.join(SDK, 'fefw.rc')] + extra + libs + ([PGO['gen']] if PGO['gen'] else []) +
+           record + [os.path.join(SDK, 'fefw_stub.cpp'), os.path.join(SDK, 'fefw.rc')] + extra + libs + ([PGO['gen']] if PGO['gen'] else []) +
            [os.path.join(SDK, 'fefw_rt.lib'), '-o', tmp, '-Wl,--stack,134217728', '-Wl,--subsystem,windows'])
     rc, tail = runner.run(cmd, env=env, cwd=SDK)
     if rc != 0 and before_retry:
@@ -3003,9 +3218,11 @@ def lift_swap(runner, exefs, out, facts, sites, plain_ranges, layout, entries):
         i = args.index(flag)
         del args[i:i + 2]
     args[0] = 'delta'
-    cmd = [sys.executable, '-I', os.path.abspath(__file__), '--lift-one', json.dumps(args)]
+    cmd = [sys.executable, '-I', '-X', 'utf8', os.path.abspath(__file__), '--lift-one', json.dumps(args)]
     rc, tail = runner.run(cmd, cwd=RECOMP, idle=LIFT_IDLE, priority=NORMAL)
     if rc == 0:
+        if checks_renderer() and renderer_checker().swap_changes_renderer(MAIN_BUILD, Path(out)):
+            return 'a mod changes a verified renderer function, so its hooks must be checked with the game'
         return None
     last = (tail.strip().splitlines() or [''])[-1]
     return last[len('refused: '):] if rc == 3 and last.startswith('refused: ') else 'the lifter stopped (exit %s): %s' % (rc, last)
@@ -3030,11 +3247,18 @@ def build_swap(runner, src, obj, exe, jobs, env, variant, before_retry=None):
         progress('compile', len(done), len(units), 'Compiling what the mods change: %d of %d' % (len(done), len(units)))
         return None
     with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(units)))) as ex:
-        failed = [u for u, err in zip(units, list(ex.map(one, units))) if err]
-    for u in failed:                     # again one at a time, as compile_all: only a failure here is real
+        failed = [(u, err) for u, err in zip(units, list(ex.map(one, units))) if err]
+    retried = []
+    for u, first in failed:              # again one at a time, as compile_all: only a failure here is real
         err = one(u)
         if err:
             raise Fail(err)
+        retried.append(('mod swap/' + os.path.basename(u), first))
+    lines, warning = retried_note(retried, len(units))
+    for l in lines:
+        print(l, flush=True)
+    if warning:
+        say('warn', warning)
     objects = sorted(done)
     for f in CPU_VARIANTS[variant]['link']:              # the compat build's fma / fmaf, as in the exe
         o = os.path.join(obj, os.path.splitext(f)[0] + '.o')
@@ -3167,7 +3391,10 @@ def main():
             progress('verify', 0, 1, 'Note: %s' % n)
         for name in sorted(left_out):
             progress('verify', 0, 1, 'Note: %s left out: %s' % (name, left_out[name]))
-        mod_sites = collect_mod_sites(game, want['main_build_id'])
+        sites_left = {}
+        # a site in the padding after the code counts only once a patch has put code there (below)
+        mod_sites = collect_mod_sites(game, want['main_build_id'], code_range(os.path.join(a.exefs, 'main'), True), sites_left)
+        mod_sites = sites_for_patches(mod_sites, patches, rules_by_mod)
         stamp_patches, stamp_left, stamp_rules = list(patches), dict(left_out), dict(rules_by_mod)
         for mname, (mp, mleft, mrules) in modules.items():
             stamp_patches += mp
@@ -3206,11 +3433,16 @@ def main():
                     len(es), 'y' if len(es) == 1 else 'ies', m)
                 progress('verify', 0, 1, 'Note: %s' % n)
                 patch_notes.append(n)
+        mod_sites = drop_sites_outside(mod_sites, code_range(os.path.join(plain, 'main')), sites_left)
+        for name in sorted(sites_left):
+            progress('verify', 0, 1, 'Note: the hooks of %s are left out: %s' % (name, sites_left[name]))
         sites = write_sites(os.path.join(plain, 'main'), mod_sites, build)
         stamp = {'format': FORMAT, 'main_build_id': want['main_build_id'], 'sha256': want['sha256'],   # sha256: every module, borrowed ones too
                  'tools': tool_stamp(variant, exefs_patch_stamp(stamp_patches, stamp_left, stamp_rules, bss_patches(game),
                                                                 cross_file_jumps_on(game)),
                                      mod_sites_stamp(mod_sites))}
+        if PATCH_BLOCKERS:               # check(): once one of these hooks is gone, the patch can go in
+            stamp['patch_blockers'] = sorted(PATCH_BLOCKERS)
         if unshelve(game, shelf, stamp):
             progress('finish', 1, 1, 'ObeliskChamber.exe for %s is ready: the earlier build with these tools was kept' % want['version'])
             return 0
@@ -3252,19 +3484,26 @@ def main():
         zig_kept = open_zig_cache(build, shared[0])
         before_retry = (lambda: empty_zig_cache(build)) if zig_kept else None
 
+        renderer = exe_done.get('renderer') if exe_done else None
+
         def translate():
             """Lifts what ObeliskChamber.exe needs of `source` -> (lift keys, the kept modules' objects). A module with the same code as in
             the last finished build (lift_keys), compiled the same way, is not lifted: its objects are linked as they are."""
+            nonlocal renderer
             keys = lift_keys(*source, facts=bool(facts))
             kept = {} if pgo else modules_to_keep(build, cache, keys, shared)
             if facts and 'main' in kept and not facts_saved(facts, keys['main']):
                 del kept['main']
+            if checks_renderer() and 'main' in kept:
+                renderer = read_json(os.path.join(cache, 'units.json'))['modules']['main']['renderer']
             if len(kept) == len(MODULES):
                 progress('lift', len(MODULES), len(MODULES), 'The game code is unchanged since the last build: nothing to translate or compile')
                 return keys, kept
             if kept:
                 print('Unchanged since the last build, not translated or compiled again: %s' % ', '.join(kept), flush=True)
             lift(runner, source[0], gen, a.jobs, *source[1:], kept=kept, facts=facts, facts_key=keys['main'])
+            if checks_renderer() and 'main' not in kept:
+                renderer = renderer_unit(os.path.join(source[0], 'main'), source[1], Path(gen) / 'main')
             return keys, kept
 
         modded = (plain, sites, plain_ranges, layout_path, entry_paths)
@@ -3337,7 +3576,7 @@ def main():
                 raise
             prune_objects(cache, objects)
             if not pgo:
-                write_units(cache, units_keys, shared, objects)
+                write_units(cache, units_keys, shared, objects, renderer)
             times['link'] = round(time.time() - t - times.get('swap', 0), 1)
             return exe
         try:
@@ -3360,6 +3599,8 @@ def main():
             for d in ('lift', 'obj', 'zig-local', 'dump_exefs', 'exefs_base'):
                 shutil.rmtree(os.path.join(build, d), ignore_errors=True)
         done = dict(stamp, exe_sha256=sha256(exe), seconds=times, finished=time.strftime('%Y-%m-%d %H:%M:%S'))
+        if renderer:
+            done['renderer'] = renderer
         if TUNE['mod_swap']:             # base: None when the mods are in the exe
             done['swap'] = {'base': base, 'lift': base_key if facts else None, 'dll': swap_dll, 'exe': exe_header(exe)}
         write_json(os.path.join(build, 'done.json'), done)

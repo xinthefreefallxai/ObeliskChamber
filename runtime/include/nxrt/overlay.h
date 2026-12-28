@@ -22,6 +22,9 @@ namespace nxrt::gfx {
 void set_shader_backlog(int pending);
 int shader_backlog();
 
+// A capture key is reserved only while RenderDoc is active.
+bool renderer_key_available(int key, int menu, int mods, int capture);
+
 class Overlay {
 public:
     struct Context {

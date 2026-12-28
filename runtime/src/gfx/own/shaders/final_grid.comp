@@ -1,0 +1,46 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The grid of final_contrast.glsl. One group for each cell across and down: 256 points of the scene go into 32 heights by their brightness, each
+// into the two nearest. The scene has no fog yet, and here each point gets the fog by distance that the early step will give it. A height holds the sum of its points' heights and their weight.
+#include "fog.glsl"
+#include "final_contrast.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D u_scene;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image3D u_to;
+layout(set = 0, binding = 3) uniform sampler2D u_depth;      // both read only where there is fog by distance
+layout(set = 0, binding = 4) uniform samplerCube u_place;
+#define OWN_FOG u.air
+#define OWN_FOG_PLACE u_place
+#define FINAL_NUMBERS 2
+#include "final_numbers.glsl"
+layout(push_constant) uniform Push {
+    vec2 cell;       // size of a cell in the scene's texture coordinate
+    vec2 limit;      // the last texel's middle that holds a picture
+    float unit;      // log2 of what the scene has where the game's light has 1
+} pc;
+shared uint s_sum[32], s_weight[32];
+void main() {
+    uint me = gl_LocalInvocationIndex;
+    if (me < 32u) s_sum[me] = s_weight[me] = 0u;
+    barrier();
+    vec2 uv = (vec2(gl_WorkGroupID.xy) + (vec2(gl_LocalInvocationID.xy) + 0.5) / 16.0) * pc.cell;
+    if (all(lessThanEqual(uv, pc.limit))) {
+        vec3 c = textureLod(u_scene, uv, 0.0).rgb;
+        if (u.air.away.w != 0.0) {
+            float depth = texelFetch(u_depth, ivec2(uv * vec2(textureSize(u_depth, 0))), 0).r, size;
+            vec3 ray;
+            if (depth > 0.0 && final_ray(uv, ray, size)) c = fog_by_distance_in_box(c, fog_way(ray, final_far(size, depth)));
+        }
+        float light = dot(c, kGridWeights);
+        if (light > 0.0 && !isinf(light)) {                // black where nothing is drawn, and NaN
+            float height = grid_height(log2(light) - pc.unit), at = height * 31.0;
+            uint low = min(uint(at), 30u), high = uint((at - float(low)) * 256.0 + 0.5);
+            atomicAdd(s_sum[low], uint(height * float(256u - high) * 64.0));
+            atomicAdd(s_weight[low], (256u - high) * 64u);
+            atomicAdd(s_sum[low + 1u], uint(height * float(high) * 64.0));
+            atomicAdd(s_weight[low + 1u], high * 64u);
+        }
+    }
+    barrier();
+    if (me < 32u) imageStore(u_to, ivec3(gl_WorkGroupID.xy, me), vec4(vec2(s_sum[me], s_weight[me]) / 65536.0, 0.0, 0.0));
+}

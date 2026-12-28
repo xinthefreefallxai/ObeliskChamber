@@ -130,6 +130,7 @@ foreach ($f in 'fefw_rt_api.h', 'fefw_stub.cpp', 'fefw_fma.c', 'fefw_hle.cpp', '
 foreach ($f in 'fefw.rc', 'fefw.manifest', 'fefw.ico') { Put "$root\game-build\fefw\res\$f" "tools\build\sdk\$f" }
 Mirror "$root\game-build\fefw\third_party\zstd" 'tools\build\sdk\zstd'
 foreach ($f in 'fefw_build.py', 'dump_hashes.json') { Put "$root\game-build\release\$f" "tools\build\$f" }
+Put "$root\game-build\scripts\check_renderer_hooks.py" 'tools\build\check_renderer_hooks.py'
 Put "$root\tools\nso\nso_unpack.py" 'tools\build\nso_unpack.py'
 Put "$root\recomp\LICENSE" 'tools\build\recomp\LICENSE'
 Mirror "$root\recomp\nxrecomp" 'tools\build\recomp\nxrecomp' @('*__pycache__*', '*.pyc')
@@ -232,6 +233,8 @@ if (-not (Test-Path $whl)) {
 $site = Join-Path $py 'Lib\site-packages'
 New-Item -ItemType Directory -Force $site | Out-Null
 Get-ChildItem $whl -Filter *.whl | ForEach-Object { [IO.Compression.ZipFile]::ExtractToDirectory($_.FullName, $site, $true) }
+& (Join-Path $py 'python.exe') -I -B -c 'import runpy, sys; runpy.run_path(sys.argv[1])' (Join-Path $pkg 'tools\build\check_renderer_hooks.py')
+if ($LASTEXITCODE) { throw 'The packaged renderer hook checker could not be loaded.' }
 Put (Join-Path $py 'LICENSE.txt') 'licenses\LICENSE.Python.PSF.txt'
 
 # --- never ship anything from a game dump, a shader cache built from the game, saves or keys

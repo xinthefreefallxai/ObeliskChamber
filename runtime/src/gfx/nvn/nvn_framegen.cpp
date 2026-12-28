@@ -128,6 +128,17 @@ void fg_note_eval(VkExtent2D eval_size) {
     s.eval_size = eval_size;
 }
 
+void fg_own_picture(Texture* t, VkExtent2D size, bool fed) {
+    if (!fg_hudless_on() || !t) return;
+    if (fed) fg_note_eval(size);
+    State& s = st();
+    if (!s.after_eval) return;
+    s.captured = Ref<Texture>();
+    s.copied_to = Ref<Texture>();
+    s.cap_tier = fgsel::kReject;
+    if (std::find(s.written.begin(), s.written.end(), t) == s.written.end()) s.written.push_back(t);
+}
+
 bool fg_hudless_candidate(Texture* t, bool blended) {
     State& s = st();
     if (!s.after_eval || !t) return false;
@@ -200,6 +211,17 @@ void fg_hudless_capture(Frame& f, Texture* t) {
     }
 }
 
+void fg_hudless_skipped() {
+    if (!fg_hudless_on()) return;
+    State& s = st();
+    s.after_eval = false;
+    s.captured = Ref<Texture>();
+    s.copied_to = Ref<Texture>();
+    s.cap_tier = fgsel::kReject;
+    s.cap_size = VkExtent2D{};
+    s.written.clear();
+}
+
 void fg_hudless_present(Window* w, Texture* presented, Frame& f, VkExtent2D bb, VkFormat bb_format, bool again, const int32_t crop[4],
                         const FgPictureDraw& draw) {
     if (!fg_hudless_on()) return;
@@ -219,12 +241,7 @@ void fg_hudless_present(Window* w, Texture* presented, Frame& f, VkExtent2D bb, 
         const bool cropped = crop[2] > 0 && crop[3] > 0;
         s.shown = VkExtent2D{cropped ? static_cast<uint32_t>(crop[2]) : pe.width, cropped ? static_cast<uint32_t>(crop[3]) : pe.height};
     }
-    s.after_eval = false;
-    s.captured = Ref<Texture>();
-    s.copied_to = Ref<Texture>();
-    s.cap_tier = fgsel::kReject;
-    s.cap_size = VkExtent2D{};
-    s.written.clear();
+    fg_hudless_skipped();
     if (again || !eval || !presented || !extras::framegen_running()) return;
     ++s.evals;
     const auto report = [&] {

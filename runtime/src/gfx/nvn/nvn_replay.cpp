@@ -8,6 +8,7 @@
 // handles never dropped by count, deferred bind arrays read at record time.
 #include <atomic>
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
@@ -42,13 +43,18 @@
 #include "nvn_framegen.h"
 #include "nvn_format.h"
 #include "nvn_mask_clear.h"
+#include "nvn_memo_list.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_last_settings.h"
+#include "nvn_own.h"
+#include "texture_upload_readiness.h"
 #include "nvn_texprep.h"
 #include "nvn_verify_key.h"
 #include "nvn_tess_gen.h"
 #include "vk_gauges.h"
 #include "video_alloc_stats.h"
 #include "nxrt/lowlat.h"
+#include "nxrt/movie_vdec.h"
 #include "extras/hdr_nvn.h"
 #include "extras/fsr1_spatial.h"
 #include "extras/spatial_upscaler.h"
@@ -56,6 +62,9 @@
 #include "nvn_cmdq.h"
 #include "nvn_pipeline.h"
 #include "nvn_shaders.h"
+#include "nxrt/extras.h"
+#include "nxrt/memory.h"
+#include "nxrt/write_watch.h"
 
 namespace nxrt::nvn::be::gpu {
 namespace {
@@ -69,7 +78,7 @@ bool validation_fixes() {
 namespace {
 
 constexpr const char* kTag = "nvn.replay";
-constexpr int kMaxDepth = 8;
+constexpr int kMaxDepth = kMaxCallDepth;
 
 enum Stage { kVertex = 0, kFragment = 1, kGeometry = 2, kTessCtl = 3, kTessEval = 4, kCompute = 5 };
 
@@ -149,6 +158,8 @@ struct Pass {
     bool depth_ro = false;      // the depth attachment is in DEPTH_STENCIL_READ_ONLY_OPTIMAL (it is also sampled by the draws of this pass)
     uint32_t samples = 1;
     float scale = 1.0f;         // resolution scale of the attachments ([gfx] render_scale): viewports and scissors are multiplied by it
+    float shift[2] = {};        // with a scale: viewports are moved by it, in pixels of the attachments (canvas_pass)
+    uint8_t ours_at[2] = {};    // canvas_pass: the colours whose places our pictures of kOurs took. Their color_fmt stays undefined. 0: none
 };
 
 Pass P;
@@ -399,6 +410,7 @@ bool g_scene_drawn = false;      // the tone-map draw ran and the scene has not 
 bool g_tonemap_frame = false;    // the tone-map draw ran in this frame
 bool g_gain_frame = false;       // a draw of this frame got the scene gain
 bool g_tonemap_seen = false;     // the tone-map draw ran in some frame (the game's tone map is recognised at all)
+bool g_own_gain_seen = false;    // our scene reached the screen with the gain
 VkPipeline g_pipe = VK_NULL_HANDLE;
 VkPrimitiveTopology g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 void vrs_reset();     // the fragment shading rate set in the command buffer is unknown again ([nvn] shading_rate)
@@ -861,6 +873,13 @@ Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
     return tg;
 }
 
+Target bound_target(uint32_t i) {
+    const bool depth = i == S.ncolor;
+    Texture* t = depth ? S.depth_tex.get() : S.color_tex[i].get();
+    return depth ? make_target(t, S.depth_view, S.depth_has_view)
+                 : make_target(t, S.color_view[i], S.color_has_view[i]);
+}
+
 bool targets_match() {
     if (P.ncolor != S.ncolor) return false;
     for (uint32_t i = 0; i < S.ncolor; ++i)
@@ -921,7 +940,8 @@ uint64_t g_split_t0 = 0;
 uint32_t g_split_draws = 0;
 uint64_t split_ticks() {
     static const uint64_t t = [] {
-        if (split_auto_on()) return uint64_t{0};      // "auto" is not a number: not read as one (the effective-config dump keeps "auto")
+        // 1 ms parts, as split_submit_ms = 1 (desktop 4K Dec 8: 1 and 2 ms both +7-9%, 1 ms a little ahead in the street)
+        if (split_auto_on()) return uint64_t{1000000};      // "auto" is not a number: not read as one (the effective-config dump keeps "auto")
         const double ms = nxrt::config_get_double("nvn", "split_submit_ms", 0.0);
         if (ms > 0) NXLOG_I(kTag, "split_submit_ms %.2f: long submissions go to the GPU in parts at pass boundaries", ms);
         return ms > 0 ? static_cast<uint64_t>(ms * 1e6) : 0;     // ns
@@ -933,19 +953,9 @@ void wm_close();      // below: open batched-update barriers ([nvn] batch_ubo_up
 uint64_t qpc_now() {     // ns, steady
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
-void maybe_split() {
-    const uint64_t ticks = split_ticks();
-    static const bool autom = split_auto_on();      // split_submit_ms = auto: 1 ms parts, only while recent frames waited on the GPU
-    static const uint32_t min_draws = static_cast<uint32_t>(std::max<int64_t>(0, nxrt::config_get_int("nvn", "split_min_draws", 16)));   // tests use 0
-    if ((!ticks && !autom) || P.open || g_split_draws < min_draws) return;
-    if (g_occ_active >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0 || g_xfb_active || g_xfb_began) return;   // queries, stream-out: one buffer
-    const uint64_t now = qpc_now();
-    if (autom) {
-        constexpr uint64_t kMinPartNs = 1000000;    // as split_submit_ms = 1 (desktop 4K Dec 8: 1 and 2 ms both +7-9%, 1 ms a little ahead in the street)
-        if (now - g_split_t0 < kMinPartNs || !split_auto_now()) return;
-    } else if (now - g_split_t0 < ticks) {
-        return;
-    }
+// What was recorded so far goes to the GPU and F->cb is a fresh command buffer: everything is to be bound again. Outside a pass and a query. False:
+// nothing was done but for the labels and open barriers, which are closed.
+bool split_here() {
     const int labels = g_dbg_depth;
     for (int i = 0; i < labels; ++i) vkCmdEndDebugUtilsLabelEXT(F->cb);     // labels cannot outlive their command buffer (later pops close nothing)
     if (labels) g_dbg_depth = 0;
@@ -953,10 +963,7 @@ void maybe_split() {
     // different command buffer for "a full barrier lies between", which holds for a new submission but not for the second part of a split one.
     cs_close();
     wm_close();
-    if (!split_submission(*F)) {
-        if (autom) g_split_t0 = now;     // refused (a pool copy, a foreign buffer): auto asks again a part later, not at every boundary
-        return;
-    }
+    if (!split_submission(*F)) return false;
     // the new command buffer has no state: everything is bound again
     g_bound_pipeline = VK_NULL_HANDLE;
     g_dirty = kAllDirty;
@@ -964,8 +971,117 @@ void maybe_split() {
     g_restart_valid = false;
     g_vb_bound_in_cb = false;
     vrs_reset();
-    g_split_t0 = now;
+    g_split_t0 = qpc_now();
     g_split_draws = 0;
+    return true;
+}
+bool split_refused() {      // queries, stream-out: one buffer
+    return g_occ_active >= 0 || g_cw[0].active >= 0 || g_cw[1].active >= 0 || g_xfb_active || g_xfb_began;
+}
+void maybe_split() {
+    const uint64_t ticks = split_ticks();
+    static const bool autom = split_auto_on();      // split_submit_ms = auto: 1 ms parts, only while recent frames waited on the GPU
+    static const uint32_t min_draws = static_cast<uint32_t>(std::max<int64_t>(0, nxrt::config_get_int("nvn", "split_min_draws", 16)));   // tests use 0
+    if (!ticks || P.open || g_split_draws < min_draws) return;
+    if (split_refused()) return;
+    const uint64_t now = qpc_now();
+    if (now - g_split_t0 < ticks || (autom && !split_auto_now())) return;
+    // Counted from before the split. Refused (a pool copy, a foreign buffer): auto asks again a part later, not at every boundary.
+    if (split_here() || autom) g_split_t0 = now;
+}
+
+// [gfx] own_renderer: set while the game's markers go into our scene (nvn_own.h). The draws that go into the game's scene get this one instead: a target
+// of its shape with a depth. Never set from one recording to the next: a marker pass whose end is not in its own recording is not taken (markers_in).
+const OwnCanvas* g_canvas = nullptr;
+
+bool canvas_takes() {
+    const Texture* t = S.color_tex[0].get();
+    if (!S.ncolor || !t || !S.depth_tex || S.color_level[0] || t->b.samples > 1 || t->b.width < static_cast<int>(g_canvas->width) || t->b.height < static_cast<int>(g_canvas->height)) return false;
+    const int64_t a = int64_t{t->b.width} * g_canvas->height, b = int64_t{t->b.height} * g_canvas->width;
+    return std::llabs(a - b) * 50 <= b;
+}
+// The game's targets are no attachments of the draws that come now. One that samples the depth it tests against gets the game's, as an ordinary texture.
+bool on_canvas() { return g_canvas && canvas_takes(); }
+
+constexpr VkFormat kOurs[] = {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM};   // motion, numbers
+
+// A colour of a pass that has no format: nothing is written, unless a picture of ours took its place and the shader writes there. Those
+// are no colours, so they are never blended, however soft the marker's edge is.
+void canvas_output(GraphicsKey& key, uint32_t i) {
+    const uint8_t wanted = std::exchange(key.write_mask[i], uint8_t{0});
+    if (!i || (i != P.ours_at[0] && i != P.ours_at[1])) return;
+    key.color_format[i] = kOurs[i == P.ours_at[1]];
+    key.blend_enable[i] = 0;
+    const ShaderInfo* fs = S.stage[kFragment];
+    if (fs && std::any_of(fs->refl.outputs.begin(), fs->refl.outputs.end(), [&](const ShaderIo& o) { return o.location == i; })) key.write_mask[i] = wanted;
+}
+
+// A pass on it. The textures that the game has bound stay what they are to targets_match, but nothing is written to them. Of several colours
+// the first is kept, and motion and material numbers where our scene wants them (canvas_output). The others are what our scene makes for itself.
+bool canvas_pass(bool depth_ro) {
+    const OwnCanvas& c = *g_canvas;
+    end_pass();
+    g_last_end.valid = false;
+    g_pass_draws = 0;
+    g_pass_verts = 0;
+    P = Pass();
+    P.depth_ro = depth_ro;
+    P.scale = c.scale;
+    std::copy_n(c.shift, 2, P.shift);
+    if (c.extent.width != c.width) scale_used();   // shaders that look a texture up at their own pixel
+    P.ncolor = S.ncolor;
+    VkRenderingAttachmentInfo colors[8] = {}, depth = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    for (uint32_t i = 0; i < P.ncolor; ++i) {
+        P.color[i] = bound_target(i);
+        colors[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        Texture* t = P.color[i].tex;
+        if (!i || !t || !tex_gpu(t)) continue;
+        for (uint32_t k = 0; k < std::size(kOurs); ++k) {
+            const VkImageView ours = k ? c.numbers : c.motion;
+            if (!ours || P.ours_at[k] || tex_vk_format(t) != kOurs[k]) continue;
+            P.ours_at[k] = static_cast<uint8_t>(i);
+            colors[i].imageView = ours;
+            colors[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        }
+    }
+    P.color_fmt[0] = c.color_format;
+    colors[0].imageView = c.color;
+    colors[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    P.depth = bound_target(P.ncolor);
+    P.depth_fmt = c.depth_format;
+    depth.imageView = c.depth;
+    depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    colors[0].loadOp = depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    colors[0].storeOp = depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    P.extent = c.extent;
+    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea.extent = c.extent;
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = P.ncolor;
+    ri.pColorAttachments = colors;
+    ri.pDepthAttachment = &depth;
+    vkCmdBeginRendering(F->cb, &ri);
+    P.open = true;
+    g_pass_unsafe = true;       // it ends with a barrier: the tracker of the game's targets knows nothing of ours
+    if (pass_labels_on()) {
+        std::snprintf(g_pass_label, sizeof g_pass_label, "own markers %ux%u", c.extent.width, c.extent.height);
+        pass_label_begin(F->cb);
+    }
+    counters().passes.fetch_add(1, std::memory_order_relaxed);
+    g_bound_pipeline = VK_NULL_HANDLE;
+    g_dirty = kAllDirty;
+    return true;
+}
+
+void out_texture_read(Texture* t);
+
+// A target whose content came from memory in commands that were dropped has it again before something is drawn over a part of it. No pass is open.
+void refill_target(Texture* t) {
+    if (!tex_wants_refill(t)) return;
+    out_texture_read(t);
+    tex_ensure_current(t, *F);
 }
 
 // Starts a pass on the current render targets if none is open for them. False when there is nothing to render to. `writes`: the program
@@ -974,6 +1090,7 @@ void maybe_split() {
 bool ensure_pass(bool depth_ro = false, bool writes = false) {
     const VkExtent2D bare = writes && !S.ncolor && !S.depth_tex ? viewport_extent() : VkExtent2D{0, 0};
     if (P.open && targets_match() && P.depth_ro == depth_ro && bare.width <= P.extent.width && bare.height <= P.extent.height) return true;
+    if (on_canvas()) return canvas_pass(depth_ro);
     end_pass(true);
     if (g_last_end.valid) {
         bool same = g_last_end.ncolor == S.ncolor;
@@ -1019,6 +1136,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false) {
         Texture* t = S.color_tex[i].get();
         P.color[i] = make_target(t, S.color_view[i], S.color_has_view[i]);
         if (!t || !tex_gpu(t)) continue;
+        refill_target(t);
         const bool fresh = tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED;
         tex_transition(t, *F, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         tex_mark_gpu_written(t);
@@ -1136,7 +1254,7 @@ void set_viewports_and_scissors() {
     for (uint32_t i = 0; i < nvp; ++i) {
         float x = S.vp[i][0], y = S.vp[i][1], w = S.vp[i][2], h = S.vp[i][3];
         if (!S.nvp) { x = 0; y = 0; w = static_cast<float>(P.extent.width); h = static_cast<float>(P.extent.height); }
-        else if (P.scale != 1.0f) { x *= P.scale; y *= P.scale; w *= P.scale; h *= P.scale; }
+        else if (P.scale != 1.0f) { x = x * P.scale + P.shift[0]; y = y * P.scale + P.shift[1]; w *= P.scale; h *= P.scale; }
         // Upper-left origin: window y is the image row from the top and NDC +y is the top edge of the rectangle (negative height).
         // Lower-left origin (the GL convention): window y 0 is memory row 0 and NDC -y is the first row, so no flip.
         const bool lower_left = S.window_origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
@@ -1402,7 +1520,7 @@ bool shares_image(Texture* a, const Texture* b) {
 // True when a texture the program samples is the depth attachment of the current target set: the draw then runs in a pass whose depth
 // attachment is read-only (DEPTH_STENCIL_READ_ONLY_OPTIMAL serves as attachment and as sampled layout).
 bool samples_depth_target(const ProgLayout& pl) {
-    if (!S.depth_tex) return false;
+    if (!S.depth_tex || on_canvas()) return false;
     for (const BindingDesc& d : pl.bindings) {
         if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
         const DescriptorBinding& b = d.shader->refl.bindings[d.index];
@@ -1545,7 +1663,8 @@ void compute_out_guard(uint64_t addr, uint64_t size, int why = kOutGpuReader);
 // [addr, +size) of game memory a texture upload reads: held compute results there go back first (compute_out_lazy; else all of them).
 void out_texture_read(Texture* t) {
     if (!out_lazy()) { flush_compute_out(kOutTexture); return; }
-    if (t && t->mem && t->cpu_dirty.load()) compute_out_guard(reinterpret_cast<uint64_t>(t->mem), t->storage_size ? t->storage_size : 4096, kOutTexture);
+    if (t && t->mem && (t->cpu_dirty.load() || tex_wants_refill(t)))
+        compute_out_guard(reinterpret_cast<uint64_t>(t->mem), t->storage_size ? t->storage_size : 4096, kOutTexture);
 }
 
 // A sampler3D reading a texture whose storage is 2D (a 2D texture the game left bound to the slot, or a 3D texture view of 2D storage): the
@@ -1646,13 +1765,79 @@ bool paced_play(uint64_t grace) {
     const uint64_t p = counters().presents.load(std::memory_order_relaxed);
     return !on_at || p < on_at || p - on_at >= grace;
 }
+
+// The load-in frame itself is the present at which pacing comes back on: note_frame_for_pacing() runs at that present, after this
+// frame's prepare_textures(), so frames while pacing is still off (a loading screen and its last frame) count as load-in too.
+size_t UploadBudget::first_limit() const {
+    return first_limit(loadin_frames > 0 && nxrt::frame_limiter_unpaced(), g_pacing_on_present.load(std::memory_order_relaxed));
+}
+
+// A stand-in can stay another frame even on a direct binding. Making a bound first upload wait can show a black
+// placeholder, so only do that when explicitly requested during a burst.
+bool UploadBudget::covers(Texture* t, bool pool) const {
+    return pool_ms > 0 && (((pool || ((burst || slowly) && bound_defer)) && tex_first_upload_deferrable(t)) ||
+                           (swap_budget && tex_standin_swap_pending(t)) ||
+                           (pool && (burst || slowly) && burst_uncompressed && tex_first_upload_uncompressed_deferrable(t)));
+}
+
+bool UploadBudget::scene_upload(Texture* t) {
+    if (pool_ms <= 0) return false;
+    if (!burst && tex_first_upload_deferrable(t)) {
+        first(t, first_limit());
+        return true;
+    }
+    return covers(t, true);
+}
+
 namespace {
 const bool g_pool_deferred_hitch = (nxrt::hitch_add_counter("pool_uploads_deferred", []() -> uint64_t { return g_pool_uploads_deferred.load(std::memory_order_relaxed); }), true);
+
+// Read once for both renderers. A scene can request the first texture of a frame before any translated draw.
+UploadBudget& upload_budget() {
+    // [nvn] pool_upload_ms (default 24; 0 = no limit): the first uploads of asset textures that a draw needs only because a texture pool holds
+    // them (not bound by the draw itself) take at most this much render-thread time per presented frame; the rest stay not ready (their pool
+    // elements are the dummy) and go in the next frames. A load-in registers thousands of textures and uploaded them all before its first
+    // draw: 4378 uploads, 3.8 GB, an 8 s frame at 4K (x2-explore). Bound textures, rewrites of uploaded textures, render targets and
+    // uncompressed data are never held back.
+    // [nvn] pool_upload_ms (default 6) is the budget while only a few textures wait, so the frame stays near its usual time; with a backlog of
+    // more than [nvn] pool_upload_backlog (64) held back in the previous frame (a load-in, a fast travel) it is [nvn] pool_upload_burst_ms
+    // (24): the area streams in within a second or so at a lower frame rate. A flat 24 ms made walking through a cold area show twice the
+    // frames over 20 ms (s1-stutter1, hub_cold).
+    static const int64_t pool_ms = config_get_int("nvn", "pool_upload_ms", 6);
+    static const int64_t burst_ms = config_get_int("nvn", "pool_upload_burst_ms", 24);
+    static const int64_t backlog_n = config_get_int("nvn", "pool_upload_backlog", 64);
+    // What the budget covers: the first uploads of pool-only asset textures (held for later frames, pool_hold), and the swaps of a stand-in
+    // on screen for its finished result ([nvn] pool_swap_budget, default on), bound or pool: the image already holds valid (approximate) data,
+    // so a swap can wait a frame anywhere; at a load-in a thousand results land within a second or two and their copies piled into one frame.
+    static const bool swap_budget = config_get_bool("nvn", "pool_swap_budget", true);
+    // [nvn] bound_upload_defer (default off since PR #105): while a backlog streams in (burst), first uploads of asset textures a draw binds itself wait too;
+    // the draw samples the dummy texture until theirs is in (descriptor resolution below). A load-in's first frame still made 583 uploads, most
+    // of them bound, in 582 ms (s2-default). Outside a burst bound textures always go at once.
+    // Off by default: the dummy is black, and models showed black for a split second after every load-in on the user's PC. With it off,
+    // that load-in frame took 436 ms instead of 193 + 283 ms over two frames, under the game's fade, and nothing showed black.
+    static const bool bound_defer = config_get_bool("nvn", "bound_upload_defer", false);
+    // more than pool_upload_burst_firsts first uploads needed by this frame's draws so far (the first frame after a loading screen, spread
+    // over many draws) start the burst at once; s3-default's load-in frame still made 576 uploads with a per-draw count
+    // [nvn] pool_upload_burst_firsts (default 256): the threshold of this count. 64 also fired while walking into a cold street (s4-default:
+    // a minute of 24 ms upload frames, 531 frames over 33 ms); a load-in needs several hundred at once.
+    static const int64_t firsts_n = config_get_int("nvn", "pool_upload_burst_firsts", 256);
+    // ... and in the first [nvn] pool_upload_loadin_frames (30) presents after a loading screen (pacing back on) pool_upload_backlog (64)
+    // is enough: the load-in frame starts the burst early (s5-default's, with 256, made 426 uploads in 361 ms; s4's, with 64, 173 in 295)
+    static const int64_t loadin_frames = config_get_int("nvn", "pool_upload_loadin_frames", 30);
+    // [nvn] burst_defer_uncompressed (default off): during a burst, pool-only first uploads of uncompressed textures (UI images, look-up
+    // tables: their pool element is the dummy meanwhile, which can show as a wrong colour for a few frames) wait as well
+    static const bool burst_uncompressed = config_get_bool("nvn", "burst_defer_uncompressed", false);
+    static UploadBudget b{pool_ms, burst_ms, backlog_n, firsts_n, loadin_frames, swap_budget, bound_defer, burst_uncompressed};
+    const uint64_t now = counters().presents.load(std::memory_order_relaxed);
+    if (b.present != now) b.start(now, pool_held_backlog(), tex_refill_slowly());
+    return b;
+}
 
 // Makes the textures a draw samples current (uploaded, in their sampled layout) and the storage images it binds writable (GENERAL).
 // Ends the pass when it has to touch images. The depth attachment itself is left to the pass.
 void prepare_textures(const ProgLayout& pl) {
     vol3d_prepare(pl);
+    const Texture* const tested = on_canvas() ? nullptr : S.depth_tex.get();   // the depth attachment
     // kept from call to call (render thread; never re-entered): three heap allocations a draw otherwise
     static std::vector<Texture*> need, need_storage, storage_bound;
     need.clear();
@@ -1679,7 +1864,7 @@ void prepare_textures(const ProgLayout& pl) {
         }
         if (!tex_gpu(r.tex)) continue;
         // owned by the pass; a compute dispatch runs outside every pass, so the graphics attachments do not own what it samples
-        if (shares_image(r.tex, S.depth_tex.get()) || (d.nvn_stage != kCompute && is_color_feedback(r.tex))) continue;
+        if (shares_image(r.tex, tested) || (d.nvn_stage != kCompute && is_color_feedback(r.tex))) continue;
         if (r.tex->cpu_dirty.load() || tex_layout(r.tex) != tex_sampled_layout(r.tex)) {
             need.push_back(r.tex);
             if (r.tex->cpu_dirty.load() && ft::on()) ft::mark(b.nvn.source == NvnSource::SamplerBinding ? "tx.dirty_bind" : "tx.dirty_uniform", r.tex->id);
@@ -1696,7 +1881,7 @@ void prepare_textures(const ProgLayout& pl) {
         need.erase(std::remove_if(need.begin() + static_cast<std::ptrdiff_t>(from), need.end(),
                                   [&](Texture* t) {
                                       if (!t->gpu && tex_first_upload_deferrable(t)) return false;   // an asset with no image yet: not an attachment
-                                      return shares_image(t, S.depth_tex.get()) || (!compute && is_color_feedback(t));
+                                      return shares_image(t, tested) || (!compute && is_color_feedback(t));
                                   }),
                    need.end());
     }
@@ -1707,73 +1892,20 @@ void prepare_textures(const ProgLayout& pl) {
                                   return std::any_of(storage_bound.begin(), storage_bound.end(), [&](Texture* s) { return shares_image(t, s); });
                               }),
                need.end());
-    // [nvn] pool_upload_ms (default 24; 0 = no limit): the first uploads of asset textures that a draw needs only because a texture pool holds
-    // them (not bound by the draw itself) take at most this much render-thread time per presented frame; the rest stay not ready (their pool
-    // elements are the dummy) and go in the next frames. A load-in registers thousands of textures and uploaded them all before its first
-    // draw: 4378 uploads, 3.8 GB, an 8 s frame at 4K (x2-explore). Bound textures, rewrites of uploaded textures, render targets and
-    // uncompressed data are never held back.
-    // [nvn] pool_upload_ms (default 6) is the budget while only a few textures wait, so the frame stays near its usual time; with a backlog of
-    // more than [nvn] pool_upload_backlog (64) held back in the previous frame (a load-in, a fast travel) it is [nvn] pool_upload_burst_ms
-    // (24): the area streams in within a second or so at a lower frame rate. A flat 24 ms made walking through a cold area show twice the
-    // frames over 20 ms (s1-stutter1, hub_cold).
-    static const int64_t pool_ms = config_get_int("nvn", "pool_upload_ms", 6);
-    static const int64_t burst_ms = config_get_int("nvn", "pool_upload_burst_ms", 24);
-    static const int64_t backlog_n = config_get_int("nvn", "pool_upload_backlog", 64);
-    static uint64_t budget_present = ~0ull;
-    static std::chrono::steady_clock::duration spent{}, cap{};
-    static bool burst = false;
-    static std::unordered_set<Texture*> firsts_frame;   // distinct textures whose first upload the draws of this frame needed
-    const uint64_t now_p = counters().presents.load(std::memory_order_relaxed);
-    if (now_p != budget_present) {
-        budget_present = now_p;
-        spent = std::chrono::steady_clock::duration::zero();
-        firsts_frame.clear();
-        burst = static_cast<int64_t>(pool_held_backlog()) > backlog_n;
-        cap = std::chrono::milliseconds(std::max<int64_t>(0, burst ? std::max(pool_ms, burst_ms) : pool_ms));
-    }
-    // What the budget covers: the first uploads of pool-only asset textures (held for later frames, pool_hold), and the swaps of a stand-in
-    // on screen for its finished result ([nvn] pool_swap_budget, default on), bound or pool: the image already holds valid (approximate) data,
-    // so a swap can wait a frame anywhere; at a load-in a thousand results land within a second or two and their copies piled into one frame.
-    static const bool swap_budget = config_get_bool("nvn", "pool_swap_budget", true);
-    // [nvn] bound_upload_defer (default off since PR #105): while a backlog streams in (burst), first uploads of asset textures a draw binds itself wait too;
-    // the draw samples the dummy texture until theirs is in (descriptor resolution below). A load-in's first frame still made 583 uploads, most
-    // of them bound, in 582 ms (s2-default). Outside a burst bound textures always go at once.
-    // Off by default: the dummy is black, and models showed black for a split second after every load-in on the user's PC. With it off,
-    // that load-in frame took 436 ms instead of 193 + 283 ms over two frames, under the game's fade, and nothing showed black.
-    static const bool bound_defer = config_get_bool("nvn", "bound_upload_defer", false);
-    // more than pool_upload_burst_firsts first uploads needed by this frame's draws so far (the first frame after a loading screen, spread
-    // over many draws) start the burst at once; s3-default's load-in frame still made 576 uploads with a per-draw count
-    // [nvn] pool_upload_burst_firsts (default 256): the threshold of this count. 64 also fired while walking into a cold street (s4-default:
-    // a minute of 24 ms upload frames, 531 frames over 33 ms); a load-in needs several hundred at once.
-    static const int64_t firsts_n = config_get_int("nvn", "pool_upload_burst_firsts", 256);
-    // ... and in the first [nvn] pool_upload_loadin_frames (30) presents after a loading screen (pacing back on) pool_upload_backlog (64)
-    // is enough: the load-in frame starts the burst early (s5-default's, with 256, made 426 uploads in 361 ms; s4's, with 64, 173 in 295)
-    static const int64_t loadin_frames = config_get_int("nvn", "pool_upload_loadin_frames", 30);
-    const uint64_t on_at = g_pacing_on_present.load(std::memory_order_relaxed);
-    // The load-in frame itself is the present at which pacing comes back on: note_frame_for_pacing() runs at that present, after this
-    // frame's prepare_textures(), so frames while pacing is still off (a loading screen and its last frame) count as load-in too.
-    const bool loadin = (loadin_frames > 0 && nxrt::frame_limiter_unpaced()) ||
-                        (on_at && now_p >= on_at && now_p - on_at < static_cast<uint64_t>(std::max<int64_t>(0, loadin_frames)));
-    if (pool_ms > 0 && !burst) {
-        const size_t lim = static_cast<size_t>(std::max<int64_t>(0, loadin ? std::min(firsts_n, backlog_n) : firsts_n));
-        for (Texture* t : need)
-            if (tex_first_upload_deferrable(t)) {
-                firsts_frame.insert(t);
-                if (firsts_frame.size() > lim) break;
-            }
-        if (firsts_frame.size() > lim) {
-            burst = true;
-            cap = std::chrono::milliseconds(std::max(pool_ms, burst_ms));
+    // A burst can start in the middle of a frame, including the last unpaced frame of a loading screen.
+    // Count every distinct first asset before deciding which uploads can wait.
+    UploadBudget& budget = upload_budget();
+    auto& spent = budget.spent;
+    const auto& cap = budget.cap;
+    if (budget.pool_ms > 0 && !budget.burst) {
+        const size_t limit = budget.first_limit();
+        for (Texture* t : need) {
+            if (tex_first_upload_deferrable(t)) budget.first(t, limit);
+            if (budget.burst) break;
         }
     }
-    // [nvn] burst_defer_uncompressed (default off): during a burst, pool-only first uploads of uncompressed textures (UI images, look-up
-    // tables: their pool element is the dummy meanwhile, which can show as a wrong colour for a few frames) wait as well
-    static const bool burst_uncompressed = config_get_bool("nvn", "burst_defer_uncompressed", false);
-    auto budgeted = [&](Texture* t, size_t i) {
-        return pool_ms > 0 && (((i >= pool_from || (burst && bound_defer)) && tex_first_upload_deferrable(t)) || (swap_budget && tex_standin_swap_pending(t)) ||
-                               (burst && burst_uncompressed && i >= pool_from && tex_first_upload_uncompressed_deferrable(t)));
-    };
-    if (pool_ms > 0 && !need.empty()) {
+    auto budgeted = [&](Texture* t, size_t i) { return budget.covers(t, i >= pool_from); };
+    if (budget.pool_ms > 0 && !need.empty()) {
         if (spent >= cap) {
             // the frame's budget is spent: what it covers leaves the list before the pass is ended for it (each draw that indexes the pools
             // would otherwise break the render pass for uploads it then skips); pool-only first uploads are held until the frame ends
@@ -2286,6 +2418,10 @@ void out_before_op(const RecordReader& r) {
         case Op::DrawTexture: case Op::DiscardColor: case Op::DiscardDepthStencil: case Op::ResolveDepth: case Op::FenceSync: case Op::WaitSync:
         case Op::ResetCounter: case Op::WaitEvent: case Op::SetRenderEnable: case Op::EvaluateDlss:
         case Op::PushConstants:                                        // the Deferred form reads its data through cpu_view (never a held result)
+            return;
+        case Op::OwnMark:                                              // own_mark: what our picture reads (own_results_back)
+            if (own_results_stay()) return;
+            flush_compute_out(kOutOther);
             return;
         case Op::CopyBufferToTexture: case Op::CopyTextureToBuffer:    // do_copy_buffer_texture: its own range (it knows the size)
             return;
@@ -3444,7 +3580,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.blend_op_rgb[i] = b.eq_rgb ? vk_blend_op(b.eq_rgb) : VK_BLEND_OP_ADD;
         key.blend_op_a[i] = b.eq_a ? vk_blend_op(b.eq_a) : VK_BLEND_OP_ADD;
         key.write_mask[i] = S.chmask.mask[i] & 0xf;
-        if (P.color_fmt[i] == VK_FORMAT_UNDEFINED) key.write_mask[i] = 0;
+        if (P.color_fmt[i] == VK_FORMAT_UNDEFINED) canvas_output(key, i);
         auto uses_src1 = [](VkBlendFactor f) {
             return f == VK_BLEND_FACTOR_SRC1_COLOR || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR || f == VK_BLEND_FACTOR_SRC1_ALPHA ||
                    f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
@@ -4037,7 +4173,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             std::string tg;
             for (uint32_t i = 0; i < S.ncolor; ++i) {
                 char b[96];
-                const Target t = make_target(S.color_tex[i].get(), S.color_view[i], S.color_has_view[i]);
+                const Target t = bound_target(i);
                 tg += " rt" + std::to_string(i) + " " + tex_desc(t.tex, b, sizeof b) + " layer " + std::to_string(t.layer) + "+" + std::to_string(t.layers) +
                       (t.tex && !tex_gpu(t.tex) ? " (no GPU image)" : "");
             }
@@ -5027,150 +5163,390 @@ void trace_snap_after_dispatch(const ShaderInfo& cs, const ProgLayout& pl) {
     }
 }
 
-// ---- [nvn] compute_memo: skip a listed compute shader's dispatch when it would recompute what it computed the frame before ------
-// Fortune's Weave prefilters its environment cube (8ab94383: 6 faces x 8 levels, eaac1801: 6 x 2) in every frame, from a cube that
-// rarely changes: about a quarter of the GPU time at 4K for identical results. For the listed shaders (hash prefixes) each dispatch gets
-// a key: the shader, the group counts, the push constants, the bytes of every uniform block it reads, and for every texture and image
-// it binds the image, the view and the image's write generation (bumped by every write except those of the memoised dispatches
-// themselves, nvn_gpu_texture.cpp tex_note_write). The listed dispatches of a frame are compared in order with those of the previous
-// frame: while each key matches, the dispatch is skipped and the image keeps the previous frame's result; from the first difference on,
-// the rest of the frame's listed dispatches run as usual. Every [nvn] compute_memo_refresh frames all of them run once. A dispatch that
-// binds storage buffers, texel buffers or the texture pools, or is indirect, always runs. Off unless listed.
+// ---- [nvn] compute_memo: skip a listed compute shader's dispatch when its output already holds what it would compute ------------
+// Fortune's Weave lights the cubes of its boxes with light of their own anew in every frame (13a045cc), makes their smaller levels
+// (7419dc86) and filters them (eaac1801, 8ab94383): one dispatch for each face of each level, about a hundred, although sun, sky and
+// lamps rarely change. Such a dispatch is a function of what it reads. So each face of each level (a cell) that a listed dispatch
+// writes keeps a number that stands for all of that: the shader, the group counts, the push constants, the bytes of every uniform
+// block, and of every texture its image, its write generation (bumped by every write except those of the listed dispatches,
+// nvn_gpu_texture.cpp tex_note_write) and the numbers of the cells that listed dispatches wrote there. When the number of a dispatch
+// is the one its output has, it is skipped: its output is made from the same things. The order of the dispatches does not count, so
+// it does not matter which boxes the game takes in which frame. A changed input changes the number of the first step, and with it
+// those of all that follow from it.
+// An image that a shader loads from and never stores to is no output but one of its inputs: the smaller levels are made from one.
+// Whoever lists a shader promises that it reads its output image at most in the levels above the one that it writes, and nothing of
+// the level itself but its size. Every [nvn] compute_memo_refresh frames a first step runs anyway, each image's at another frame, and
+// what it writes counts as new, so all that follow from it run as well. A dispatch that does not cover its output, binds storage
+// buffers, texel buffers or the texture pools, reads a uniform block that a submission in flight may write or that lies beside a
+// compute result which is not in memory yet, or is indirect, always runs, and what it writes counts as new. When a submission is
+// dropped, nothing is known any more.
+bool spv_query_only(const ShaderInfo* sh, uint32_t set, uint32_t binding);
+bool spv_read_only(const ShaderInfo* sh, uint32_t set, uint32_t binding);
 namespace cmemo {
+struct Cell {
+    uint64_t made_of = 0;                      // 0: not by a listed dispatch
+    uint64_t content = 0;                      // stands for what is in it: made_of, or another number after a run for its age
+    uint64_t numbers = 0, pictures = 0;        // two parts of that, for the log
+    uint64_t at = 0;                           // present
+};
+struct Image {
+    uint64_t id = 0, gen = 0;                  // the cells hold for these
+    uint64_t used = 0;                         // present
+    std::vector<Cell> cells;                   // levels x layers
+};
+// Why a listed dispatch cannot be compared, for the log.
+enum Why : uint8_t { kIndirect, kPoolSets, kNoOutput, kOutputDirty, kOutputScaled, kOutputPart, kBlockAway, kBlockWritten, kBlockGuarded, kInputDirty, kInputAway, kBuffers, kOutputRead, kWhys };
+constexpr const char* kWhy[kWhys] = {"indirect", "texture pools", "no output image", "output written by the processor", "output scaled or 3D", "output only in part", "block not found", "block may be written", "block guarded",
+                                     "input written by the processor", "input without image", "storage or texel buffers", "output read as well"};
 struct State {
     bool init = false, on = false;
-    std::vector<std::string> prefixes;
-    int refresh = 120;
-    uint64_t frame = ~0ull;
-    size_t idx = 0;
-    bool skipping = false;
-    int since_refresh = 0;
-    std::vector<std::vector<uint64_t>> last, cur;
-    uint64_t skipped = 0, ran = 0, ran_changed = 0, unsupported = 0, frames = 0, frames_all_skipped = 0;
-    bool frame_ran = false, frame_had = false;
-    uint64_t log_at = 0;
+    MemoList list;
+    uint64_t refresh = 120;
+    std::map<std::string, std::array<uint64_t, kWhys>> why;   // by shader, since the last log line
+    std::unordered_map<const void*, Image> images;   // by TexGpu: texture objects over the same memory share it
+    uint64_t skipped = 0, ran = 0, first = 0, numbers = 0, pictures = 0, aged = 0, unsupported = 0, frames = 0, frame = ~0ull, log_at = 0;
+    uint64_t unknown = 0;                      // outputs that were not made after all, counted for the numbers they get
+    uint64_t forgot = 0;                       // how often images with something from listed dispatches were dropped from `images`
+    uint64_t dropped = 0;                      // submissions
 };
 State g;
 
-uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+uint64_t mix(uint64_t h, uint64_t v) {
+    h = (h ^ v) * 0x9e3779b97f4a7c15ull;
+    return h ^ (h >> 32);
+}
+uint64_t hash(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
     const uint8_t* b = static_cast<const uint8_t*>(p);
-    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    h = mix(h, n);
+    for (size_t i = 0; i < n; i += 8) {
+        uint64_t v = 0;
+        std::memcpy(&v, b + i, std::min<size_t>(8, n - i));
+        h = mix(h, v);
+    }
     return h;
 }
 
 void load() {
     g.init = true;
-    const std::string v = nxrt::config_get_str("nvn", "compute_memo", "");
-    std::string cur;
-    for (char c : v + ",") {
-        if (c == ',' || c == ' ' || c == ';') { if (!cur.empty()) g.prefixes.push_back(cur); cur.clear(); }
-        else cur += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    g.refresh = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "compute_memo_refresh", 120), 0, 100000));
-    g.on = !g.prefixes.empty();
+    g.list = MemoList::read(nxrt::config_get_str("nvn", "compute_memo", "auto"), "13a045cc, 7419dc86, eaac1801, 8ab94383");
+    for (const auto& w : g.list.ignored) NXLOG_W("nvn.replay", "[nvn] compute_memo: \"%s\" is no beginning of a shader's hash (6 to 16 hexadecimal digits) and is left out", w.c_str());
+    g.refresh = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "compute_memo_refresh", 120), 0, 100000));
+    g.on = !g.list.prefixes.empty();
+    if (const int64_t n = nxrt::config_get_int("nvn", "compute_memo_check", 0); n > 0) g_memo_check.every = static_cast<uint32_t>(std::min<int64_t>(n, 1000000));
     if (g.on) {
         std::string l;
-        for (const auto& s : g.prefixes) l += (l.empty() ? "" : ", ") + s;
-        NXLOG_I("nvn.replay", "compute memo: dispatches of %s are skipped while they would recompute the previous frame's result (all of them run every %d frames)", l.c_str(), g.refresh);
+        for (const auto& s : g.list.prefixes) l += (l.empty() ? "" : ", ") + s;
+        NXLOG_I("nvn.replay", "compute memo: dispatches of %s are skipped while their output holds what they would compute (each runs at least every %llu frames, 0: not)%s", l.c_str(), static_cast<unsigned long long>(g.refresh),
+                g.list.with_ours ? ", only while the view is our own renderer's" : "");
     }
 }
 
 bool listed(const ShaderInfo& cs) {
-    for (const auto& p : g.prefixes)
-        if (cs.hash.compare(0, p.size(), p) == 0) return true;
-    return false;
+    if (!g.init) load();
+    return g.on && g.list.holds(cs.hash, own::wanted());   // what one writes that is not listed counts as somebody else's
 }
 
 void frame_boundary(uint64_t p) {
-    if (g.frame_had) {
-        ++g.frames;
-        if (!g.frame_ran) ++g.frames_all_skipped;
-    }
-    g.frame_had = g.frame_ran = false;
-    g.last.swap(g.cur);
-    g.cur.clear();
-    g.idx = 0;
     g.frame = p;
-    ++g.since_refresh;
-    g.skipping = !(g.refresh > 0 && g.since_refresh >= g.refresh);
-    if (!g.skipping) g.since_refresh = 0;
-    if (p >= g.log_at) {
-        if (g.skipped + g.ran) {
-            NXLOG_I("nvn.replay", "compute memo: last %llu frames: %llu dispatches skipped, %llu run (%llu after a change, %llu refresh or first), %llu frames skipped all, %llu not memoisable",
-                    static_cast<unsigned long long>(g.frames), static_cast<unsigned long long>(g.skipped), static_cast<unsigned long long>(g.ran),
-                    static_cast<unsigned long long>(g.ran_changed), static_cast<unsigned long long>(g.ran - g.ran_changed),
-                    static_cast<unsigned long long>(g.frames_all_skipped), static_cast<unsigned long long>(g.unsupported));
-        }
-        g.skipped = g.ran = g.ran_changed = g.unsupported = g.frames = g.frames_all_skipped = 0;
-        g.log_at = p + 600;
+    ++g.frames;
+    if (p < g.log_at) return;
+    if (g.skipped + g.ran + g.unsupported)
+        NXLOG_I("nvn.replay", "compute memo: last %llu frames: %llu dispatches skipped, %llu run (%llu into something new, %llu with other numbers, %llu from other pictures, %llu for their age), %llu not memoisable, %zu images",
+                static_cast<unsigned long long>(g.frames), static_cast<unsigned long long>(g.skipped), static_cast<unsigned long long>(g.ran), static_cast<unsigned long long>(g.first),
+                static_cast<unsigned long long>(g.numbers), static_cast<unsigned long long>(g.pictures), static_cast<unsigned long long>(g.aged), static_cast<unsigned long long>(g.unsupported), g.images.size());
+    for (const auto& [hash, n] : g.why) {
+        std::string l;
+        for (int i = 0; i < kWhys; ++i)
+            if (n[i]) l += (l.empty() ? "" : ", ") + std::string(kWhy[i]) + " " + std::to_string(n[i]);
+        NXLOG_I("nvn.replay", "compute memo: %s not memoisable: %s", hash.c_str(), l.c_str());
     }
+    if (const MemoCheck& c = g_memo_check; c.looked)
+        NXLOG_I("nvn.replay", "compute memo check: %llu dispatches that would have been skipped ran since the start, %llu of them made something else (%.1f MB compared, %.0f %% of the bytes not zero)",
+                static_cast<unsigned long long>(c.looked), static_cast<unsigned long long>(c.differed), static_cast<double>(c.bytes) / 1e6, c.bytes ? 100.0 * static_cast<double>(c.not_zero) / static_cast<double>(c.bytes) : 0.0);
+    g.why.clear();
+    g.skipped = g.ran = g.first = g.numbers = g.pictures = g.aged = g.unsupported = g.frames = 0;
+    g.log_at = p + 600;
+    // An image that is dropped looks like one that no listed dispatch ever wrote. So that it does not pass for what it was before they did, all that
+    // reads an image without an entry runs once more, and all that reads a part of one that has no number: the entry can be a new one.
+    bool lost = false;
+    std::erase_if(g.images, [&](const auto& i) {
+        if (p - i.second.used <= 1200) return false;
+        lost = lost || std::any_of(i.second.cells.begin(), i.second.cells.end(), [](const Cell& c) { return c.content != 0; });
+        return true;
+    });
+    g.forgot += lost;
 }
 
-void add_tex(std::vector<uint64_t>& k, const TexResolved& r) {
-    k.push_back(reinterpret_cast<uintptr_t>(r.tex));
-    if (!r.tex) return;
-    k.push_back(reinterpret_cast<uint64_t>(tex_image(r.tex)));
-    k.push_back(tex_write_gen(r.tex));
-    k.push_back(r.tex->cpu_dirty.load(std::memory_order_relaxed) ? 1 : 0);
+// The cells of an image that listed dispatches write, or null: it is none, or not known to be one. make: it is one from now on.
+Image* image_of(Texture* t, bool make) {
+    if (!tex_image(t)) return nullptr;         // makes the image when there is none yet
+    const auto it = g.images.find(t->gpu);
+    if (it == g.images.end() && !make) return nullptr;
+    Image& i = it != g.images.end() ? it->second : g.images[t->gpu];
+    const uint64_t id = tex_gpu_image_id(t), gen = tex_write_gen(t);
+    if (i.id != id || i.gen != gen || i.cells.size() != size_t{t->levels} * t->layers) {   // new, or somebody else wrote there
+        i.id = id;
+        i.gen = gen;
+        i.cells.assign(size_t{t->levels} * t->layers, {});
+    }
+    i.used = g.frame;
+    return &i;
+}
+
+struct Output { Texture* tex; uint32_t level, layer, layers; };
+struct Made { uint64_t numbers = 0, pictures = 0; bool first = true; };   // first: it reads nothing that listed dispatches made
+
+// The level and layers that a storage image binding stands for.
+Output part_of(const TexResolved& r) {
     const TextureViewInfo& v = r.view;
-    const int f[] = {r.has_view, v.has_levels, v.min_level, v.num_levels, v.has_layers, v.min_layer, v.num_layers, v.has_format, v.format, v.has_target, v.target};
-    k.push_back(fnv(f, sizeof f));
+    Output o{r.tex, 0, 0, r.tex->layers};
+    if (r.has_view && v.has_levels) o.level = static_cast<uint32_t>(std::clamp(v.min_level, 0, static_cast<int>(r.tex->levels) - 1));
+    if (r.has_view && v.has_layers && v.num_layers > 0) {
+        o.layer = static_cast<uint32_t>(std::clamp(v.min_layer, 0, static_cast<int>(r.tex->layers) - 1));
+        o.layers = std::min(static_cast<uint32_t>(v.num_layers), r.tex->layers - o.layer);
+    }
+    return o;
 }
 
-// The dispatch's key; false when it cannot be memoised.
-bool make_key(const ShaderInfo& cs, const ProgLayout& pl, uint32_t x, uint32_t y, uint32_t z, std::vector<uint64_t>& k) {
-    if (pl.has_set[kPoolSet]) return false;
-    k.push_back(fnv(cs.hash.data(), cs.hash.size()));
-    k.push_back((uint64_t(x) << 32) ^ (uint64_t(y) << 16) ^ z);
-    k.push_back(fnv(S.push_cmp, std::min<size_t>(4u * cs.control.c0_push_words, sizeof S.push_cmp)));
+bool only_read(const BindingDesc& d) {
+    const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+    return spv_read_only(d.shader, b.set, b.binding);
+}
+
+// What a dispatch would write, and what that is made of. False when this code cannot follow it. Outputs that it knows are in `out` all the same.
+bool made_of(const ShaderInfo& cs, const ProgLayout& pl, uint32_t x, uint32_t y, uint32_t z, std::vector<Output>& out, Made& m, Why& why) {
+    bool ok = !pl.has_set[kPoolSet];
+    if (!ok) why = kPoolSets;
+    const auto no = [&](Why w) { if (ok) why = w; ok = false; };   // the first reason counts
+    const uint32_t* local = cs.refl.local_size;
+    for (const BindingDesc& d : pl.bindings) {
+        if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || only_read(d)) continue;
+        TexResolved tmp;
+        const TexResolved& r = resolve_image_ref(d, tmp);
+        if (!r.tex || !tex_image(r.tex)) { no(kNoOutput); continue; }
+        const TextureViewInfo& v = r.view;
+        const Output o = part_of(r);
+        const auto size = [&](int of) { return std::max(static_cast<uint32_t>(of) >> o.level, 1u); };
+        if (r.tex->cpu_dirty.load(std::memory_order_relaxed)) no(kOutputDirty);
+        if (tex_scale(r.tex) != 1.0f || r.tex->b.target == NVN_TEXTURE_TARGET_3D) no(kOutputScaled);
+        if (uint64_t{x} * local[0] < size(r.tex->b.width) || uint64_t{y} * local[1] < size(r.tex->b.height) || uint64_t{z} * local[2] < o.layers) no(kOutputPart);
+        const int shape[] = {v.has_format, v.format, static_cast<int>(o.level), static_cast<int>(o.layer), static_cast<int>(o.layers), static_cast<int>(d.binding)};
+        m.numbers = mix(m.numbers, hash(shape, sizeof shape));
+        out.push_back(o);
+    }
+    if (out.empty()) no(kNoOutput);
+    if (!ok) return false;
+    const uint32_t groups[] = {x, y, z};
+    m.numbers = hash(groups, sizeof groups, mix(m.numbers, hash(cs.hash.data(), cs.hash.size())));
+    m.numbers = hash(S.push_cmp, std::min<size_t>(4u * cs.control.c0_push_words, sizeof S.push_cmp), m.numbers);
     for (const BindingDesc& d : pl.bindings) {
         const DescriptorBinding& b = d.shader->refl.bindings[d.index];
         if (d.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
             if (b.nvn.source != NvnSource::UniformBlock) continue;       // the support buffer and c[0], c[1]: ours, or covered above
             const GState::Bind* bd = (b.nvn.index >= 0 && b.nvn.index < 16) ? &S.ubo[d.nvn_stage][b.nvn.index] : nullptr;
-            if (!bd || !bd->addr) { k.push_back(0); continue; }
+            if (!bd || !bd->addr) { m.numbers = mix(m.numbers, 0); continue; }
             const uint64_t n = std::min<uint64_t>(bd->size ? bd->size : 4096, 65536);
-            if (!resolve_buffer(bd->addr, n).ok) return false;
-            k.push_back(fnv(host_ptr(bd->addr), static_cast<size_t>(n)));
+            if (!resolve_buffer(bd->addr, n).ok) { why = kBlockAway; return false; }
+            if (!gw_settled(bd->addr, n) || out_overlaps(bd->addr, n)) { why = kBlockWritten; return false; }
+            if (nxrt::mem::ww::any_guarded(bd->addr & ~(nxrt::mem::kPage - 1), bd->addr + n)) { why = kBlockGuarded; return false; }
+            m.numbers = hash(host_ptr(bd->addr), static_cast<size_t>(n), m.numbers);
         } else if (d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
-            add_tex(k, resolve_texture(d));
+            TexResolved tmp;
+            const TexResolved& r = resolve_texture_ref(d, tmp);
+            if (r.tex && r.tex->cpu_dirty.load(std::memory_order_relaxed)) { why = kInputDirty; return false; }   // first: a new texture gets its image with its upload
+            if (!r.tex || !tex_image(r.tex)) { why = kInputAway; return false; }
+            const TextureViewInfo& v = r.view;
+            const auto& own = r.tex->b;             // what the view does not say
+            const int shape[] = {static_cast<int>(d.binding), r.has_view, v.has_levels, v.min_level, v.num_levels, v.has_layers, v.min_layer, v.num_layers, v.has_format, v.format, v.has_target, v.target,
+                                 v.has_swizzle, v.swizzle[0], v.swizzle[1], v.swizzle[2], v.swizzle[3], v.has_depth_stencil_mode, v.depth_stencil_mode,
+                                 own.swizzle[0], own.swizzle[1], own.swizzle[2], own.swizzle[3], own.depth_stencil_mode, r.sid0};
+            m.pictures = hash(shape, sizeof shape, m.pictures);
+            m.pictures = hash(&r.smp, sizeof r.smp, m.pictures);
+            m.pictures = mix(mix(m.pictures, tex_gpu_image_id(r.tex)), r.has_sampler);
+            if (spv_query_only(d.shader, b.set, b.binding)) continue;   // only its size
+            m.pictures = mix(m.pictures, tex_write_gen(r.tex));
+            const Image* const i = image_of(r.tex, false);
+            if (!i) {
+                m.pictures = mix(m.pictures, g.forgot);
+                continue;
+            }
+            uint32_t from = 0, to = r.tex->levels;
+            if (r.has_view && v.has_levels) {
+                from = static_cast<uint32_t>(std::clamp(v.min_level, 0, static_cast<int>(to)));
+                if (v.num_levels > 0) to = std::min(to, from + static_cast<uint32_t>(v.num_levels));
+            }
+            for (const Output& o : out)
+                if (o.tex->gpu == r.tex->gpu) to = std::min(to, o.level);
+            for (size_t c = size_t{from} * r.tex->layers; c < size_t{to} * r.tex->layers; ++c) {
+                const uint64_t content = i->cells[c].content;
+                m.pictures = mix(m.pictures, content ? content : g.forgot);
+                m.first = m.first && !content;
+            }
         } else if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-            add_tex(k, resolve_image(d));
+            if (!only_read(d)) continue;                 // an output, see above
+            TexResolved tmp;
+            const TexResolved& r = resolve_image_ref(d, tmp);
+            if (r.tex && r.tex->cpu_dirty.load(std::memory_order_relaxed)) { why = kInputDirty; return false; }
+            if (!r.tex || !tex_image(r.tex)) { why = kInputAway; return false; }
+            const Output from = part_of(r);
+            for (const Output& o : out)
+                if (o.tex->gpu == r.tex->gpu && o.level == from.level && o.layer < from.layer + from.layers && from.layer < o.layer + o.layers) { why = kOutputRead; return false; }
+            const TextureViewInfo& v = r.view;      // whole: of a 3D texture its layer is the slice, which part_of does not know
+            const int shape[] = {static_cast<int>(d.binding), r.has_view, v.has_levels, v.min_level, v.num_levels, v.has_layers, v.min_layer, v.num_layers, v.has_format, v.format, v.has_target, v.target};
+            m.pictures = hash(shape, sizeof shape, m.pictures);
+            m.pictures = mix(mix(m.pictures, tex_gpu_image_id(r.tex)), tex_write_gen(r.tex));
+            const Image* const i = image_of(r.tex, false);
+            if (!i) m.pictures = mix(m.pictures, g.forgot);
+            else
+                for (uint32_t l = from.layer; l < from.layer + from.layers; ++l) {
+                    const uint64_t content = i->cells[size_t{from.level} * r.tex->layers + l].content;
+                    m.pictures = mix(m.pictures, content ? content : g.forgot);
+                    m.first = m.first && !content;
+                }
         } else {
-            return false;      // storage or texel buffers: their writes are not tracked here
+            why = kBuffers;    // their writes are not tracked here
+            return false;
         }
     }
     return true;
 }
 
-// true: skip this dispatch. *quiet: the dispatch runs as a memoised one (its own writes do not count as changes).
-bool check(const ShaderInfo& cs, const ProgLayout& pl, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect, bool* quiet) {
-    *quiet = false;
-    if (!g.init) load();
-    if (!g.on || !listed(cs)) return false;
+// Which stretch of compute_memo_refresh frames a present lies in, for an image: each begins its own at another frame, so that they do not all run in the same one.
+uint64_t stretch(const Image& i, uint64_t present) {
+    if (!g.refresh) return 0;
+    return (present + ((i.id * 0x9e3779b97f4a7c15ull >> 32) * g.refresh >> 32)) / g.refresh;   // ids that follow each other lie far apart
+}
+
+// The queue refused a submission: what the listed dispatches in it should have written is not there. The word can come from the thread that hands a part over.
+std::atomic<bool> g_lost{false};
+void take_lost() {
+    if (g_lost.load(std::memory_order_relaxed) && g_lost.exchange(false)) compute_memo_forget();
+}
+
+// true: skip this dispatch. *quiet: the dispatch runs as a listed one (its own writes do not count as somebody else's). *look: it could be skipped but
+// runs to be compared.
+bool check(const ShaderInfo& cs, const ProgLayout& pl, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect, bool* quiet, bool* look) {
+    *quiet = *look = false;
+    take_lost();
     const uint64_t p = counters().presents.load(std::memory_order_relaxed);
     if (p != g.frame) frame_boundary(p);
-    g.frame_had = true;
-    std::vector<uint64_t> k;
-    if (indirect || !make_key(cs, pl, x, y, z, k)) {
+    static std::vector<Output> out;            // render thread
+    out.clear();
+    Made m;
+    Why why = kIndirect;
+    if (indirect || !made_of(cs, pl, x, y, z, out, m, why)) {
         ++g.unsupported;
-        g.cur.push_back({});      // keeps the order; an empty key never matches
-        g.skipping = false;
-        g.frame_ran = true;
-        ++g.idx;
-        return false;
+        ++g.why[cs.hash.substr(0, 8)][why];
+        return false;                          // its writes bump the generation, so nothing that was known of its output holds
     }
-    const bool same = g.skipping && g.idx < g.last.size() && !g.last[g.idx].empty() && g.last[g.idx] == k;
-    g.cur.push_back(std::move(k));
-    ++g.idx;
-    if (same) { ++g.skipped; return true; }
-    if (g.skipping && g.idx - 1 < g.last.size()) ++g.ran_changed;
-    g.skipping = false;
-    g.frame_ran = true;
+    const uint64_t all = std::max<uint64_t>(mix(mix(1469598103934665603ull, m.numbers), m.pictures), 1);
+    bool same = true;
+    const Cell* other = nullptr;
+    for (const Output& o : out) {
+        const Image& i = *image_of(o.tex, true);
+        for (uint32_t l = o.layer; l < o.layer + o.layers; ++l) {
+            const Cell& c = i.cells[size_t{o.level} * o.tex->layers + l];
+            if (c.made_of == all && !(m.first && stretch(i, c.at) != stretch(i, p))) continue;
+            same = false;
+            if (!other) other = &c;
+        }
+    }
+    if (same) {
+        static uint32_t since = 0;
+        if (g_memo_check.every && ++since >= g_memo_check.every) {
+            since = 0;
+            *quiet = *look = true;
+            return false;
+        }
+        ++g.skipped;
+        ++g_memo_skipped;
+        return true;
+    }
+    const bool aged = other->made_of == all;
+    ++(!other->made_of ? g.first : aged ? g.aged : other->numbers != m.numbers ? g.numbers : g.pictures);
+    const uint64_t content = aged ? mix(all, p) | 1 : all;
+    for (const Output& o : out) {
+        Image& i = *image_of(o.tex, true);
+        for (uint32_t l = o.layer; l < o.layer + o.layers; ++l) i.cells[size_t{o.level} * o.tex->layers + l] = {all, content, m.numbers, m.pictures, p};
+    }
     ++g.ran;
     *quiet = true;
     return false;
 }
+
+// [nvn] compute_memo_check: what a dispatch writes, copied before it and after it.
+struct Copy { gfx::Buffer buf; uint64_t bytes = 0; Output of; };
+std::vector<Copy> outputs_now(const ProgLayout& pl) {
+    std::vector<Copy> v;
+    for (const BindingDesc& d : pl.bindings) {
+        if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || only_read(d)) continue;
+        TexResolved tmp;
+        const TexResolved& r = resolve_image_ref(d, tmp);
+        if (!r.tex) continue;
+        Copy& c = v.emplace_back();
+        c.of = part_of(r);
+        c.bytes = tex_copy_out(r.tex, c.of.level, c.of.layer, c.of.layers, *F, &c.buf);
+    }
+    return v;
+}
+void compare(const ShaderInfo& cs, std::vector<Copy> before, std::vector<Copy> after) {
+    auto both = std::make_shared<std::array<std::vector<Copy>, 2>>(std::array<std::vector<Copy>, 2>{std::move(before), std::move(after)});
+    F->defer([both, name = cs.hash.substr(0, 8), dropped = g.dropped] {
+        MemoCheck& m = g_memo_check;
+        take_lost();
+        const bool ran = dropped == g.dropped;     // else a submission was dropped since, perhaps the one with the copies: nothing is compared
+        bool all = ran, same = true;
+        for (size_t i = 0; ran && i < (*both)[0].size() && i < (*both)[1].size(); ++i) {
+            Copy &a = (*both)[0][i], &b = (*both)[1][i];
+            if (!a.bytes || a.bytes != b.bytes) { all = false; continue; }
+            device().invalidate_buffer(a.buf);
+            device().invalidate_buffer(b.buf);
+            const auto *x = static_cast<const uint8_t*>(a.buf.mapped), *y = static_cast<const uint8_t*>(b.buf.mapped);
+            uint64_t n = 0;
+            int most = 0;
+            for (uint64_t k = 0; k < a.bytes; ++k) {
+                const int by = std::abs((m.spoil ? x[k] ^ 1 : x[k]) - y[k]);
+                n += by != 0;
+                most = std::max(most, by);
+                m.not_zero += y[k] != 0;
+            }
+            m.bytes += a.bytes;
+            same = same && !n;
+            if (n && m.differed < 20)
+                NXLOG_W("nvn.replay", "compute memo check: %s made something else than what level %u, layer %u held: %llu of %llu bytes, by %d at most", name.c_str(), a.of.level, a.of.layer,
+                        static_cast<unsigned long long>(n), static_cast<unsigned long long>(a.bytes), most);
+        }
+        if (all) ++m.looked;
+        else if (ran) NVN_LOG_ONCE("memo-check-copy", "compute memo check: an output of a listed shader could not be copied");
+        m.differed += !same;
+        for (auto& v : *both)
+            for (Copy& c : v)
+                if (c.buf) device().destroy_buffer(c.buf);
+    });
+}
+
+// A listed dispatch that was not skipped, up to the command itself: when it is not recorded after all (its pipeline is not there, say), nothing was made,
+// or when a stand-in for its pipeline was, not what it should be.
+// What its output holds has no number then, so it gets one that nothing else has: whoever reads it runs. The rest of the image, and what the dispatch
+// would only have read, is as it was.
+struct Recorded {
+    const ProgLayout* pl;
+    explicit Recorded(const ProgLayout* of) : pl(of) {}
+    void done() { pl = nullptr; }
+    ~Recorded() {
+        if (!pl) return;
+        for (const BindingDesc& d : pl->bindings) {
+            if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || only_read(d)) continue;
+            TexResolved tmp;
+            const TexResolved& r = resolve_image_ref(d, tmp);
+            Image* const i = r.tex ? image_of(r.tex, true) : nullptr;
+            if (!i) continue;
+            const Output o = part_of(r);
+            for (uint32_t l = o.layer; l < o.layer + o.layers; ++l)
+                i->cells[size_t{o.level} * r.tex->layers + l] = {0, mix(1469598103934665603ull, ++g.unknown) | 1, 0, 0, g.frame};   // not with the frame: both count up, and mix() begins with an xor
+        }
+    }
+};
 }  // namespace cmemo
 
 // ---- [nvn] compute_overlap: no barrier between consecutive dispatches of a listed compute shader that do not depend on each other ----
@@ -5431,28 +5807,31 @@ CsImg cs_img(Texture* t, const TextureViewInfo* v) {
     return u;
 }
 
-// Bindings of a module that the shader only queries (textureSize / textureQueryLevels / samples), never reads: (set << 16 | binding).
+// What a module does with its bindings, each as (set << 16 | binding): 1 the shader only queries it (textureSize / textureQueryLevels / samples), 2 it
+// reads it as well, 3 it writes it, or something is done with it that this does not follow. Not in the list: nothing was found.
 // A dispatch that only asks an image for its size does not depend on what writes it (the probe filters of Fortune's Weave bind the
 // image they write as a texture too, for its size).
-bool spv_query_only(const ShaderInfo* sh, uint32_t set, uint32_t binding) {
-    static std::unordered_map<const ShaderInfo*, std::vector<uint32_t>> cache;
+int spv_image_use(const ShaderInfo* sh, uint32_t set, uint32_t binding) {
+    static std::unordered_map<const ShaderInfo*, std::vector<std::pair<uint32_t, int>>> cache;
     auto it = cache.find(sh);
     if (it == cache.end()) {
-        std::vector<uint32_t> out;
+        std::vector<std::pair<uint32_t, int>> out;
         const std::vector<uint32_t>& w = sh->spirv;
         std::unordered_map<uint32_t, uint32_t> src, sets, binds;
-        std::unordered_map<uint32_t, int> use;          // root variable -> 1 queried only, 2 read
+        std::unordered_map<uint32_t, int> use;          // root variable -> as above
         std::vector<std::pair<uint32_t, int>> ops;      // (image operand id, kind)
         for (size_t i = 5; i < w.size();) {
             const uint32_t n = w[i] >> 16, op = w[i] & 0xffffu;
             if (n == 0 || i + n > w.size()) break;
             const uint32_t* a = &w[i + 1];
             if (op == 71 && n >= 4 && (a[1] == 33 || a[1] == 34)) (a[1] == 33 ? binds : sets)[a[0]] = a[2];   // Decorate Binding / DescriptorSet
-            else if ((op == 61 || op == 86 || op == 100 || op == 65 || op == 66) && n >= 4) src[a[1]] = a[2];  // Load, SampledImage, Image, AccessChain
+            else if ((op == 61 || op == 83 || op == 86 || op == 100 || op == 65 || op == 66) && n >= 4) src[a[1]] = a[2];   // Load, CopyObject, SampledImage, Image, AccessChain
             else if (op >= 103 && op <= 107 && n >= 4) ops.push_back({a[2], 1});          // ImageQuery*
             else if (op >= 87 && op <= 98 && n >= 4) ops.push_back({a[2], 2});            // ImageSample*, Fetch, Gather, Read, ...
-            else if (op == 99 && n >= 2) ops.push_back({a[0], 2});                        // ImageWrite
-            else if (((op >= 305 && op <= 320) || op == 60 || op >= 4500) && n >= 4) ops.push_back({a[2], 2});   // sparse, texel pointer, newer
+            else if (op == 99 && n >= 2) ops.push_back({a[0], 3});                        // ImageWrite
+            else if (((op >= 305 && op <= 320) || op == 60 || op >= 4500) && n >= 4) ops.push_back({a[2], 3});   // sparse, texel pointer, newer
+            else if (op == 57)                                                            // FunctionCall: whatever it does with what it is given
+                for (uint32_t k = 3; k + 1 < n; ++k) ops.push_back({a[k], 3});
             i += n;
         }
         auto root = [&](uint32_t x) {
@@ -5469,13 +5848,18 @@ bool spv_query_only(const ShaderInfo* sh, uint32_t set, uint32_t binding) {
         }
         for (const auto& b : binds) {
             const auto u = use.find(b.first);
-            if (u != use.end() && u->second == 1) out.push_back(((sets.count(b.first) ? sets[b.first] : 0u) << 16) | b.second);
+            if (u != use.end()) out.push_back({((sets.count(b.first) ? sets[b.first] : 0u) << 16) | b.second, u->second});
         }
         it = cache.emplace(sh, std::move(out)).first;
     }
     const uint32_t key = set << 16 | binding;
-    return std::find(it->second.begin(), it->second.end(), key) != it->second.end();
+    int use = 0;                                         // two variables can have one binding
+    for (const auto& b : it->second)
+        if (b.first == key) use = std::max(use, b.second);
+    return use;
 }
+bool spv_query_only(const ShaderInfo* sh, uint32_t set, uint32_t binding) { return spv_image_use(sh, set, binding) == 1; }
+bool spv_read_only(const ShaderInfo* sh, uint32_t set, uint32_t binding) { const int use = spv_image_use(sh, set, binding); return use == 1 || use == 2; }
 
 // Everything the dispatch about to run binds. False: a binding this does not follow.
 bool cs_collect(const ProgLayout& pl, uint64_t indirect, CsSet& o) {
@@ -5796,15 +6180,16 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     const ProgLayout* pl = layout_cached(stages);
     g_cs_atomics = compute_hot_host_max() && spv_has_atomics(cs);
     if (!pl) return;
-    bool memo_quiet = false;
-    if (cmemo::check(*cs, *pl, x, y, z, indirect, &memo_quiet)) {
+    bool memo_quiet = false, memo_look = false;
+    if (cmemo::listed(*cs) && cmemo::check(*cs, *pl, x, y, z, indirect, &memo_quiet, &memo_look)) {
         if (gpass_on()) gstamp(("cs " + cs->hash.substr(0, 8) + " (memo)").c_str());
         return;
     }
+    cmemo::Recorded memo_recorded(memo_quiet ? pl : nullptr);
     Texture* alt_tex = (!indirect && calt::listed(*cs)) ? calt::target(*pl) : nullptr;
     if (alt_tex && calt::skip(*cs, alt_tex)) return;
-    MemoQuiet memo_q(memo_quiet || alt_tex != nullptr);     // these dispatches' own writes are not "something else wrote the image"
-    const bool ovl = !indirect && covl::listed(*cs);
+    MemoQuiet memo_q(memo_quiet);             // a listed dispatch's own writes are not "something else wrote the image". compute_alternate takes note of its own (calt::ran)
+    const bool ovl = !indirect && !memo_look && covl::listed(*cs);
     bool ovl_joined = false;
     if (covl::g.pending) {
         ovl_joined = ovl && covl::can_join(*cs, *pl);
@@ -5863,7 +6248,8 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     }
     VkPipeline pipe = compute_pipeline(cs, *pl, ints);
     if (pipe && !ints.empty()) g_int_pl = pl;
-    else if (!pipe && !ints.empty()) pipe = compute_pipeline(cs, *pl);     // no variant: the translated module, float views (or the dummy)
+    const bool stand_in = !pipe && !ints.empty();
+    if (stand_in) pipe = compute_pipeline(cs, *pl);     // no variant: the translated module, float views (or the dummy)
     if (!pipe) return;
     vkCmdBindPipeline(F->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     g_bound_pipeline = VK_NULL_HANDLE;
@@ -5899,6 +6285,8 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
         memory_barrier(F->cb);     // the copies into the shadows before the dispatch reads them
         gstamp("shadow in");
     }
+    std::vector<cmemo::Copy> memo_before;
+    if (memo_look) memo_before = cmemo::outputs_now(*pl);
     cs_before_dispatch(*pl, indirect);
     note_dispatch(cs, pl, x, y, z, indirect, g_sh_copied);
     ckpt_dispatch(F->cb, cs->hash.c_str());     // [gfx] gpu_checkpoints (no-op when off)
@@ -5911,6 +6299,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
         vkCmdDispatchIndirect(F->cb, ind.buffer, ind.offset);
     } else {
         vkCmdDispatch(F->cb, x, y, z);
+        if (!stand_in) memo_recorded.done();
         if (gpass_on()) gstamp(("cs " + cs->hash.substr(0, 8)).c_str());
     }
     if (cs_label) vkCmdEndDebugUtilsLabelEXT(F->cb);
@@ -5921,6 +6310,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
         covl::g.wrote.clear();
         cs_after_dispatch();      // [nvn] dispatch_barriers: the barrier now (full: as before) or left open (tracked, the default in this fork)
     }
+    if (memo_look) cmemo::compare(*cs, std::move(memo_before), cmemo::outputs_now(*pl));
     if (alt_tex) calt::ran(alt_tex);
     if (g_trace) trace_snap_after_dispatch(*cs, *pl);
     g_cs_c0 = UploadAlloc();
@@ -6080,6 +6470,33 @@ void do_clear_texture(const P_ClearTexture& p) {
     gstamp("clear texture");
 }
 
+// The buffer's side of a copy between a buffer and a texture. All sizes are NVN's: a scaled image may take less of it.
+struct BufferSide {
+    P_CopyRegion region{};               // the whole level without one of its own
+    uint32_t block_h = 1, texel_bytes = 4, block_w = 1;
+    uint64_t stride = 0;                 // from one row of blocks to the next
+    uint32_t layers = 1;                 // array layers. A 3D texture has its slices in region.d
+    uint64_t bytes = 0;                  // from the first texel to the end of the last row, whatever lies between rows and images. 0: not known
+};
+BufferSide buffer_side(const P_CopyBufTex& p, Texture* t) {
+    BufferSide o;
+    const SubRes s = sub_of(p.view, p.has_view);
+    const VkExtent3D ext = tex_extent(t, s.level);
+    const P_CopyRegion& r = o.region = p.has_region ? p.region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(ext.width), static_cast<int32_t>(ext.height), static_cast<int32_t>(ext.depth)};
+    if (const FormatInfo* fi = t->fmt) { o.block_w = fi->block_w; o.block_h = fi->block_h; o.texel_bytes = fi->bytes; }
+    const uint64_t row_bytes = uint64_t{(static_cast<uint32_t>(r.w) + o.block_w - 1) / o.block_w} * o.texel_bytes;
+    o.stride = p.row_stride > 0 ? static_cast<uint64_t>(p.row_stride) : row_bytes;
+    const bool volume = t->b.target == NVN_TEXTURE_TARGET_3D;
+    if (!volume && t->layers > 1 && !p.has_view) o.layers = tex_layers(t);
+    if (!volume && r.d > 1) o.layers = static_cast<uint32_t>(r.d);
+    constexpr int64_t kLargest = int64_t{1} << 32;
+    if (r.w <= 0 || r.h <= 0 || r.w > 65536 || r.h > 65536 || r.d > 65536 || o.layers > 65536 || p.row_stride > kLargest || p.image_stride > kLargest) return o;
+    const uint64_t rows = (static_cast<uint32_t>(r.h) + o.block_h - 1) / o.block_h, images = volume ? std::max(1, r.d) : o.layers;
+    const uint64_t image = std::max(o.stride, row_bytes) * rows;
+    o.bytes = std::max(image, p.image_stride > 0 ? static_cast<uint64_t>(p.image_stride) : 0) * (images - 1) + image;
+    return o;
+}
+
 void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     Texture* t = p.tex;
     if (t && t->b.target == NVN_TEXTURE_TARGET_3D) {
@@ -6104,9 +6521,8 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         }
     }
     SubRes s = sub_of(p.view, p.has_view);
-    const VkExtent3D ext = tex_extent(t, s.level);
-    P_CopyRegion r = p.has_region ? p.region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(ext.width), static_cast<int32_t>(ext.height), static_cast<int32_t>(ext.depth)};
-    const uint32_t nvn_w = static_cast<uint32_t>(r.w);   // the buffer's row length without a row stride: the NVN width, not the clipped one
+    const BufferSide side = buffer_side(p, t);
+    P_CopyRegion r = side.region;
     if (tex_scale(t) != 1.0f) {
         // clipped to the image, as the texture-to-texture copy does: below scale 1 the NVN region runs past the smaller image (out of
         // bounds for Vulkan; AMD and Intel may fault). The copy still uses NVN texel coordinates (the warning above).
@@ -6119,21 +6535,18 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         if (s.level < drop) { NVN_LOG_ONCE("copy-dropped-level", "a buffer copy names the level a texture is stored without ([gfx] texture_detail): skipped"); return; }
         s.level -= drop;
     }
-    const FormatInfo* fi = t->fmt;
-    const uint32_t bw = fi ? fi->block_w : 1, bh = fi ? fi->block_h : 1, bpb = fi ? fi->bytes : 4;
+    const uint32_t bw = side.block_w, bh = side.block_h, bpb = side.texel_bytes;
     uint32_t rw = static_cast<uint32_t>(r.w), rh = static_cast<uint32_t>(r.h), rd = std::max<int32_t>(1, r.d);
     VkBufferImageCopy c = {};
-    const uint64_t row_blocks = (nvn_w + bw - 1) / bw;
-    const uint64_t row_bytes = row_blocks * bpb;
-    const uint64_t stride = p.row_stride > 0 ? static_cast<uint64_t>(p.row_stride) : row_bytes;
+    const uint64_t stride = side.stride;   // without a row stride: of the NVN width, not the clipped one
     c.bufferRowLength = static_cast<uint32_t>(stride / bpb * bw);
     c.bufferImageHeight = p.image_stride > 0 ? static_cast<uint32_t>(static_cast<uint64_t>(p.image_stride) / stride * bh) : 0;
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, s.level, s.layer, 1};
     if (tex_is_depth(t)) c.imageSubresource.aspectMask = tex_aspect(t) & VK_IMAGE_ASPECT_DEPTH_BIT;
     c.imageOffset = {r.x, r.y, r.z};
     c.imageExtent = {rw, rh, rd};
-    if (t->b.target != NVN_TEXTURE_TARGET_3D && t->layers > 1 && !p.has_view) { c.imageSubresource.layerCount = tex_layers(t); c.imageExtent.depth = 1; }
-    if (t->b.target != NVN_TEXTURE_TARGET_3D && rd > 1) { c.imageSubresource.layerCount = rd; c.imageSubresource.baseArrayLayer = s.layer + static_cast<uint32_t>(std::max(0, r.z)); c.imageOffset.z = 0; c.imageExtent.depth = 1; }
+    if (t->b.target != NVN_TEXTURE_TARGET_3D && t->layers > 1 && !p.has_view) { c.imageSubresource.layerCount = side.layers; c.imageExtent.depth = 1; }
+    if (t->b.target != NVN_TEXTURE_TARGET_3D && rd > 1) { c.imageSubresource.layerCount = side.layers; c.imageSubresource.baseArrayLayer = s.layer + static_cast<uint32_t>(std::max(0, r.z)); c.imageOffset.z = 0; c.imageExtent.depth = 1; }
     const uint64_t buf_bytes = stride * ((rh + bh - 1) / bh) * rd;
     if (!to_texture) compute_out_guard(p.address, buf_bytes, kOutBufferWrite);     // written: held results there go back first
     BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_buffer(p.address, buf_bytes);
@@ -6246,6 +6659,7 @@ void do_downsample(const P_Downsample& p) {
     if (!s || !d || !tex_gpu(s) || !tex_gpu(d)) return;
     end_pass();
     if (tex_is_depth(s)) { note_unsupported("Downsample of a depth texture"); return; }
+    refill_target(d);
     tex_transition(s, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     tex_transition(d, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tex_mark_gpu_written(d);
@@ -6517,6 +6931,488 @@ void cw_end_query(CounterWindow& w, bool xfb) {
     else vkCmdEndQuery(F->cb, w.pool, static_cast<uint32_t>(w.active));
 }
 
+// What a draw would do before it runs (run_list): open dispatch groups and batched updates closed, compute results back in place.
+void before_own_pass() {
+    if (covl::g.pending) covl::flush();
+    if (g_cs_open) cs_close();
+    if (g_wm_open) wm_close();
+    // compute results go back to the pool as before a draw: all of them only without [nvn] out_lazy (with it a draw brings back only
+    // what it reads: commit guards the uniform blocks; flushing everything here cost 1.26 ms of GPU a frame at 4K)
+    if (out_any() && !out_lazy()) flush_compute_out(kOutOther);
+}
+
+void after_own_pass() {
+    memory_barrier(F->cb);
+    g_pending.clear();
+    g_bound_pipeline = VK_NULL_HANDLE;
+    g_pushed0.cb = VK_NULL_HANDLE;
+    g_dirty = kAllDirty;
+}
+
+// [gfx] own_renderer_only: a pass that only makes the game's 3D scene, without the work that makes it. What stays: state (the passes after
+// it may count on it; of several settings of the same thing the last one), uploads, copies to and from buffers, reports, syncs, the last
+// barrier. The pass is run as recorded when it has anything in it that is not known here. Render thread.
+class OwnScene {
+public:
+    // depth: of the recording r is in. What is left of the pass runs one deeper.
+    const CmdList* leave_out(const OwnMark& m, RecordReader& r, int depth) {
+        const uint64_t t0 = FrameLimiter::now_ns();
+        ops_.clear();
+        called_.clear();
+        storage_.clear();
+        sources_.clear();
+        upscaled_.clear();
+        base_ = depth;
+        samples_ = false;
+        now_ = {};
+        const uint8_t* end = nullptr;
+        RecordReader look = r;
+        if (depth >= kMaxDepth || !scan(look, m.graph.get(), 0, &end) || !end || copies_own_work()) { note(m.habit, false); ++own_skipped().drawn_passes; return nullptr; }
+        while (r.after() && r.after() != end) r.next();
+
+        kept_.reset();
+        bool plain = true;                   // what stays is nothing but settings
+        for (const LastSettings::Kept& k : ops_.in_order()) {   // a setting that a later one replaces is not in it
+            RecHeader h;
+            std::memcpy(&h, k.at, sizeof h);
+            if (static_cast<Op>(h.op) == Op::ReportCounter && k.samples) {
+                P_Counter c;
+                std::memcpy(&c, k.at + sizeof h, sizeof c);
+                kept_.emit(Op::ReportValue, P_ReportValue{1, 0, c.address});   // nothing was drawn, but it must not count as hidden
+                continue;
+            }
+            const Op op = static_cast<Op>(h.op);
+            plain &= k.setting || op == Op::PushDebugGroup || op == Op::PopDebugGroup;
+            kept_.bytes.insert(kept_.bytes.end(), k.at, k.at + h.size);
+            ++kept_.record_count;
+        }
+        note(m.habit, plain && !samples_);
+        for (Obj* e : upscaled_) dlss_left_out(e);
+        if (m.habit && m.habit->blank) {
+            kept_.emit(Op::ClearColor, P_ClearColor{0, 0, 0xf, 0, {}});
+            blank_ = true;
+            blank_of_ = m.graph.get();
+        }
+        if (samples_ && g_occ_active >= 0) {   // begun before this pass
+            end_pass();
+            vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
+            g_occ_last = std::exchange(g_occ_active, -1);
+        }
+        unseen_ |= samples_ || now_.draws || now_.clears;
+        OwnSkipped& all = own_skipped();
+        ++all.passes;
+        all.draws += now_.draws;
+        all.dispatches += now_.dispatches;
+        all.clears += now_.clears;
+        all.copies += now_.copies;
+        all.others += now_.others;
+        all.ns += FrameLimiter::now_ns() - t0;
+        return &kept_;
+    }
+
+    void done() {                      // what leave_out gave has run
+        called_.clear();
+        if (!std::exchange(blank_, false) || !S.ncolor || !S.color_tex[0]) return;
+        const Target t = bound_target(0);
+        empty_ = {t.tex, t.level, t.layer, t.view_format};
+        empty_kept_ = Ref<Texture>::share(t.tex);
+        empty_at_ = presents();
+        empty_of_ = blank_of_;
+    }
+    // The game's picture of where people are, if it was left empty in this frame.
+    OwnGoal empty() const { return empty_kept_ && empty_at_ == presents() ? empty_ : OwnGoal{}; }
+    const own::GraphFrame* empty_of() const { return empty_of_; }   // which graph did
+    // Occlusion: something since the last reset was left out, or the reset itself. A report says "seen" then, whichever pass it is in.
+    // Only leave_out sets it, so without own_renderer_only it is one flag that is tested where an occlusion query is read out, and nothing else.
+    bool unseen() const { return unseen_ || (uncalled_ && uncalled_at_ == presents()); }
+    void counts_again() { unseen_ = false; }   // a reset that was run
+    // From here on draws are missing that no recording has. Only in this frame: where the Place mark is lost, the next one is the game's.
+    void uncalled(bool on) {
+        uncalled_ = on;
+        if (!on) return;
+        uncalled_at_ = presents();
+        unseen_ = true;
+    }
+    // This graph's markers are drawn. Another one of the same frame may still have to draw its own.
+    void let_go(const own::GraphFrame* graph) { if (graph == empty_of_) empty_kept_ = {}; }
+    // The frame is over, and nobody draws into its picture any more: a graph can be thrown away before its markers.
+    void presented() { if (empty_kept_) empty_kept_ = {}; }
+    bool holds() const { return static_cast<bool>(empty_kept_); }
+    void forget() {
+        unseen_ = uncalled_ = blank_ = false;
+        empty_kept_ = {};
+    }
+
+private:
+    LastSettings ops_;
+    std::vector<Ref<CmdList>> called_;
+    std::vector<Obj*> upscaled_;         // its upscaler runs. The recording holds them
+    CmdList kept_;
+    OwnSkipped now_;
+    int base_ = 0;
+    bool samples_ = false;
+    bool unseen_ = false, uncalled_ = false;
+    uint64_t uncalled_at_ = 0;           // the present it was in
+    bool blank_ = false;                 // the pass that is being left out has a picture that is cleared instead
+    OwnGoal empty_;
+    Ref<Texture> empty_kept_;
+    uint64_t empty_at_ = 0;
+    const own::GraphFrame* blank_of_ = nullptr;   // whose pass that is, and whose picture empty_ is. Only compared
+    const own::GraphFrame* empty_of_ = nullptr;
+    static uint64_t presents() { return counters().presents.load(std::memory_order_relaxed); }
+    std::vector<std::pair<uint64_t, uint64_t>> storage_;   // what the pass's work may write: address, size
+    std::vector<std::pair<uint64_t, uint64_t>> sources_;   // what its copies read
+
+    static void note(own::PassHabit* habit, bool plain) {   // only this thread writes it
+        if (habit && !plain) habit->more.store(true, std::memory_order_relaxed);
+    }
+
+    // A copy that stays would read what a draw or dispatch that goes was to write. (Copies out of an image never stay without their pass.)
+    bool copies_own_work() const {
+        if (!(now_.draws + now_.dispatches)) return false;
+        const auto overlap = [](const auto& a, uint64_t at, uint64_t size) { return a.first < at + size && at < a.first + a.second; };
+        for (const auto& s : sources_) {
+            for (const auto& w : storage_)
+                if (overlap(s, w.first, w.second)) return true;
+            for (const auto& stage : S.ssbo)   // bound before the pass
+                for (const auto& b : stage)
+                    if (b.addr && overlap(s, b.addr, b.size)) return true;
+        }
+        return false;
+    }
+    void note_storage(const RecordReader& r) {
+        const auto& p = r.payload<P_BindBuffers>();
+        if (p.kind != kBufStorage) return;
+        const NVNbufferRange* rg = reinterpret_cast<const NVNbufferRange*>(r.blob<P_BindBuffers>());
+        for (uint32_t i = 0; i < p.count; ++i)
+            if (rg[i].address) storage_.emplace_back(rg[i].address, rg[i].size);
+    }
+
+    static uint64_t key(Op op, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0) {
+        return uint64_t{1} << 63 | uint64_t(op) << 52 | (a & 0xfff) << 40 | (b & 0xfff) << 28 | (c & 0xfff) << 16 | (d & 0xffff);
+    }
+    static uint64_t state_key(const RecordReader& r) {
+        const Op op = r.op();
+        switch (op) {
+            case Op::BindProgram: return key(op, r.payload<P_BindProgram>().stages);
+            case Op::BindBuffers: { const auto& p = r.payload<P_BindBuffers>(); return key(op, p.kind, p.stage, p.first, p.count); }
+            case Op::BindTextures: case Op::BindImages: { const auto& p = r.payload<P_BindTextures>(); return key(op, p.stage, p.first, p.count); }
+            case Op::SetViewports: case Op::SetScissors: { const auto& p = r.payload<P_Rects>(); return key(op, p.first, p.count); }
+            case Op::SetDepthRanges: { const auto& p = r.payload<P_DepthRanges>(); return key(op, p.first, p.count); }
+            case Op::SetStencil: { const auto& p = r.payload<P_Stencil>(); return key(op, p.what, p.face); }
+            case Op::SetTessLevels: return key(op, r.payload<P_TessLevels>().outer);
+            case Op::BindBlend: {
+                NVNblendState st;
+                std::memcpy(&st, r.payload<P_RawState>().bytes, sizeof st);
+                return key(op, static_cast<uint64_t>(decode(&st).target));
+            }
+            case Op::PushConstants: {
+                const auto& p = r.payload<P_PushConstants>();
+                return p.address ? 0 : key(op, p.compute, p.slot, p.offset, p.size);
+            }
+            default: return key(op);
+        }
+    }
+
+    // One recording, and the ones it calls. end (of the first): its SceneEnd mark. False: something in it is not known.
+    bool scan(RecordReader& r, const own::GraphFrame* graph, int depth, const uint8_t** end) {
+        if (base_ + depth > kMaxDepth) return false;
+        while (r.next()) {
+            const Op op = r.op();
+            if (op < Op::DrawArrays || op == Op::PushConstants) {
+                if (op == Op::BindBuffers) note_storage(r);
+                if (op == Op::Nop) continue;
+                if (const uint64_t k = state_key(r)) ops_.set(k, r.at());
+                else ops_.keep(r.at());
+                continue;
+            }
+            switch (op) {
+                case Op::DrawArrays: case Op::DrawElements: case Op::DrawIndirect: case Op::DrawTexture: ++now_.draws; break;
+                case Op::Dispatch: case Op::DispatchIndirect: ++now_.dispatches; break;
+                case Op::ClearColor: case Op::ClearDepthStencil: case Op::ClearTexture: ++now_.clears; break;
+                case Op::CopyTextureToTexture: case Op::Downsample: ++now_.copies; break;
+                case Op::EvaluateDlss: ++now_.others; upscaled_.push_back(r.payload<P_EvaluateDlss>().eval); break;
+                case Op::DiscardColor: case Op::DiscardDepthStencil: case Op::ResolveDepth: break;
+                case Op::Barrier: ops_.set(key(op), r.at()); break;
+                case Op::ResetCounter: case Op::ReportCounter: {
+                    const auto& p = r.payload<P_Counter>();
+                    if (p.type != NVN_COUNTER_TYPE_SAMPLES_PASSED) { ops_.keep(r.at()); break; }
+                    samples_ = true;
+                    if (op == Op::ReportCounter && p.address) ops_.keep(r.at(), true);
+                    break;
+                }
+                case Op::CopyBufferToBuffer: { const auto& p = r.payload<P_CopyBufferToBuffer>(); sources_.emplace_back(p.src, p.size); ops_.keep(r.at()); break; }
+                case Op::CopyTextureToBuffer: return false;   // of a picture this pass or one before it was to make
+                case Op::CopyBufferToTexture: {
+                    const auto& p = r.payload<P_CopyBufTex>();
+                    const uint64_t bytes = p.tex ? buffer_side(p, p.tex).bytes : 0;
+                    if (!bytes) return false;    // it may read anything
+                    sources_.emplace_back(p.address, bytes);
+                    ops_.keep(r.at());
+                    break;
+                }
+                case Op::ClearBuffer: case Op::UpdateUniformBuffer:
+                case Op::ReportValue: case Op::FenceSync: case Op::WaitSync: case Op::SignalEvent: case Op::WaitEvent: case Op::PushDebugGroup:
+                case Op::PopDebugGroup: ops_.keep(r.at()); break;
+                case Op::OwnMark: {
+                    const OwnMark* m = r.payload<P_OwnMark>().mark;
+                    if (depth || m->graph.get() != graph || m->mark != own::Mark::SceneEnd) return false;
+                    *end = r.at();
+                    return true;
+                }
+                case Op::CallCommands: {
+                    const auto& p = r.payload<P_CallCommands>();
+                    const CallEntry* c = reinterpret_cast<const CallEntry*>(r.blob<P_CallCommands>());
+                    for (uint32_t i = 0; i < p.count; ++i) {   // as run_list finds them
+                        const CmdList* l = c[i].list;
+                        if (!l) {
+                            called_.push_back(handle_lookup(c[i].handle));
+                            l = called_.back().get();
+                        }
+                        if (!l) continue;
+                        RecordReader inner(*l);
+                        if (!scan(inner, graph, depth + 1, end)) return false;
+                    }
+                    break;
+                }
+                default: return false;
+            }
+        }
+        return depth > 0;   // the pass went on in another recording
+    }
+};
+OwnScene own_scene;
+
+const std::vector<Ref<CmdList>>* g_submission = nullptr;   // being replayed, and the place in it
+size_t g_submission_at = 0;
+
+}  // namespace
+
+bool own_mask_held_for_test() { return own_scene.holds(); }
+
+void own_spend_uploads_for_test() {
+    UploadBudget& b = upload_budget();
+    b.spent = b.cap;
+}
+
+OwnAhead own_ahead(const own::GraphFrame& graph) {
+    const CmdList* place = graph.place.load(std::memory_order_acquire);
+    const CmdList* finished = graph.finished.load(std::memory_order_acquire);
+    if (!graph.closed.load(std::memory_order_acquire) || !place || !finished) return OwnAhead::No;
+    if (!g_submission) return OwnAhead::Later;
+    const auto& lists = *g_submission;
+    const auto from = lists.begin() + static_cast<ptrdiff_t>(g_submission_at);
+    const auto holds = [](const CmdList* l) { return [l](const Ref<CmdList>& r) { return r.get() == l; }; };
+    const auto p = std::find_if(from, lists.end(), holds(place)), f = std::find_if(from, lists.end(), holds(finished));
+    if (p != lists.end()) return f <= p || (f == lists.end() && graph.target) ? OwnAhead::Yes : OwnAhead::No;
+    return std::any_of(lists.begin(), from, holds(place)) ? OwnAhead::No : OwnAhead::Later;   // it went by, or is still to come
+}
+
+OwnGoal own_goal(const own::GraphFrame& graph, OwnAhead ahead) {
+    if (ahead == OwnAhead::No || !graph.goal) return {};
+    const Target t = make_target(graph.goal.get(), graph.goal_view, graph.goal_has_view);
+    return {t.tex, t.level, t.layer, t.view_format};
+}
+
+namespace {
+
+// What a marker pass has between its marks. Only plain draws can go into our scene: whoever clears or copies has more to do with the game's.
+enum class Markers { None, Draws, Others };
+Markers markers_in(RecordReader& r, const own::GraphFrame* graph, int depth, bool* end) {
+    Markers found = Markers::None;
+    if (depth > kMaxDepth) return Markers::Others;
+    while (r.next()) {
+        const Op op = r.op();
+        if (op < Op::DrawArrays || op == Op::PushConstants) continue;   // settings
+        switch (op) {
+            case Op::DrawArrays: case Op::DrawElements: case Op::DrawIndirect: found = Markers::Draws; break;
+            case Op::Barrier: case Op::UpdateUniformBuffer: case Op::CopyBufferToBuffer: case Op::PushDebugGroup: case Op::PopDebugGroup: break;
+            case Op::OwnMark: {
+                const OwnMark* m = r.payload<P_OwnMark>().mark;
+                if (depth || m->graph.get() != graph || m->mark != own::Mark::MarksEnd) return Markers::Others;
+                *end = true;
+                return found;
+            }
+            case Op::CallCommands: {
+                const auto& p = r.payload<P_CallCommands>();
+                const CallEntry* c = reinterpret_cast<const CallEntry*>(r.blob<P_CallCommands>());
+                for (uint32_t i = 0; i < p.count; ++i) {
+                    const CmdList* l = c[i].list;
+                    Ref<CmdList> held;
+                    if (!l) l = (held = handle_lookup(c[i].handle)).get();
+                    if (!l) continue;
+                    RecordReader inner(*l);
+                    const Markers in = markers_in(inner, graph, depth + 1, end);
+                    if (in == Markers::Others) return in;
+                    if (in == Markers::Draws) found = in;
+                }
+                break;
+            }
+            default:
+                if (first_time_key(std::string("own markers ") + op_name(op)))
+                    NXLOG_W(kTag, "a pass of the game's markers does more than draw (%s): it stays in the game's picture", op_name(op));
+                return Markers::Others;
+        }
+    }
+    return depth ? found : Markers::Others;   // it goes on in another recording
+}
+
+// Command buffer state after a pass of ours: it set a viewport, a scissor, pipelines and vertex buffers of its own.
+void own_state_lost() {
+    g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+    g_restart_valid = false;
+    g_vb_bound_in_cb = false;
+    vrs_reset();
+}
+
+// Some geometry is first resolved inside a shadow or motion pass, too late to copy anything. Check the same ranges as
+// own_resolve while transfers are still possible. A result that merely shares a page with the input can stay where it is.
+// A negative result asks for all results back. Otherwise return the number of geometries checked.
+int own_geometry_checks(const std::shared_ptr<const own::FrameScene>& scene) {
+    if (!scene || !scene->world) return 0;
+    static std::weak_ptr<const own::FrameScene> clear;
+    static uint64_t generation = ~0ull;
+    const uint64_t gen = out_gen();
+    if (generation == gen && clear.lock() == scene) return 0;
+
+    OutGap gap;
+    bool overlap = false;
+    int checks = 0;
+    const auto read = [&](uint64_t addr, uint64_t bytes) {
+        if (!addr || (addr >= gap.lo && addr + bytes <= gap.hi) || !gap.overlaps(addr, bytes)) return false;
+        overlap = true;
+        return !out_servable(addr, bytes) && out_holds(addr, bytes);
+    };
+    const auto attribute = [&](const own::Attribute& a) { return read(a.address, a.bytes); };
+    const own::Geometry* previous = nullptr;
+    const auto geometry = [&](const own::Geometry& g) {
+        if (previous && *previous == g) return false;
+        previous = &g;
+        ++checks;
+        return read(g.index_address, uint64_t{g.index_count} * g.index_size) || attribute(g.position) || attribute(g.normal) ||
+               attribute(g.uv) || attribute(g.uv2) || attribute(g.tangent) || attribute(g.pivot);
+    };
+    const auto& w = *scene->world;
+    for (const auto* list : {&w.draws, &w.shadow_draws, &w.clear_draws, &w.openings})
+        for (const auto& d : *list) if (geometry(d.geometry)) return -1;
+    if (scene->characters) for (const auto& m : scene->characters->meshes)
+        if (geometry(m.skin.geometry) || attribute(m.skin.joints) || attribute(m.skin.weights) || attribute(m.skin.edge)) return -1;
+
+    // A CPU write can change whether a longer range is readable without changing the set of results.
+    // Remember only scenes whose inputs missed every result. A weak reference also rules out a reused address.
+    if (!overlap) {
+        clear = scene;
+        generation = gen;
+    }
+    return checks;
+}
+
+void own_results_back(const std::shared_ptr<const own::FrameScene>& scene) {
+    if (!own_results_stay() || !out_any()) return;
+    if (own_results_go_back()) return flush_compute_out(kOutOther);
+    // Sending just one result back can invalidate a page that an earlier input needs alongside a second result.
+    if (own_geometry_checks(scene) < 0) return flush_compute_out(kOutDrawBuffer);
+    memory_barrier(F->cb);
+}
+
+void own_markers(OwnMark& m, RecordReader look, int depth) {
+    if (m.mark == own::Mark::MarksEnd) {
+        if (!g_canvas) return;
+        end_pass();
+        g_canvas = nullptr;
+        g_dirty = kAllDirty;
+        return;
+    }
+    if (std::exchange(m.met, true) || g_canvas || g_xfb_active || g_xfb_began) return;
+    const OwnAhead ahead = own_ahead(*m.graph);
+    const OwnGoal goal = own_goal(*m.graph, ahead);
+    bool end = false;
+    if (!own_canvas_wanted(*m.graph, ahead, goal)) {
+        own::GraphFrame& g = *m.graph;
+        const bool known = g.closed.load(std::memory_order_acquire) && g.scene;   // while it is recorded, its scene may be being written. With one of ours nothing stands in
+        // Ours is not wanted now, and may be again before the graph ends: what the markers are is not worth a look then.
+        if (!known && !g.marked) g.marked = !own::wanted() || markers_in(look, &g, 0, &end) != Markers::None;
+        return;
+    }
+    if (markers_in(look, m.graph.get(), 0, &end) != Markers::Draws || !end || own_canvas_waits()) return;
+    before_own_pass();
+    end_pass();
+    own_results_back(m.graph->scene);
+    const OwnCanvas* c = own_canvas(*F, *m.graph, goal, m.mark == own::Mark::MarksOver, own_scene.empty(), own_scene.empty_of());
+    after_own_pass();
+    own_state_lost();
+    g_canvas = c;
+    g_dirty = kAllDirty;                     // what the draws sample of the game's targets is no attachment now (on_canvas)
+    if (std::exchange(own_marks_throw_for_test, false)) throw std::bad_alloc();
+    gstamp("own markers");
+}
+
+// [gfx] own_renderer: a mark in the game's commands (nvn_own.h). At Place our picture goes over the game's finished 3D picture, as a pass of
+// ours between two of the game's.
+// Returns what is left to run of a scene pass whose work is left out (null: nothing special), with r at the pass's last record.
+const CmdList* own_mark(OwnMark& m, RecordReader& r, int depth) {
+    if (m.mark == own::Mark::SceneEnd) { own_scene.done(); return nullptr; }
+    if (!m.graph) return nullptr;
+    own_settle(*m.graph, m.mark == own::Mark::Place);
+    own_late(*m.graph);                      // the first mark says which frame it belongs to
+    if (m.mark == own::Mark::Marks || m.mark == own::Mark::MarksOver || m.mark == own::Mark::MarksEnd) { own_markers(m, r, depth); return nullptr; }
+    const bool uncalled = m.graph->uncalled.load(std::memory_order_acquire);   // whether its own mark went by yet or not
+    if (uncalled) m.graph->skipping = true;
+    if (m.mark == own::Mark::NotCalled) {
+        if (m.graph->over) return nullptr;   // in a list that comes after the end
+        own_not_called(*m.graph);
+        own_scene.uncalled(true);
+        return nullptr;
+    }
+    if (m.mark == own::Mark::Place) own_scene.uncalled(false);
+    if (std::exchange(m.met, true) && !uncalled) {
+        ++own_skipped().again;
+        if (m.mark == own::Mark::SceneBegin) return nullptr;
+        const Target t = S.ncolor && S.color_tex[0] ? bound_target(0) : Target{};
+        own_repeated(*m.graph, t.tex, t.level, t.layer);
+        return nullptr;
+    }
+    const bool no_pass = g_xfb_active || g_xfb_began;   // a pass of ours cannot go in here
+    if (m.mark == own::Mark::SceneBegin) {
+        if (no_pass && !m.graph->skipping) return nullptr;
+        const OwnAhead ahead = own_ahead(*m.graph);
+        const OwnGoal goal = !m.graph->skipping ? own_goal(*m.graph, ahead) : OwnGoal{};
+        return own_may_skip(*m.graph, ahead, goal) ? own_scene.leave_out(m, r, depth) : nullptr;
+    }
+    if (m.graph->over && !uncalled) return nullptr;
+    if (m.mark == own::Mark::Finished) {
+        m.graph->target = {};
+        if (!S.ncolor || !S.color_tex[0]) return nullptr;
+        const Target t = bound_target(0);
+        m.graph->target = Ref<Texture>::share(t.tex);
+        m.graph->level = t.level;
+        m.graph->layer = t.layer;
+        m.graph->view_format = t.view_format;
+        return nullptr;
+    }
+    struct Over {                                       // the graph has had its picture, or gets none
+        own::GraphFrame& graph;
+        ~Over() { graph.over = true; graph.target = {}; graph.goal = {}; own_scene.let_go(&graph); }
+    } over{*m.graph};
+    if (no_pass || (!m.graph->skipping && (!m.scene || !own::wanted()))) {
+        if (own::wanted()) own::shown(m.graph->frame, no_pass ? own::Shown::CannotGoIn : own::Shown::NotRead);
+        else if (own::marking()) own::shown(m.graph->frame, m.scene && m.scene->held ? own::Shown::Held : own::Shown::NotRead);   // recorded before the view changed
+        own_theirs();
+        return nullptr;
+    }
+    before_own_pass();
+    end_pass();
+    own_results_back(m.scene);
+    out_texture_read(m.graph->target.get());   // own_place brings it up to date
+    // [hdr] ui_nits: ours is a scene too. It gets the gain unless the game's own missed it, because the menus' white follows that.
+    const bool gain = g_ui_split && (g_gain_frame || !g_tonemap_frame);
+    if (own_place(*F, *m.graph, m.scene.get(), gain ? g_ui_gain : 1.0f) && gain) g_gain_frame = true;
+    after_own_pass();
+    own_state_lost();
+    gstamp("own_renderer");
+    return nullptr;
+}
+
 // Does the window that a ResetCounter of `type` opens (up to the next report or reset of that type in the same list) hold a draw whose
 // primitives the CPU cannot count: an indirect draw or a DrawTransformFeedback? The record reader is copied; the list itself is not touched.
 bool counter_window_has_gpu_draw(RecordReader look, uint32_t type) {
@@ -6784,6 +7680,11 @@ void run_list(const CmdList& list, int depth) {
                         g_occ_last = g_occ_active;
                         g_occ_active = -1;
                     }
+                    if (own_scene.unseen()) {   // [gfx] own_renderer_only: the count is not known, and must not be "hidden"
+                        note_report(p.address, rep.counter);
+                        if (p.address) do_write_memory(p.address, &rep, sizeof rep, wm_reports_on());
+                        break;
+                    }
                     if (p.address) {
                         rep.counter = 0;
                         g_reports[p.address] = kReportUnknown;   // the query result lands on the GPU
@@ -6859,6 +7760,7 @@ void run_list(const CmdList& list, int depth) {
                     vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
                     g_occ_active = static_cast<int32_t>(slot);
                     g_occ_last = -1;
+                    own_scene.counts_again();
                 } else if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
                     (gen ? g_prims_generated : g_prims_xfb) = 0;
@@ -6942,6 +7844,11 @@ void run_list(const CmdList& list, int depth) {
                 g_dirty = kAllDirty;
                 gstamp("dlss");
                 break;
+            case Op::OwnMark:                                                           // [gfx] own_renderer
+                if (const CmdList* rest = own_mark(*r.payload<P_OwnMark>().mark, r, depth)) {
+                    run_list(*rest, depth + 1);
+                }
+                break;
             case Op::BeginXfb: case Op::EndXfb: case Op::PauseXfb: case Op::ResumeXfb: {
                 const auto& p = r.payload<P_Counter>();
                 static std::unordered_map<std::string, bool> seen;
@@ -6982,6 +7889,10 @@ void run_list(const CmdList& list, int depth) {
 }
 
 }  // namespace
+
+int own_geometry_checks_for_test(const std::shared_ptr<const own::FrameScene>& scene) {
+    return own_geometry_checks(scene);
+}
 
 // [diag] load_census (default off): what is alive by kind and size (game pools, their imports and mirrors, texture images, video memory), logged
 // as nvn.census lines when a load starts and 1,200 presents after it ends (the scene has streamed in by then). Once per load: a walk of the live
@@ -7032,27 +7943,23 @@ void load_census(CensusEvent ev, uint64_t present) {
 // [display] unpaced_loading (default on): the limiter stops waiting while the game loads, since its loading code advances once per
 // presented frame. Loading = presented frames with fewer than 16 draws (boot's black screen draws 3: exposure, bloom, tone map; the
 // loading screen a few more) AND the game still stalling: a present gap over 100 ms in the last 1.5 s. A light screen that presents
-// steadily (the title screen, a menu) is paced again within 1.5 s, so it does not run at 1000 fps; so is any frame with 16+ draws.
+// steadily (the title screen, a menu) is paced again within 1.5 s, so it does not run at 1000 fps; so is any frame with 16+ draws, and
+// one while a movie plays (media::movie_playing()). The rule is nxrt::LoadingRule (frame_limiter.h).
+// With [gfx] own_renderer_only the draws of the game's 3D scene are missing, and the things in it count in their place.
 void note_frame_for_pacing() {
     static const bool on = nxrt::config_get_bool("display", "unpaced_loading", true);
     if (!on) return;
-    using clk = std::chrono::steady_clock;
     static uint64_t last_p = 0, last_d = 0;
-    static int low = 0;
-    static clk::time_point last_present{}, last_stall{};
+    static nxrt::LoadingRule rule;
     const uint64_t p = counters().presents.load(std::memory_order_relaxed);
     if (p == last_p) return;
-    const auto now = clk::now();
-    const uint64_t d = counters().draws.load(std::memory_order_relaxed) + counters().draws_skipped.load(std::memory_order_relaxed);
+    const uint64_t d = counters().draws.load(std::memory_order_relaxed) + counters().draws_skipped.load(std::memory_order_relaxed) + own_things_left_out();
     const uint64_t per = (d - last_d) / (p - last_p);
     last_p = p;
     last_d = d;
     nxrt::note_frame_draws(static_cast<uint32_t>(std::min<uint64_t>(per, UINT32_MAX)));   // for a scripted run's @loaded draws=<n>
-    if (last_present == clk::time_point{} || now - last_present > std::chrono::milliseconds(100)) last_stall = now;
-    last_present = now;
-    low = per < 16 ? low + 1 : 0;
-    nxrt::note_load_frame(per < 16, last_stall == now);   // the load breakdown: where a load starts and its last stall
-    const bool want = low >= 3 && now - last_stall < std::chrono::milliseconds(1500);
+    const bool want = rule.on_present(nxrt::FrameLimiter::now_ns(), per, nxrt::media::movie_playing());
+    nxrt::note_load_frame(per < nxrt::LoadingRule::kLowDraws, rule.stalled());   // the load breakdown: where a load starts and its last stall
     if (want != nxrt::frame_limiter_unpaced()) {
         nxrt::frame_limiter_set_unpaced(want);
         nxrt::note_loading(want);                        // for a scripted run's @loaded
@@ -7201,9 +8108,17 @@ void replay_begin_submit(Frame& f) {
 
 void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists) {
     F = &f;
+    g_canvas = nullptr;
     RsScope rs(kRsAll);
-    for (const Ref<CmdList>& l : lists)
-        if (l) run_list(*l, 0);
+    if (!own::only()) {
+        for (const Ref<CmdList>& l : lists)
+            if (l) run_list(*l, 0);
+        return;
+    }
+    g_submission = &lists;
+    for (g_submission_at = 0; g_submission_at < lists.size(); ++g_submission_at)
+        if (const Ref<CmdList>& l = lists[g_submission_at]) run_list(*l, 0);
+    g_submission = nullptr;
 }
 
 void replay_set_shading_rate(const char* spec) {
@@ -7215,12 +8130,199 @@ void replay_set_shading_rate(const char* spec) {
 
 void replay_request_trace() { g_trace_req.store(true); }
 
-void replay_frame_presented(bool again) {
+namespace {
+// [gfx] own_renderer_only: the game's draws that would have brought this texture up to date are left out, so it happens here, outside a
+// render pass, in the time prepare_textures has per presented frame. Later: with its old content, or not yet there.
+void own_texture_current(Texture* t) {
+    if (!(!t->gpu && tex_first_upload_deferrable(t)) && !tex_gpu(t)) return;
+    const bool dirty = !t->gpu || t->cpu_dirty.load() || tex_wants_refill(t);
+    if (!dirty && tex_layout(t) == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
+    UploadBudget& b = upload_budget();
+    const bool slice = dirty && b.scene_upload(t);
+    if (slice && b.spent >= b.cap) {
+        ++own_skipped().textures_waiting;
+        ++b.own_waiting;
+        if (!tex_has_content(t)) return;
+    } else if (dirty) {
+        const auto t0 = std::chrono::steady_clock::now();
+        out_texture_read(t);
+        tex_ensure_current(t, *F);
+        const auto took = std::chrono::steady_clock::now() - t0;
+        if (slice) b.spent += took;
+        ++own_skipped().textures;
+        own_skipped().texture_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(took).count());
+    }
+    if (tex_has_content(t)) tex_transition(t, *F, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+}  // namespace
+
+VkCommandBuffer replay_hand_over() {
+    if (!P.open && !split_refused()) split_here();
+    return F->cb;
+}
+
+// The answers of replay_handle_image for a sampled texture, kept from picture to picture as [nvn] tex_set_memo keeps those of a set: our renderer asks for
+// the same few hundred in each. One serves while the pools hold the same entries at its two numbers, the image has the same views (tex_view_gen) and is
+// readable. What a use does besides happens all the same: the texture is brought up to date and marked as used, and its contents have their present number.
+namespace {
+struct KnownImages {
+    struct One { Ref<Texture> tex; HandleImage image; bool color = false; };
+    std::unordered_map<uint64_t, One> all;
+    Ref<TexturePool> textures;              // held, so that one made at a freed one's address cannot pass for it
+    Ref<SamplerPool> samplers;
+    uint64_t tv = 0, sv = 0, asked_at = 0;  // the pools' versions, and the present of the last begin
+    int aniso = 0;
+    float bias = 0;
+} g_known;
+
+// Which numbers have another entry since `version`. False: nobody can tell.
+template <class Pool> bool changed_since(Pool& p, uint64_t& version, std::vector<uint32_t>& ids) {
+    std::shared_lock<std::shared_mutex> lk(p.lock);
+    const uint64_t d = p.version - version;
+    if (p.version < version || d > 256 || d > p.changes.size()) return false;
+    ids.assign(p.changes.end() - static_cast<ptrdiff_t>(d), p.changes.end());
+    version = p.version;
+    return true;
+}
+template <class Pool> uint64_t version_of(Pool& p) {
+    std::shared_lock<std::shared_mutex> lk(p.lock);
+    return p.version;
+}
+}  // namespace
+
+void replay_handle_images_begin() {
+    KnownImages& k = g_known;
+    if (!S.tpool || !S.spool) { k = {}; return; }
+    const int aniso = nxrt::gfx::tuning().anisotropy.load(std::memory_order_relaxed);
+    const float bias = nxrt::gfx::tuning().lod_bias.load(std::memory_order_relaxed);
+    k.asked_at = counters().presents.load(std::memory_order_relaxed);
+    static std::vector<uint32_t> tids, sids;
+    if (k.textures.get() == S.tpool.get() && k.samplers.get() == S.spool.get() && k.aniso == aniso && k.bias == bias && k.all.size() < 8192 &&
+        changed_since(*S.tpool, k.tv, tids) && changed_since(*S.spool, k.sv, sids)) {
+        if (tids.empty() && sids.empty()) return;
+        std::sort(tids.begin(), tids.end());
+        std::sort(sids.begin(), sids.end());
+        std::erase_if(k.all, [&](const auto& e) {
+            return std::binary_search(tids.begin(), tids.end(), handle_texture_id(e.first)) || std::binary_search(sids.begin(), sids.end(), handle_sampler_id(e.first));
+        });
+        return;
+    }
+    k.all.clear();
+    k.textures = S.tpool;
+    k.samplers = S.spool;
+    k.tv = version_of(*S.tpool);            // before any entry is read: one that comes later is a change since
+    k.sv = version_of(*S.spool);
+    k.aniso = aniso;
+    k.bias = bias;
+}
+
+// Nobody has asked for a while: no texture or pool is held any longer.
+static void known_images_rest() {
+    if (g_known.textures && counters().presents.load(std::memory_order_relaxed) - g_known.asked_at > 120) g_known = {};
+}
+
+// kept: the texture of an answer that serves until something changes, none of one that has to be asked for again.
+static HandleImage find_handle_image(uint64_t handle, HandleUse use, Ref<Texture>& kept);
+HandleImage replay_handle_image(uint64_t handle, HandleUse use) {
+    KnownImages& k = g_known;
+    const bool keeps = use == HandleUse::Sampled && k.textures && k.textures.get() == S.tpool.get() && k.samplers.get() == S.spool.get();
+    own_skipped().textures_asked += use == HandleUse::Sampled;
+    if (keeps)
+        if (const auto it = k.all.find(handle); it != k.all.end()) {
+            Texture* const t = it->second.tex.get();
+            if (own::only() && it->second.color) own_texture_current(t);
+            if (tex_view_gen(t) == it->second.image.stamp && tex_has_content(t) && tex_layout(t) == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                tex_note_sampled(t);
+                it->second.image.content = tex_write_gen(t);
+                ++own_skipped().textures_known;
+                return it->second.image;
+            }
+            k.all.erase(it);
+        }
+    Ref<Texture> tex;
+    const HandleImage image = find_handle_image(handle, use, tex);
+    if (keeps && tex) k.all[handle] = {tex, image, tex->fmt->aspect == kAspectColor};
+    return image;
+}
+
+static HandleImage find_handle_image(uint64_t handle, HandleUse use, Ref<Texture>& kept) {
+    const bool cube = use == HandleUse::Cube;
+    const bool sampled = use == HandleUse::Sampled;
+    const uint32_t tid = handle_texture_id(handle), sid = handle_sampler_id(handle);
+    Ref<Texture> keep;   // a game thread can register the id again at any time
+    TexResolved r;
+    const auto missing = [&](const char* why) {
+        HandleImage none;
+        none.missing = why;
+        if (r.tex) none.width = r.tex->b.width, none.height = r.tex->b.height;
+        return none;
+    };
+    if (!S.tpool || (sampled && !S.spool)) return missing("no pool yet");
+    {
+        std::shared_lock<std::shared_mutex> lk(S.tpool->lock);
+        if (tid >= S.tpool->entries.size() || !S.tpool->entries[tid].used) return missing("its number is free");
+        const TexturePool::Entry& e = S.tpool->entries[tid];
+        keep = e.tex;
+        r.view = e.view;
+        r.has_view = e.has_view;
+    }
+    if (sampled) {
+        std::shared_lock<std::shared_mutex> lk(S.spool->lock);
+        if (sid >= S.spool->entries.size() || !S.spool->used[sid]) return missing("its sampler's number is free");
+        r.smp = S.spool->entries[sid];
+    }
+    r.tex = keep.get();
+    HandleImage out;
+    if (!r.tex || own::texture_tag(reinterpret_cast<uint64_t>(r.tex)) != handle >> 32) return missing("its number belongs to another by now");
+    const int target = r.has_view && r.view.has_target ? r.view.target : r.tex->b.target;
+    const bool flat = target == NVN_TEXTURE_TARGET_2D || target == NVN_TEXTURE_TARGET_2D_ARRAY || target == NVN_TEXTURE_TARGET_RECTANGLE;
+    out.volume = target == NVN_TEXTURE_TARGET_3D;
+    if (r.tex->b.samples > 1 || (cube ? target != NVN_TEXTURE_TARGET_CUBEMAP : !flat && !(sampled && out.volume))) return missing("another kind of picture");
+    if (!cube && own::only() && r.tex->fmt && r.tex->fmt->aspect == kAspectColor) own_texture_current(r.tex);
+    if (!tex_has_content(r.tex) || !r.tex->fmt || r.tex->fmt->aspect != kAspectColor || !(out.stamp = tex_view_gen(r.tex))) return missing("no content yet");
+    // At Place the pass is closed. In own-only mode a skipped consumer can leave the GPU-written
+    // diffuse cube in its storage layout. Keep its contents and order the read without an upload.
+    if (cube && own::only() && F && tex_layout(r.tex) == VK_IMAGE_LAYOUT_GENERAL)
+        tex_transition(r.tex, *F, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (tex_layout(r.tex) != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return missing("in use as something else");
+    static const DescriptorBinding as_2d = [] {
+        DescriptorBinding b;
+        b.image.dim = 1;
+        b.image.component = ScalarType::Float;
+        return b;
+    }();
+    ViewRequest q = make_request(as_2d, r);
+    if (cube) q.type = VK_IMAGE_VIEW_TYPE_CUBE;
+    else if (out.volume) q.type = VK_IMAGE_VIEW_TYPE_3D;
+    if (tex_int_sampler_component(r.tex, q.format)) return missing("whole numbers");
+    out.view = tex_sampled_view(r.tex, q);
+    out.content = tex_write_gen(r.tex);
+    if (!sampled) return out;
+    if (target == NVN_TEXTURE_TARGET_2D_ARRAY) {
+        q.type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        out.layers = tex_sampled_view(r.tex, q);
+    }
+    out.sampler = sampler_for(r.smp);
+    if (!out.sampler) return {};
+    // Vulkan refused a view or the sampler: it is tried again in each picture.
+    if (out.view && (target != NVN_TEXTURE_TARGET_2D_ARRAY || out.layers) && out.sampler != dummy_sampler()) kept = std::move(keep);
+    return out;
+}
+
+void replay_frame_presented(bool again, uint32_t frame) {
     if (again) return;   // the same frame shown again: its verdict stands
+    if (own::enabled()) own_scene.presented();
     if (texmemo::on()) texmemo::present();                          // [nvn] tex_set_memo
+    known_images_rest();
     // The UI's white is ui_nits when the scene got the gain, or when the frame drew no scene (a 2D screen: all of it is UI) in a game whose
     // tone map was recognised. Otherwise (the scene missed the gain: alpha test, no patch, a copy or compute as the last pass) paper white.
-    extras::hdr_set_ui_white_frame(g_ui_split && (g_gain_frame || (g_tonemap_seen && !g_tonemap_frame)));
+    // Our scene can get the gain without running the game's tone map. Only a menu graph proves the next picture is all UI.
+    // Films have no graph, and an unrecognised game scene can still be shown instead of ours.
+    const auto shown = g_ui_split && own::wanted() ? own::shown_in(frame) : own::Shown::Nothing;
+    if (g_gain_frame && shown == own::Shown::Ours) g_own_gain_seen = true;
+    const bool menu = g_own_gain_seen && shown == own::Shown::No3D;
+    const bool ui_white = g_ui_split && (g_gain_frame || (!g_tonemap_frame && (g_tonemap_seen || menu)));
+    extras::hdr_set_ui_white_frame(ui_white);
     g_scene_drawn = g_tonemap_frame = g_gain_frame = false;
     const extras::HdrState hs = extras::hdr_state();
     g_ui_split = extras::hdr_ui_split(hs);
@@ -7289,6 +8391,13 @@ void replay_end_submit(Frame& f) {
     F = nullptr;
 }
 
+// [nvn] compute_memo: a submission was dropped, so what its listed dispatches wrote is not known.
+void compute_memo_forget() noexcept {
+    cmemo::g.images.clear();
+    ++cmemo::g.dropped;
+}
+void compute_memo_lost() noexcept { cmemo::g_lost.store(true); }
+
 // A recording that threw: its command buffer is thrown away, so nothing is ended in it. The state that would otherwise make the next
 // submission end a pass, query or label it never began is cleared.
 void replay_abort_submit() {
@@ -7305,10 +8414,13 @@ void replay_abort_submit() {
     for (int k = 0; k < 2; ++k) g_cw[k].active = -1;
     g_dbg_depth = 0;
     g_fb_use.clear();
+    g_canvas = nullptr;
+    g_submission = nullptr;
     F = nullptr;
 }
 
 void replay_shutdown() {
+    g_canvas = nullptr;
     if (g_xfb_counter) device().destroy_buffer(g_xfb_counter);
     g_xfb_counter = gfx::Buffer();
     g_xfb_began = g_xfb_active = g_xfb_have_counter = false;
@@ -7327,6 +8439,7 @@ void replay_shutdown() {
     g_occ_pool = VK_NULL_HANDLE;
     g_occ_tried = false;
     g_occ_active = g_occ_last = -1;
+    own_scene.forget();
     g_prims_generated = g_prims_xfb = 0;
     g_mask.shutdown();
     g_mask_ready = false;
@@ -7350,6 +8463,7 @@ void replay_shutdown() {
     g_shadows.clear();
     g_set_cache.clear();
     texmemo::st() = texmemo::St();   // [nvn] tex_set_memo: its kept textures and pools let go while the back end is still up
+    g_known = {};
     g_fb_use.clear();
     g_fb_clone.clear();
     g_vol3d_use.clear();

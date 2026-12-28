@@ -1,0 +1,23 @@
+#version 450
+// Softens the grid of final_contrast.glsl across, down and in its height. In its height it must: with two brightnesses near each other, sun and
+// shadow on a floor, the points between them would else count as a group of their own, and an edge, which smoothing fills with such points, would
+// fall dark again on its way to the bright side: a light and a dark line along it.
+// It is the game's form in one step. The game softens across and then down, 2 4 5 4 2 in three reads, and reads both times half a cell low in all
+// three directions, so that each also mixes neighbours: together 5 8.5 7 8.5 5 across and down and 1 2 1 in height, all around one cell lower.
+// That cell to the side looks like an oversight, but the picture is made with it: without it the game's floor in sun and shade is matched less well.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+layout(set = 0, binding = 0) uniform sampler3D u_from;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image3D u_to;
+layout(push_constant) uniform Push { vec2 cell; } pc;    // of final_grid.comp
+void main() {
+    vec3 size = vec3(imageSize(u_to)), here = vec3(gl_GlobalInvocationID) - 0.5;
+    vec2 last = ceil(1.0 / pc.cell - 0.01) - 0.5;          // the middle of the last cells with a picture: they go on beyond it
+    vec2 sum = vec2(0.0);
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) {
+            vec2 at = min(here.xy + vec2(x, y) * 1.3703704, last) / size.xy;
+            float weight = (x == 0 ? 0.2058824 : 0.3970588) * (y == 0 ? 0.2058824 : 0.3970588) * 0.5;
+            sum += (textureLod(u_from, vec3(at, (here.z - 0.5) / size.z), 0.0).rg + textureLod(u_from, vec3(at, (here.z + 0.5) / size.z), 0.0).rg) * weight;
+        }
+    imageStore(u_to, ivec3(gl_GlobalInvocationID), vec4(sum, 0.0, 0.0));
+}

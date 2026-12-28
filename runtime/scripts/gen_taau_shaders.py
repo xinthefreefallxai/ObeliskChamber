@@ -46,6 +46,9 @@ layout(set = 0, binding = 2) uniform sampler2D u_motion;
 layout(set = 0, binding = 3) uniform sampler2D u_mask;
 layout(set = 0, binding = 4) uniform sampler2D u_hist;
 layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D o_hist;
+#ifdef EXPOSED
+layout(std430, set = 0, binding = 6) readonly buffer Exposure { float measured; };
+#endif
 
 layout(push_constant) uniform Push {
     vec2 in_size;
@@ -62,13 +65,26 @@ layout(push_constant) uniform Push {
     vec2 mask_ratio;
     uint flags;
     float max_weight;
+#ifdef EXPOSED
+    float exposure;   // 0: the measured one
+    float white;      // the exposed colour that is shown as white
+    float peak;       // the brightest one that is shown: the same, or more on an HDR display
+#endif
 } pc;
 
 const uint kReset = 1u, kDepthInverted = 2u, kMotionOut = 4u, kMask = 8u, kSpatial = 16u;
+#ifdef EXPOSED
+const uint kRunning = 32u;   // colour.a says how much light runs (own/shaders/running.glsl)
+const float kApart = 1.0;    // output pixels a frame. Two things whose ways differ by more hardly share an old picture. From twice that on it weighs kShared at most
+const float kShared = 1.0;
+#endif
 """ + COMMON + r"""
 float maxc(vec3 c) { return max(max(c.r, c.g), c.b); }
 // Reversible tone map around k, the neighbourhood's mean luma: the filter, the box and the blend do not depend on the scene's exposure
 // (Fortune's Weave hands over pre-exposure HDR, mostly around 0.001 with highlights of 10 and more).
+// EXPOSED, for our own renderer, which knows the exposure: the same, but where a lamp stands before what is as good as black, around what the finished picture shows as
+// white. A light smaller than a pixel lies next to pixels that are a hundred times darker there. Around their mean it counts as hardly brighter than they do, and what it
+// gives is lost.
 vec3 tonemap(vec3 c, float k) { return c / (k + maxc(c)); }
 vec3 untonemap(vec3 c, float k) { return k * c / max(1.0 - maxc(c), 1e-6); }
 vec3 ycocg(vec3 c) { return vec3(dot(c, vec3(0.25, 0.5, 0.25)), dot(c, vec3(0.5, 0.0, -0.5)), dot(c, vec3(-0.25, 0.5, -0.25))); }
@@ -76,7 +92,34 @@ vec3 rgb(vec3 y) { return vec3(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z); }
 
 ivec2 region(ivec2 t) { return clamp(t, ivec2(0), ivec2(pc.in_size) - 1); }
 vec3 color_at(ivec2 t) { return safe_color(texelFetch(u_color, ivec2(pc.in_base) + region(t), 0).rgb); }
+#ifdef EXPOSED
+const float kMostRuns = 15.0;
+// Of a texel and its alpha: light that runs and all light, exposed. Several bright effects over each other can overflow the 16 bits, and a covering one over that
+// leaves no number.
+vec2 running_in(vec3 c, float a, float exposure) {
+    return min(vec2(isnan(a) ? 0.0 : max(a - 1.0, 0.0) / 1024.0, exposure * dot(c, vec3(0.25, 0.5, 0.25))), kMostRuns);
+}
+#endif
+#ifdef EXPOSED
+// Where the depth is nearest among the nine texels around ic, the centre one on ties, else the first. Our own renderer's pictures all have the scene's size and begin
+// at 0, so four gathered reads hold the nine.
+ivec2 nearest(ivec2 ic) {
+    vec4 a = textureGather(u_depth, vec2(ic) / pc.in_size), b = textureGather(u_depth, vec2(ic + ivec2(1, 0)) / pc.in_size);
+    vec4 c = textureGather(u_depth, vec2(ic + ivec2(0, 1)) / pc.in_size), d = textureGather(u_depth, vec2(ic + 1) / pc.in_size);
+    float z[9] = float[9](a.w, a.z, b.z, a.x, a.y, b.y, c.x, c.y, d.y);
+    float best_z = z[4];
+    int best = 4;
+    for (int i = 0; i < 9; ++i) {
+        if (z[i] > best_z) {
+            best_z = z[i];
+            best = i;
+        }
+    }
+    return region(ic + ivec2(best % 3 - 1, best / 3 - 1));
+}
+#else
 ivec2 aux(vec2 base, vec2 ratio, ivec2 t) { return ivec2(base + floor((vec2(t) + 0.5) * ratio)); }
+#endif
 
 // Catmull-Rom of the history in five bilinear taps.
 vec3 history(vec2 uv) {
@@ -100,6 +143,11 @@ vec3 history(vec2 uv) {
 
 vec3 clip_box(vec3 lo, vec3 hi, vec3 h) {
     vec3 c = 0.5 * (hi + lo), e = 0.5 * (hi - lo) + 1e-5;
+#ifdef EXPOSED
+    // Where all neighbours have one hue, the box has no thickness in one direction. The history is kept in 16 bits, which cards may cut off, so it lies beside it by
+    // up to 2^-10 of each colour, which is 2^-9 of h.x at most, and would be drawn to the middle of the box for that, half as bright.
+    e += abs(h.x) / 512.0;
+#endif
     vec3 v = h - c;
     vec3 a = abs(v / e);
     float m = max(a.x, max(a.y, a.z));
@@ -121,25 +169,87 @@ void main() {
     }
     ivec2 ic = ivec2(floor(q));
     vec2 kscale = pc.out_size / pc.in_size;
+#ifdef EXPOSED
+    vec2 way = texelFetch(u_motion, nearest(ic), 0).rg, other = texelFetch(u_motion, region(ic), 0).rg;   // first, while there are no colours to keep
+    vec2 puv = uv + way * pc.mv_scale + pc.mv_offset;
+    // What lies beside something that moves goes its way here, for the sake of the outline. Where that is not its own way, the old picture there shows another part of the
+    // ground, and each frame would drag it on: hairs along the way, longer the smaller the picture inside is. So little of it is kept there. With none at all the outline
+    // would be blocks of the picture inside, and with a narrow filter it would be dots: this one is as wide as that picture's pixels.
+    float beside = smoothstep(kApart, 2.0 * kApart, length((way - other) * pc.out_size));
+#else
     bool inv = (pc.flags & kDepthInverted) != 0u;
+#endif
     vec3 lin[9];
     float k = 0.0;
+#ifdef EXPOSED
+    float alpha[9], brightest = 0.0;
+    bool runs = false;   // light runs in one of the nine
+#endif
     for (int i = 0; i < 9; ++i) {
+#ifdef EXPOSED
+        vec4 texel = texelFetch(u_color, region(ic + ivec2(i % 3 - 1, i / 3 - 1)), 0);
+        lin[i] = safe_color(texel.rgb);
+        alpha[i] = texel.a;
+        brightest = max(brightest, maxc(lin[i]));
+        runs = runs || texel.a > 1.0;
+#else
         lin[i] = color_at(ic + ivec2(i % 3 - 1, i / 3 - 1));
+#endif
         k += dot(lin[i], vec3(0.25, 0.5, 0.25));
     }
     k = max(k / 9.0, 1e-8);
+#ifdef EXPOSED
+    // Where nothing is bright for the eye the curve stays as without EXPOSED: around white, all that is dark lies close together, and what has left there would stay for
+    // a second. It goes by the brightest colour, so that red lamps are lamps too. Average, limits and what was there before are all on this one curve: with two of them
+    // the limits cut into the average, and small bright points on dark ground flicker.
+    // Only beside what is as good as black, and some of it: flecks of sun in the shade and the sky between leaves are no lamps, and around white somebody who leaves
+    // them leaves a trail. One black point among the nine, as an outline or a deep shade gives, does not make them lamps.
+    float around = k, seen = 0.0, lamp = 0.0, exposure = pc.exposure > 0.0 ? pc.exposure : measured;
+    float white = exposure > 0.0 ? clamp(pc.white / exposure, 1e-8, 65000.0) : 1e9;   // not known: nothing is as bright as that
+    if (brightest / white > 0.3) {   // in most of a picture nothing is, and the rest is not needed
+        float black = 0.0, together = 0.0;
+        for (int i = 0; i < 9; ++i) {
+            float b = maxc(lin[i]);
+            black += 1.0 - smoothstep(0.01, 0.025, b / white);
+            together += b;
+        }
+        seen = smoothstep(0.3, 0.7, brightest / white) * smoothstep(2.0, 4.0, black);
+        lamp = seen * smoothstep(2.0, 4.0, 9.0 * brightest / max(together, 1e-8));   // one that is much brighter than what is around it
+        k = mix(k, clamp(pc.peak / exposure, white, 65000.0), seen);   // around an HDR display's peak: around white, what is shown brighter than that would lose most of it
+    }
+    // exp(-2 d d) of a point's way d from the middle of the pixel, in output pixels: a factor for each direction. Beside something that moves exp(-d d), in input pixels.
+    vec2 middle = (vec2(ic) + 0.5 - q) * kscale;
+    vec3 from_x = middle.x + kscale.x * vec3(-1.0, 0.0, 1.0), from_y = middle.y + kscale.y * vec3(-1.0, 0.0, 1.0);
+    vec2 narrow = mix(vec2(-2.0), max(vec2(-2.0), -1.0 / (kscale * kscale)), beside);
+    vec3 across = exp(narrow.x * from_x * from_x), down = exp(narrow.y * from_y * from_y);
+    float most = pc.max_weight;   // that the history may weigh. Worked out here: kept to the end, the nine points would fill the registers
+    if (runs && (pc.flags & kRunning) != 0u && exposure > 0.0) {
+        vec2 running = vec2(0.0);   // light that runs, and all light
+        for (int i = 0; i < 9; ++i) {
+            running += across[i % 3] * down[i / 3] * running_in(lin[i], alpha[i], exposure);
+        }
+        most = pc.max_weight * (1.0 - clamp(running.x / max(running.y, 1e-9), 0.0, 1.0));
+    }
+#endif
     vec3 sum = vec3(0.0), m1 = vec3(0.0), m2 = vec3(0.0), bmin = vec3(1e9), bmax = vec3(-1e9);
+#ifndef EXPOSED
     ivec2 best = region(ic);   // the nearest-depth texel, the centre one on ties
     float best_z = texelFetch(u_depth, aux(pc.depth_base, pc.depth_ratio, best), 0).r;
+#endif
     float wsum = 0.0, wmax = 0.0;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
+#ifndef EXPOSED
             ivec2 t = ic + ivec2(dx, dy);
             ivec2 tc = region(t);
+#endif
             vec3 c = tonemap(lin[(dy + 1) * 3 + dx + 1], k);
+#ifdef EXPOSED
+            float w = across[dx + 1] * down[dy + 1];
+#else
             vec2 d = (vec2(t) + 0.5 - q) * kscale;   // sample minus pixel centre, output pixels
             float w = exp(-2.0 * dot(d, d));
+#endif
             sum += c * w;
             wsum += w;
             wmax = max(wmax, w);
@@ -148,29 +258,53 @@ void main() {
             m2 += y * y;
             bmin = min(bmin, y);
             bmax = max(bmax, y);
+#ifndef EXPOSED
             float z = texelFetch(u_depth, aux(pc.depth_base, pc.depth_ratio, tc), 0).r;
             if (inv ? z > best_z : z < best_z) {
                 best_z = z;
                 best = tc;
             }
+#endif
         }
     }
     vec3 cur = sum / max(wsum, 1e-6);
     vec3 mean = m1 / 9.0;
     vec3 sd = sqrt(max(m2 / 9.0 - mean * mean, vec3(0.0)));
     vec3 lo = max(bmin, mean - 1.25 * sd), hi = min(bmax, mean + 1.25 * sd);
+#ifdef EXPOSED
+    // A lamp in one texel of nine lies 2.8 deviations above their mean, so these limits cut it off again whenever it is there. Beside one, all that the nine hold is allowed.
+    lo = mix(lo, bmin, lamp);
+    hi = mix(hi, bmax, lamp);
+#endif
 
+#ifndef EXPOSED
     ivec2 mt = (pc.flags & kMotionOut) != 0u ? ivec2(pc.mv_base + floor((vec2(o) + 0.5) * pc.mv_ratio)) : aux(pc.mv_base, pc.mv_ratio, best);
     vec2 puv = uv + texelFetch(u_motion, mt, 0).rg * pc.mv_scale + pc.mv_offset;
+#endif
     float hw = 0.0;
     vec3 hist = cur;
     if ((pc.flags & kReset) == 0u && all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)))) {
+#ifdef EXPOSED
+        vec3 old = history(puv), hy = ycocg(tonemap(old, k));
+#else
         vec3 hy = ycocg(tonemap(history(puv), k));
+#endif
         vec3 cy = clip_box(lo, hi, hy);
         hist = rgb(cy);
+#ifdef EXPOSED
+        if (seen > 0.0) {   // how far it was off is always judged around the neighbours: around white it looks small where they are dark, and would count on
+            hy = ycocg(tonemap(old, around));
+            cy = ycocg(tonemap(untonemap(hist, k), around));
+        }
+#endif
         hw = textureLod(u_hist, puv, 0.0).a * clamp(1.0 - 4.0 * length(cy - hy), 0.0, 1.0);
     }
+#ifndef EXPOSED
     if ((pc.flags & kMask) != 0u) hw *= 1.0 - clamp(texelFetch(u_mask, aux(pc.mask_base, pc.mask_ratio, region(ic)), 0).r, 0.0, 1.0);
+#endif
+#ifdef EXPOSED
+    hw = min(hw, min(most, mix(pc.max_weight, kShared, beside)));
+#endif
     float total = min(hw + wmax, pc.max_weight);
     float a = total > 1e-6 ? clamp(wmax / total, 0.0, 1.0) : 1.0;
     imageStore(o_hist, o, vec4(untonemap(mix(hist, cur, a), k), total));
@@ -244,6 +378,8 @@ HEADER = """// GENERATED by scripts/gen_taau_shaders.py: do not edit
 // kTaauComp: compute, local size 8 x 8 x 1, dispatch (ceil(out w / 8), ceil(out h / 8), 1).
 //   Set 0: binding 0..4 COMBINED_IMAGE_SAMPLER (colour, depth, motion vectors, bias mask, history; texelFetch except the history, which is
 //   filtered), binding 5 STORAGE_IMAGE rgba16f (the new history). Push constants: 104 bytes (TaauPush in taau.cpp).
+// kTaauExposedComp: the same for our own renderer. Binding 6 STORAGE_BUFFER (the exposure as its first float), push constants: 116 bytes. The depth is gathered, so its sampler has to
+//   clamp to the edge and the picture has to be as large as the part that is used.
 // kTaauPrepComp: compute, local size 8 x 8 x 1, dispatch (ceil(in w / 8), ceil(in h / 8), 1).
 //   Set 0: binding 0..2 COMBINED_IMAGE_SAMPLER (colour, depth, motion vectors), binding 3..5 STORAGE_IMAGE rgba16f, r32f, rg16f.
 //   Push constants: 64 bytes (PrepPush in taau.cpp).
@@ -251,12 +387,12 @@ HEADER = """// GENERATED by scripts/gen_taau_shaders.py: do not edit
 """
 
 
-def compile_one(glslang, spirv_val, tmp, name, src):
+def compile_one(glslang, spirv_val, tmp, name, src, *defines):
     comp = os.path.join(tmp, name + ".comp")
     spv = os.path.join(tmp, name + ".spv")
     with open(comp, "w", newline="\n") as f:
         f.write(src)
-    res = subprocess.run([glslang, "-V", "--target-env", "vulkan1.3", "-Os", "-o", spv, comp], capture_output=True, text=True)
+    res = subprocess.run([glslang, "-V", "--target-env", "vulkan1.3", "-Os", *("-D" + d for d in defines), "-o", spv, comp], capture_output=True, text=True)
     if res.returncode != 0:
         sys.stderr.write("glslang failed on %s:\n%s%s" % (name, res.stdout, res.stderr))
         sys.exit(1)
@@ -277,6 +413,7 @@ def main():
     spirv_val = find_spirv_val()
     with tempfile.TemporaryDirectory() as tmp:
         arrays = [("kTaauComp", compile_one(glslang, spirv_val, tmp, "taau", TAAU)),
+                  ("kTaauExposedComp", compile_one(glslang, spirv_val, tmp, "taau_exposed", TAAU, "EXPOSED")),
                   ("kTaauPrepComp", compile_one(glslang, spirv_val, tmp, "taau_prep", PREP)),
                   ("kTaauPrepColorComp", compile_one(glslang, spirv_val, tmp, "taau_prep_color", PREP_COLOR))]
     lines = [HEADER]

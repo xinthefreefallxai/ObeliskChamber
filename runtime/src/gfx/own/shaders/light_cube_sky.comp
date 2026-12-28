@@ -1,0 +1,29 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "light_cube.glsl"
+// The sky as it lights a place, on a large cube that is seen through a room's openings and on a small one for its soft light. Both straight from the sky's
+// colours: the small one is no mean of the large one.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std140, set = 0, binding = 0) uniform Sky {
+    vec4 working[3];      // rows, to the scene's primaries
+    vec4 look;            // how colourful, then the gains of the two glows
+    vec4 ramp[256];       // from straight up to straight down
+} sky;
+layout(set = 0, binding = 2) uniform samplerCube u_glow_a;
+layout(set = 0, binding = 3) uniform samplerCube u_glow_b;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2DArray u_large;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2DArray u_small;
+vec3 seen(vec3 way) {
+    float row = clamp((0.5 - 0.5 * way.y) * 256.0 - 0.5, 0.0, 255.0);
+    int at = int(row);
+    vec3 c = mix(sky.ramp[at].rgb, sky.ramp[min(at + 1, 255)].rgb, fract(row));
+    if (sky.look.y > 0.0) c += textureLod(u_glow_a, cube_read(way), 0.0).rgb * sky.look.y;
+    if (sky.look.z > 0.0) c += textureLod(u_glow_b, cube_read(way), 0.0).rgb * sky.look.z;
+    c = vec3(dot(sky.working[0].rgb, c), dot(sky.working[1].rgb, c), dot(sky.working[2].rgb, c));
+    return small_floats(colourful(c, sky.look.x));
+}
+void main() {
+    ivec3 at = ivec3(gl_GlobalInvocationID);
+    imageStore(u_large, at, vec4(seen(normalize(cube_way(at, 128.0))), 1.0));
+    if (at.x < 8 && at.y < 8) imageStore(u_small, at, vec4(seen(normalize(cube_way(at, 8.0))), 1.0));
+}

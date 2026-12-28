@@ -114,6 +114,9 @@ inline int raw_storage_class(int flags, int format) {
 struct TextureViewInfo {
     bool has_levels = false, has_layers = false, has_format = false, has_swizzle = false, has_depth_stencil_mode = false,
          has_target = false;
+    // Command payloads copy the complete host view, including the gap
+    // before the first integer. Give those two bytes a defined value.
+    uint8_t reserved[2]{};
     int min_level = 0, num_levels = 0;
     int min_layer = 0, num_layers = 0;
     int format = 0;
@@ -121,6 +124,7 @@ struct TextureViewInfo {
     int depth_stencil_mode = 0;
     int target = 0;
 };
+static_assert(offsetof(TextureViewInfo, min_level) == 8 && sizeof(TextureViewInfo) == 52);
 TextureViewInfo decode(const NVNtextureView* v);
 
 // ---- samplers --------------------------------------------------------------------------------------------------------

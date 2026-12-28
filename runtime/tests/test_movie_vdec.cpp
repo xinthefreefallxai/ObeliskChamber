@@ -5,10 +5,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <set>
 #include <vector>
 
+#include "nxrt/frame_limiter.h"
 #include "nxrt/movie_vdec.h"
 #include "test_framework.h"
 
@@ -61,8 +63,59 @@ NXTEST(i420_to_nv12_matches_scalar_reference) {
     }
 }
 
+namespace {
+constexpr uint64_t kMs = 1'000'000;
+
+// A light scene opens with one 120 ms frame, then draws 15 things a frame. Returns how many of the next 2 s of frames went without the limiter,
+// which paces to 30 fps and otherwise lets a frame through every 1 ms (as measured at the start of a movie).
+int unpaced_frames(nxrt::LoadingRule& rule, uint64_t& now, nxrt::media::MovieActivity* movie) {
+    const auto present = [&](uint64_t draws) { return rule.on_present(now, draws, movie && movie->playing(static_cast<int64_t>(now))); };
+    for (int i = 0; i < 90; ++i, now += 33 * kMs) present(300);   // play: far more draws
+    if (movie) movie->picture(movie, static_cast<int64_t>(now));  // opened
+    now += 120 * kMs;
+    int n = 0;
+    for (const uint64_t end = now + 2000 * kMs; now < end;) {
+        const bool unpaced = present(15);
+        n += unpaced;
+        now += (unpaced ? 1 : 33) * kMs;
+        if (movie) movie->picture(movie, static_cast<int64_t>(now));
+    }
+    return n;
+}
+}  // namespace
+
+// The start of a movie looked like a loading screen: over 1,000 frames ran without the limiter, each a whole step for a game at 30 fps, and
+// the game's clock left the movie some 40 s early.
+NXTEST(a_movie_start_is_not_a_loading_screen) {
+    nxrt::media::MovieActivity movie;
+    nxrt::LoadingRule rule;
+    uint64_t now = 1000 * kMs;
+    CHECK_EQ(unpaced_frames(rule, now, &movie), 0);
+}
+
+NXTEST(loading_screens_still_run_without_the_limiter) {
+    nxrt::LoadingRule rule;
+    uint64_t now = 1000 * kMs;
+    CHECK(unpaced_frames(rule, now, nullptr) > 1000);
+    CHECK(!rule.on_present(now, 15, false));         // steady for more than 1.5 s: paced again
+
+    // Right after a movie ended or was closed a load is as fast as ever; one the game only stopped reading holds it for 2 s at most.
+    nxrt::media::MovieActivity movie;
+    CHECK(!movie.playing(5));                        // none yet
+    const int first = 0, second = 0;                 // two decoders
+    movie.picture(&first, static_cast<int64_t>(now));
+    CHECK(movie.playing(static_cast<int64_t>(now + 1999 * kMs)));
+    CHECK(!movie.playing(static_cast<int64_t>(now + 2000 * kMs)));
+    movie.picture(&first, static_cast<int64_t>(now));
+    movie.picture(&second, static_cast<int64_t>(now));
+    movie.ended(&first);                             // closed late, the next movie is already open
+    CHECK(movie.playing(static_cast<int64_t>(now)));
+    movie.ended(&second);
+    CHECK(!movie.playing(static_cast<int64_t>(now)));
+}
+
 #if __has_include(<dav1d/dav1d.h>)
-#include <dav1d/dav1d.h>
+#include "../src/media/movie_av1.h"
 extern "C" void (*dav1d_nxrt_thread_hook)(int begin);
 
 namespace {
@@ -107,6 +160,67 @@ NXTEST(dav1d_thread_hook_runs_on_each_task_thread) {
     dav1d_close(&c);
     CHECK_EQ(g_ends.load(), begun);                      // dav1d_close joins them: every end ran
     dav1d_nxrt_thread_hook = nullptr;
+}
+
+NXTEST(av1_packets_after_hidden_frames_are_kept) {
+    // Ten black 64x64 pictures (ffmpeg's color source, SVT-AV1, groups of four). The first packet of a group holds two hidden frames
+    // and a shown one. With two frames in flight dav1d stops inside that packet, then takes its rest without giving a picture and
+    // refuses the next packet once: that packet must be sent again (#462). Packets 2 and 6 were lost here.
+    constexpr uint8_t kData[] = {
+        0x12, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x02, 0xaf, 0xff, 0x89, 0x5f, 0x20, 0x08, 0x32, 0x0f, 0x10, 0x00, 0xcd, 0x02,
+        0x11, 0x44, 0x82, 0x02, 0x00, 0x02, 0x01, 0x8b, 0x48, 0xa4, 0x10, 0x12, 0x00, 0x32, 0x11, 0x28, 0x04, 0x00, 0x24, 0x92,
+        0x49, 0x11, 0xc0, 0x04, 0x00, 0x00, 0x60, 0x00, 0x20, 0x00, 0x9c, 0x10, 0x32, 0x11, 0x28, 0x02, 0x01, 0x04, 0x92, 0x00,
+        0x11, 0xc7, 0x00, 0x00, 0x01, 0x00, 0x01, 0x80, 0x00, 0x9b, 0x70, 0x32, 0x11, 0x30, 0x03, 0x00, 0x09, 0x24, 0xdb, 0x23,
+        0x94, 0x00, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x96, 0x40, 0x12, 0x00, 0x1a, 0x01, 0xb8, 0x12, 0x00, 0x32, 0x11, 0x30,
+        0x06, 0x00, 0x0d, 0xb6, 0x00, 0x23, 0x94, 0x00, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x96, 0x40, 0x12, 0x00, 0x1a, 0x01,
+        0x88, 0x12, 0x00, 0x32, 0x11, 0x28, 0x08, 0x00, 0x40, 0x00, 0x00, 0x11, 0xc8, 0x04, 0x00, 0x00, 0x60, 0x00, 0x20, 0x00,
+        0x96, 0xc0, 0x32, 0x11, 0x28, 0x06, 0x02, 0x00, 0x00, 0x24, 0x91, 0xca, 0x00, 0x00, 0x01, 0x00, 0x01, 0x80, 0x00, 0x96,
+        0x40, 0x32, 0x11, 0x30, 0x0b, 0x00, 0x00, 0x01, 0x24, 0x23, 0x9c, 0x00, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x91, 0x80,
+        0x12, 0x00, 0x1a, 0x01, 0xc8, 0x12, 0x00, 0x32, 0x11, 0x30, 0x0e, 0x00, 0x12, 0x48, 0x49, 0x23, 0x9c, 0x00, 0x00, 0x02,
+        0x00, 0x03, 0x00, 0x00, 0x91, 0x80, 0x12, 0x00, 0x1a, 0x01, 0x98, 0x12, 0x00, 0x32, 0x10, 0x30, 0x12, 0x04, 0x04, 0x92,
+        0x49, 0x23, 0x94, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x93, 0x80,
+    };
+    constexpr size_t kSizes[] = {31, 59, 5, 21, 5, 59, 5, 21, 5, 20};
+    constexpr int kPackets = static_cast<int>(sizeof kSizes / sizeof kSizes[0]);
+    for (int delay = 1; delay <= 4; ++delay) {
+        Dav1dSettings s;
+        dav1d_default_settings(&s);
+        s.n_threads = 4;
+        s.max_frame_delay = delay;
+        Dav1dContext* c = nullptr;
+        REQUIRE(dav1d_open(&c, &s) == 0);
+        std::vector<int64_t> times;
+        auto take = [&](Dav1dPicture& p) {
+            times.push_back(p.m.timestamp);
+            dav1d_picture_unref(&p);
+        };
+        const uint8_t* next = kData;
+        for (int i = 0; i < kPackets; ++i) {
+            Dav1dData in{};
+            uint8_t* data = dav1d_data_create(&in, kSizes[i]);
+            REQUIRE(data != nullptr);
+            std::memcpy(data, next, kSizes[i]);
+            next += kSizes[i];
+            in.m.timestamp = i;
+            CHECK_EQ(nxrt::media::send_av1_packet(c, in, take), 0);
+            CHECK_EQ(in.sz, 0u);
+            if (in.sz) dav1d_data_unref(&in);
+        }
+        // The end of the stream: get the pictures still in flight.
+        for (int empty = 0; empty < 2;) {
+            Dav1dPicture p{};
+            const int r = dav1d_get_picture(c, &p);
+            if (r == 0) {
+                take(p);
+            } else {
+                CHECK_EQ(r, DAV1D_ERR(EAGAIN));
+                ++empty;
+            }
+        }
+        dav1d_close(&c);
+        CHECK_EQ(times.size(), static_cast<size_t>(kPackets));
+        for (size_t i = 0; i < times.size(); ++i) CHECK_EQ(times[i], static_cast<int64_t>(i));
+    }
 }
 
 NXTEST(dav1d_without_hook_still_opens) {

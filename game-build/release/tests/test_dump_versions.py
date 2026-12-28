@@ -282,7 +282,7 @@ class ShaderStampCheck(unittest.TestCase):
         os.makedirs(os.path.join(game, 'shader_cache'))
         open(os.path.join(game, 'ObeliskChamber.exe'), 'wb').close()
         with open(os.path.join(game, 'build', 'done.json'), 'w') as f:
-            json.dump({'format': fb.FORMAT, 'tools': {'k': 'v'}, 'main_build_id': OLD}, f)
+            json.dump({'format': fb.FORMAT, 'tools': {'k': 'v'}, 'main_build_id': OLD, 'exe_sha256': sha(b'')}, f)
         if stamp is not None:
             with open(os.path.join(game, 'shader_cache', 'setup.json'), 'w') as f:
                 json.dump(stamp, f)

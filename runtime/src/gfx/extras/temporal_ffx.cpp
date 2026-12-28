@@ -38,21 +38,24 @@ void on_message(uint32_t type, const wchar_t* msg) {
     else NXLOG_W(kTag, "%s", buf);
 }
 
-FfxApiResource resource(const TemporalImage& t, uint32_t state, uint32_t usage) {
+// In GENERAL it is one that compute may also write. Else it is only read, and in the layout for that.
+FfxApiResource resource(const TemporalImage& t) {
+    const bool general = t.layout == VK_IMAGE_LAYOUT_GENERAL, depth = t.format == VK_FORMAT_D32_SFLOAT;
     FfxApiResource r = {};
     r.resource = reinterpret_cast<void*>(t.image);
-    r.state = state;
+    r.state = general ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS : FFX_API_RESOURCE_STATE_COMPUTE_READ;
     r.description.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
     r.description.format = t.format == VK_FORMAT_R16G16B16A16_SFLOAT ? FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT
                          : t.format == VK_FORMAT_R16G16_SFLOAT     ? FFX_API_SURFACE_FORMAT_R16G16_FLOAT
-                         : t.format == VK_FORMAT_R32_SFLOAT        ? FFX_API_SURFACE_FORMAT_R32_FLOAT
+                         : t.format == VK_FORMAT_R32_SFLOAT || depth ? FFX_API_SURFACE_FORMAT_R32_FLOAT
+                         : t.format == VK_FORMAT_R8G8_UNORM        ? FFX_API_SURFACE_FORMAT_R8G8_UNORM
                                                                    : FFX_API_SURFACE_FORMAT_UNKNOWN;
     r.description.width = t.width;
     r.description.height = t.height;
     r.description.depth = 1;
     r.description.mipCount = 1;
     r.description.flags = FFX_API_RESOURCE_FLAGS_NONE;
-    r.description.usage = usage;
+    r.description.usage = depth ? FFX_API_RESOURCE_USAGE_DEPTHTARGET : general ? FFX_API_RESOURCE_USAGE_UAV : FFX_API_RESOURCE_USAGE_READ_ONLY;
     return r;
 }
 
@@ -95,9 +98,10 @@ public:
             remake_ = true;
         }
         if (failed_) return false;
-        if (remake_ || !ctx_ || f.render.width > max_render_.width || f.render.height > max_render_.height || f.out.width != max_out_.width || f.out.height != max_out_.height) {
+        if (remake_ || !ctx_ || f.render.width > max_render_.width || f.render.height > max_render_.height || f.out.width != max_out_.width || f.out.height != max_out_.height ||
+            f.infinite_far != infinite_far_) {
             remake_ = false;
-            if (!make(f.render, f.out)) {
+            if (!make(f.render, f.out, f.infinite_far)) {
                 failed_ = true;
                 return false;
             }
@@ -105,10 +109,11 @@ public:
         ffxDispatchDescUpscale d = {};
         d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
         d.commandList = reinterpret_cast<void*>(cb);
-        d.color = resource(f.color, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
-        d.depth = resource(f.depth, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
-        d.motionVectors = resource(f.motion, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
-        d.output = resource(f.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
+        d.color = resource(f.color);
+        d.depth = resource(f.depth);
+        d.motionVectors = resource(f.motion);
+        if (f.mask.image) d.reactive = resource(f.mask);
+        d.output = resource(f.output);
         d.jitterOffset = {f.jitter_px[0], f.jitter_px[1]};
         d.motionVectorScale = {f.mv_scale[0], f.mv_scale[1]};
         d.renderSize = {f.render.width, f.render.height};
@@ -132,7 +137,7 @@ public:
     }
 
 private:
-    bool make(VkExtent2D render, VkExtent2D out) {
+    bool make(VkExtent2D render, VkExtent2D out, bool infinite_far) {
         if (ctx_) {
             dev_->wait_idle();
             destroy_(&ctx_, nullptr);
@@ -205,7 +210,7 @@ private:
         ffxCreateContextDescUpscale cd = {};
         cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         cd.header.pNext = override_ready ? &ov.header : &be.header;
-        cd.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+        cd.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | (infinite_far ? FFX_UPSCALE_ENABLE_DEPTH_INFINITE : 0);
         cd.maxRenderSize = {render.width, render.height};
         cd.maxUpscaleSize = {out.width, out.height};
         cd.fpMessage = &on_message;
@@ -228,10 +233,11 @@ private:
         }
         max_render_ = render;
         max_out_ = out;
+        infinite_far_ = infinite_far;
         ffxQueryGetProviderVersion pv = {};
         pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
         if (query_(&ctx_, &pv.header) == FFX_API_RETURN_OK && pv.versionName) version_ = std::string("FSR ") + pv.versionName;
-        NXLOG_I(kTag, "context made: %s, %ux%u -> %ux%u, HDR, inverted depth, auto exposure", name(), render.width, render.height, out.width, out.height);
+        NXLOG_I(kTag, "context made: %s, %ux%u -> %ux%u, HDR, inverted depth%s, auto exposure", name(), render.width, render.height, out.width, out.height, infinite_far ? " without an end" : "");
         return true;
     }
 
@@ -246,6 +252,7 @@ private:
     std::string version_;
     bool failed_ = false;
     bool remake_ = false;
+    bool infinite_far_ = false;
     uint32_t made_gen_ = 0;
 };
 
@@ -257,9 +264,11 @@ void temporal_ffx_version_changed() { g_version_gen.fetch_add(1, std::memory_ord
 
 bool temporal_ffx_fsr4_gpu() { return g_fsr4_gpu.load(std::memory_order_relaxed); }
 
-TemporalBackend* temporal_ffx(void* gfx_device) {
-    static Ffx* inst = nullptr;
-    static bool tried = false;
+TemporalBackend* temporal_ffx(void* gfx_device, int user) {
+    static Ffx* insts[kTemporalUsers] = {};
+    static bool tries[kTemporalUsers] = {};
+    Ffx*& inst = insts[user];
+    bool& tried = tries[user];
     if (!tried && gfx_device) {
         tried = true;
         auto* f = new Ffx();

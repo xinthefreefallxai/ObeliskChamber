@@ -48,7 +48,7 @@ struct Xess2d { uint32_t x, y; };
 // xess_quality_settings_t: ULTRA_PERFORMANCE 100 ... ULTRA_QUALITY_PLUS 105, AA 106 (input and output of one size)
 enum : int { kQualityFirst = 100, kQualityLastScaled = 105, kQualityAa = 106 };
 // xess_init_flags_t
-enum : uint32_t { kFlagInvertedDepth = 1u << 1, kFlagLdr = 1u << 6, kFlagAutoExposure = 1u << 8 };
+enum : uint32_t { kFlagInvertedDepth = 1u << 1, kFlagMask = 1u << 3, kFlagLdr = 1u << 6, kFlagAutoExposure = 1u << 8 };
 enum : int { kLogDebug, kLogInfo, kLogWarning, kLogError };
 struct XessView {   // xess_vk_image_view_info
     VkImageView imageView;
@@ -311,10 +311,11 @@ public:
     const char* name() const override { return g.version_name.c_str(); }
     const char* last_failure() const override { return why_.c_str(); }
 
-    explicit Xess(gfx::Device& dev) : dev_(&dev) {}
+    // masked: every frame has a mask (TemporalFrame::mask), which XeSS wants to know at the start
+    Xess(gfx::Device& dev, bool masked) : dev_(&dev), flags_(kFlagInvertedDepth | kFlagAutoExposure | (masked ? kFlagMask : 0u)) {}
 
     bool evaluate(VkCommandBuffer cb, const TemporalFrame& f) override {
-        if (failed_) return false;
+        if (failed_ || ((flags_ & kFlagMask) && !f.mask.image)) return false;
         if (!context() || !init_size(f.render, f.out)) return false;
         if (f.render.width != vel_w_ || f.render.height != vel_h_) {
             // the motion vectors are in UV units of the render size; XeSS wants render pixels
@@ -327,6 +328,7 @@ public:
         p.color = view(f.color, f.render);
         p.velocity = view(f.motion, f.render);
         p.depth = view(f.depth, f.render);
+        if (flags_ & kFlagMask) p.responsive = view(f.mask, f.render);
         p.output = view(f.output, f.out);
         // XeSS's jitter is DLSS's: the sub-pixel offset of the projection in render pixels, +x right, +y down
         p.jitterX = f.jitter_px[0];
@@ -433,11 +435,12 @@ private:
         return true;
     }
 
+    static VkImageAspectFlags aspect(const TemporalImage& t) { return t.format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
     static XessView view(const TemporalImage& t, VkExtent2D size) {
         XessView v = {};
         v.imageView = t.view;
         v.image = t.image;
-        v.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        v.subresourceRange = {aspect(t), 0, 1, 0, 1};
         v.format = t.format;
         v.width = size.width;
         v.height = size.height;
@@ -445,13 +448,15 @@ private:
     }
 
     // XeSS reads its inputs in SHADER_READ_ONLY_OPTIMAL and writes its output in GENERAL (the temporal pass keeps every image in GENERAL), and
-    // does no synchronisation of its own: the inputs go there and back around the execution, ordered against everything before and after.
+    // does no synchronisation of its own: the inputs that are not there yet go there and back around the execution, ordered against everything before and after.
     static void inputs_layout(VkCommandBuffer cb, const TemporalFrame& f, bool to_read) {
         const VkImageLayout a = to_read ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         const VkImageLayout b = to_read ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-        const VkImage imgs[3] = {f.color.image, f.depth.image, f.motion.image};
-        VkImageMemoryBarrier2 ib[3];
-        for (int i = 0; i < 3; ++i) {
+        uint32_t n = 0;
+        VkImageMemoryBarrier2 ib[4];
+        for (const TemporalImage* t : {&f.color, &f.depth, &f.motion, &f.mask}) {
+            if (!t->image || t->layout != VK_IMAGE_LAYOUT_GENERAL) continue;
+            const uint32_t i = n++;
             ib[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
             ib[i].srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
             ib[i].srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -461,8 +466,8 @@ private:
             ib[i].newLayout = b;
             ib[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             ib[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            ib[i].image = imgs[i];
-            ib[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            ib[i].image = t->image;
+            ib[i].subresourceRange = {aspect(*t), 0, 1, 0, 1};
         }
         VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -472,7 +477,7 @@ private:
         VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         di.memoryBarrierCount = 1;
         di.pMemoryBarriers = &mb;
-        di.imageMemoryBarrierCount = 3;
+        di.imageMemoryBarrierCount = n;
         di.pImageMemoryBarriers = ib;
         vkCmdPipelineBarrier2(cb, &di);
     }
@@ -480,7 +485,7 @@ private:
     gfx::Device* dev_;
     XessHandle ctx_ = nullptr;
     // HDR colour (the game's scene light, pre-exposed) with XeSS's auto exposure; reversed-Z depth, as the FSR 3 and DLSS hosts take it
-    uint32_t flags_ = kFlagInvertedDepth | kFlagAutoExposure;
+    uint32_t flags_;
     VkExtent2D in_ = {}, out_ = {};
     int quality_ = 0;
     uint32_t vel_w_ = 0, vel_h_ = 0;
@@ -490,7 +495,7 @@ private:
     std::string why_;
 };
 
-Xess* g_inst = nullptr;
+Xess* g_insts[kTemporalUsers] = {};
 
 }  // namespace
 
@@ -570,19 +575,21 @@ void xess_device_setup(VkInstance instance, VkPhysicalDevice physical, const std
 }
 
 void xess_shutdown() {
-    if (g_inst) g_inst->release();
+    for (Xess* x : g_insts)
+        if (x) x->release();
 }
 
-TemporalBackend* temporal_xess(void* gfx_device) {
+TemporalBackend* temporal_xess(void* gfx_device, int user) {
     static bool told = false;
-    if (!g_inst && gfx_device && temporal_xess_ready()) g_inst = new Xess(*static_cast<gfx::Device*>(gfx_device));
-    if (!g_inst && !told) {
+    Xess*& inst = g_insts[user];
+    if (!inst && gfx_device && temporal_xess_ready()) inst = new Xess(*static_cast<gfx::Device*>(gfx_device), user == 1);
+    if (!inst && !told) {
         told = true;
         NXLOG_W(kTag, "XeSS cannot run: %s", !g.tried ? "it was not chosen when the game started (applies at the next start)"
                                            : !g.loaded ? "libxess.dll was not loaded (see above)"
                                                        : "the Vulkan device lacks what it needs (see above)");
     }
-    return g_inst;
+    return inst;
 }
 
 }  // namespace nxrt::extras

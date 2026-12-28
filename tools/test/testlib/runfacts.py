@@ -101,6 +101,7 @@ def given_settings(rec):
 # set by the runner per run (paths, salts), never a difference between the sides
 PER_RUN = {'fs.save_dir', 'play.controls', 'env.nxrt_log', 'env.nxrt_diag_run_events', 'env.nxrt_test_script', 'env.nxrt_test_out', 'env.nxrt_test_shot_dir',
            'env.nxrt_fs_save_dir', 'env.nxrt_fs_mods', 'env.nxrt_nvn_spirv_salt', 'env.nxrt_nvn_pipeline_cache', 'env.nxrt_nvn_pipeline_keys', 'env.nxrt_nvn_bc7_cache',
+           'env.nxrt_gfx_own_spirv_salt', 'env.nxrt_gfx_own_pipeline_cache',
            'env.nxrt_prof_sample_out', 'env.nxrt_diag_frame_csv', 'env.nxrt_test_wall_timeout_s'}
 
 

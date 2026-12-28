@@ -6,9 +6,11 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <utility>
 #include <vector>
 
 #include "api_dlss.h"
+#include "extras/dlss_instances.h"
 #include "nvn_app.h"
 #include "nvn_cmd.h"
 #include "nvn_impl.h"
@@ -727,4 +729,83 @@ NXTEST(history_reset_is_honoured) {
     std::printf("    mean distance from grey after the checkerboard appears: %.4f with the reset, %.4f without\n", dev[0], dev[1]);
     CHECK(dev[0] > 0.2);
     CHECK(dev[1] < 0.5 * dev[0]);
+}
+
+// The order of the calls when DLSS gets other options while Streamline does not see the presents: no card and no Streamline here.
+NXTEST(an_old_instance_goes_when_the_card_is_done_with_it) {
+    constexpr uint32_t kFirst[2] = {0, 2};
+    for (int user = 0; user < 2; ++user) {
+        nxrt::extras::DlssInstances all(user), other(1 - user);
+        std::vector<std::function<void()>> waiting;   // what the card has still to finish
+        std::vector<uint32_t> freed;
+        const auto later = [&](std::function<void()> f) { waiting.push_back(std::move(f)); };
+        const auto free = [&](uint32_t v) { freed.push_back(v); };
+        const auto card_done = [&] {
+            for (auto& f : std::exchange(waiting, {})) f();
+        };
+        const uint32_t first = kFirst[user];
+
+        CHECK(!all.move(first, later, free));   // nothing evaluated yet: nothing to free
+        CHECK(all.viewport(first) == first && waiting.empty());
+
+        std::vector<uint32_t> live;   // viewports with an instance
+        const auto evaluate = [&] {
+            const uint32_t v = all.viewport(first);
+            if (std::find(live.begin(), live.end(), v) == live.end()) live.push_back(v);
+            all.made();
+        };
+        const auto check_freed = [&](size_t n) {
+            CHECK(freed.size() == n);
+            for (uint32_t v : freed) {
+                CHECK(v != all.viewport(first));   // never the one in use
+                const auto i = std::find(live.begin(), live.end(), v);
+                CHECK(i != live.end());            // once each
+                if (i != live.end()) live.erase(i);
+            }
+            freed.clear();
+        };
+        evaluate();
+        for (int change = 0; change < 20; ++change) {
+            const uint32_t was = all.viewport(first);
+            CHECK(all.move(first, later, free));
+            CHECK(all.viewport(first) != was);
+            CHECK(freed.empty() && waiting.size() == 1);   // the card still draws with it
+            CHECK(!all.move(first, later, free));          // the new one is not made yet
+            evaluate();
+            CHECK(live.size() == 2);
+            card_done();
+            check_freed(1);
+            CHECK(live.size() == 1 && live[0] == all.viewport(first));
+        }
+        // Changes that come faster than the card: each on a viewport nobody uses, and at the end all but one are freed.
+        size_t moved = 0;
+        for (int change = 0; change < 6; ++change) {
+            const std::vector<uint32_t> before = live;
+            if (all.move(first, later, free)) {
+                ++moved;
+                CHECK(std::find(before.begin(), before.end(), all.viewport(first)) == before.end());
+            }
+            evaluate();
+        }
+        CHECK(moved == nxrt::extras::DlssInstances::kPlaces - 1 && freed.empty());
+        card_done();
+        check_freed(moved);
+        CHECK(live.size() == 1 && live[0] == all.viewport(first));
+        CHECK(all.move(first, later, free));   // and there is room again
+        // The two users, and frame generation's own viewport 0, never meet.
+        card_done();
+        freed.clear();
+        all.made();
+        for (uint32_t i = 0; i < 2 * nxrt::extras::DlssInstances::kPlaces; ++i) {
+            other.made();
+            all.made();
+            CHECK(all.move(first, later, free) && other.move(kFirst[1 - user], later, free));
+            CHECK(all.viewport(first) != other.viewport(kFirst[1 - user]));
+            card_done();
+        }
+        // A viewport that the caller freed itself is not freed again.
+        all.made();
+        all.freed();
+        CHECK(!all.move(first, later, free) && waiting.empty());
+    }
 }

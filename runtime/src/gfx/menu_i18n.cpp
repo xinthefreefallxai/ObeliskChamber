@@ -106,6 +106,12 @@ std::string conversions(const std::string& s, bool* unsafe = nullptr) {
     return out;
 }
 
+void fill_renderer(std::string& text, const char* name) {
+    constexpr char token[] = "{renderer}";
+    for (size_t i = text.find(token); i != std::string::npos; i = text.find(token, i + std::strlen(name)))
+        text.replace(i, sizeof(token) - 1, name);
+}
+
 // "key = value" lines; the value keeps inner spaces, the key is trimmed. UTF-8 in, UTF-8 out (ImGui is UTF-8 aware).
 void load_file(const std::string& path) {
     std::ifstream f(path.c_str(), std::ios::binary);
@@ -149,6 +155,7 @@ void load_file(const std::string& path) {
                     key.c_str());
             continue;
         }
+        fill_renderer(value, path.ends_with("\\zh.ini") ? RENDERER_zh : RENDERER_en);
         table()[key] = value;
         ++n;
     }
@@ -168,6 +175,15 @@ void menu_i18n_init() {
     load_file(dir + "\\locales\\" + lang + ".ini");
 }
 
+const char* renderer_text(const char* s) {
+    if (!std::strstr(s, "{renderer}")) return s;
+    // Keep pointers to the expanded English labels valid across calls, like the translation table.
+    thread_local std::unordered_map<std::string, std::string> labels;
+    auto [it, added] = labels.try_emplace(s, s);
+    if (added) fill_renderer(it->second, RENDERER_en);
+    return it->second.c_str();
+}
+
 const char* tr(const char* s) {
     if (!s || !*s) return s;
     const auto& t = table();
@@ -180,7 +196,7 @@ const char* tr(const char* s) {
         it = t.find(key);
         if (it != t.end()) return it->second.c_str();
     }
-    return s;
+    return renderer_text(s);
 }
 
 } // namespace nxrt::gfx

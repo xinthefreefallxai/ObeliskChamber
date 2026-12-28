@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <memory>
 #include <vector>
 
 #include "nxrt/boot_timeline.h"
@@ -20,9 +21,12 @@
 #include "nxrt/gauge.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/log.h"
+#include "nxrt/own_scene.h"
 #include "nxrt/platform.h"
 #include "nxrt/render_status.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_own.h"
+#include "own/own_mark.h"
 #include "submit_timeline.h"
 
 namespace nxrt::nvn::be::gpu {
@@ -114,20 +118,33 @@ void frame_csv_line(int64_t n, uint64_t start_ns, uint64_t end_ns, uint64_t wait
                  static_cast<double>(present_call_ns) * 1e-6, static_cast<double>(sleep_ns) * 1e-6);
     if ((n & 255) == 0) std::fflush(g_csv.f);
 }
+
 }  // namespace
 
-void present_on_render_thread(Window* w, int index, bool again) {
+void present_on_render_thread(Window* w, int index, bool again, uint32_t frame) {
     NXFT("present");
     const uint64_t tl_enter = gfx::timeline::recording() ? gfx::timeline::cpu_now() : 0;   // [prof] submit_timeline
     nxrt::HitchTimer ht_present(nxrt::kHpRenderPresent);
     CaptureEnd capture_end;
-    replay_frame_presented(again);   // the frame's [hdr] ui_nits verdict, before the output pass and the overlay read it
+    // A frame that never reaches the screen must not lend its upscaler to the next one, or its Native depth and motion to frame generation.
+    struct Skipped {
+        bool now, native;
+        ~Skipped() {
+            if (!now) return;
+            render_status::skip_screen();
+            if (!native) return;
+            extras::framegen_present_skipped({current_serial, proven_completed});
+            fg_hudless_skipped();
+        }
+    } skipped{!again, own::enabled()};  // one shown again is not the frame that is being made
+    replay_frame_presented(again, frame);   // the frame's [hdr] ui_nits verdict, before the output pass and the overlay read it
     if (!again) gpu::dynres_host_present();   // [nvn] dynres_host: the frame window for telling scene targets from output ones ends here
     gfx::Renderer* rend = renderer();
     PresentPass* pp = present_pass();
     if (!w || index < 0 || static_cast<size_t>(index) >= w->textures.size()) return;
     Texture* t = w->textures[index].get();
     if (!t) return;
+    const bool marked = !again && own::marking(), ours = marked && own_alone();   // before the count goes on
     if (!again) {
         const uint64_t n = counters().presents.fetch_add(1, std::memory_order_relaxed) + 1;
         boot_first_frame();
@@ -176,7 +193,9 @@ void present_on_render_thread(Window* w, int index, bool again) {
     }
     gfx::FrameInfo fi;
     { NXFT("present.acquire"); nxrt::HitchTimer ht(nxrt::kHpRenderAcquire); if (!rend->begin_frame(&fi)) return; }
+    if (marked) own::mark_present(*rend, {ours, own::shown_in(frame)});   // only now: a picture that is asked for waits for the next frame that begins
     if (tl_enter) gfx::timeline::present_begin(counters().presents.load(std::memory_order_relaxed), tl_enter, tl_limited, gfx::timeline::cpu_now());
+    skipped.now = false;
     ft::frame();
     Frame f;
     f.cb = fi.cmd;
@@ -251,11 +270,14 @@ void present_on_render_thread(Window* w, int index, bool again) {
     gfx::Renderer::SubmitPrefix pre;
     const bool merged = take_batch_for_present(&cmds, &pre);
     extras::framegen_present_begin(fi.cmd, fi.extent, VkExtent2D{e.width, e.height}, crop, keep_aspect(), again);
-    render_status::set_screen(static_cast<int>(fi.extent.width), static_cast<int>(fi.extent.height));
+    render_status::Scene scene;
+    if (!again && skipped.native) scene = own_status(frame);
+    else if (const char* problem = own::start_problem()) scene.why = problem;
+    render_status::set_screen(static_cast<int>(fi.extent.width), static_cast<int>(fi.extent.height), again, scene);
     const uint64_t call_start = FrameLimiter::now_ns();
     { NXFT("present.end"); nxrt::HitchTimer ht(nxrt::kHpRenderPresentEnd); rend->end_frame(merged || pre.wait ? &pre : nullptr); }
     const uint64_t call_ns = FrameLimiter::now_ns() - call_start;
-    extras::framegen_present_end();
+    extras::framegen_present_end({current_serial, proven_completed});
     if (merged) present_batch_done(pre);
     if (!again) frame_csv_line(static_cast<int64_t>(counters().presents.load()), frame_start, FrameLimiter::now_ns(), frame_wait, frame_rate, call_ns, extras::framegen_take_sleep_ns());
 }

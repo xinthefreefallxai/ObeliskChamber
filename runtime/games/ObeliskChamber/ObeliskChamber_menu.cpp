@@ -59,14 +59,11 @@
 #include "nxrt/menu_i18n.h"
 #include "nxrt/haptic.h"
 #include "nxrt/platform.h"
+#include "nxrt/own_scene.h"
 #include "nxrt/render_status.h"
 #include "play_selftest.h"   // play::exit_process (Quit game)
 #include "play_types.h"
 #include "play_ui.h"
-
-namespace nxrt::nvn::be {
-const char* dlss_upscaler_in_use();   // nvn/api_dlss_replay.cpp
-}
 
 namespace nxrt::games::ObeliskChamber {
 
@@ -116,6 +113,7 @@ void live_smooth() {
 void live_frame_fixes() { frame_set_enabled(config_get_bool("fefw", "frame_fixes", true)); }
 void live_dynres() { res_dynres_live(config_get_bool("nvn", "dynres", false)); }
 void live_upscaler() { nxrt::nvn::backend_set_upscaler(config_get_str("dlss", "upscaler", "taau").c_str()); }
+void live_model() { extras::set_dlss_preset_override(extras::dlss_preset_from_word(config_get_str("dlss", "preset"))); }
 void live_tuning() {
     nxrt::nvn::backend_upscale_tuning(config_get_double("dlss", "history_weight", 12.0), config_get_double("dlss", "sharpness", 0.0));
 }
@@ -126,6 +124,8 @@ void live_hitch() {   // the summary period is the thread's argument: start it a
 }
 
 constexpr IniKey kIni[] = {
+    {"gfx", "own_renderer", "0", Norm::Bool, true, "3D Renderer"},
+    {"gfx", "own_glow_width", "console", Norm::Text, false, "glow", apply_glow},
     {"fefw", "output", "console", Norm::Text, true, "output size"},
     {"fefw", "ultrawide", "auto", Norm::Text, true, "ultrawide"},
     {"fefw", "ultrawide_hud", "centre", Norm::Text, true, "ultrawide HUD"},
@@ -147,7 +147,7 @@ constexpr IniKey kIni[] = {
     {"fefw", "camera_speed_pad", "1", Norm::Number, false, "camera speed (stick)", camera_live},
     {"fefw", "camera_speed_mouse", "1", Norm::Number, false, "camera speed (mouse)", camera_live},
     {"dlss", "upscaler", "taau", Norm::Text, false, "upscaler", live_upscaler},
-    {"dlss", "preset", "default", Norm::Text, false, "DLSS model"},
+    {"dlss", "preset", "default", Norm::Text, false, "DLSS model", live_model},
     {"dlss", "dlss5", "0", Norm::Bool, false, "DLSS 5", live_dlss5},
     {"dlss", "dlss5_scale", "65", Norm::Number, false, "DLSS 5 resolution", live_dlss5},
     {"dlss", "dlss5_style", "cinematic", Norm::Text, false, "DLSS 5 style", live_dlss5},
@@ -203,7 +203,6 @@ std::string normalized(const IniKey& k, const std::string& v) {
 
 // ---- the menu's state (one per process; the presenting thread only) --------------------------------------------------------------------
 struct Menu {
-    bool loaded = false;
     play::Settings edit;          // the working copy of controls.ini's settings: resynced from the host whenever no widget is held
     play::Settings boot;          // in force since the start: what the restart-only rows compare against
     std::map<std::string, std::string> boot_ini;   // "sec.key" -> the value at start (kIni)
@@ -253,22 +252,27 @@ bool ini_env(const IniKey& k) { return std::strcmp(config_source(k.sec, k.key), 
 const std::string& ini_boot(Menu& m, const IniKey& k) {
     const std::string id = std::string(k.sec) + "." + k.key;
     auto it = m.boot_ini.find(id);
-    if (it == m.boot_ini.end()) it = m.boot_ini.emplace(id, ini_now(k)).first;
+    if (it == m.boot_ini.end()) {
+        // Recomp Options may already have changed the choice before F1 first opens.
+        it = m.boot_ini.emplace(id, id == "gfx.own_renderer" ? (own::enabled() || own::start_problem() ? "1" : "0") : ini_now(k)).first;
+    }
     return it->second;
 }
 bool ini_pending(Menu& m, const IniKey& k) { return k.restart && normalized(k, ini_now(k)) != normalized(k, ini_boot(m, k)); }
 
-void ini_put(Menu& m, const IniKey& k, const std::string& value, bool live = true) {
+bool ini_put(Menu& m, const IniKey& k, const std::string& value, bool live = true) {
     ini_boot(m, k);   // the value in force is known before the first write
     std::string err;
     if (config_write(k.sec, k.key, value, &err)) {
         if (live && k.live) k.live();
         NXLOG_I(kTag, "[%s] %s = %s written to %s%s", k.sec, k.key, value.c_str(), config_file_path().c_str(),
                 k.restart ? " (applies on restart)" : "");
-        notify(m, std::string("Saved [") + k.sec + "] " + k.key + " = " + value + (k.restart ? "  (applies on restart)" : ""));
+        notify(m, std::string(tr("Saved")) + " [" + k.sec + "] " + k.key + " = " + value + (k.restart ? std::string("  ") + tr("(applies on restart)") : ""));
+        return true;
     } else {
         NXLOG_W(kTag, "cannot write [%s] %s: %s", k.sec, k.key, err.c_str());
-        notify(m, "Could not save [" + std::string(k.sec) + "] " + k.key + ": " + err, true);
+        notify(m, std::string(tr("Could not save")) + " [" + std::string(k.sec) + "] " + k.key + ": " + err, true);
+        return false;
     }
 }
 
@@ -336,9 +340,12 @@ void row(Menu& m, const char* label, When when, const char* help) {
 }
 
 // Under a restart-only control: what runs until the restart.
+void running_note(const char* label) {
+    ImGui::TextColored(kOrange, tr("Applies on restart (running: %s)"), label);
+}
+
 void pending_note(bool pending, const std::string& running) {
-    if (!pending) return;
-    ImGui::TextColored(kOrange, tr("Applies on restart (running: %s)"), running.empty() ? tr("default") : running.c_str());
+    if (pending) running_note(running.empty() ? tr("default") : tr(running.c_str()));
 }
 
 // A value row that is set by an environment variable: shown, locked.
@@ -352,11 +359,11 @@ bool env_locked(const IniKey& k) {
 bool combo(Menu& m, const char* id, int* idx, const char* const* names, int n, const char* other = "Custom",
            bool other_is_text = false) {  // tr() at the sites
     bool changed = false;
-    const char* preview = *idx >= 0 && *idx < n ? tr(names[*idx]) : other_is_text ? other : tr(other);
+    const char* preview = *idx >= 0 && *idx < n ? option_label(names, *idx) : other_is_text ? other : tr(other);
     if (ImGui::BeginCombo(id, preview, ImGuiComboFlags_HeightLarge)) {
         for (int i = 0; i < n; ++i) {
             const bool sel = i == *idx;
-            if (ImGui::Selectable(tr(names[i]), sel) && !sel) {
+            if (ImGui::Selectable(option_label(names, i), sel) && !sel) {
                 *idx = i;
                 changed = true;
             }
@@ -435,6 +442,13 @@ bool button(Menu& m, const char* label, const char* help = nullptr) {
 // A ObeliskChamber.ini list row: the entries' values in `vals`, the label of the running value when it is pending.
 void ini_combo_row(Menu& m, const IniKey& k, const char* label, const char* help, const char* const* names, const char* const* vals, int n,
                    const char* other = "Custom (set in the ini)") {
+    if (const char* reason = scene_setting_reason(k.key)) {
+        row(m, label, When::Info, reason);
+        ImGui::BeginDisabled();
+        ImGui::TextWrapped("%s", tr(reason));
+        ImGui::EndDisabled();
+        return;
+    }
     row(m, label, k.restart ? When::Restart : When::Live, help);
     if (env_locked(k)) return;
     const std::string now = normalized(k, ini_now(k));
@@ -446,10 +460,10 @@ void ini_combo_row(Menu& m, const IniKey& k, const char* label, const char* help
     ImGui::PopID();
     if (k.restart && ini_pending(m, k)) {
         const std::string boot = normalized(k, ini_boot(m, k));
-        std::string running = ini_boot(m, k);
+        if (names == kRendererNames && own::start_problem()) return running_note(option_label(names, 0));
         for (int i = 0; i < n; ++i)
-            if (normalized(k, vals[i]) == boot) running = names[i];
-        pending_note(true, running);
+            if (normalized(k, vals[i]) == boot) return running_note(option_label(names, i));
+        pending_note(true, ini_boot(m, k));
     }
 }
 
@@ -632,10 +646,10 @@ struct OutputList {
 std::string output_choice_name(const OutputChoice& o) {
     std::string n;
     if (!std::strcmp(o.shape, "16:9")) n = "16:9  ";
-    else if (!std::strcmp(o.shape, "21:9")) n = "21:9 ultrawide  ";
-    else if (!std::strcmp(o.shape, "32:9")) n = "32:9 super ultrawide  ";
-    n += o.size;
-    if (*o.note) n += std::string(" (") + o.note + ")";
+    else if (!std::strcmp(o.shape, "21:9")) n = std::string(tr("21:9 ultrawide")) + "  ";
+    else if (!std::strcmp(o.shape, "32:9")) n = std::string(tr("32:9 super ultrawide")) + "  ";
+    n += tr(o.size);
+    if (*o.note) n += std::string(" (") + tr(o.note) + ")";
     return n;
 }
 const OutputList& output_list() {
@@ -650,7 +664,7 @@ const OutputList& output_list() {
         int w = 0, h = 0;
         std::sscanf(mon.c_str(), "%dx%d", &w, &h);
         l.monitor = static_cast<int>(l.vals.size());
-        l.names.push_back("This monitor: " + std::to_string(w) + " x " + std::to_string(h) + " (" + shape_of(w, h) + ")");
+        l.names.push_back(std::string(tr("This monitor")) + ": " + std::to_string(w) + " x " + std::to_string(h) + " (" + shape_of(w, h) + ")");
         l.vals.push_back(mon);
     }
     for (const std::string& n : l.names) l.name_ptrs.push_back(n.c_str());
@@ -708,18 +722,13 @@ void output_size(const std::string& v, bool wide, int* w, int* h) {
     }
 }
 
-// Graphics preset: writes render scale, shadow resolution and quality together (ObeliskChamber_presets.h). The row shows the preset the
-// three keys hold now, Custom when they hold anything else.
+// A preset changes three live settings and four detail settings read at startup.
 void preset_row(Menu& m) {
     const IniKey* keys[7];
     for (int i = 0; i < 7; ++i) keys[i] = ini_key("fefw", kPresetKeys[i]);
     row(m, "Graphics preset", When::Live,
-        "Sets Render scale, Shadow resolution, Quality and the four detail rows below together. Low: 50% render, 1024 shadows, handheld "
-        "effects, reduced reflections, no ambient occlusion, simpler crowds and scenery (the detail rows apply at the next start). "
-        "Handheld: for a handheld PC, 3D at 540p like the console's own handheld mode (75% of a 720p output, 50% of 1080p; larger outputs stay at 50%, so more than 540p), 1536 shadows, "
-        "handheld effects, reduced reflections, no ambient occlusion, simpler scenery. Medium: the "
-        "console's settings (the defaults). High: 67% render, docked effects. Ultra: native render (DLAA), docked "
-        "effects. Changing one of them afterwards shows Custom. Output size and the upscaler are not touched.");
+        "Sets render scale, shadows and quality now. Restart for reflections, ambient occlusion, crowd and "
+        "scenery detail. Output size and upscaler stay unchanged.");
     for (const IniKey* k : keys)
         if (env_locked(*k)) return;
     static const char* names[kGraphicsPresetCount];
@@ -727,8 +736,15 @@ void preset_row(Menu& m) {
     int idx = graphics_preset_current();
     if (combo(m, "##preset", &idx, names, kGraphicsPresetCount, "Custom")) {
         const GraphicsPreset& p = kGraphicsPresets[idx];
-        for (int i = 0; i < 7; ++i) ini_put(m, *keys[i], preset_value(p, i), false);
-        live_rebuild();   // one rebuild for the three live ones; the detail keys apply at the next start
+        const int saved = save_graphics_preset(p, [&](int i, const char* value) { return ini_put(m, *keys[i], value, false); });
+        if (saved) live_rebuild();
+        if (saved < 7) {
+            char message[256];
+            std::snprintf(message, sizeof message, saved ? tr("Preset partly saved. Could not save %s.") : tr("Preset not saved. Could not save %s."),
+                          tr(keys[saved]->label));
+            notify(m, message, true);
+            return;
+        }
         NXLOG_I(kTag, "graphics preset %s: render_ratio %s, shadow_size %s, quality %s, reflections %s, ambient_occlusion %s, crowd_detail %s, scenery_detail %s", p.name,
                 p.render_ratio, p.shadow_size, p.quality, p.reflections, p.ambient_occlusion, p.crowd_detail, p.scenery_detail);
         notify(m, std::string(tr("Graphics preset")) + ": " + tr(p.name));
@@ -764,9 +780,16 @@ void wide_notes() {
 
 void resolution_group(Menu& m) {
     section("Resolution");
-    ImGui::TextWrapped("%s", tr("Output size and Ultrawide apply on restart (the game builds its picture size once). The preset, render scale, "
-                                "shadows and quality apply at once, with a short pause while the game rebuilds its render targets."));
+    ImGui::TextWrapped("%s", tr("Presets change render scale, shadows and quality at once. Restart for 3D Renderer, output size, Ultrawide, "
+                                "reflections, ambient occlusion, crowd and scenery detail."));
     if (begin_rows("res")) {
+        ini_combo_row(m, *ini_key("gfx", "own_renderer"), "3D Renderer",
+                      "{renderer} is our experimental renderer for 3D scenes. Restart to switch renderers. Menus and movies stay the same.",
+                      kRendererNames, kRendererVals, 2);
+        if (const char* note = scene_view_note(); note && !own::start_problem()) ImGui::TextWrapped("%s", tr(note));
+        ini_combo_row(m, *ini_key("gfx", "own_glow_width"), "Glow",
+                      "Wide keeps the console look. Narrow uses the picture's pixels, so glows shrink at higher resolutions.",
+                      kGlowNames, kGlowVals, 2);
         preset_row(m);
         // the output: the entries, or a WxH from the ini shown as it is
         const IniKey& out = *ini_key("fefw", "output");
@@ -774,10 +797,8 @@ void resolution_group(Menu& m) {
             const std::string v = lower(ini_now(out));
             const char* cur = v == "4k" ? "2160p" : v.c_str();
             row(m, "Output size", When::Restart,
-                "The size the game renders its picture, UI and post effects at (its DLSS output), not the window's size. Screen Resolution "
-                "follows the display the game starts on. For an ultrawide monitor pick that or a 21:9 or 32:9 size, and keep Ultrawide on "
-                "Auto; Borderless fullscreen (Display) then fills the screen. Up to 3840 x 2160; a larger size keeps its shape "
-                "and is drawn smaller. The window scales it (Display > Scaling to the window).");
+                "Sets the resolution of the game image, menus and effects. Screen Resolution follows the starting display. For "
+                "wide screens use Ultrawide Auto and borderless fullscreen. Larger sizes scale down to fit 3840 x 2160.");
             if (!env_locked(out)) {
                 const OutputList& ol = output_list();
                 const int n = static_cast<int>(ol.vals.size());
@@ -790,15 +811,13 @@ void resolution_group(Menu& m) {
             }
         }
         ini_combo_row(m, *ini_key("fefw", "ultrawide"), "Ultrawide",
-                      "An output wider than 16:9 (21:9, 32:9, or a wide window with Output size = the window's size) widens the 3D view and "
-                      "keeps the menus, HUD, text and movies in the centred 16:9 area, after Kompas9's ultrawide patch. A narrower output "
-                      "(16:10) gets the 16:9 picture letterboxed. Off: the game's 16:9 picture is stretched to a wide output.",
+                      "Auto widens the 3D view on outputs wider than 16:9 and keeps menus, text and movies centred. Narrower outputs "
+                      "get black bars. Off stretches the 16:9 picture across a wide screen.",
                       kWideNames, kWideVals, 2);
         wide_notes();
         ini_combo_row(m, *ini_key("fefw", "ultrawide_hud"), "Ultrawide HUD",
-                      "With Ultrawide on a wider than 16:9 output: where the HUD goes. Centre keeps it in the 16:9 area with the menus. Edges "
-                      "moves the battle map's unit and terrain windows, the minimaps, the gauges and the button guides out to the screen's "
-                      "sides; menus, dialogs and talk stay centred. Edges of a 21:9 area keeps them closer together on a 32:9 screen.",
+                      "On wide screens, keep the HUD in the centre 16:9 area or move maps, gauges and button guides to the edges of "
+                      "the screen or a 21:9 area. Menus and dialogue stay centred.",
                       kHudNames, kHudVals, 3);
         ini_combo_row(m, *ini_key("fefw", "render_ratio"), "Render scale",
                       "The 3D render size per side as a share of the output; the game's upscaler (Graphics > Upscaler) fills the rest. "
@@ -806,16 +825,17 @@ void resolution_group(Menu& m) {
                       kRatioNames, kRatioVals, static_cast<int>(std::size(kRatioVals)));
         {
             ini_combo_row(m, *ini_key("nvn", "dynres"), "Dynamic resolution",
-                          "Lowers the 3D render size in 10% steps when the frame rate stays under the target below, and raises it again "
-                          "when there is room. The game rebuilds its render targets at each step (a short hitch), so it moves rarely. A step "
-                          "down is kept only when it gains at least the percentage below: in a scene the CPU limits, fewer pixels gain "
-                          "nothing and the picture stays sharp. The UI and the output size never change. Needs an Output size.",
+                          "Adjusts 3D resolution in 10% steps to reach the target frame rate. Keeps a lower scale only if it helps "
+                          "enough. Menus and output size stay unchanged. Requires an output size other than Console.",
                           std::array<const char*, 2>{"Off", "On"}.data(), std::array<const char*, 2>{"0", "1"}.data(), 2);
+            if (res_rebuild_steps())
+                ImGui::TextWrapped("%s", own::running() ? tr("With {renderer} each step rebuilds the render targets, which can cause a short pause.")
+                                                        : tr("Each step rebuilds the render targets, which can cause a short pause."));
             const IniKey& tk = *ini_key("nvn", "dynres_target");
             const IniKey& mk = *ini_key("nvn", "dynres_min");
             const IniKey& gk = *ini_key("nvn", "dynres_gain");
             const int pct = nxrt::nvn::backend_dynres_scale_percent();
-            const std::string now_note = pct > 0 ? std::string(tr("Dynamic resolution is running. Scale now")) + ": " + std::to_string(pct) + "%. "
+            const std::string now_note = pct > 0 ? std::string(tr("Dynamic resolution is running. Requested scale")) + ": " + std::to_string(pct) + "%. "
                                                  : std::string(tr("Dynamic resolution is not running (turn it on above; it needs an Output size other than Console).")) + " ";
             ini_combo_row(m, tk, "  Target frame rate",
                           (now_note + tr("The frame rate dynamic resolution works towards. Set it at or under the frame rate cap. Paused: full "
@@ -829,7 +849,7 @@ void resolution_group(Menu& m) {
                           "What a 10% step down has to add to the frame rate to be kept. Higher protects the picture more; lower chases "
                           "the target harder.",
                           std::array<const char*, 5>{"Off (keep every step)", "1%", "2%", "3%", "5%"}.data(), std::array<const char*, 5>{"0", "1", "2", "3", "5"}.data(), 5);
-            auto num = [&](const IniKey& k, double off) { return env_locked(k) ? off : std::atof(ini_now(k).c_str()); };
+            auto num = [&](const IniKey& k, double off) { return ini_env(k) ? off : std::atof(ini_now(k).c_str()); };
             nxrt::nvn::backend_dynres_set(num(tk, -1.0), num(mk, 0.0), num(gk, -1.0));
         }
         const IniKey& fixed = *ini_key("fefw", "render");
@@ -851,10 +871,10 @@ void resolution_group(Menu& m) {
                       "Docked gives every render configuration the docked one's shadows and effects, so a handheld or 1080p answer keeps them.",
                       kQualityNames, kQualityVals, 3);
         // the game's own graphics data, edited as it loads (ObeliskChamber_detail.cpp)
-        constexpr const char* kReflNames[] = {"Full", "Reduced (8 rays, a little grainier)", "Off"};
+        constexpr const char* kReflNames[] = {"Full", "Reduced (8 steps per ray)", "Off"};
         constexpr const char* kReflVals[] = {"full", "reduced", "off"};
         ini_combo_row(m, *ini_key("fefw", "reflections"), "Reflections",
-                      "Screen-space reflections on floors and water. Reduced takes 8 rays instead of 32; mostly helps in the hubs.", kReflNames, kReflVals, 3);
+                      "Both scene renderers show nearby reflections in water from 1.2.0. Reduced limits each ray to 8 steps. Applies on restart.", kReflNames, kReflVals, 3);
         constexpr const char* kOnOff[] = {"On", "Off"};
         constexpr const char* kOnOffVals[] = {"1", "0"};
         ini_combo_row(m, *ini_key("fefw", "ambient_occlusion"), "Ambient occlusion",
@@ -869,27 +889,27 @@ void resolution_group(Menu& m) {
         constexpr const char* kNpcNames[] = {"0.5x (fewer, faster)", "0.75x (fewer)", "Console (the game's own)", "1.5x", "2x", "3x", "4x"};
         constexpr const char* kNpcVals[] = {"0.5", "0.75", "1", "1.5", "2", "3", "4"};
         ini_combo_row(m, *ini_key("fefw", "npc_distance"), "NPC limit",
-                      "How many townspeople a town shows. The game keeps at most 70 different NPC models loaded, shows them within 80 m and under a "
-                      "draw budget; past those limits townspeople are hidden, even close by, and pop in as you walk. This multiplies all three: above "
-                      "Console fewer pop in, for more memory and CPU work; below it fewer are shown, for less CPU and GPU time. Console = exactly "
-                      "the game's behaviour.",
+                      "Scales the number of townspeople, their visibility distance and the drawing budget. Higher values reduce "
+                      "sudden appearances but use more memory and CPU time. Console keeps the original limits.",
                       kNpcNames, kNpcVals, 7);
         end_rows();
     }
-    // what the chosen sizes mean
-    int ow = 0, oh = 0;
-    const bool wide_next = lower(ini_now(*ini_key("fefw", "ultrawide"))) != "off";
-    output_size(ini_now(*ini_key("fefw", "output")), wide_next, &ow, &oh);
-    const std::string ratio_text = ini_now(*ini_key("fefw", "render_ratio"));
-    const double ratio = render_ratio_is_handheld(ratio_text) ? handheld_render_ratio(oh) : std::atof(ratio_text.c_str());
-    if (ow > 0 && oh > 0) {
-        int rw = ratio > 0 ? 2 * static_cast<int>(std::lround(ow * std::clamp(ratio, 0.25, 1.0) / 2)) : (ow + 1) / 2;
-        int rh = ratio > 0 ? 2 * static_cast<int>(std::lround(oh * std::clamp(ratio, 0.25, 1.0) / 2)) : (oh + 1) / 2;
-        const bool capped = !res_rt_pool_extended() && static_cast<int64_t>(ow) * oh > 2560 * 1440 && (rw > (ow + 1) / 2 || rh > (oh + 1) / 2);
-        if (capped) rw = (ow + 1) / 2, rh = (oh + 1) / 2;
-        ImGui::TextDisabled(tr("Next start: %d x %d rendered into %d x %d%s%s"), rw, rh, ow, oh,
-                            capped ? " (above 1440p the game's render-target pool holds half per side at most)" : "",
-                            wide_next && wide_aspect(ow, oh) ? ", ultrawide" : "");
+    const RenderSize next = res_preview(res_rt_pool_extended());
+    if (next.output_w > 0) {
+        ImGui::TextDisabled(tr("Next start: %d x %d rendered into %d x %d%s%s"), next.render_w, next.render_h, next.output_w, next.output_h,
+                            next.capped ? tr(" (render-target pool limit)") : "",
+                            wide_aspect(next.output_w, next.output_h) && lower(ini_now(*ini_key("fefw", "ultrawide"))) != "off" ? tr(", ultrawide") : "");
+    } else if (next.render_w > 0) {
+        ImGui::TextDisabled(tr("Fixed render size: %d x %d. Console output is 16:9."), next.render_w, next.render_h);
+    }
+    if (next.mismatch && config_get_bool("gfx", "own_renderer", false) && !own::refused_for_good()) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(kOrange, "%s", tr("These aspect ratios differ by over 2%. Game will draw this scene instead of {renderer}."));
+        const IniKey& fixed = *ini_key("fefw", "render");
+        if (!ini_now(fixed).empty())
+            ImGui::TextWrapped("%s", ini_env(fixed) ? tr("Remove NXRT_FEFW_RENDER and restart to use Render scale.")
+                                                   : tr("Choose Clear beside Fixed render size ([fefw] render) to use Render scale."));
+        ImGui::PopTextWrapPos();
     }
     const WideInfo wi = wide_info();
     if (wi.active)
@@ -925,7 +945,7 @@ void dlss5_group(Menu& m) {
     if (begin_rows("dlss5")) {
         ini_combo_row(m, on, "DLSS 5",
                       "NVIDIA's neural rendering: after DLSS, a model adds detail and light to the 3D scene; the HUD and menus are not touched. It changes how the "
-                      "game looks and costs about half the frame rate. NVIDIA has not released it for other games yet, so expect problems.",
+                      "game looks and costs about half the frame rate. Only with the game's own 3D Renderer, not Tessera. NVIDIA has not released it for other games yet, so expect problems.",
                       std::array<const char*, 2>{"Off", "On"}.data(), std::array<const char*, 2>{"0", "1"}.data(), 2);
         if (normalized(on, ini_now(on)) == "1") {
             ini_slider_row(m, *ini_key("dlss", "dlss5_scale"), "DLSS 5 resolution",
@@ -950,42 +970,54 @@ void dlss5_group(Menu& m) {
     ImGui::TextDisabled("%s", tr(nxrt::nvn::backend_dlss5_status()));
 }
 
-void upscaler_group(Menu& m) {
+const char* picture_name(render_status::Picture p) {
+    switch (p) {
+        case render_status::Picture::Native: return "{renderer} renderer";
+        case render_status::Picture::Split: return "Split ({renderer} half)";
+        case render_status::Picture::None: return "No scene";
+        default: return "Game renderer";
+    }
+}
+
+void upscaler_group(Menu& m, const render_status::Snapshot& s) {
     section("Upscaler and frame generation");
     if (begin_rows("ups")) {
         const IniKey& up = *ini_key("dlss", "upscaler");
         ini_combo_row(m, up, "Upscaler",
-                      "What answers the game's DLSS calls. TAAU needs nothing; DLSS needs an RTX GPU and the Streamline DLLs ([upscale] dlss_dll); "
-                      "FSR 3 runs on any GPU with AMD's FidelityFX DLLs (upscalers\\fsr next to the launcher, or [upscale] fsr_dll); "
-                      "XeSS runs on any GPU with DP4a (best on Intel Arc) and needs libxess.dll (upscalers\\xess next to the launcher, or "
-                      "[upscale] xess_dll) and the Visual C++ 2015-2022 runtime. One that cannot run falls back to TAAU and the log names the "
-                      "missing file. TAAU, Bilinear and FSR 3 switch at once. DLSS and XeSS switch at once when the game started with them (DLSS loads "
-                      "before the GPU is set up, XeSS needs the GPU set up for it); otherwise TAAU runs until the next start.",
+                      "TAAU is built in. DLSS needs an RTX GPU. DLSS, FSR 3 and XeSS need their DLLs. If an upscaler is unavailable, "
+                      "TAAU takes over. Restart to enable DLSS or XeSS if it was not ready at launch.",
                       kUpscalerNames, kUpscalerVals, 6);
         const std::string u = lower(ini_now(up));
-        if (!env_locked(up) && !nxrt::nvn::backend_upscaler_ready(u.c_str()))
+        if (!ini_env(up) && !nxrt::nvn::backend_upscaler_ready(u.c_str()))
             ImGui::TextColored(kOrange, "%s", tr("This upscaler was not set up when the game started: TAAU runs until the next start."));
         if (u == "dlss" || u == "auto") {
-            const IniKey& pk = *ini_key("dlss", "preset");
+            IniKey pk = *ini_key("dlss", "preset");
+            pk.def = extras::dlss_preset_word(extras::dlss_preset());
             ini_combo_row(m, pk, "DLSS model",
-                          "The neural network DLSS runs. The transformer models (K, J, L, M) look best and cost the most GPU time, above all on RTX 20 "
-                          "and 30 cards; E and F are the older, lighter models. Default lets the DLSS file decide (K at full render size). A DLSS "
-                          "file that no longer has the chosen model uses its default. Applies at once.",
-                          std::array<const char*, 7>{"Default (the DLSS file decides)", "K (transformer)", "J (transformer)", "L (transformer, 2nd generation)",
+                          "K, J, L and M favour image quality. E and F use less GPU time. Default may select E on RTX 20 and 30 cards. If "
+                          "a model is missing, DLSS uses its default. Changes apply immediately.",
+                          std::array<const char*, 7>{"Default", "K (transformer)", "J (transformer)", "L (transformer, 2nd generation)",
                                                      "M (transformer, 2nd generation, faster)", "E (older model, lightest)", "F (older model)"}.data(),
                           std::array<const char*, 7>{"default", "k", "j", "l", "m", "e", "f"}.data(), 7);
-            if (!env_locked(pk)) nxrt::extras::set_dlss_preset_override(std::max(0, nxrt::extras::dlss_preset_from_word(lower(ini_now(pk)))));
+            const int model = extras::temporal_dlss_effective_preset();
+            const char* source = "controls.ini";
+            if (model && !extras::dlss_preset())
+                source = "[upscale] dlss_preset_auto";
+            else if (config_has(pk.sec, pk.key) && extras::dlss_preset_from_word(lower(ini_now(pk))) >= 0)
+                source = ini_env(pk) ? "NXRT_DLSS_PRESET" : "[dlss] preset";
+            else if (config_has("upscale", "dlss_preset"))
+                source = !std::strcmp(config_source("upscale", "dlss_preset"), "env") ? "NXRT_UPSCALE_DLSS_PRESET" : "[upscale] dlss_preset";
+            const char letter[] = {static_cast<char>('A' + model - 1), 0};
+            ImGui::TextDisabled(tr("DLSS request: %s (%s)"), model ? letter : tr("library default"), source);
         }
         {
             const IniKey& sk = *ini_key("nvn", "shading_rate");
             ini_combo_row(m, sk, "Scene shading rate",
-                          "Shades the 3D scene's surfaces once per 2 or 4 pixels instead of every pixel; edges, the UI, post effects and shadows "
-                          "stay at full resolution. Faster on a GPU-limited picture, with slightly softer surface detail. Changes apply at once, "
-                          "but the first time (ObeliskChamber.ini had no [nvn] shading_rate line when the game started) needs a restart, and the first "
-                          "run after that rebuilds the shader pipelines.",
+                          "Shades surfaces once per 2 or 4 pixels to save GPU time. Detail softens slightly. Edges, menus and shadows "
+                          "stay sharp. First use needs a restart and rebuilds shader pipelines. Later changes apply immediately.",
                           std::array<const char*, 4>{"Off (every pixel)", "2x1 (half, horizontal)", "1x2 (half, vertical)", "2x2 (quarter)"}.data(),
                           std::array<const char*, 4>{"off", "scene:2x1", "scene:1x2", "scene:2x2"}.data(), 4, "Custom rules (set in the ini)");
-            if (!env_locked(sk)) nxrt::nvn::backend_set_shading_rate(lower(ini_now(sk)).c_str());
+            if (!scene_setting_reason(sk.key) && !ini_env(sk)) nxrt::nvn::backend_set_shading_rate(lower(ini_now(sk)).c_str());
         }
         if (u == "fsr3")
             ini_combo_row(m, *ini_key("dlss", "sharpness"), "FSR 3 sharpening", nullptr,
@@ -999,9 +1031,8 @@ void upscaler_group(Menu& m) {
         const IniKey& fg = *ini_key("dlss", "frame_gen");
         {
             row(m, "Frame generation", When::Restart,
-                "One generated frame per rendered frame; the HUD is taken from the real frame. Keep vsync and low latency off. DLSS-G needs "
-                "an RTX 40 or newer GPU, the Streamline DLLs (with the five frame generation adds) and Windows' hardware-accelerated GPU "
-                "scheduling; FSR 3 runs on any GPU and needs amd_fidelityfx_vk.dll v1.1.4 (in upscalers\\fsr next to the launcher).");
+                "Adds one frame per rendered frame. Keep vsync and low latency off. DLSS-G needs RTX 40 or newer, Streamline "
+                "and hardware GPU scheduling. FSR 3 needs amd_fidelityfx_vk.dll v1.1.4.");
             if (!env_locked(fg)) {
                 std::string v = lower(ini_now(fg));
                 if (v == "1") v = "dlss";
@@ -1009,23 +1040,25 @@ void upscaler_group(Menu& m) {
                 int idx = -1;
                 for (int i = 0; i < 3; ++i)
                     if (v == kFgVals[i]) idx = i;
-                if (combo(m, "##fg", &idx, kFgNames, 3, ("Other: " + ini_now(fg)).c_str())) ini_put(m, fg, kFgVals[idx]);
+                if (combo(m, "##fg", &idx, kFgNames, 3, (std::string(tr("Other")) + ": " + ini_now(fg)).c_str())) ini_put(m, fg, kFgVals[idx]);
                 pending_note(ini_pending(m, fg), ini_boot(m, fg));
             }
         }
         end_rows();
     }
-    const char* in_use = nvn::be::dlss_upscaler_in_use();
-    ImGui::TextDisabled(tr("Running: %s; frame generation %s."), in_use ? in_use : "no DLSS call yet",
-                        extras::framegen_vsync_paused() ? "paused: vsync is on and the display is under twice the game's frame rate"
-                        : extras::framegen_running()    ? "on"
-                        : extras::framegen_requested()  ? "asked for, not running (see the log)"
-                                                        : "off");
+    const char* in_use = !s.seen ? tr("no new upscaling")
+                         : s.actual == render_status::Backend::Unknown ? tr("no upscaler")
+                                                                       : tr(render_status::backend_name(s.actual));
+    ImGui::TextDisabled(tr("Running: %s, %s. Frame generation %s."), tr(picture_name(s.picture)), in_use,
+                        extras::framegen_vsync_paused() ? tr("paused: vsync is on and the display is under twice the game's frame rate")
+                        : extras::framegen_running()    ? tr("on")
+                        : extras::framegen_requested()  ? tr("asked for, not running (see the log)")
+                                                        : tr("off"));
     // "found" only when every file the feature needs is there (the log names a missing one)
     ImGui::TextDisabled(tr("Files found: DLSS %s, DLSS-G %s, FSR 3 upscaling %s, FSR 3 frame generation %s, XeSS %s."),
-                        extras::temporal_dlss_available() ? "yes" : "no", extras::streamline_framegen_files() ? "yes" : "no",
-                        extras::temporal_ffx_available() ? "yes" : "no", extras::ffx_fg_files() ? "yes" : "no",
-                        extras::temporal_xess_available() ? "yes" : "no");
+                        extras::temporal_dlss_available() ? tr("yes") : tr("no"), extras::streamline_framegen_files() ? tr("yes") : tr("no"),
+                        extras::temporal_ffx_available() ? tr("yes") : tr("no"), extras::ffx_fg_files() ? tr("yes") : tr("no"),
+                        extras::temporal_xess_available() ? tr("yes") : tr("no"));
     if (extras::framegen_requested() && (m.edit.display.vsync || m.edit.extras.latency.mode != extras::LatencyMode::Off))
         ImGui::TextColored(kOrange, "%s", tr("Frame generation works best with vsync and low latency off (Frame rate tab). With vsync on, the game "
                                              "renders at most half the display's refresh rate."));
@@ -1050,19 +1083,20 @@ void hdr_group(UiHost& host, Menu& m) {
         }
         pending_note(h.format != m.boot.extras.hdr.format, kHdrFormatNames[static_cast<int>(m.boot.extras.hdr.format)]);
         row(m, "Peak brightness", When::Live, "Nits of the brightest highlights; 0 = what the display reports.");
-        if (slider(m, "##pk", &h.peak_nits, 0, 4000, 50, h.peak_nits <= 0 ? "auto" : "%.0f nits")) {
+        if (slider(m, "##pk", &h.peak_nits, 0, 4000, 50, h.peak_nits <= 0 ? tr("auto") : tr("%.0f nits"))) {
             if (h.peak_nits > 0 && h.peak_nits < 200) h.peak_nits = 200;
             apply(host, m);
         }
         row(m, "Paper white", When::Live, "Nits of ordinary white; 0 = Windows' SDR content brightness (203 without it).");
-        if (slider(m, "##pw", &h.paper_white_nits, 0, 500, 10, h.paper_white_nits <= 0 ? "auto" : "%.0f nits")) {
+        if (slider(m, "##pw", &h.paper_white_nits, 0, 500, 10, h.paper_white_nits <= 0 ? tr("auto") : tr("%.0f nits"))) {
             if (h.paper_white_nits > 0 && h.paper_white_nits < 80) h.paper_white_nits = 80;
             apply(host, m);
         }
         row(m, "Highlight boost", When::Live, "0 keeps the SDR look, 1 lets highlights reach the peak, 2 pushes them further.");
         if (slider(m, "##hb", &h.highlight_boost, 0.0, 2.0, 0.1, "%.2f")) apply(host, m);
         // [hdr] gt_tonemap, sdr_gamma: the SDR-extended HDR by moistman7 in fefw-recomp (8c190fc, 27d07ad)
-        row(m, "Highlights to peak", When::Restart, "HDR On and Auto only. Off: the brightest thing on screen (sun, fire, magic) is no brighter than a white menu. On: those highlights go up to your display's peak brightness, while dark and middle tones look the same as before. Native doesn't need it.");
+        row(m, "Highlights to peak", When::Restart, "In HDR On or Auto, let sunlight, fire and magic reach the display's peak brightness. Off limits them to menu "
+            "white. Shadows and mid-tones stay unchanged. Native HDR handles this itself.");
         if (check(m, "##gt", &h.gt_tonemap)) apply(host, m);
         pending_note(h.gt_tonemap != m.boot.extras.hdr.gt_tonemap, m.boot.extras.hdr.gt_tonemap ? "On" : "Off");
         row(m, "Shadow depth", When::Live, "HDR On and Auto only. sRGB curve: dark areas look a little lifted and greyish. 2.2 (TV): dark areas as deep as a Switch shows them on a TV. Bright areas don't change.");
@@ -1076,7 +1110,7 @@ void hdr_group(UiHost& host, Menu& m) {
         }
         // [hdr] ui_nits (by moistman7 in fefw-recomp)
         row(m, "UI brightness", When::Live, "Nits of the white of menus, text and the HUD, apart from the 3D scene; 0 = the same as paper white. Needs Highlights to peak.");
-        if (slider(m, "##ui", &h.ui_nits, 0, 500, 10, h.ui_nits <= 0 ? "same as paper white" : "%.0f nits")) {
+        if (slider(m, "##ui", &h.ui_nits, 0, 500, 10, h.ui_nits <= 0 ? tr("same as paper white") : tr("%.0f nits"))) {
             if (h.ui_nits > 0 && h.ui_nits < 40) h.ui_nits = 40;
             apply(host, m);
         }
@@ -1085,9 +1119,9 @@ void hdr_group(UiHost& host, Menu& m) {
         end_rows();
     }
     const extras::HdrState hs = extras::hdr_state();
-    ImGui::TextDisabled(tr("Now: HDR scene %s, swapchain %s, paper white %.0f, peak %.0f nits; the display reports HDR: %s"), hs.scene_hdr ? "on" : "off",
+    ImGui::TextDisabled(tr("Now: HDR scene %s, swapchain %s, paper white %.0f, peak %.0f nits; the display reports HDR: %s"), hs.scene_hdr ? tr("on") : tr("off"),
                         extras::output_kind_name(hs.output), static_cast<double>(hs.paper_white_nits), static_cast<double>(hs.peak_nits),
-                        hs.display_hdr ? "yes" : "no");
+                        hs.display_hdr ? tr("yes") : tr("no"));
 }
 
 constexpr const char* kAnisoNames[] = {"Game default", "2x", "4x", "8x", "16x"};
@@ -1123,7 +1157,7 @@ void picture_group(UiHost& host, Menu& m) {
                           {"Saturation", "##sa", &c.saturation, 0.0, 2.0, 0.05, "%.2f", "Colour intensity; 0 is grey, 1 the game's own."},
                           {"Black level", "##bl", &c.black, -0.5, 0.25, 0.01, "%.2f", "Below 0 pulls dark tones to black, above 0 lifts them."},
                           {"Gamma", "##gm", &c.gamma, 0.5, 2.0, 0.05, "%.2f", "Mid-tone brightness: above 1 brightens."},
-                          {"Exposure", "##ex", &c.exposure, -2.0, 2.0, 0.1, "%.1f stops", "Brightness of the whole picture in camera stops; bright parts roll off instead of clipping. 0 is the game's own."},
+                          {"Exposure", "##ex", &c.exposure, -2.0, 2.0, 0.1, tr("%.1f stops"), "Brightness of the whole picture in camera stops; bright parts roll off instead of clipping. 0 is the game's own."},
                           {"Shadows", "##sh", &c.shadows, -1.0, 1.0, 0.05, "%.2f", "Above 0 brightens dark tones, below 0 deepens them; black, mid-tones and highlights stay."},
                           {"Highlights", "##hi", &c.highlights, -1.0, 1.0, 0.05, "%.2f", "Above 0 brightens bright tones, below 0 tames them; shadows and mid-tones stay."},
                           {"Highlight colour", "##hs", &c.highlight_saturation, 0.0, 2.0, 0.05, "%.2f", "Below 1 bright tones fade toward white, above 1 they keep more colour."}};
@@ -1157,9 +1191,8 @@ const char* live_tier_name(int percent) {
 }
 
 // Graphics > Live render state (render_status.h): what ran, at which sizes, and whether frame generation really inserts frames. Read only:
-// no row writes anything, and the snapshot is a plain copy taken here (the render thread publishes at most four times a second).
-void live_status_group() {
-    const render_status::Snapshot s = render_status::snapshot();
+// both readouts use the same snapshot, even if a new scene arrives while the page is open.
+void live_status_group(const render_status::Snapshot& s) {
     // The same numbers in the log, once a second, while the page is open: what the rows say can be checked against the render thread's own
     // lines (nvn.dlss: network 2: first evaluation ...) without a screenshot.
     if (nxrt::log_enabled(nxrt::LogLevel::Debug)) {
@@ -1168,37 +1201,46 @@ void live_status_group() {
         if (!last || now - last >= 1000000000ull) {
             last = now;
             NXLOG_D(kTag,
-                    "live render state: seen %d, upscaler %s -> %s (fallback %d)%s%s, render %dx%d -> %dx%d (%d%%), screen %dx%d, "
+                    "live render state: %s (%s), seen %d, upscaler %s -> %s (fallback %d)%s%s, render %dx%d -> %dx%d (%d%%), screen %dx%d, "
                     "frame generation %s (dlss %d, fsr3 %d), pause %s, status %u, %u game frames, %u shown, %u generated (%.1f -> %.1f fps), measured %d",
-                    s.seen ? 1 : 0, render_status::backend_name(s.configured), render_status::backend_name(s.actual), s.fallback ? 1 : 0,
+                    gfx::renderer_text(picture_name(s.picture)), gfx::renderer_text(*s.detail ? s.detail : s.why), s.seen ? 1 : 0,
+                    render_status::backend_name(s.configured), render_status::backend_name(s.actual), s.fallback ? 1 : 0,
                     s.reason[0] ? ", reason: " : "", s.reason, s.render_w, s.render_h, s.output_w, s.output_h, s.percent, s.screen_w, s.screen_h,
                     render_status::framegen_name(s.fg), s.fg_dlss ? 1 : 0, s.fg_ffx ? 1 : 0, render_status::pause_name(s.pause), s.status,
                     s.game_frames, s.shown_frames, s.generated, s.game_fps, s.shown_fps, s.measured ? 1 : 0);
         }
     }
     section("Live render state");
-    if (!s.seen && s.fg == render_status::FrameGen::Unknown) {
+    if (!s.screen_w && !s.seen && s.fg == render_status::FrameGen::Unknown) {
         ImGui::TextDisabled("%s", tr("Nothing has been rendered yet."));
         return;
     }
+    ImGui::Text(tr("Scene: %s"), tr(picture_name(s.picture)));
+    if (*s.why) ImGui::TextWrapped("%s", tr(s.why));
     if (s.seen) {
         // The backend that really ran, and the one the configuration asked for when they differ.
-        if (s.fallback)
+        if (s.actual == render_status::Backend::Unknown)
+            ImGui::TextUnformatted(tr("No upscaler ran on this scene."));
+        else if (s.fallback)
             ImGui::Text(tr("Upscaler: %s -> %s (fell back)"), tr(render_status::backend_name(s.configured)),
                         tr(render_status::backend_name(s.actual)));
         else
             ImGui::Text(tr("Upscaler: %s (%s)"), tr(render_status::backend_name(s.actual)),
                         s.configured == render_status::Backend::Auto ? tr("chosen by Auto") : tr("as configured"));
-        if (s.fallback && s.reason[0]) ImGui::TextWrapped("%s", s.reason);
+        if (s.failed_native != render_status::Backend::Unknown)
+            ImGui::TextWrapped(tr("%s could not run on the {renderer} scene."), tr(render_status::backend_name(s.failed_native)));
+        else if (s.fallback && s.reason[0]) ImGui::TextWrapped("%s", s.reason);
         // The pass's own extents: the input it upscaled and the output it wrote.
-        if (s.output_w > 0)
+        if (s.output_w > 0 && s.actual == render_status::Backend::Unknown)
+            ImGui::Text(tr("Render %d x %d -> %d x %d (%d%%)"), s.render_w, s.render_h, s.output_w, s.output_h, s.percent);
+        else if (s.output_w > 0)
             ImGui::Text(tr("Render %d x %d -> %d x %d (%d%%, %s)"), s.render_w, s.render_h, s.output_w, s.output_h, s.percent,
                         tr(live_tier_name(s.percent)));
         if (s.screen_w > 0 && (s.screen_w != s.output_w || s.screen_h != s.output_h))
             ImGui::Text(tr("Screen %d x %d"), s.screen_w, s.screen_h);
     }
     // Frame generation: the backend, its lifecycle, and the presents it counted in the last window.
-    const char* backend = s.fg_dlss ? "DLSS Frame Generation" : s.fg_ffx ? "FSR 3 frame generation" : tr("none");
+    const char* backend = s.fg_dlss ? tr("DLSS Frame Generation") : s.fg_ffx ? tr("FSR 3 frame generation") : tr("none");
     ImGui::Text(tr("Frame generation: %s (%s)"), tr(render_status::framegen_name(s.fg)), backend);
     if (s.fg == render_status::FrameGen::Paused && s.pause != render_status::Pause::None)
         ImGui::TextWrapped(tr("Why it is paused: %s"), tr(render_status::pause_name(s.pause)));
@@ -1217,9 +1259,10 @@ void live_status_group() {
 
 void graphics_page(UiHost& host, Menu& m) {
     resolution_group(m);
-    upscaler_group(m);
+    const auto live = render_status::live_snapshot();
+    upscaler_group(m, live);
     dlss5_group(m);
-    live_status_group();
+    live_status_group(live);
     hdr_group(host, m);
     picture_group(host, m);
 }
@@ -1229,9 +1272,9 @@ constexpr int kFpsChoices[] = {-1, 0, 30, 60, 72, 90, 120, 144, 165, 240};
 constexpr const char* kLatencyNames[] = {"Off", "Auto", "On", "Boost"};
 
 void fps_name(int v, char* buf, size_t n) {
-    if (v < 0) std::snprintf(buf, n, "Refresh rate");
-    else if (v == 0) std::snprintf(buf, n, "Unlimited");
-    else std::snprintf(buf, n, "%d fps", v);
+    if (v < 0) std::snprintf(buf, n, "%s", tr("Refresh rate"));
+    else if (v == 0) std::snprintf(buf, n, "%s", tr("Unlimited"));
+    else std::snprintf(buf, n, tr("%d fps"), v);
 }
 
 void framerate_page(UiHost& host, Menu& m, const play::LiveStatus& live, gfx::Overlay& ov) {
@@ -1247,10 +1290,10 @@ void framerate_page(UiHost& host, Menu& m, const play::LiveStatus& live, gfx::Ov
             "Frame-rate fixes below keep frame-counted effects at their 30 fps speed.");
         if (!(ini_env(k60) || ini_env(k120) || ini_env(k240))) {
             const auto is_on = [](const IniKey& k) { return normalized(k, ini_now(k)) == "1"; };
-            // [fefw] fps240 (testing) is an ini tweak only: the combo shows "Custom" while it is on, and a choice here turns it off
+            // The testing rate is file-only. Choosing a normal rate clears it.
             int idx = is_on(k240) ? -1 : is_on(k120) ? 2 : is_on(k60) ? 1 : 0;
             constexpr const char* kNames[] = {"30 (the game's own)", "60", "120"};
-            if (combo(m, "##rate", &idx, kNames, 3)) {
+            if (combo(m, "##rate", &idx, kNames, 3, "240 fps (testing)")) {
                 if (is_on(k240)) ini_put(m, k240, "0");
                 if (idx == 2) ini_put(m, k120, "1");
                 else {
@@ -1258,12 +1301,15 @@ void framerate_page(UiHost& host, Menu& m, const play::LiveStatus& live, gfx::Ov
                     if (is_on(k120)) ini_put(m, k120, "0");
                 }
             }
-            if (!ck.fps240) {
-                const int running = ck.fps120 ? 2 : ck.fps60 ? 1 : 0;   // the hooks installed at start
-                pending_note(idx != running, kNames[running]);
-            }
         } else {
-            ImGui::TextDisabled(tr("set by the environment (%s / %s)"), config_env_name("fefw", "fps60").c_str(), config_env_name("fefw", "fps120").c_str());
+            std::string locks;
+            for (const IniKey* key : {&k60, &k120, &k240}) {
+                if (!ini_env(*key)) continue;
+                if (!locks.empty()) locks += " / ";
+                locks += config_env_name(key->sec, key->key);
+            }
+            const char* rate = ck.fps240 ? "240 fps (testing)" : ck.fps120 ? "120 fps" : ck.fps60 ? "60 fps" : "30 fps";
+            ImGui::TextDisabled(tr("%s (set by %s)"), tr(rate), locks.c_str());
         }
         constexpr const char* kSmooth[] = {"Auto (on at 60 and 120)", "On", "Off"};
         constexpr const char* kSmoothVals[] = {"auto", "1", "0"};
@@ -1309,10 +1355,10 @@ void framerate_page(UiHost& host, Menu& m, const play::LiveStatus& live, gfx::Ov
             const int want = ck.fps240 ? 240 : ck.fps120 ? 120 : ck.fps60 ? 60 : 0;      // the gameplay rate the hooks installed at start run at
             const FrameLimiter* l = ov.context().limiter;
             if (want > 0 && d.fps_cap > 0 && d.fps_cap < want)
-                ImGui::TextColored(kOrange, tr("%d fps gameplay raises this limit to %d fps while it is on (the setting itself stays %d)."), want, want, d.fps_cap);
+                ImGui::TextColored(kOrange, tr("Starting the game at %d fps raises this limit to %d fps. The saved limit stays at %d."), want, want, d.fps_cap);
             else if (want > 0 && l && l->target_fps() > 0 && l->target_fps() < want - 1)
                 ImGui::TextColored(kOrange, tr("%d fps gameplay is held to %.0f fps by %s: use a faster display, or turn vsync off and set a limit of %d or more."),
-                                   want, l->target_fps(), d.vsync ? "vsync and the display's refresh rate" : "the display's refresh rate (limit: Refresh rate)", want);
+                                   want, l->target_fps(), d.vsync ? tr("vsync and the display's refresh rate") : tr("the display's refresh rate (limit: Refresh rate)"), want);
         }
         row(m, "Low latency", When::Restart, "NVIDIA Reflex or AMD Anti-Lag 2, whichever the GPU has. Keep it off with frame generation.");
         int lat = static_cast<int>(m.edit.extras.latency.mode);
@@ -1448,9 +1494,9 @@ void keyboard_section(Menu& m) {
 // set what the PC mouse sends it.
 void mouse_section(UiHost& host, Menu& m) {
     section("Mouse");
-    ImGui::TextWrapped("The mouse works as the game's Joy-Con 2 mouse: move it and the game switches to its mouse controls (camera in "
+    ImGui::TextWrapped("%s", tr("The mouse works as the game's Joy-Con 2 mouse: move it and the game switches to its mouse controls (camera in "
                        "bases and dungeons, map cursor in battle, selection in menus); press a key or use the controller and it switches back. "
-                       "The game's own speeds are the (Mouse) rows of its System > Settings; System > Mouse Controls lists every button.");
+                       "The game's own speeds are the (Mouse) rows of its System > Settings; System > Mouse Controls lists every button."));
     play::MouseSettings& ms = m.edit.mouse;
     if (begin_rows("mouse")) {
         constexpr const char* kNames[] = {"Automatic (the last device used)", "Always the mouse", "Off"};
@@ -1473,8 +1519,8 @@ void mouse_section(UiHost& host, Menu& m) {
         const hid::Jc2Stats js = hid::jc2_mouse_stats();
         row(m, "Now", When::Info, nullptr);
         ImGui::AlignTextToFramePadding();
-        if (!mi.valid) ImGui::TextDisabled("the game has not set up its mouse yet");
-        else ImGui::Text("%s (mouse used %llu times)", mi.mode ? "mouse controls" : "buttons", static_cast<unsigned long long>(js.engages));
+        if (!mi.valid) ImGui::TextDisabled("%s", tr("the game has not set up its mouse yet"));
+        else ImGui::Text(tr("%s (mouse used %llu times)"), mi.mode ? tr("mouse controls") : tr("buttons"), static_cast<unsigned long long>(js.engages));
         end_rows();
     }
 }
@@ -1558,7 +1604,7 @@ void controls_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
         end_rows();
     }
     if (live.pads == 0) ImGui::TextDisabled("%s", tr("No controller connected."));
-    else ImGui::TextDisabled(tr("%d connected: %s (rumble %s)"), live.pads, live.pad_name.c_str(), live.pad_rumble ? "yes" : "no");
+    else ImGui::TextDisabled(tr("%d connected: %s (rumble %s)"), live.pads, live.pad_name.c_str(), live.pad_rumble ? tr("yes") : tr("no"));
     haptic_group(host, m);
     mouse_section(host, m);
 
@@ -1604,8 +1650,8 @@ void game_page(UiHost& host, Menu& m) {
     section("Language");
     if (begin_rows("lang")) {
         row(m, "Game language", When::Restart,
-            "The language of the game's text and voices. Automatic uses your Windows display language when the game has it, else English. "
-            "It applies the next time the game starts. [tweaks] language in controls.ini; [system] language in ObeliskChamber.ini wins over it.");
+            "Sets text and voices on restart. Automatic follows Windows, falling back to English. The [system] language in "
+            "ObeliskChamber.ini overrides [tweaks] language in controls.ini.");
         std::string& lang = m.edit.fastboot.language;
         int sel = -1;
         for (int i = 0; i < kLangCount; ++i) {
@@ -1628,7 +1674,7 @@ void game_page(UiHost& host, Menu& m) {
         end_rows();
     }
     section("Files");
-    ImGui::TextDisabled(tr("Game settings: %s"), config_file_path().empty() ? "(none)" : config_file_path().c_str());
+    ImGui::TextDisabled(tr("Game settings: %s"), config_file_path().empty() ? tr("(none)") : config_file_path().c_str());
     ImGui::TextDisabled(tr("Controls and display: %s"), host.settings_path().c_str());
     ImGui::TextDisabled("%s", tr("Every key: runtime/docs/CONFIG.md"));
     section("About");
@@ -1655,11 +1701,21 @@ void exp_set(Menu& m, const ExperimentalFeature& f, bool on) {
     if (ok) {
         NXLOG_I(kTag, "experimental: [%s] %s %s %s (applies on restart)", f.section, f.key, on ? "turned on, written to" : "turned off, removed from",
                 config_file_path().c_str());
-        notify(m, std::string(on ? "Turned on: " : "Turned off: ") + tr(f.title) + "  (applies on restart)");
+        notify(m, std::string(on ? tr("Turned on") : tr("Turned off")) + ": " + tr(f.title) + "  " + tr("(applies on restart)"));
     } else {
         NXLOG_W(kTag, "cannot %s [%s] %s: %s", on ? "write" : "remove", f.section, f.key, err.c_str());
-        notify(m, "Could not save [" + std::string(f.section) + "] " + f.key + ": " + err, true);
+        notify(m, std::string(tr("Could not save")) + " [" + std::string(f.section) + "] " + f.key + ": " + err, true);
     }
+}
+
+// Keep the launcher's full descriptions and test results in the shared catalogue.
+std::string experimental_help(const ExperimentalFeature& f) {
+    const std::string_view key = f.key;
+    if (key == "split_submit_ms") return tr("Splits long GPU batches so work can start sooner when the GPU sets the pace. Results vary by GPU and resolution. See the launcher for measurements.");
+    if (key == "pool") return tr("Keeps game threads off efficiency cores on hybrid CPUs with at least seven other performance cores besides the first. Tested only on an i7-13700K.");
+    if (key == "intel_shaders") return tr("Uses 32-bit math and omits barriers in branches for Intel GPUs. Press Set up in the launcher to translate all shaders again. Untested on Intel Arc and integrated GPUs.");
+    if (key == "astc_gpu_hints") return tr("Shortens GPU texture searches after loading. These textures bypass the cache and must be converted again on each load. Results vary by GPU. See the launcher for measurements.");
+    return std::string(tr(f.help)) + "  " + tr(f.tested);
 }
 
 void experimental_page(Menu& m) {
@@ -1687,7 +1743,7 @@ void experimental_page(Menu& m) {
                 if (!begin_rows(g.id)) break;
                 open = true;
             }
-            const std::string help = std::string(tr(f.help)) + "  " + tr(f.tested);
+            const std::string help = experimental_help(f);
             row(m, f.title, When::Restart, help.c_str());
             ImGui::PushID(static_cast<int>(i));
             const bool on = experimental_on(f);
@@ -1859,7 +1915,7 @@ void cpu_group(Menu& m) {
     }
     if (button(m, "Write the CPU details to the log", "Writes the processor details to ObeliskChamber.log, for a bug report.")) {
         cpu_log(m);
-        notify(m, "CPU details written to the log.");
+        notify(m, tr("CPU details written to the log."));
     }
 }
 
@@ -1879,7 +1935,7 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
         const float p99 = n ? sorted[std::min(n - 1, static_cast<size_t>(static_cast<double>(n) * 0.99))] : 0.f;
         const float avg = n ? sum / static_cast<float>(n) : 0.f;
         char overlay[128];
-        std::snprintf(overlay, sizeof overlay, "avg %.2f ms (%.1f fps)  99%% %.1f ms  worst %.1f ms", avg, avg > 0 ? 1000.0 / avg : 0.0, p99, mx);
+        std::snprintf(overlay, sizeof overlay, tr("avg %.2f ms (%.1f fps)  99%% %.1f ms  worst %.1f ms"), avg, avg > 0 ? 1000.0 / avg : 0.0, p99, mx);
         const float top = std::max(34.f, std::ceil(mx / 8.33f) * 8.33f);
         ImGui::PlotLines("##ft", ft, static_cast<int>(n), 0, overlay, 0.f, top, ImVec2(-FLT_MIN, px(110)));
         ImGui::TextDisabled(tr("The last %d presented frames; the scale tops out at %.0f ms (16.7 ms = 60 fps, 33.3 ms = 30 fps)."), static_cast<int>(n),
@@ -1889,15 +1945,15 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
     section("Where the frame goes (ms per presented frame, last half second)");
     sample_timings(m, r);
     if (ImGui::BeginTable("phases", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerV)) {
-        ImGui::TableSetupColumn("Phase", ImGuiTableColumnFlags_WidthStretch, 0.62f);
-        ImGui::TableSetupColumn("ms / frame", ImGuiTableColumnFlags_WidthStretch, 0.19f);
-        ImGui::TableSetupColumn("share of the frame", ImGuiTableColumnFlags_WidthStretch, 0.19f);
+        ImGui::TableSetupColumn(tr("Phase"), ImGuiTableColumnFlags_WidthStretch, 0.62f);
+        ImGui::TableSetupColumn(tr("ms / frame"), ImGuiTableColumnFlags_WidthStretch, 0.19f);
+        ImGui::TableSetupColumn(tr("share of the frame"), ImGuiTableColumnFlags_WidthStretch, 0.19f);
         ImGui::TableHeadersRow();
         for (const PhaseRow& p : kPhases) {
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             if (p.depth) ImGui::Indent(px(18));
-            ImGui::TextUnformatted(p.name);
+            ImGui::TextUnformatted(tr(p.name));
             if (p.depth) ImGui::Unindent(px(18));
             ImGui::TableSetColumnIndex(1);
             ImGui::Text("%.2f", m.phase_ms[p.phase]);
@@ -1923,7 +1979,7 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
     if (const int left = gfx::shader_backlog(); left > 0) ImGui::TextColored(kOrange, tr("Preparing shaders: %d left"), left);
     if (button(m, "Write the last 30 s of frame times to the log", "Writes the frame times of the last 30 seconds to ObeliskChamber.log, for a bug report about stutter.")) {
         NXLOG_I(kTag, "frame times (F1 menu):\n%s", frame_times_summary(30.0).c_str());
-        notify(m, "Frame time summary written to the log.");
+        notify(m, tr("Frame time summary written to the log."));
     }
 
     cpu_group(m);
@@ -1935,7 +1991,7 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
                     ck.display, static_cast<double>(ck.step));
     else
         ImGui::TextDisabled("%s", tr("Not running yet (title or loading)."));
-    ImGui::TextDisabled(tr("Hooks at start: fps60 %s, fps120 %s, smooth step %s"), ck.fps60 ? "on" : "off", ck.fps120 ? "on" : "off", ck.smooth ? "on" : "off");
+    ImGui::TextDisabled(tr("Hooks at start: fps60 %s, fps120 %s, smooth step %s"), ck.fps60 ? tr("on") : tr("off"), ck.fps120 ? tr("on") : tr("off"), ck.smooth ? tr("on") : tr("off"));
 
     section("Ultrawide");
     const WideInfo wi = wide_info();
@@ -1955,7 +2011,7 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
         row(m, "Game clock log", When::Live, "A log line with the game clock's speed every this many seconds ([fefw] clock_log); 0 is off.");
         if (!env_locked(clk)) {
             int period = ck.period_s;
-            if (islider(m, "##clk", &period, 0, 60, 5, period ? "every %d s" : "off")) {
+            if (islider(m, "##clk", &period, 0, 60, 5, period ? tr("every %d s") : tr("off"))) {
                 set_clock_log(period);
                 ini_put(m, clk, std::to_string(period));
             }
@@ -1985,7 +2041,7 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
             m.edit.extras.latency.log_timings = lt;
             apply(host, m);
         }
-        pending_note(lt != m.boot.extras.latency.log_timings, m.boot.extras.latency.log_timings ? "on" : "off");
+        pending_note(lt != m.boot.extras.latency.log_timings, m.boot.extras.latency.log_timings ? tr("on") : tr("off"));
         end_rows();
     }
     ImGui::TextDisabled(tr("Log: %llu errors, %llu warnings so far"), static_cast<unsigned long long>(log_count(LogLevel::Error)),
@@ -1995,7 +2051,7 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
 // ---- what waits for a restart -----------------------------------------------------------------------------------------------------------
 std::string pending_list(Menu& m) {
     std::string s;
-    auto add = [&](const char* what) { s += (s.empty() ? "" : ", ") + std::string(what); };
+    auto add = [&](const char* what) { s += (s.empty() ? "" : ", ") + std::string(tr(what)); };
     for (const IniKey& k : kIni)
         if (ini_pending(m, k)) add(k.label);
     const play::Settings& e = m.edit;
@@ -2078,18 +2134,82 @@ bool quit_prompt(gfx::Overlay& ov, bool opened) {
 
 }  // namespace
 
+static bool menu_footer(play::UiHost& host, Menu& m, float help_h) {
+    // Draw help without extending the window's content bounds. Long translations must not move the page or the buttons.
+    ImGui::Separator();
+    const auto& style = ImGui::GetStyle();
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float button_y = ImGui::GetWindowHeight() - style.WindowPadding.y - ImGui::GetFrameHeight();
+    ImGui::SetCursorPosY(button_y);
+    const ImVec2 bottom = ImGui::GetCursorScreenPos();
+    const char* help = m.help.empty() ? tr("Changes apply at once and are saved. Rows marked restart apply when the game starts again.") : tr(m.help.c_str());
+    auto* draw = ImGui::GetWindowDrawList();
+    draw->PushClipRect(start, ImVec2(start.x + width, std::min(start.y + help_h, bottom.y)), true);
+    draw->AddText(nullptr, 0.f, start, ImGui::GetColorU32(m.help.empty() ? ImGuiCol_TextDisabled : ImGuiCol_Text), help, nullptr, width);
+    draw->PopClipRect();
+
+    const char* close = tr("Close");
+    const float bw = ImGui::CalcTextSize(close).x + ImGui::GetStyle().FramePadding.x * 6;
+    // Quit game (#72): the same exit as the window's close button (settings saved, caches flushed, exit code 0). Two clicks, so a
+    // slip on the way to Close does not end the session.
+    static double quit_armed_until = 0;
+    const bool quit_armed = ImGui::GetTime() < quit_armed_until;
+    const char* quit_ask = tr("Click again to quit");
+    const char* quit_idle = tr("Quit game");
+    const float qw = std::max(ImGui::CalcTextSize(quit_ask).x, ImGui::CalcTextSize(quit_idle).x) + ImGui::GetStyle().FramePadding.x * 6;
+    const float quit_x = ImGui::GetWindowWidth() - style.WindowPadding.x - bw - style.ItemSpacing.x - qw;
+    ImGui::PushClipRect(bottom, ImVec2(ImGui::GetWindowPos().x + quit_x - style.ItemSpacing.x, bottom.y + ImGui::GetFrameHeight()), true);
+    const std::string waits = pending_list(m);
+    if (!m.notice.empty() && ImGui::GetTime() < m.notice_until) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(m.notice_err ? kRed : kGreen, "%s", m.notice.c_str());
+    } else if (!waits.empty()) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(kOrange, tr("Restart the game to apply: %s"), waits.c_str());
+    } else {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled(tr("Saved to %s and %s"), config_file_path().c_str(), host.settings_path().c_str());
+    }
+    ImGui::PopClipRect();
+    ImGui::SameLine(quit_x);
+    const std::string quit_label = std::string(quit_armed ? quit_ask : quit_idle) + "###fefw_quit";
+    if (ImGui::Button(quit_label.c_str(), ImVec2(qw, 0))) {
+        if (quit_armed) play::exit_process(0, "pass", "quit from the F1 menu");
+        quit_armed_until = ImGui::GetTime() + 4.0;
+    }
+    ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - bw);
+    return ImGui::Button(close, ImVec2(bw, 0));
+}
+
+void draw_footer_for_tests(const char* help, const char* notice) {
+    Menu state;
+    state.help = help;
+    notify(state, notice);
+    menu_footer(*play::ui_host(), state, ImGui::GetTextLineHeightWithSpacing() * 2.2f);
+}
+
 void menu_ask_quit() { g_quit_asked_ms.store(now_ms(), std::memory_order_release); }
+
+void draw_upscaler_for_tests() { upscaler_group(menu(), render_status::live_snapshot()); }
+
+// Either menu can edit a restart-only setting before the other has opened.
+void menu_remember_start(play::UiHost& host) {
+    static const bool loaded = [&host] {
+        Menu& m = menu();
+        m.boot = host.settings();
+        for (const IniKey& k : kIni) ini_boot(m, k);
+        return true;
+    }();
+    (void)loaded;
+}
 
 // ---- the window -------------------------------------------------------------------------------------------------------------------------
 void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
     static bool i18n_once = [] { nxrt::gfx::menu_i18n_init(); return true; }();
     (void)i18n_once;
+    menu_remember_start(host);
     Menu& m = menu();
-    if (!m.loaded) {
-        m.boot = host.settings();
-        for (const IniKey& k : kIni) ini_boot(m, k);
-        m.loaded = true;
-    }
 
     const int frame = ImGui::GetFrameCount();
     const bool opened = frame != m.last_frame + 1;
@@ -2193,41 +2313,7 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
             ImGui::EndTabBar();
         }
 
-        // bottom: the row's description, the notice or what waits for a restart, Close
-        ImGui::Separator();
-        ImGui::PushTextWrapPos(0.f);
-        if (!m.help.empty()) ImGui::TextUnformatted(tr(m.help.c_str()));
-        else ImGui::TextDisabled("%s", tr("Changes apply at once and are saved. Rows marked restart apply when the game starts again."));
-        ImGui::PopTextWrapPos();
-        ImGui::SetCursorPosY(ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - ImGui::GetFrameHeight());
-        const std::string waits = pending_list(m);
-        if (!m.notice.empty() && ImGui::GetTime() < m.notice_until) {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(m.notice_err ? kRed : kGreen, "%s", m.notice.c_str());
-        } else if (!waits.empty()) {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(kOrange, tr("Restart the game to apply: %s"), waits.c_str());
-        } else {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled(tr("Saved to %s and %s"), config_file_path().c_str(), host.settings_path().c_str());
-        }
-        const char* close = tr("Close");
-        const float bw = ImGui::CalcTextSize(close).x + ImGui::GetStyle().FramePadding.x * 6;
-        // Quit game (#72): the same exit as the window's close button (settings saved, caches flushed, exit code 0). Two clicks, so a
-        // slip on the way to Close does not end the session.
-        static double quit_armed_until = 0;
-        const bool quit_armed = ImGui::GetTime() < quit_armed_until;
-        const char* quit_ask = tr("Click again to quit");
-        const char* quit_idle = tr("Quit game");
-        const float qw = std::max(ImGui::CalcTextSize(quit_ask).x, ImGui::CalcTextSize(quit_idle).x) + ImGui::GetStyle().FramePadding.x * 6;
-        ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - bw - ImGui::GetStyle().ItemSpacing.x - qw);
-        const std::string quit_label = std::string(quit_armed ? quit_ask : quit_idle) + "###fefw_quit";
-        if (ImGui::Button(quit_label.c_str(), ImVec2(qw, 0))) {
-            if (quit_armed) play::exit_process(0, "pass", "quit from the F1 menu");
-            quit_armed_until = ImGui::GetTime() + 4.0;
-        }
-        ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - bw);
-        if (ImGui::Button(close, ImVec2(bw, 0))) ov.request_hide();
+        if (menu_footer(host, m, help_h)) ov.request_hide();
     }
     ImGui::End();
     ImGui::PopStyleVar(4);

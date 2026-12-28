@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "nxrt/gfx.h"
@@ -280,6 +281,43 @@ NXTEST(buffers_and_one_shot_submit_round_trip) {
     CHECK_EQ(dev->validation_stats().errors, 0ull);
 }
 
+// [diag] refuse_own_picture: only the named picture, from the first time it is asked for, for as long as set, and once.
+NXTEST(one_picture_is_refused_for_a_while) {
+    const auto asked = [](Device& dev, const char* name) {
+        ImageDesc id;
+        id.width = id.height = 16;
+        id.format = VK_FORMAT_R8G8B8A8_UNORM;
+        id.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        id.name = name;
+        Image img;
+        const uint64_t before = dev.memory_refusals();
+        const VkResult r = dev.create_image(id, &img);
+        CHECK_EQ(dev.memory_refusals() - before, r == VK_SUCCESS ? 0u : 1u);
+        CHECK(r == VK_SUCCESS ? static_cast<bool>(img) : r == VK_ERROR_OUT_OF_DEVICE_MEMORY && !img);
+        dev.destroy_image(img);
+        return r == VK_SUCCESS;
+    };
+    const EnvOverride seconds("NXRT_DIAG_REFUSE_OWN_PICTURE_SECONDS", "0.5");
+    {
+        const EnvOverride name("NXRT_DIAG_REFUSE_OWN_PICTURE", "own bloom");
+        auto dev = make_device();
+        REQUIRE(dev);
+        CHECK(asked(*dev, "own soft glow") && asked(*dev, nullptr));
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));   // the time runs from the first refusal, not from the start
+        CHECK(!asked(*dev, "own bloom"));
+        CHECK(asked(*dev, "own soft glow"));
+        CHECK(!asked(*dev, "own bloom"));
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        for (int i = 0; i < 3; ++i) CHECK(asked(*dev, "own bloom"));
+    }
+    for (const char* none : {"", "bloom"}) {                           // off, and a name that is none of ours
+        const EnvOverride name("NXRT_DIAG_REFUSE_OWN_PICTURE", none);
+        auto dev = make_device();
+        REQUIRE(dev);
+        CHECK(asked(*dev, "own bloom") && asked(*dev, "bloom"));
+    }
+}
+
 NXTEST(create_and_destroy_many_images_does_not_leak) {
     auto dev = make_device();
     REQUIRE(dev != nullptr);
@@ -336,6 +374,17 @@ NXTEST(image_creation_times_bc7_area_load) {
         if (ms[i] > 1.0) std::printf(" #%zu %.1f", i, ms[i]);
     std::printf("\n");
     for (Image& img : imgs) dev->destroy_image(img);
+}
+
+// NVIDIA's driver can end the program when several threads make a device's first pipelines. The first one is made alone, whatever comes later.
+NXTEST(first_pipeline_is_made_with_the_device) {
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t before = first_pipelines_for_test;
+        auto dev = make_device();
+        REQUIRE(dev != nullptr);
+        CHECK_EQ(first_pipelines_for_test - before, dev->properties().vendorID == 0x10DE ? 1u : 0u);
+        CHECK_EQ(dev->validation_stats().errors, 0ull);
+    }
 }
 
 NXTEST(repeated_device_create_and_destroy) {

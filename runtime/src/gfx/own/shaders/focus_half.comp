@@ -1,0 +1,38 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The focus blur's second step (own_focus.h): the picture at half its size, with how soft each point of it is.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D u_picture;
+layout(set = 0, binding = 1) uniform sampler2D u_soft;     // focus_soft.comp's, as large as the scene
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D o_half;
+layout(std430, set = 0, binding = 3) readonly buffer Exposure { float exposure; } measured;
+#define OWN_LIST 4
+#include "focus_list.glsl"
+layout(push_constant) uniform Push {
+    vec2 texel, limit;                                     // limit: the last place whose four neighbours all hold a picture
+    float exposure, measured;
+    uint whole;                                            // not only the list's squares: smaller pictures are made of it
+} pc;
+const float kMost = 64000.0;
+vec4 number(vec4 v) { return min(mix(v, vec4(0.0), isnan(v)), vec4(kMost)); }   // one bad pixel would spread
+float softness(vec2 uv) { return textureLod(u_soft, uv, 0.0).r; }
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (pc.whole == 0u) {
+        if (!square(at)) return;
+        at = at * 8 + ivec2(gl_LocalInvocationID.xy);
+    }
+    vec2 uv = min((vec2(at) + 0.5) * pc.texel, pc.limit), side = 0.25 * pc.texel;
+    vec4 soft = vec4(softness(uv + vec2(-side.x, side.y)), softness(uv + side), softness(uv + vec2(side.x, -side.y)), softness(uv - side));   // in textureGather's order
+    float low = min(min(soft.x, soft.y), min(soft.z, soft.w)), high = max(max(soft.x, soft.y), max(soft.z, soft.w));
+    vec4 r = number(textureGather(u_picture, uv, 0)), g = number(textureGather(u_picture, uv, 1)), bl = number(textureGather(u_picture, uv, 2));
+    vec4 top = max(max(r, max(g, bl)), vec4(0.0));         // a channel below 0 is a colour outside these primaries (clean.glsl)
+    r = max(r, -top);
+    g = max(g, -top);
+    bl = max(bl, -top);
+    // Soft points count more than sharp ones, so that a sharp thing does not glow around its edge, and very bright ones less, so that they do not flicker.
+    float exposure = pc.exposure * (pc.measured != 0.0 ? measured.exposure : 1.0);
+    vec4 weight = (abs(soft) + 0.02) / (1.0 + exposure * top);
+    weight /= max(dot(weight, vec4(1.0)), 1e-9);
+    imageStore(o_half, at, vec4(dot(r, weight), dot(g, weight), dot(bl, weight), high > -low ? high : low));
+}

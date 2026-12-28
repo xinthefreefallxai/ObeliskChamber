@@ -13,6 +13,9 @@
 extern "C" {
 extern const struct NxModule nxmod_main, nxmod_sdk, nxmod_subsdk0, nxmod_subsdk1, nxmod_subsdk2, nxmod_rtld;
 extern const uint32_t nxmod_main_abi, nxmod_sdk_abi, nxmod_subsdk0_abi, nxmod_subsdk1_abi, nxmod_subsdk2_abi, nxmod_rtld_abi;
+#ifdef FEFW_RENDERER_RECORD
+extern const FefwRendererHooks FEFW_RENDERER_RECORD;
+#endif
 }
 
 #ifdef FEFW_PGO_GEN
@@ -34,11 +37,20 @@ int main(int argc, char** argv) {
     CloseHandle(CreateThread(nullptr, 0, pgo_writer, nullptr, 0, nullptr));
 #endif
     static const FefwRtModules mods = {
+#ifdef FEFW_RENDERER_RECORD
         sizeof(FefwRtModules), FEFW_RT_API,
+#else
+        offsetof(FefwRtModules, renderer_hooks), FEFW_RT_API,
+#endif
         &nxmod_rtld, &nxmod_main, &nxmod_sdk, &nxmod_subsdk0, &nxmod_subsdk1, &nxmod_subsdk2,
         &nxmod_rtld_abi, &nxmod_main_abi, &nxmod_sdk_abi, &nxmod_subsdk0_abi, &nxmod_subsdk1_abi, &nxmod_subsdk2_abi,
         FEFW_CPU_NEEDS,
         fefw_build::kMainBuild,
+#ifdef FEFW_RENDERER_RECORD
+        &FEFW_RENDERER_RECORD,
+#else
+        nullptr,
+#endif
     };
     return fefw_rt_main(argc, argv, &mods);
 }

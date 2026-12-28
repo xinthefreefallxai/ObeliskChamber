@@ -6,6 +6,8 @@ fncheck_record/
 *.fnc
 build/
 shader_cache/
+# [gfx] own_mark_key: pictures of the game
+marks/
 bc7_cache/
 *.nso
 *.nro
@@ -32,6 +34,7 @@ romfs/
 ObeliskChamber.ini
 controls.ini
 pipeline_cache.bin
+own_pipeline_cache.bin
 pipeline_keys.bin
 save/
 # tool output

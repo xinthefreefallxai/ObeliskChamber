@@ -21,9 +21,20 @@ jobs:
         run: python3 tools/ci/check_exports.py --clang clang++
       - name: test runner self-tests (A/B statistics, route and reference screenshot checks; no game needed)
         run: python3 -I tools/test/test_testlib.py
+      - name: renderer hooks in lifted functions and mod continuations
+        run: python3 -I recomp/tests/renderer_hooks_test.py
+      - name: release renderer record and mod swaps
+        run: python3 -I game-build/release/tests/mod_swap_test.py clang++
       # Claude Code sessions start from docs/CODEMAP.md instead of searching the tree, so a stale map sends them to the wrong files.
       - name: docs/CODEMAP.md is current (else run python tools/dev/codemap.py and commit it)
         run: python3 -I tools/dev/codemap.py --check
+      - name: our renderer's compiled shaders belong to their sources (else run python runtime/scripts/gen_own_shaders.py and commit shaders/spv)
+        run: python3 -I runtime/scripts/gen_own_shaders.py --check
+      - name: nxrt::os on Linux (runtime/src/os/posix; the only part of the native Linux port that master builds)
+        run: |
+          cmake -S runtime/tests/os -B build/os-tests -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build/os-tests -j "$(nproc)"
+          ctest --test-dir build/os-tests --output-on-failure
 
   fefw_rt:
     runs-on: windows-latest
@@ -217,5 +228,9 @@ jobs:
           rem pipe). Empty: none.
           rem gfx_pacing, gfx_limiter: they time frames against the wall clock, and a shared 4-vCPU runner pauses for a few ms now and
           rem then (one late frame failed each on PR 410's runs, which pass on the PCs). They run on the desktop and laptop, not here.
-          set "EXCLUDE=^(gfx_pacing|gfx_limiter)$"
+          rem gfx_own_ effects, lighting, marks, materials, pipelines, renderer, smooth, stages, takeover: they draw whole pictures of the
+          rem port's own renderer. On the software driver the first pictures of a test take over a second, so the runtime skips them and the
+          rem test sees an empty picture; most of these groups also run past their 15 minutes. They run on the PCs; the other gfx_own_ groups
+          rem run here.
+          set "EXCLUDE=^(gfx_pacing|gfx_limiter|gfx_own_(effects|lighting|marks|materials|pipelines|renderer|smooth|stages|takeover))$"
           if defined EXCLUDE (ctest --test-dir runtime\build\release --output-on-failure -E "%EXCLUDE%") else (ctest --test-dir runtime\build\release --output-on-failure)

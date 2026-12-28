@@ -66,6 +66,10 @@ pub struct ModEntry {
     pub dlls: u32,
     /// exefs/ .sites files (code hooks Set up lifts).
     pub sites: u32,
+    /// Why the last Set up left the mod's code patches out (its record, exefs_mods.txt).
+    pub left_out: Option<String>,
+    /// Why Set up leaves the mod's hooks out (setup.rs mod_sites, judged now against the main of the last Set up).
+    pub hooks_left_out: Option<String>,
     pub romfs_files: u64,
     pub bytes: u64,
     /// Installed from the Browse tab (source.json): the GameBanana mod, its page, and the date of the version installed.
@@ -97,7 +101,7 @@ pub struct Snapshot {
     /// `[mods] exefs_order` as Set up reads it: `case_sensitive` (name bytes) or `ignore_case` (name ignoring case, the default); the
     /// values from before, `eden` and `lower`, read as those two.
     pub exefs_order: String,
-    /// Folders left over from a reorder that did not finish, given their names back when the page was read.
+    /// Folders left over from a reorder or an install over a mod that did not finish, given their names back when the page was read.
     pub recovered: u32,
     /// What became of the code mods the last time the game ran (ObeliskChamber_mods.json), if it ran with any.
     pub last_run: Option<LastRun>,
@@ -496,6 +500,31 @@ fn discover(root: &Path) -> Vec<Found> {
     out
 }
 
+/// The mods with an exefs/ folder as Set up counts them for hook sites (fefw_build.py find_mod_dirs with include_off): (folder below
+/// mods/, path), switched-off ones too, a DLC's mods not (their exefs/ is not used).
+pub(crate) fn code_mod_dirs(root: &Path) -> Vec<(String, PathBuf)> {
+    discover(root).into_iter().filter(|f| f.dir.join("exefs").is_dir() && !for_a_dlc(&f.folder)).map(|f| (f.folder, f.dir)).collect()
+}
+
+/// Whether the mod changes a DLC's files (it is in that DLC's title folder).
+fn for_a_dlc(folder: &str) -> bool {
+    folder.split('/').any(|s| is_hex_id(s) && u64::from_str_radix(s, 16).is_ok_and(crate::setup::is_dlc_id))
+}
+
+/// The reasons Set up left mods' code patches out, from its record of the last run (<game>/exefs/exefs_mods.txt, fefw_build.py
+/// write_exefs_record): mod folder -> why.
+fn patches_left_out(game_dir: &Path) -> HashMap<String, String> {
+    let text = fs::read(game_dir.join("exefs").join("exefs_mods.txt")).unwrap_or_default();
+    String::from_utf8_lossy(&text)
+        .lines()
+        .filter_map(|l| {
+            let mut t = l.splitn(3, '\t');
+            (t.next()? == "left out").then_some(())?;
+            Some((t.next()?.to_string(), t.next().unwrap_or("").trim().to_string()))
+        })
+        .collect()
+}
+
 /// A folder left as `.oc-reorder-N-<name>` by a reorder that stopped half way gets its name back (or `<name> (2)` if taken).
 fn recover_reorder(root: &Path) -> u32 {
     let mut n = 0;
@@ -527,7 +556,7 @@ pub fn mods_root(game_dir: &Path) -> PathBuf {
 pub fn list(game_dir: &Path) -> Snapshot {
     let root = mods_root(game_dir);
     let _g = write_lock();
-    let recovered = recover_reorder(&root);
+    let recovered = recover_reorder(&root) + crate::mod_install::recover_old(&root);
     // compared exactly, as fs.cpp does (anything but "last" is first)
     let priority = match game_setting(game_dir, "fs", "mod_priority") {
         Some(ref s) if s == "last" => "last",
@@ -536,13 +565,15 @@ pub fn list(game_dir: &Path) -> Snapshot {
     let exact_case = game_setting(game_dir, "fs", "mod_name_case").map(|s| s.eq_ignore_ascii_case("exact")).unwrap_or(false);
     let exefs_order = if game_setting(game_dir, "mods", "exefs_order").is_some_and(|s| s.eq_ignore_ascii_case("case_sensitive") || s.eq_ignore_ascii_case("eden")) { "case_sensitive" } else { "ignore_case" };
     let dll_mods = game_setting(game_dir, "fs", "dll_mods").map(|s| !matches!(s.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")).unwrap_or(true);
+    let left_out = patches_left_out(game_dir);
+    let hooks_left: HashMap<String, String> = crate::setup::hooks_left_out(game_dir, &root).into_iter().collect();
     let mut mods = Vec::new();
     let mut romfs_of: Vec<Vec<String>> = Vec::new();
     for f in discover(&root) {
         let manifest: Manifest = fs::read(f.dir.join("mod.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let (romfs_on, exefs_on) = read_state(&f.dir);
         // a DLC's mods change that DLC's files, not the game's: they never clash with the game's mods here
-        let for_dlc = f.folder.split('/').any(|s| is_hex_id(s) && u64::from_str_radix(s, 16).is_ok_and(crate::setup::is_dlc_id));
+        let for_dlc = for_a_dlc(&f.folder);
         // romfslite/ and romfs_ext/ are data parts too (common.cpp find_mods), switched with romfs in mod.ini
         let has_romfs = ["romfs", "romfslite", "romfs_ext"].iter().any(|p| f.dir.join(p).is_dir());
         let has_exefs = f.dir.join("exefs").is_dir();
@@ -581,6 +612,8 @@ pub fn list(game_dir: &Path) -> Snapshot {
             patches,
             dlls,
             sites,
+            left_out: if has_exefs { left_out.get(&f.folder).cloned() } else { None },
+            hooks_left_out: hooks_left.get(&f.folder).cloned(),
             romfs_files,
             bytes,
             gamebanana_id: source.get("gamebanana_id").and_then(|v| v.as_str()).map(String::from),
@@ -924,6 +957,28 @@ mod tests {
         let s = list(&g);
         assert_eq!(s.mods[0].folder, "01-Zed");
         assert!(s.clashes.iter().all(|c| c.winner == "01-Zed"));
+        let _ = fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn left_out_reasons_come_from_set_ups_record_and_the_hook_rule() {
+        let g = std::env::temp_dir().join(format!("oc-mods-test-left-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&g);
+        for m in ["Pack/A", "B", "C"] {
+            fs::create_dir_all(g.join("mods").join(m).join("exefs")).unwrap();
+        }
+        fs::write(g.join("mods/Pack/A/exefs/a.ips"), b"x").unwrap();
+        fs::write(g.join("mods/B/exefs/b.ips"), b"x").unwrap();
+        fs::write(g.join("mods/C/exefs/c.sites"), b"inline 0x7100000000\n").unwrap();
+        assert!(list(&g).mods.iter().all(|m| m.left_out.is_none() && m.hooks_left_out.is_none()), "nothing before the first Set up");
+        fs::create_dir_all(g.join("exefs")).unwrap();
+        fs::write(g.join("exefs/exefs_mods.txt"), "# written by Set up\napplied\tB\tleft out\nleft out\tPack/A\ta.ips is cut short\nleft out\tGone\tx\n").unwrap();
+        fs::write(g.join("exefs/main"), [0u8; 0x60]).unwrap();
+        let s = list(&g);
+        let of = |f: &str| s.mods.iter().find(|m| m.folder == f).unwrap();
+        assert_eq!(of("Pack/A").left_out.as_deref(), Some("a.ips is cut short"));
+        assert!(of("B").left_out.is_none() && of("B").hooks_left_out.is_none());
+        assert!(of("C").hooks_left_out.as_deref().unwrap().contains("has no @nsobid line"));
         let _ = fs::remove_dir_all(&g);
     }
 

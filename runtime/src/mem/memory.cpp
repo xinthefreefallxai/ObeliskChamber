@@ -7,6 +7,7 @@
 #include "nxrt/game.h"
 #include "nxrt/memory.h"
 
+#include "nxrt/atomic_read.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
@@ -61,6 +62,95 @@ struct Fixed {
 };
 std::mutex g_fixed_mu;
 std::map<uint64_t, Fixed> g_fixed;
+
+// VirtualQuery walks the rest of a contiguous image region even for an
+// eight-byte import. The loader already gives each run its final protection.
+// Cache only the resulting page permissions, never image contents. Limit
+// publication to the main image and the SDK's first 32 MiB (math tables).
+// The SDK reservation can be smaller. Other modules and the rest of the
+// address space still use the OS query.
+// Changes to image accessibility must go through the fixed mapping APIs.
+static_assert((kRemoteBase - kMainBase) % (64 * kPage) == 0);
+std::atomic<uint64_t> g_readable_image[(kRemoteBase - kMainBase) / kPage / 64]{};
+constexpr uint64_t kSdkLimit = kSdkBase + 32 * 1024 * 1024;
+static_assert(kSdkLimit <= kHeapBase);
+std::atomic<uint64_t> g_readable_sdk[(kSdkLimit - kSdkBase) / kPage / 64]{};
+std::mutex g_image_mu;
+uint64_t g_image_end = kMainBase; // g_image_mu
+uint64_t g_sdk_end = kSdkBase;    // g_image_mu
+
+// The main stack has a separate proof from nx_small_chunk. Publish both
+// bounds together, in pages relative to the kernel reservation.
+struct StackPages { uint32_t first, end; };
+static_assert(kKernelSize / kPage <= UINT32_MAX);
+std::atomic<StackPages> g_main_stack{};
+static_assert(kStackSize % (64 * kPage) == 0);
+std::atomic<uint64_t> g_stack_rw[kStackSize / kPage / 64]{};
+
+// Serialize changes to the image and stack reservations. Clear old
+// proofs before any OS call, including calls that can fail partway through.
+// A reader observes a snapshot, as with is_mapped. It does not pin pages.
+struct ImageChange {
+    uint64_t first{}, end{};
+
+    void invalidate(std::atomic<uint64_t>* pages, uint64_t base, uint64_t limit, uint64_t lo, uint64_t hi) {
+        if (hi <= base || lo >= limit) return;
+        first = (std::max(lo, base) - base) / kPage;
+        end = (std::min(hi, limit) - base) / kPage;
+        for (auto p = first; p < end; ++p)
+            pages[p / 64].fetch_and(~(uint64_t{1} << (p % 64)), std::memory_order_release);
+    }
+    void publish(std::atomic<uint64_t>* pages) const {
+        for (auto p = first; p < end; ++p)
+            pages[p / 64].fetch_or(uint64_t{1} << (p % 64), std::memory_order_release);
+    }
+};
+
+struct FixedChange {
+    std::unique_lock<std::mutex> lock{g_image_mu, std::defer_lock};
+    ImageChange mainImage, sdkImage;
+    uint64_t stackFirst{}, stackEnd{};
+
+    FixedChange(uint64_t lo, uint64_t hi) {
+        const bool kernel = hi > kKernelBase && lo < kKernelBase + kKernelSize;
+        const bool image = lo < kRemoteBase && hi > kMainBase;
+        const bool sdk = lo < kSdkLimit && hi > kSdkBase;
+        const bool stack = hi > kStackBase && lo < kStackBase + kStackSize;
+        if (lo >= hi || (!image && !sdk && !kernel && !stack)) return;
+        lock.lock();
+        if (stack) {
+            stackFirst = (std::max(lo, kStackBase) - kStackBase) / kPage;
+            stackEnd = (std::min(hi, kStackBase + kStackSize) - kStackBase) / kPage;
+            for (auto p = stackFirst; p < stackEnd; ++p)
+                g_stack_rw[p / 64].fetch_and(~(uint64_t{1} << (p % 64)), std::memory_order_release);
+        }
+        if (kernel) {
+            const auto range = g_main_stack.load(std::memory_order_relaxed);
+            if (range.end && lo < kKernelBase + range.end * kPage && hi > kKernelBase + range.first * kPage)
+                g_main_stack.store({}, std::memory_order_release);
+        }
+        if (image) mainImage.invalidate(g_readable_image, kMainBase, g_image_end, lo, hi);
+        if (sdk) sdkImage.invalidate(g_readable_sdk, kSdkBase, g_sdk_end, lo, hi);
+    }
+    void readable() const {
+        mainImage.publish(g_readable_image);
+        sdkImage.publish(g_readable_sdk);
+    }
+    // A successful MEM_COMMIT alone does not characterize pre-existing
+    // pages. Require a single confirmed RW region in the stack reservation.
+    void stack_committed() const {
+        if (stackFirst == stackEnd) return;
+        const auto at = kStackBase + stackFirst * kPage;
+        MEMORY_BASIC_INFORMATION region{};
+        if (VirtualQuery(reinterpret_cast<const void*>(at), &region, sizeof region) != sizeof region ||
+            region.State != MEM_COMMIT || region.Protect != PAGE_READWRITE ||
+            reinterpret_cast<uint64_t>(region.AllocationBase) != kStackBase) return;
+        const auto delta = at - reinterpret_cast<uint64_t>(region.BaseAddress);
+        if (delta >= region.RegionSize || (stackEnd - stackFirst) * kPage > region.RegionSize - delta) return;
+        for (auto p = stackFirst; p < stackEnd; ++p)
+            g_stack_rw[p / 64].fetch_or(uint64_t{1} << (p % 64), std::memory_order_release);
+    }
+};
 
 // ---- module state ----
 std::mutex g_state_mu;                    // init / shutdown
@@ -144,6 +234,35 @@ bool in_heap_view(uint64_t start, uint64_t end) {
     return fast_query() && g_heap_size && !g_heap_cls.empty() && start >= kHeapBase && end <= kHeapBase + g_heap_size && start < end;
 }
 
+// Positive subset of the heap table for concurrent recording workers.
+// A set bit requires class 3, never a lazy page. Writers hold g_heap_mu,
+// revoke before losing access and publish after a successful transition.
+// The write tracker is independent. Callers still check its live guards.
+static_assert(kHeapMax % (64 * kPage) == 0);
+std::atomic<uint64_t> g_committed_rw[kHeapMax / kPage / 64]{};
+
+void publish_heap_rw(uint64_t first, uint64_t end, bool rw) {
+    while (first < end) {
+        auto& word = g_committed_rw[first / 64];
+        const auto n = std::min<uint64_t>(64 - first % 64, end - first);
+        const uint64_t mask = (UINT64_MAX >> (64 - n)) << (first % 64);
+        const auto before = word.load(std::memory_order_relaxed);
+        word.store(rw ? before | mask : before & ~mask, std::memory_order_release);
+        first += n;
+    }
+}
+
+bool recording_heap_rw(uint64_t addr, uint64_t size) {
+    if (addr < kHeapBase || addr >= kHeapBase + kHeapMax || !size ||
+        size > kHeapBase + kHeapMax - addr || !fast_query()) return false;
+    const auto first = (addr - kHeapBase) / kPage, last = (addr + size - 1 - kHeapBase) / kPage;
+    // Cover small headers in one atomic snapshot. Use the normal locked
+    // path for spans crossing a bitmap word or with any unknown page.
+    if (first / 64 != last / 64) return false;
+    const uint64_t mask = (UINT64_MAX >> (63 - (last - first))) << (first % 64);
+    return (g_committed_rw[first / 64].load(std::memory_order_acquire) & mask) == mask;
+}
+
 bool bit_test(uint64_t page) { return (g_commit_bits[page / 64] >> (page % 64)) & 1; }
 void bit_set(uint64_t page) { g_commit_bits[page / 64] |= uint64_t{1} << (page % 64); }
 void bit_clear(uint64_t page) { g_commit_bits[page / 64] &= ~(uint64_t{1} << (page % 64)); }
@@ -186,6 +305,7 @@ bool lazy_commit_locked(uint64_t p0, uint64_t p1) {
             g_heap_cls[r] = 3;            // the same answer as kLazy: no epoch change
             if (!bit_test(r)) { bit_set(r); g_committed += kPage; }
         }
+        publish_heap_rw(p, q, true);
         g_lazy_bytes.fetch_add((q - p) * kPage, std::memory_order_relaxed);
         p = q;
     }
@@ -324,6 +444,8 @@ void shutdown() {
     kernel_unpin_all();       // the kernel region is released below
     {
         std::lock_guard hl(g_heap_mu);
+        publish_heap_rw(0, g_heap_size / kPage, false);
+        g_heap_epoch.fetch_add(1, std::memory_order_seq_cst);
         for (auto& [view, rec] : g_aliases) {
             (void)rec;
             if (!UnmapViewOfFile(reinterpret_cast<void*>(view))) {
@@ -353,7 +475,9 @@ void shutdown() {
     {
         std::lock_guard fl(g_fixed_mu);
         for (auto& [addr, f] : g_fixed) {
-            (void)f;
+            FixedChange change(addr, addr + f.size);
+            if (addr == kMainBase) g_image_end = kMainBase;
+            if (addr == kSdkBase) g_sdk_end = kSdkBase;
             if (!VirtualFree(reinterpret_cast<void*>(addr), 0, MEM_RELEASE)) {
                 DWORD e = GetLastError();
                 NXLOG_E(kTag, "shutdown: VirtualFree(%llx) failed, error %lu", static_cast<unsigned long long>(addr),
@@ -403,9 +527,23 @@ bool reserve_fixed(uint64_t addr, uint64_t size, const char* tag) {
         return false;
     }
     g_fixed[addr] = Fixed{size, tag ? tag : ""};
+    if (addr == kMainBase || addr == kSdkBase) {
+        std::lock_guard image(g_image_mu);
+        if (addr == kMainBase) g_image_end = std::min(kRemoteBase, addr + size);
+        else g_sdk_end = std::min(kSdkLimit, addr + size);
+    }
     NXLOG_D(kTag, "reserved %llx (+%llx) %s", static_cast<unsigned long long>(addr),
             static_cast<unsigned long long>(size), tag ? tag : "");
     return true;
+}
+
+namespace {
+std::atomic<RestrictHook> g_restrict_hook{nullptr};
+}
+void set_restrict_hook(RestrictHook fn) { g_restrict_hook.store(fn, std::memory_order_release); }
+bool prepare_host_restrict(uint64_t addr, uint64_t size) {
+    const RestrictHook fn = g_restrict_hook.load(std::memory_order_acquire);
+    return !fn || !size || fn(addr, size);
 }
 
 bool release_fixed(uint64_t addr) {
@@ -415,12 +553,15 @@ bool release_fixed(uint64_t addr) {
         NXLOG_W(kTag, "release %llx: no reservation of this module starts there", static_cast<unsigned long long>(addr));
         return false;
     }
+    FixedChange change(addr, addr + it->second.size);
     if (!VirtualFree(reinterpret_cast<void*>(addr), 0, MEM_RELEASE)) {
         DWORD e = GetLastError();
         NXLOG_E(kTag, "release %llx: VirtualFree failed, error %lu", static_cast<unsigned long long>(addr),
                 static_cast<unsigned long>(e));
         return false;
     }
+    if (addr == kMainBase) g_image_end = kMainBase;
+    if (addr == kSdkBase) g_sdk_end = kSdkBase;
     g_fixed.erase(it);
     return true;
 }
@@ -430,12 +571,14 @@ bool commit(uint64_t addr, uint64_t size, Prot p) {
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);   // the write tracker keeps out of the range while it changes
+    FixedChange change(start, end);
     if (!VirtualAlloc(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), MEM_COMMIT, protect_of(p))) {
         DWORD e = GetLastError();
         NXLOG_E(kTag, "commit %llx (+%llx): VirtualAlloc failed, error %lu", static_cast<unsigned long long>(start),
                 static_cast<unsigned long long>(end - start), static_cast<unsigned long>(e));
         return false;
     }
+    if (p == Prot::RW) change.stack_committed();
     return true;
 }
 
@@ -444,6 +587,7 @@ bool decommit(uint64_t addr, uint64_t size) {
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);
+    FixedChange change(start, end);
     if (!VirtualFree(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), MEM_DECOMMIT)) {
         DWORD e = GetLastError();
         NXLOG_E(kTag, "decommit %llx (+%llx): VirtualFree failed, error %lu", static_cast<unsigned long long>(start),
@@ -466,15 +610,18 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
             bool all = true;
             for (uint64_t q = p0; q < p1 && all; ++q) all = g_heap_cls[q] != 0;
             if (all) all = lazy_commit_locked(p0, p1);   // VirtualProtect refuses uncommitted pages
+            publish_heap_rw(p0, p1, false);
             DWORD old = 0;
             if (all && VirtualProtect(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), np, &old)) {
                 std::fill(g_heap_cls.begin() + static_cast<std::ptrdiff_t>(p0), g_heap_cls.begin() + static_cast<std::ptrdiff_t>(p1),
                           np == PAGE_NOACCESS ? uint8_t{1} : np == PAGE_READWRITE ? uint8_t{3} : uint8_t{2});
+                if (np == PAGE_READWRITE) publish_heap_rw(p0, p1, true);
                 g_heap_epoch.fetch_add(1, std::memory_order_seq_cst);
                 return true;
             }
         }
     }
+    FixedChange change(start, end);
     // Pass 1: every page must be committed, so a failure never leaves the range half changed.
     for (uint64_t cur = start; cur < end;) {
         MEMORY_BASIC_INFORMATION mbi{};
@@ -503,6 +650,7 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
         }
         cur = chunk_end;
     }
+    if (np != PAGE_NOACCESS) change.readable();
     return true;
 }
 
@@ -531,12 +679,39 @@ uint64_t alloc_kernel(uint64_t size, uint64_t align) {
     return a;
 }
 
+void mark_main_stack(uint64_t addr, uint64_t size) {
+    if (addr < kKernelBase || addr >= kKernelBase + kKernelSize || !size ||
+        size > kKernelBase + kKernelSize - addr || (addr | size) % kPage) return;
+    std::lock_guard guard(g_image_mu);
+    MEMORY_BASIC_INFORMATION region{};
+    if (VirtualQuery(reinterpret_cast<const void*>(addr), &region, sizeof region) != sizeof region ||
+        region.State != MEM_COMMIT || region.Protect != PAGE_READWRITE) return;
+    const auto delta = addr - reinterpret_cast<uint64_t>(region.BaseAddress);
+    if (delta >= region.RegionSize || size > region.RegionSize - delta) return;
+    g_main_stack.store({uint32_t((addr - kKernelBase) / kPage), uint32_t((addr + size - kKernelBase) / kPage)},
+                       std::memory_order_release);
+}
+
+NXRT_ATOMIC_TARGET bool main_stack_rw(uint64_t addr, uint64_t size) {
+    if (addr < kKernelBase || addr >= kKernelBase + kKernelSize || !size ||
+        size > kKernelBase + kKernelSize - addr) return false;
+    const auto range = g_main_stack.load(std::memory_order_acquire);
+    return addr >= kKernelBase + range.first * kPage && addr + size <= kKernelBase + range.end * kPage;
+}
+
+NXRT_ATOMIC_TARGET bool mapped_stack_rw(uint64_t addr, uint64_t size) {
+    if (addr - kStackBase >= kStackSize || !size || size > kPage - (addr & (kPage - 1))) return false;
+    const auto p = (addr - kStackBase) / kPage;
+    return (g_stack_rw[p / 64].load(std::memory_order_acquire) >> (p % 64)) & 1;
+}
+
 // Kernel-region blocks that stay committed read-write for the life of the process (fefw_hle.cpp's small-allocation slots, through
 // nx_small_chunk): is_mapped answers them from this table instead of VirtualQuery. A mod that checks pointers with is_mapped (Appearance
 // Studio, through the mod API) made a syscall for every small allocation it looked at, and stalled the main thread 170-410 ms about once a
 // second (desktop, Dec 3 2026). One bit per 64 KiB.
 namespace {
 constexpr uint64_t kPinnedGran = 64ull << 10;
+static_assert(kPinnedGran == kAllocGranularity && kKernelSize % (64 * kPinnedGran) == 0);
 std::atomic<uint64_t> g_kernel_pinned[kKernelSize / kPinnedGran / 64];
 
 bool kernel_pinned(uint64_t start, uint64_t end) {
@@ -549,7 +724,8 @@ bool kernel_pinned(uint64_t start, uint64_t end) {
 }  // namespace
 
 void kernel_mark_pinned(uint64_t addr, uint64_t size) {
-    if (addr < kKernelBase || size == 0 || size > kKernelBase + kKernelSize - addr || (addr | size) % kPinnedGran) return;   // whole granules only
+    if (addr < kKernelBase || addr >= kKernelBase + kKernelSize || !size ||
+        size > kKernelBase + kKernelSize - addr || (addr | size) % kPinnedGran) return;
     for (uint64_t g = (addr - kKernelBase) / kPinnedGran, g1 = (addr + size - kKernelBase) / kPinnedGran; g < g1; ++g)
         g_kernel_pinned[g / 64].fetch_or(1ull << (g % 64), std::memory_order_release);
 }
@@ -558,11 +734,46 @@ void kernel_unpin_all() {
     for (auto& w : g_kernel_pinned) w.store(0, std::memory_order_relaxed);
 }
 
+static bool image_readable(uint64_t addr, uint64_t size) {
+    const bool sdk = addr >= kSdkBase;
+    const auto base = sdk ? kSdkBase : kMainBase, limit = sdk ? kSdkLimit : kRemoteBase;
+    if (addr < base || addr >= limit || !size || size > limit - addr) return false;
+    const auto* pages = sdk ? g_readable_sdk : g_readable_image;
+    const auto first = (addr - base) / kPage, last = (addr + size - 1 - base) / kPage;
+    for (auto p = first; p <= last; ++p)
+        if (!(pages[p / 64].load(std::memory_order_acquire) & (uint64_t{1} << (p % 64))))
+            return false;
+    return true;
+}
+
+RecordingPages::RecordingPages()
+    : heap(fast_query() ? g_committed_rw : nullptr), image(g_readable_image),
+      guards(guard_candidates()), epoch(&g_heap_epoch), pins(g_kernel_pinned) {}
+
+bool RecordingPages::check_range(uint64_t addr, uint64_t size) {
+    if (!size || !addr || size > UINT64_MAX - addr) return false;
+    // The image and permanently pinned kernel blocks are disjoint from
+    // the entire write-watch domain. Consult their live bitmaps directly.
+    if (image_readable(addr, size) || kernel_pinned(addr, addr + size) ||
+        main_stack_rw(addr, size) || mapped_stack_rw(addr, size)) return true;
+    const auto generation = heap_epoch();
+    const auto page = addr & ~(kPage - 1);
+    if (recording_heap_rw(addr, size)) {
+        if (ww::any_guarded(page, addr + size)) return false;
+        if (generation == heap_epoch()) return true;
+    }
+    // Unknown permissions, aliases, or a concurrent mapping change.
+    return is_mapped(addr, size) && !ww::any_guarded(page, addr + size);
+}
+
 bool is_mapped(uint64_t addr, uint64_t size) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
     if (kernel_pinned(start, end)) return true;
-    {
+    // An image import slot or any other span outside the maximum
+    // primary view can never match in_heap_view(). Keep the full OS
+    // query for those spans without serializing them on the heap lock.
+    if (start >= kHeapBase && end <= kHeapBase + kHeapMax) {
         std::lock_guard hk(g_heap_mu);
         if (in_heap_view(start, end)) {
             const uint64_t p0 = (start - kHeapBase) / kPage, p1 = (end - kHeapBase) / kPage;
@@ -760,6 +971,7 @@ bool heap_commit(uint64_t offset, uint64_t size) {
         }
         g_heap_cls[p] = 3;       // MEM_COMMIT with PAGE_READWRITE applies to pages that were committed already too
     }
+    publish_heap_rw(start / kPage, end / kPage, true);
     g_heap_epoch.fetch_add(1, std::memory_order_seq_cst);
     return true;
 }
@@ -784,6 +996,7 @@ bool heap_decommit(uint64_t offset, uint64_t size) {
     // (as in smo-recomp's SetMemoryHeapSize), and the alias views still show the section's contents.
     const uint64_t start = offset & ~(kPage - 1);
     const uint64_t end = align_up(offset + size, kPage);
+    publish_heap_rw(start / kPage, end / kPage, false);
     for (uint64_t p = start / kPage; p < end / kPage;) {
         if (!bit_test(p)) {
             if (g_heap_cls[p] == kLazy) g_heap_cls[p] = 0;   // never committed: back to reserved

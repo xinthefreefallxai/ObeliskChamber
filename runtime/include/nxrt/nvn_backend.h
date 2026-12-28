@@ -48,9 +48,9 @@ void backend_set_shading_rate(const char* spec);
 
 // [nvn] dynres: a frame-rate controller for a render scale (1 down to [nvn] dynres_min, 10% steps) that the game module applies:
 // backend_dynres_enable turns it on with the function that makes the game render at `scale` of its configured size (called on the render
-// thread, rarely: the game rebuilds its targets). backend_dynres_set: target frame rate (0 pauses), lowest scale and least gain per step
+// thread, rarely: the game rebuilds its targets). With host set, resize translated textures instead. backend_dynres_set: target frame rate (0 pauses), lowest scale and least gain per step
 // from a settings menu (a negative value keeps the ini's). The scale in force in percent (0: off).
-void backend_dynres_enable(void (*apply)(float scale));
+void backend_dynres_enable(void (*apply)(float scale), bool host);
 void backend_dynres_set(double target_fps, double min_scale, double min_gain_pct);
 void backend_dynres_on(bool on);   // after backend_dynres_enable: off puts the scale back to 1 at the next frame and stops the controller
 // The upscalers' tuning values, live: the TAAU history weight (2..64) and the SDK upscalers' sharpening (0..1). A negative value keeps the

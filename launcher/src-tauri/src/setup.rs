@@ -7,7 +7,7 @@
 //!   python   tools/.venv with recomp/requirements.txt (uv)
 //!   exefs    game/dump/exefs: the dump's NSOs, `main` written uncompressed (tools/nso/prepare_exefs.py)
 //!   lift     work/build/fefw/fefw_*.lib: lift and compile the six modules (recomp/scripts/build_game.cmd fefw), main with main.sites
-//!            plus the installed mods' exefs/*.sites (lift_sites_file); not done while a mod has a site the build lacks
+//!            plus the installed mods' exefs/*.sites (lift_sites_file); not done while a mod has a usable site the build lacks
 //!   textures tools/textures/third_party: astc-encoder and bc7enc sources for the ASTC to BC7 transcoder (fetch_third_party.ps1)
 //!   exe      game-build/fefw/build/release/ObeliskChamber.exe (game-build/scripts/build_fefw.ps1)
 //!   harness  the shader translator (tools/shaders: our translator, derived from Ryujinx's; dotnet build)
@@ -202,8 +202,12 @@ fn same_build(mod_bid: &str, main_bid: &str) -> bool {
 /// main's build ID (NSO header +0x40, 32 bytes) as hex and its code (.text memory offset and size, header +0x14 / +0x18); None
 /// when the file cannot be read.
 fn main_header(p: &Paths) -> Option<(String, u64, u64)> {
+    header_of(&p.plain_exefs().join("main"))
+}
+
+fn header_of(main: &Path) -> Option<(String, u64, u64)> {
     let mut head = [0u8; 0x60];
-    fs::File::open(p.plain_exefs().join("main")).and_then(|mut f| f.read_exact(&mut head)).ok()?;
+    fs::File::open(main).and_then(|mut f| f.read_exact(&mut head)).ok()?;
     let word = |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]) as u64;
     Some((head[0x40..0x60].iter().map(|b| format!("{b:02X}")).collect(), word(0x14), word(0x18)))
 }
@@ -214,81 +218,116 @@ type ModSite = (String, String, u64);
 const MAIN_BASE: u64 = 0x71_0000_0000;
 const NEXT_MODULE: u64 = 0x75_0000_0000;
 
-/// The installed mods' sites for this game build, checked as game-build/release/fefw_build.py collect_mod_sites and write_sites
-/// check them, with the same messages: a kind a mod cannot add, a line that is not `<kind> <hex address>`, a file without
-/// @nsobid, an address that is not an instruction in main's code. The first problem is the error. A mod's exefs/ folder counts
-/// whether or not its mod.ini switches exefs off (fefw_build.py keeps those sites too, so switching a mod needs no Set up).
-fn mod_sites(p: &Paths) -> Result<Vec<ModSite>, String> {
-    let header = main_header(p);
-    let bid = header.as_ref().map(|h| h.0.clone()).unwrap_or_default();
+/// The mods whose hook sites are left out, and why: (mod folder, reason).
+type LeftOut = Vec<(String, String)>;
+
+/// The installed mods' sites for this game build, by the rule and with the messages of game-build/release/fefw_build.py
+/// collect_mod_sites (change both together): a mod with a .sites file for this main that cannot be used (a line that is not `<kind>
+/// <hex address>`, a file without @nsobid or that cannot be read, an address that is not an instruction in main's code) adds none of
+/// its sites and is named in the second list, so it never stops Set up. A kind a mod cannot add is skipped. A mod's exefs/ folder
+/// counts whether or not the mod is switched off (so switching it needs no Set up).
+fn mod_sites(p: &Paths) -> (Vec<ModSite>, LeftOut) {
+    sites_below(&p.mods(), main_header(p).as_ref())
+}
+
+fn sites_below(mods: &Path, header: Option<&(String, u64, u64)>) -> (Vec<ModSite>, LeftOut) {
     let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(p.mods()) else { return Ok(out) };
-    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|d| d.join("exefs").is_dir()).collect();
-    dirs.sort_by_key(|d| d.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-    for d in dirs {
-        let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Ok(files) = fs::read_dir(d.join("exefs")) else { continue };
-        let mut files: Vec<PathBuf> = files
-            .flatten()
-            .map(|e| e.path())
-            .filter(|f| f.is_file() && f.extension().map_or(false, |x| x.eq_ignore_ascii_case("sites")))
-            .collect();
-        files.sort_by_key(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-        for f in files {
-            let file = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let where_ = format!("{name}/exefs/{file}");
-            let Ok(text) = fs::read_to_string(&f) else { continue };
-            let mut mbid: Option<String> = None;
-            let mut recs = Vec::new();
-            for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-                let ln = i + 1;
-                let t: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
-                if t.is_empty() {
-                    continue;
-                }
-                if t[0].eq_ignore_ascii_case("@nsobid") {
-                    if t.len() != 2 {
-                        return Err(format!("{where_}:{ln}: @nsobid takes one build ID"));
-                    }
+    let mut left = Vec::new();
+    for (name, dir) in crate::mods::code_mod_dirs(mods) {
+        match one_mods_sites(&name, &dir.join("exefs"), header) {
+            Ok(mut s) => out.append(&mut s),
+            Err(why) => left.push((name, why)),
+        }
+    }
+    (out, left)
+}
+
+/// The sites of the mod `name`, or why they cannot be used.
+fn one_mods_sites(name: &str, exefs: &Path, header: Option<&(String, u64, u64)>) -> Result<Vec<ModSite>, String> {
+    let bid = header.map(|h| h.0.as_str()).unwrap_or_default();
+    let unreadable = |e: std::io::Error| format!("cannot read {name}/exefs: {e}");
+    let mut files: Vec<PathBuf> = fs::read_dir(exefs)
+        .map_err(unreadable)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|f| f.is_file() && f.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().ends_with(".sites")))
+        .collect();
+    files.sort_by_key(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    let mut out = Vec::new();
+    for f in files {
+        let file = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let where_ = format!("{name}/exefs/{file}");
+        let text = fs::read(&f).map_err(unreadable)?;
+        // a comment in another encoding is no problem; line ends as Python reads them
+        let text = String::from_utf8_lossy(&text).replace("\r\n", "\n").replace('\r', "\n");
+        let mut mbid: Option<String> = None;
+        let mut recs = Vec::new();
+        // the first bad line: it counts only once the build ID says the file is for this main
+        let (mut problem, mut no_bid) = (None, None);
+        for (i, line) in text.trim_start_matches('\u{feff}').split('\n').enumerate() {
+            let ln = i + 1;
+            let t: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
+            if t.is_empty() {
+                continue;
+            }
+            if t[0].eq_ignore_ascii_case("@nsobid") {
+                if t.len() == 2 {
                     mbid = Some(t[1].to_string());
-                    continue;
+                } else if no_bid.is_none() {
+                    no_bid = Some(format!("{where_}:{ln}: @nsobid takes one build ID"));
                 }
-                if !MOD_SITE_KINDS.contains(&t[0]) {
-                    // a kind another port defines, or a later one: skipped, as the release script does (fefw-recomp issue #165)
-                    continue;
-                }
-                let addr = (t.len() == 2)
-                    .then(|| u64::from_str_radix(t[1].trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
-                    .flatten()
-                    .ok_or_else(|| format!("{where_}:{ln}: expected \"<kind> <guest address in hex>\""))?;
-                recs.push((ln, t[0].to_string(), addr));
+                continue;
             }
-            let Some(mbid) = mbid else {
-                return Err(format!("{where_} has no @nsobid line (the build ID of the main its sites are for)"));
-            };
-            if !same_build(&mbid, &bid) {
-                continue; // another version of the game
+            if !MOD_SITE_KINDS.contains(&t[0]) {
+                // a kind another port defines, or a later one: skipped, as the release script does (fefw-recomp issue #165)
+                continue;
             }
-            for (ln, kind, addr) in recs {
-                if addr % 4 != 0 || !(MAIN_BASE..NEXT_MODULE).contains(&addr) {
-                    return Err(format!("{where_}:{ln}: 0x{addr:x} is not an instruction address in main (main is at 0x{MAIN_BASE:x})"));
-                }
-                if let Some((_, text_off, text_size)) = &header {
-                    let off = addr - MAIN_BASE;
-                    if !(*text_off..text_off + text_size).contains(&off) {
-                        return Err(format!("{where_}:{ln}: 0x{addr:x} is outside main's code"));
-                    }
-                }
-                out.push((format!("{where_}:{ln}"), kind, addr));
+            let addr = (t.len() == 2)
+                .then(|| t[1].strip_prefix("0x").or(t[1].strip_prefix("0X")).unwrap_or(t[1]))
+                .filter(|h| (1..=16).contains(&h.len()) && h.bytes().all(|c| c.is_ascii_hexdigit())) // from_str_radix takes a sign too
+                .and_then(|h| u64::from_str_radix(h, 16).ok());
+            match addr {
+                Some(a) => recs.push((ln, t[0].to_string(), a)),
+                None if problem.is_none() => problem = Some(format!("{where_}:{ln}: expected \"<kind> <guest address in hex>\"")),
+                None => {}
             }
+        }
+        let Some(mbid) = mbid else {
+            return Err(no_bid.unwrap_or_else(|| format!("{where_} has no @nsobid line (the build ID of the main its sites are for)")));
+        };
+        if !same_build(&mbid, bid) {
+            continue; // another version of the game
+        }
+        if let Some(e) = problem {
+            return Err(e);
+        }
+        for (ln, kind, addr) in recs {
+            if addr % 4 != 0 || !(MAIN_BASE..NEXT_MODULE).contains(&addr) {
+                return Err(format!("{where_}:{ln}: 0x{addr:x} is not an instruction address in main (main is at 0x{MAIN_BASE:x})"));
+            }
+            if let Some((_, text_off, text_size)) = header {
+                if !(*text_off..text_off + text_size).contains(&(addr - MAIN_BASE)) {
+                    return Err(format!("{where_}:{ln}: 0x{addr:x} is outside main's code"));
+                }
+            }
+            out.push((format!("{where_}:{ln}"), kind, addr));
         }
     }
     Ok(out)
 }
 
+/// For the Mods page: the mods in `mods` whose hooks Set up leaves out, judged against the main of the last Set up (<game>/exefs).
+/// Empty before the first one, and in a source checkout (its lift step says it: missing_sites_detail).
+pub fn hooks_left_out(game_dir: &Path, mods: &Path) -> LeftOut {
+    match header_of(&game_dir.join("exefs").join("main")) {
+        Some(h) => sites_below(mods, Some(&h)).1,
+        None => Vec::new(),
+    }
+}
+
 /// The mod folder of a site's `<mod>/exefs/<file>:<line>`.
 fn site_mod(where_: &str) -> &str {
-    where_.split('/').next().unwrap_or(where_)
+    where_.split("/exefs/").next().unwrap_or(where_)
 }
 
 /// The build of main 131072, whose sites stand in before the dump is prepared (own_sites_file).
@@ -302,7 +341,7 @@ fn own_sites_file(p: &Paths) -> PathBuf {
 }
 
 /// Mods with a hook site that the lifted module libraries lack (work/build/fefw/main.sites). Empty when
-/// all mod sites are present in main.sites, or when a .sites file has an error (reported by mod_sites_problem).
+/// all mod sites are present in main.sites (a mod whose sites are left out lacks none: mod_sites).
 /// When main.sites does not exist yet (before the first lift), compares against the build's own main.sites (own_sites_file).
 pub fn mods_missing_lift_sites(p: &Paths) -> Vec<String> {
     let site_file = p.libs().join("main.sites");
@@ -311,7 +350,7 @@ pub fn mods_missing_lift_sites(p: &Paths) -> Vec<String> {
     let Some((_, lifted)) = read_site_list(check_file) else { return vec![] };
     let lifted: std::collections::HashSet<(String, u64)> = lifted.into_iter().collect();
     let mut names: Vec<String> = Vec::new();
-    for (where_, kind, a) in mod_sites(p).unwrap_or_default() {
+    for (where_, kind, a) in mod_sites(p).0 {
         let name = site_mod(&where_).to_string();
         if !lifted.contains(&(kind, a)) && !names.contains(&name) {
             names.push(name);
@@ -321,13 +360,12 @@ pub fn mods_missing_lift_sites(p: &Paths) -> Vec<String> {
 }
 
 /// Mods with a hook site that the built ObeliskChamber.exe was not lifted with (its ObeliskChamber.sites next to it). Empty when the
-/// exe or its list is not there yet (the lift / exe steps are not done then anyway), or when a .sites file has an error (reported
-/// by mod_sites_problem instead).
+/// exe or its list is not there yet (the lift / exe steps are not done then anyway).
 pub fn mods_missing_sites(p: &Paths) -> Vec<String> {
     let Some((_, lifted)) = read_site_list(&p.exe().with_extension("sites")) else { return vec![] };
     let lifted: std::collections::HashSet<(String, u64)> = lifted.into_iter().collect();
     let mut names: Vec<String> = Vec::new();
-    for (where_, kind, a) in mod_sites(p).unwrap_or_default() {
+    for (where_, kind, a) in mod_sites(p).0 {
         let name = site_mod(&where_).to_string();
         if !lifted.contains(&(kind, a)) && !names.contains(&name) {
             names.push(name);
@@ -336,16 +374,16 @@ pub fn mods_missing_sites(p: &Paths) -> Vec<String> {
     names
 }
 
-/// A problem in the mods' .sites files (the first one), as the release script reports it.
-fn mod_sites_problem(p: &Paths) -> Option<String> {
-    mod_sites(p).err()
+/// One line for each mod whose hooks are left out, worded as the release script's note.
+fn left_out_notes(p: &Paths) -> Vec<String> {
+    mod_sites(p).1.iter().map(|(m, why)| format!("the hooks of {m} are left out: {why}")).collect()
 }
 
 /// Checkout: the site list the lift uses, main.sites plus the mods' sites (written only when it changes, since the lift depends on
-/// the file). Without mod sites it is main.sites itself. A problem in a .sites file stops Set up with its message.
+/// the file). Without mod sites it is main.sites itself.
 fn lift_sites_file(p: &Paths) -> Result<PathBuf, String> {
     let own_path = own_sites_file(p);
-    let extra = mod_sites(p)?;
+    let extra = mod_sites(p).0;
     if extra.is_empty() {
         return Ok(own_path);
     }
@@ -448,8 +486,8 @@ fn package_build_ok(p: &Paths) -> bool {
             return *b;
         }
     }
-    let mut cmd = Command::new(p.python());
-    cmd.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(&p.game_dir);
+    let mut cmd = python_cmd(&p.python());
+    cmd.arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(&p.game_dir);
     cmd.arg("--exefs").arg(&p.exefs);   // the dump's version: an ObeliskChamber.exe built for the other one is not current
     // the build for this processor (cpu.rs): an ObeliskChamber.exe built for the other one is not current, so Set up rebuilds it
     if let Some(v) = crate::cpu::build_variant() {
@@ -525,6 +563,15 @@ pub(crate) fn package_python(tools: &Path) -> PathBuf {
     which("python3").unwrap_or(bundled)
 }
 
+/// A command for one of our Python scripts. -I keeps the player's own Python settings and packages out, PYTHONUTF8 included, so UTF-8
+/// mode is asked for here: without it Python writes to the launcher in the Windows code page, and a mod or folder name it lacks (a
+/// Japanese one on an English PC) stops the script.
+pub(crate) fn python_cmd(python: &Path) -> Command {
+    let mut c = Command::new(python);
+    c.args(["-I", "-X", "utf8"]);
+    c
+}
+
 pub fn exe_path(repo: &Path) -> PathBuf {
     repo.join("game-build").join("fefw").join("build").join("release").join("ObeliskChamber.exe")
 }
@@ -548,6 +595,8 @@ pub struct Progress {
     pub done: u64,
     pub total: u64,
     pub message: String,
+    /// what the player should know about this run (preflight.rs, the dump check, the compile): shown while it runs and after
+    pub warnings: Vec<String>,
 }
 
 /// The running job's state, shared with the page.
@@ -557,6 +606,8 @@ pub struct Shared {
     pub log: Mutex<VecDeque<String>>,
     pub cancel: AtomicBool,
     pub pid: AtomicU32,
+    /// the running (or last) Set up's warnings
+    pub warnings: Mutex<Vec<String>>,
 }
 
 const LOG_LINES: usize = 600;
@@ -581,8 +632,8 @@ fn python_ok(p: &Paths) -> bool {
     if !p.python().is_file() {
         return false;
     }
-    let mut cmd = Command::new(p.python());
-    cmd.args(["-I", "-c", "import zbic, lz4, capstone, unicorn, elftools, zstandard"]);
+    let mut cmd = python_cmd(&p.python());
+    cmd.args(["-c", "import zbic, lz4, capstone, unicorn, elftools, zstandard"]);
     quiet(&mut cmd);
     cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
 }
@@ -596,6 +647,34 @@ fn exefs_ok(p: &Paths) -> bool {
 }
 
 fn libs_ok(p: &Paths) -> bool {
+    let Some((id, _, _)) = main_header(p) else { return false };
+    let libs = p.libs();
+    let ready = libs.join("main.hooks.ready");
+    let own = own_sites_file(p);
+    let list = libs.join("main.sites");
+    // The lift copies main.sites and selects the build at configure time. Neither means
+    // the archive was replaced. Only the last step of building main writes this marker.
+    if !libs.join("main.hooks.cpp").is_file() {
+        return false;
+    }
+    for path in [libs.join("main.build"), ready.clone(), libs.join("modules.ready")] {
+        if fs::read_to_string(path).ok().as_deref().map(str::trim) != Some(&id[..40]) {
+            return false;
+        }
+    }
+    let Some((_, required)) = read_site_list(&own) else { return false };
+    let Some((_, lifted)) = read_site_list(&list) else { return false };
+    let have: std::collections::HashSet<_> = lifted.into_iter().collect();
+    if !required.iter().all(|site| have.contains(site)) {
+        return false;
+    }
+    let stamp = mtime(&ready);
+    for input in [list, libs.join("main.hooks.cpp"), libs.join("fefw_main.lib"), own.with_file_name("hot.txt"),
+                  own.with_file_name("inline.txt"), own, p.repo.join("game-build/scripts/check_renderer_hooks.py")] {
+        if mtime(&input) > stamp {
+            return false;
+        }
+    }
     let main = mtime(&p.plain_exefs().join("main"));
     MODULES.iter().all(|m| {
         let lib = p.libs().join(format!("fefw_{m}.lib"));
@@ -653,11 +732,7 @@ fn read_shader_stamp(p: &Paths) -> serde_json::Value {
 /// Writes shader_cache/setup.json, making its folder first: on a new install shader_cache does not exist yet when translate_shaders
 /// marks the shaders unfinished (the extractor makes it later), and the write would fail Set up with "os error 3".
 fn write_shader_stamp(p: &Paths, v: &serde_json::Value) -> Result<(), String> {
-    let f = p.shader_stamp();
-    if let Some(dir) = f.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    fs::write(&f, v.to_string()).map_err(|e| format!("{}: {e}", f.display()))
+    crate::settings::write_atomic(&p.shader_stamp(), &v.to_string())
 }
 
 /// The record of translated shaders for this dump (also the stamp's top level).
@@ -682,14 +757,73 @@ fn version_results(p: &Paths) -> PathBuf {
     p.spirv().join(format!("results-{}.tsv", shader_key(p)))
 }
 
+/// A valid list can have no .spv files (all shaders crashed or were unsupported). It must still have results.
+/// Check the columns used below, allowing the translator to add more columns at the end.
+fn shader_results(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut rows = text.lines().filter(|line| !line.trim().is_empty()).peekable();
+    if !rows.next()?.split('\t').take(5).eq(["hash", "group", "stage", "stages_using", "status"]) {
+        return None;
+    }
+    rows.peek()?;
+    for row in rows {
+        let mut fields = row.split('\t');
+        if fields.next()?.is_empty() || fields.nth(3)?.is_empty() {
+            return None;
+        }
+    }
+    Some(text)
+}
+
+/// How many shaders the translator kept (tools/shaders/harness/Batch.cs KeepsSpv) whose .spv is missing or empty.
+/// A missing or broken list means the translation itself is incomplete.
+fn missing_spv(spirv: &Path, results: &Path) -> Option<usize> {
+    let text = shader_results(results)?;
+    let mut want: std::collections::HashSet<String> = text
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let hash = f.next()?;
+            matches!(f.nth(3)?, "ok" | "ok-retry" | "invalid").then(|| format!("{hash}.spv"))
+        })
+        .collect();
+    // one listing of the folder rather than a lookup per shader (about 12,000 of them)
+    if let Ok(dir) = fs::read_dir(spirv) {
+        for e in dir.flatten() {
+            let Ok(name) = e.file_name().into_string() else { continue };
+            if want.contains(&name) && e.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                want.remove(&name);
+            }
+        }
+    }
+    Some(want.len())
+}
+
 /// The translated shaders are this dump's: the active ones (the stamp's top level, from this main build or from a stamp of a release
 /// before the per-version records), or this version's record with its results.tsv kept (use_version_shaders puts it back).
 fn shaders_ok(p: &Paths) -> bool {
+    shaders_missing(p) == Some(0)
+}
+
+/// None: not translated for this dump. Some(n): translated, and n of the .spv files are gone or empty since.
+fn shaders_missing(p: &Paths) -> Option<usize> {
     let v = read_shader_stamp(p);
     let key = shader_key(p);
     let active = v["build"].as_str().map_or(true, |b| b == key);
-    p.spirv().join("results.tsv").is_file()
-        && ((active && record_ok(&v, p, false)) || (record_ok(&v["versions"][&key], p, true) && version_results(p).is_file()))
+    let live = p.spirv().join("results.tsv");
+    if !live.is_file() {
+        return None;
+    }
+    // the list this version's shaders are checked against: results.tsv itself, or the copy use_version_shaders puts back
+    let results = if active && record_ok(&v, p, false) {
+        live
+    } else if record_ok(&v["versions"][&key], p, true) && version_results(p).is_file() {
+        version_results(p)
+    } else {
+        return None;
+    };
+    missing_spv(&p.spirv(), &results)
 }
 
 /// A switch back to a version translated before: its results.tsv goes back in place (copied only when it differs, so the lighting
@@ -704,10 +838,12 @@ fn use_version_shaders(r: &Runner, p: &Paths) -> Result<(), String> {
         return Ok(());
     }
     let saved = version_results(p);
-    let Ok(want) = fs::read(&saved) else { return Ok(()) };
+    let Some(want) = shader_results(&saved) else { return Ok(()) };
     let live = p.spirv().join("results.tsv");
-    if fs::read(&live).ok().as_deref() != Some(want.as_slice()) {
-        fs::write(&live, &want).map_err(|e| format!("{}: {e}", live.display()))?;
+    if fs::read(&live).ok().as_deref() != Some(want.as_bytes()) {
+        // If either replacement fails, the next run must restore a saved list before trusting the active one.
+        write_shader_stamp(p, &serde_json::json!({ "complete": false, "versions": &v["versions"] }))?;
+        crate::settings::write_atomic(&live, &want)?;
     }
     let rec = v["versions"][&key].clone();
     let versions = v["versions"].take();
@@ -723,7 +859,30 @@ fn use_version_shaders(r: &Runner, p: &Paths) -> Result<(), String> {
 /// What the edited lighting shader was made from: the tool and the translated shaders. A stamp that differs (a new launcher, shaders
 /// translated again) makes the next Set up run the tool again.
 fn lighting_marker(p: &Paths) -> serde_json::Value {
-    serde_json::json!({ "tool": file_stamp(&p.lighting_tool()), "shaders": file_stamp(&p.spirv().join("results.tsv")) })
+    let mut m = serde_json::json!({ "tool": file_stamp(&p.lighting_tool()), "shaders": file_stamp(&p.spirv().join("results.tsv")) });
+    // the tool's programs could not start: run it again once the runtime is installed
+    if crate::preflight::vc_runtime_missing(&tools_bin(p)) {
+        m["no_vc_runtime"] = true.into();
+    }
+    m
+}
+
+/// Whether the lighting step, as `have` records it, would do the same now. A runtime removed since a run that had it changes
+/// nothing about an existing edit. An old stamp with no edit needs one run to record the missing runtime.
+fn lighting_current(p: &Paths, have: &serde_json::Value, now: &serde_json::Value) -> bool {
+    if have.get("no_vc_runtime").is_none() && now["no_vc_runtime"] == true {
+        let mut now = now.clone();
+        if let Some(o) = now.as_object_mut() {
+            o.remove("no_vc_runtime");
+        }
+        return *have == now && edited_modules(p).iter().any(|f| f.is_file());
+    }
+    have == now
+}
+
+/// Where the lighting tool's programs are (spirv-cross, glslang).
+fn tools_bin(p: &Paths) -> PathBuf {
+    p.lighting_tool().with_file_name("bin")
 }
 
 fn lighting_stamp(p: &Paths) -> PathBuf {
@@ -734,7 +893,7 @@ fn lighting_stamp(p: &Paths) -> PathBuf {
 fn lighting_ok(p: &Paths) -> bool {
     if p.lighting_edit {
         let have: serde_json::Value = serde_json::from_str(&fs::read_to_string(lighting_stamp(p)).unwrap_or_default()).unwrap_or_default();
-        have == lighting_marker(p)
+        lighting_current(p, &have, &lighting_marker(p))
     } else {
         !edited_modules(p).iter().any(|f| f.is_file())
     }
@@ -792,8 +951,8 @@ fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
             if removed > 0 { " and the earlier edit was removed" } else { "" }
         )]);
     } else {
-        let mut c = Command::new(p.python());
-        c.arg("-I").arg(p.lighting_tool()).arg("--spirv").arg(p.spirv()).arg("--out").arg(p.edited());
+        let mut c = python_cmd(&p.python());
+        c.arg(p.lighting_tool()).arg("--spirv").arg(p.spirv()).arg("--out").arg(p.edited());
         match r.run("shaders", "Editing the lighting shader", c, cwd) {
             Ok(true) => {}
             Ok(false) => return Ok(false),
@@ -812,15 +971,18 @@ fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
 /// What is done already, step by step (the page's checklist).
 pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
     let list: &[(&str, &str)] = if p.package.is_some() { &PACKAGE_STEPS } else { &STEPS };
+    // one listing of the translated shaders for both of its steps
+    let shaders = std::cell::OnceCell::new();
+    let missing = || *shaders.get_or_init(|| shaders_missing(p));
     let done = |id: &str| match id {
         "build" => package_build_ok(p),
         "python" => python_ok(p),
         "exefs" => exefs_ok(p),
-        "lift" => libs_ok(p) && mod_sites_problem(p).is_none() && mods_missing_lift_sites(p).is_empty(),
+        "lift" => libs_ok(p) && mods_missing_lift_sites(p).is_empty(),
         "exe" => exe_ok(p),
         "textures" => textures_ok(p),
-        "harness" => p.harness().is_file() && shaders_ok(p),
-        "shaders" => shaders_ok(p) && lighting_ok(p),
+        "harness" => p.harness().is_file() && missing() == Some(0),
+        "shaders" => missing() == Some(0) && lighting_ok(p),
         "ini" => crate::settings::play_paths_ok(&p.game_dir, p),
         _ => false,
     };
@@ -830,7 +992,9 @@ pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
             id: id.to_string(),
             title: title.to_string(),
             state: if running == Some(*id) { "running".into() } else if done(id) { "done".into() } else { "todo".into() },
-            detail: if *id == "lift" && p.package.is_none() {
+            detail: if *id == "shaders" && missing().is_some_and(|n| n > 0) {
+                format!("{} translated shader files are missing: Set up translates them again", missing().unwrap_or(0))
+            } else if *id == "lift" && p.package.is_none() {
                 missing_sites_detail(p)
             } else if *id == "build" && p.package.is_some() && !done(id) {
                 build_reason(p)
@@ -841,17 +1005,14 @@ pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
         .collect()
 }
 
-/// The lift step's note: a problem in a mod's .sites file, or the mods with hook sites the build lacks.
+/// The lift step's note: the mods with hook sites the build lacks, and those whose hooks are left out.
 fn missing_sites_detail(p: &Paths) -> String {
-    if let Some(problem) = mod_sites_problem(p) {
-        return problem;
-    }
+    let mut notes = left_out_notes(p);
     let names = mods_missing_lift_sites(p);
-    if names.is_empty() {
-        String::new()
-    } else {
-        format!("new hook sites from {}: Set up lifts the game with them", names.join(", "))
+    if !names.is_empty() {
+        notes.insert(0, format!("new hook sites from {}: Set up lifts the game with them", names.join(", ")));
     }
+    notes.join("; ")
 }
 
 pub fn complete(p: &Paths) -> bool {
@@ -996,8 +1157,21 @@ impl Runner<'_> {
         (self.emit_log)(lines);
     }
 
+    /// A warning for the player: in the log, and on the page from the next progress update on. Once per run.
+    fn warn(&self, text: &str) {
+        {
+            let mut w = self.shared.warnings.lock().unwrap();
+            if w.iter().any(|x| x == text) {
+                return;
+            }
+            w.push(text.to_string());
+        }
+        self.log(vec![format!("warning: {text}")]);
+    }
+
     fn progress(&self, step: &str, done: u64, total: u64, message: &str) {
-        let p = Progress { state: "running".into(), step: step.into(), done, total, message: message.into() };
+        let warnings = self.shared.warnings.lock().unwrap().clone();
+        let p = Progress { state: "running".into(), step: step.into(), done, total, message: message.into(), warnings };
         *self.shared.progress.lock().unwrap() = p.clone();
         (self.emit)(p);
     }
@@ -1050,6 +1224,9 @@ impl Runner<'_> {
                     }
                     if let Some(e) = l.strip_prefix("@error ") {
                         script_error = Some(e.replace("\\n", "\n"));
+                    }
+                    if let Some(w) = l.strip_prefix("@warn ") {
+                        self.warn(w);
                     }
                     batch.push(l);
                 }
@@ -1160,8 +1337,8 @@ fn run_package_steps(r: &Runner, p: &Paths, tools: &Path, jobs: usize) -> Result
         return Err(format!("The bundled Python is missing ({}). Extract the release zip again so tools/ is complete.", crate::dump::fwd(&p.python())));
     }
     if !package_build_ok(p) {
-        let mut c = Command::new(p.python());
-        c.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--exefs").arg(&p.exefs).arg("--game").arg(game);
+        let mut c = python_cmd(&p.python());
+        c.arg(tools.join("build").join("fefw_build.py")).arg("--exefs").arg(&p.exefs).arg("--game").arg(game);
         if let Some(b) = &p.base_exefs {
             c.arg("--base-exefs").arg(b);
         }
@@ -1211,16 +1388,6 @@ fn corpus_marker(p: &Paths) -> serde_json::Value {
     })
 }
 
-/// Blocks the harness set aside because they crashed the translator (status "crash" in results.tsv).
-fn crashed_shaders(p: &Paths) -> usize {
-    fs::read_to_string(p.spirv().join("results.tsv"))
-        .unwrap_or_default()
-        .lines()
-        .skip(1)
-        .filter(|l| l.split('\t').nth(4) == Some("crash"))
-        .count()
-}
-
 /// Finds the shaders in the romfs and main and translates them to SPIR-V (both modes).
 fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, String> {
     use_version_shaders(r, p)?;
@@ -1260,8 +1427,8 @@ fn translate_shaders(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<b
         r.log(vec![format!("Reusing the shaders found earlier in {}", crate::dump::fwd(&p.corpus()))]);
     } else {
         let _ = fs::remove_file(&marker);
-        let mut c = Command::new(p.python());
-        c.arg("-I").arg(p.extractor()).arg("--romfs").arg(&p.romfs).arg("--main").arg(p.plain_exefs().join("main"));
+        let mut c = python_cmd(&p.python());
+        c.arg(p.extractor()).arg("--romfs").arg(&p.romfs).arg("--main").arg(p.plain_exefs().join("main"));
         if let Some(rp) = &p.romfs_patch {
             c.arg("--romfs-patch").arg(rp);   // the update's own shader files, over the base's (a patch dump: dump.rs)
         }
@@ -1303,13 +1470,15 @@ fn translate_shaders(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<b
             }
         }
     }
-    let crashed = crashed_shaders(p);
+    let path = p.spirv().join("results.tsv");
+    let results = shader_results(&path).ok_or_else(|| format!("Missing or invalid shader results in {}", path.display()))?;
+    let crashed = results.lines().filter(|l| l.split('\t').nth(4) == Some("crash")).count();
     if crashed > 0 {
         r.log(vec![format!("{crashed} shaders crashed the translator and were left out; the game draws without them (status \"crash\" in {}).",
                            crate::dump::fwd(&p.spirv().join("results.tsv")))]);
     }
     let rec = shader_record(p, crashed);
-    fs::copy(p.spirv().join("results.tsv"), version_results(p)).map_err(|e| format!("{}: {e}", version_results(p).display()))?;
+    fs::write(version_results(p), results).map_err(|e| format!("{}: {e}", version_results(p).display()))?;
     versions.insert(key.clone(), rec.clone());
     let mut stamp = rec;
     stamp["build"] = serde_json::Value::String(key);
@@ -1342,8 +1511,8 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
         }
     }
     if !exefs_ok(p) {
-        let mut c = Command::new(&py);
-        c.arg("-I").arg("tools/nso/prepare_exefs.py").arg("--exefs").arg(&p.exefs).arg("--out").arg(p.plain_exefs());
+        let mut c = python_cmd(&py);
+        c.arg("tools/nso/prepare_exefs.py").arg("--exefs").arg(&p.exefs).arg("--out").arg(p.plain_exefs());
         if let Some(b) = &p.base_exefs {
             c.arg("--base-exefs").arg(b);
         }
@@ -1351,7 +1520,8 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
             return Ok(false);
         }
     }
-    if !libs_ok(p) || mod_sites_problem(p).is_some() || !mods_missing_lift_sites(p).is_empty() {
+    if !libs_ok(p) || !mods_missing_lift_sites(p).is_empty() {
+        r.log(left_out_notes(p).iter().map(|n| format!("Note: {n}")).collect());
         let sites = lift_sites_file(p)?;
         let mut c = Command::new("cmd.exe");
         c.args(["/d", "/c", "recomp\\scripts\\build_game.cmd", "fefw"]).env("NX_JOBS", jobs.to_string()).env("FEFW_SITES", &sites);
@@ -1394,6 +1564,33 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
 /// The file count of the complete RomFS of the supported version, as the game sets `[fs] romfs_files` (game-build/fefw/src/fefw_main.cpp).
 const ROMFS_FILES: u64 = 252_686;
 
+/// The bytes of update 131072's complete RomFS, as dumps quoted in GitHub issue 163 have it. 1.2.0's is not known yet. Dumps a
+/// little under it have played without a reported problem (issue 394), so it only warns.
+const ROMFS_BYTES_131072: u64 = 29_038_319_811;
+
+/// `set`: `[fs] romfs_bytes` from the ini or the environment, which replaces the known size (not a positive number: no check).
+fn short_dump_warning(build: &str, patch: bool, bytes: u64, set: Option<&str>) -> Option<String> {
+    let want = match set {
+        Some(s) => s.trim().parse::<u64>().unwrap_or(0),
+        None if build == FIRST_BUILD => ROMFS_BYTES_131072,
+        None => 0,
+    };
+    (!patch && bytes < want).then(|| {
+        format!(
+            "Your dump's game files are {} bytes smaller than expected. Set up goes on. If the game shows a black screen or crashes, dump the game again.",
+            want - bytes
+        )
+    })
+}
+
+/// A `[fs]` key as the game would read it, from the environment (NXRT_FS_<KEY>) or the game's ini.
+fn fs_setting(p: &Paths, key: &str) -> Option<String> {
+    std::env::var(format!("NXRT_FS_{}", key.to_ascii_uppercase())).ok().filter(|v| !v.is_empty()).or_else(|| {
+        let text = fs::read_to_string(crate::settings::game_ini(&p.game_dir)).ok()?;
+        crate::ini::Ini::parse(&text).get("fs", key)
+    })
+}
+
 /// Files and bytes in the dump's RomFS folder (links not followed). `go` is asked every 4096 entries; false stops the count (None).
 fn romfs_count(dir: &Path, go: &dyn Fn(u64) -> bool) -> Option<(u64, u64)> {
     let (mut files, mut bytes, mut seen) = (0u64, 0u64, 0u64);
@@ -1426,10 +1623,7 @@ fn romfs_count(dir: &Path, go: &dyn Fn(u64) -> bool) -> Option<(u64, u64)> {
 /// logged either way, to compare dumps. After metrist38/fefw-recomp #300 (GPL-3), with the game's own threshold and setting.
 /// Ok(false): paused while counting.
 fn check_romfs(r: &Runner, p: &Paths) -> Result<bool, String> {
-    let set = std::env::var("NXRT_FS_ROMFS_FILES").ok().filter(|v| !v.is_empty()).or_else(|| {
-        let text = fs::read_to_string(crate::settings::game_ini(&p.game_dir)).ok()?;
-        crate::ini::Ini::parse(&text).get("fs", "romfs_files")
-    });
+    let set = fs_setting(p, "romfs_files");
     // as the game reads it (config_get_int): set but not a positive number turns the check off
     let want = match set {
         Some(s) => s.trim().parse::<i64>().ok().filter(|&n| n > 0).map(|n| n as u64).unwrap_or(0),
@@ -1453,6 +1647,11 @@ fn check_romfs(r: &Runner, p: &Paths) -> Result<bool, String> {
             crate::dump::fwd(&p.romfs)
         ));
     }
+    if want == ROMFS_FILES {
+        if let Some(w) = short_dump_warning(&p.build, p.romfs_patch.is_some(), bytes, fs_setting(p, "romfs_bytes").as_deref()) {
+            r.warn(&w);
+        }
+    }
     Ok(true)
 }
 
@@ -1462,7 +1661,17 @@ pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress
     let file = fs::OpenOptions::new().create(true).append(true).open(p.log()).ok();
     let r = Runner { shared, emit, emit_log, log_file: Mutex::new(file), log_path: p.log() };
     r.log(vec![format!("--- setup: dump exefs {}, romfs {}", crate::dump::fwd(&p.exefs), crate::dump::fwd(&p.romfs))]);
-    let end = match check_romfs(&r, p).and_then(|go| if go { run_steps(&r, p, jobs) } else { Ok(false) }) {
+    shared.warnings.lock().unwrap().clear();
+    let _awake = crate::preflight::KeepAwake::new();
+    let checked = check_romfs(&r, p).map(|go| {
+        if go {
+            for w in crate::preflight::warnings(&tools_bin(p)) {
+                r.warn(w);
+            }
+        }
+        go
+    });
+    let mut end = match checked.and_then(|go| if go { run_steps(&r, p, jobs) } else { Ok(false) }) {
         Ok(true) => Progress { state: "done".into(), message: "Setup finished. Press Play.".into(), ..Default::default() },
         Ok(false) => Progress { state: "cancelled".into(), message: "Paused. Set up continues where it stopped.".into(), ..Default::default() },
         Err(e) => {
@@ -1473,6 +1682,7 @@ pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress
     if p.package.is_some() {
         settle_rebuild(p);
     }
+    end.warnings = shared.warnings.lock().unwrap().clone();
     *shared.progress.lock().unwrap() = end.clone();
     end
 }
@@ -1507,6 +1717,59 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["deep.pchtxt", "top.ips"]);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn missing_or_empty_shaders_are_counted() {
+        let d = std::env::temp_dir().join(format!("oc-missing-spv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let row = |h: &str, status: &str| format!("{h}\tg\tvs\t1\t{status}\t1.0\t4\n");
+        let text = "hash\tgroup\tstage\tstages_using\tstatus\tms\tspv_bytes\n".to_string()
+            + &row("aa", "ok") + &row("bb", "ok-retry") + &row("cc", "invalid") + &row("dd", "crash") + &row("ee", "unsupported");
+        fs::write(d.join("results.tsv"), text).unwrap();
+        assert_eq!(missing_spv(&d, &d.join("results.tsv")), Some(3));
+        for h in ["aa", "bb", "cc"] {
+            fs::write(d.join(format!("{h}.spv")), b"spv!").unwrap();
+        }
+        assert_eq!(missing_spv(&d, &d.join("results.tsv")), Some(0));
+        fs::write(d.join("bb.spv"), b"").unwrap();
+        assert_eq!(missing_spv(&d, &d.join("results.tsv")), Some(1));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn short_dumps_are_warned_about() {
+        let w = |build: &str, patch, bytes| short_dump_warning(build, patch, bytes, None);
+        assert!(w(FIRST_BUILD, false, ROMFS_BYTES_131072).is_none());
+        assert!(w(FIRST_BUILD, false, ROMFS_BYTES_131072 + 5).is_none());
+        assert!(w(FIRST_BUILD, false, ROMFS_BYTES_131072 - 7).unwrap().contains(" 7 bytes"));
+        // no known total for 1.2.0, and a patch dump is split over two folders
+        assert!(w("BDE67CF40E0FE77113188F3AA9D01DD545C6B536", false, 1).is_none());
+        assert!(w(FIRST_BUILD, true, 1).is_none());
+        // [fs] romfs_bytes: 0 turns it off, a number replaces the known size
+        assert!(short_dump_warning(FIRST_BUILD, false, 1, Some("0")).is_none());
+        assert!(short_dump_warning(FIRST_BUILD, false, 1, Some("3")).unwrap().contains(" 2 bytes"));
+    }
+
+    #[test]
+    fn lighting_keeps_existing_edits_and_records_a_missing_runtime_once() {
+        let root = std::env::temp_dir().join(format!("fefw-lighting-marker-{}", std::process::id()));
+        let p = Paths {
+            repo: root.join("repo"), exefs: root.join("dump"), base_exefs: None, romfs: root.join("romfs"),
+            romfs_patch: None, build: FIRST_BUILD.into(), dlc: None, game_dir: root.join("play"), package: None, lighting_edit: true,
+        };
+        fs::create_dir_all(p.edited()).unwrap();
+        let with = serde_json::json!({ "tool": "1", "shaders": "2" });
+        let without = serde_json::json!({ "tool": "1", "shaders": "2", "no_vc_runtime": true });
+        assert!(lighting_current(&p, &with, &with));
+        assert!(lighting_current(&p, &without, &without));
+        assert!(!lighting_current(&p, &with, &without)); // old stamp, no edit: record the missing runtime once
+        fs::write(p.edited().join("edited.spv"), b"old").unwrap();
+        assert!(lighting_current(&p, &with, &without)); // removed later: what was made stays
+        assert!(!lighting_current(&p, &without, &with)); // installed later: make it now
+        assert!(!lighting_current(&p, &serde_json::json!({ "tool": "0", "shaders": "2" }), &with));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1619,17 +1882,43 @@ mod tests {
             fs::write(p.shader_stamp(), top.to_string()).unwrap();
         };
         assert!(!shaders_ok(&old));
-        finish(&old, "old\n");
+        let old_rows = "hash\tgroup\tstage\tstages_using\tstatus\tms\tspv_bytes\nold\tg\tvs\t1\tunsupported\t1\t0\n";
+        let new_rows = "hash\tgroup\tstage\tstages_using\tstatus\tms\tspv_bytes\nnew\tg\tvs\t1\tcrash\t1\t0\n";
+        finish(&old, old_rows);
         assert!(shaders_ok(&old));
         assert!(!shaders_ok(&new));
-        finish(&new, "new\n");
+        finish(&new, new_rows);
         assert!(shaders_ok(&new));
         assert!(shaders_ok(&old)); // its record and results are kept
+        for (p, list) in [(&new, new.spirv().join("results.tsv")), (&old, version_results(&old))] {
+            let good = fs::read(&list).unwrap();
+            for invalid in [b"".as_slice(), b"\xff", b" \n", b"hash\tgroup\tstage\tstages_using\tstatus\n"] {
+                fs::write(&list, invalid).unwrap();
+                assert!(!shaders_ok(p), "accepted {invalid:?} in {list:?}");
+            }
+            fs::write(&list, good).unwrap();
+            assert!(shaders_ok(p));
+        }
         let shared = Arc::new(Shared::default());
         let (emit, emit_log) = (|_: Progress| {}, |_: Vec<String>| {});
         let r = Runner { shared: &shared, emit: &emit, emit_log: &emit_log, log_file: Mutex::new(None), log_path: root.join("setup.log") };
+        // A bad saved list must not displace another version's good active list or change the active stamp.
+        fs::write(version_results(&old), b"").unwrap();
         use_version_shaders(&r, &old).unwrap();
-        assert_eq!(fs::read_to_string(old.spirv().join("results.tsv")).unwrap(), "old\n");
+        assert_eq!(fs::read_to_string(new.spirv().join("results.tsv")).unwrap(), new_rows);
+        assert_eq!(read_shader_stamp(&new)["build"].as_str(), Some(new.build.as_str()));
+        fs::write(version_results(&old), old_rows).unwrap();
+        // A failed switch leaves the old list intact and neither version marked active.
+        let blocked = old.spirv().join("results.tsv.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(use_version_shaders(&r, &old).is_err());
+        assert_eq!(fs::read_to_string(new.spirv().join("results.tsv")).unwrap(), new_rows);
+        let interrupted = read_shader_stamp(&new);
+        assert_eq!(interrupted["complete"], false);
+        assert_eq!(interrupted["versions"].as_object().unwrap().len(), 2);
+        fs::remove_dir(blocked).unwrap();
+        use_version_shaders(&r, &old).unwrap();
+        assert_eq!(fs::read_to_string(old.spirv().join("results.tsv")).unwrap(), old_rows);
         assert_eq!(read_shader_stamp(&old)["build"].as_str(), Some(FIRST_BUILD));
         assert!(shaders_ok(&old) && shaders_ok(&new));
         // a translation of the other version that stopped: the stamp says not complete, results.tsv may be anything
@@ -1638,7 +1927,7 @@ mod tests {
         fs::write(old.shader_stamp(), serde_json::json!({ "complete": false, "versions": versions }).to_string()).unwrap();
         fs::write(old.spirv().join("results.tsv"), "other\n").unwrap();
         use_version_shaders(&r, &old).unwrap();
-        assert_eq!(fs::read_to_string(old.spirv().join("results.tsv")).unwrap(), "old\n");
+        assert_eq!(fs::read_to_string(old.spirv().join("results.tsv")).unwrap(), old_rows);
         assert!(shaders_ok(&old));
         // the harness started over (another translator build or other options: a new journal line): the version that is not active
         // is translated again
@@ -1646,6 +1935,12 @@ mod tests {
         assert!(shaders_ok(&old));
         assert!(!shaders_ok(&new));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn python_runs_isolated_and_in_utf8() {
+        let c = python_cmd(Path::new("python"));
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-I", "-X", "utf8"]);
     }
 
     /// A run folder with one code mod: its sites are reported until the exe's site list has them, and the lift's list adds them.
@@ -1688,7 +1983,8 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         fs::write(other.join("old.sites"), "@nsobid 45EAC7636FFC32C7\nmidhook 0x7100001000\n").unwrap();
 
-        assert_eq!(mod_sites(&p).unwrap().len(), 2); // the two midhooks of Some_Mod
+        assert_eq!(mod_sites(&p).0.len(), 2); // the two midhooks of Some_Mod
+        assert!(mod_sites(&p).1.is_empty());
         // no exe list yet: nothing to compare with
         assert!(mods_missing_sites(&p).is_empty());
         // no lift list yet: compared with base main.sites, missing Some_Mod's new site
@@ -1707,28 +2003,69 @@ mod tests {
         fs::create_dir_all(p.libs()).unwrap();
         fs::write(p.libs().join("main.sites"), &text).unwrap();
         assert!(mods_missing_lift_sites(&p).is_empty());
+        for m in MODULES {
+            fs::write(p.libs().join(format!("fefw_{m}.lib")), []).unwrap();
+        }
+        fs::write(p.libs().join("main.build"), FIRST_BUILD).unwrap();
+        fs::write(p.libs().join("main.hooks.cpp"), []).unwrap();
+        assert!(!libs_ok(&p)); // interrupted between generating the list and finishing the library
+        let ready = p.libs().join("main.hooks.ready");
+        fs::write(&ready, FIRST_BUILD).unwrap();
+        assert!(!libs_ok(&p)); // main is ready but another library may still be compiling
+        fs::write(p.libs().join("modules.ready"), FIRST_BUILD).unwrap();
+        assert!(libs_ok(&p));
+        let required = fs::read(&own).unwrap();
+        fs::write(&own, "midhook 0x71007bf1c0\n").unwrap(); // same address, different kind
+        fs::write(&ready, FIRST_BUILD).unwrap();
+        assert!(!libs_ok(&p));
+        fs::write(&own, required).unwrap();
+        fs::write(&ready, "wrong build").unwrap();
+        assert!(!libs_ok(&p));
+        fs::write(&ready, FIRST_BUILD).unwrap();
+        assert!(libs_ok(&p));
         // the exe built from that list: nothing missing any more
         fs::write(&list, &text).unwrap();
         assert!(mods_missing_sites(&p).is_empty());
 
-        // problems are reported with the release script's messages, and the lift step is not done meanwhile
+        // a mod whose .sites file cannot be used adds no sites and is named, with the release script's messages; other mods keep theirs
+        let good = game.join("mods").join("Pack").join("_Off_Mod").join("exefs"); // nested and switched off: its sites count too
+        fs::create_dir_all(&good).unwrap();
+        fs::write(good.join("g.sites"), "# caf\u{e9}\n@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\ninline 0x7100000800\n").unwrap();
         let bad = ex.join("bad.sites");
+        let us = "@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\n";
         let check = |text: &str, want: &str| {
             fs::write(&bad, text).unwrap();
-            let e = mod_sites(&p).unwrap_err();
-            assert!(e.contains(want), "{e}");
-            assert_eq!(missing_sites_detail(&p), e);
+            let (sites, left) = mod_sites(&p);
+            assert_eq!(sites, vec![("Pack/_Off_Mod/exefs/g.sites:3".to_string(), "inline".to_string(), 0x71_0000_0800)], "{text}");
+            assert_eq!(left.len(), 1);
+            assert_eq!(left[0].0, "Some_Mod");
+            assert!(left[0].1.contains(want), "{}", left[0].1);
+            assert_eq!(missing_sites_detail(&p), format!("new hook sites from Pack/_Off_Mod: Set up lifts the game with them; the hooks of Some_Mod are left out: {}", left[0].1));
+            // Set up goes on: the lift's list has the good mod's site only
+            let list = fs::read_to_string(lift_sites_file(&p).unwrap()).unwrap();
+            assert!(list.contains("0x7100000800") && !list.contains("0x71016f21f4"));
         };
-        // a kind a mod cannot add here (another port's, or a later one) is skipped, not an error (fefw-recomp issue #165)
-        fs::write(&bad, "@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\npatch 0x7100000000\ndynimm 0x7100000004\n").unwrap();
-        assert!(mod_sites(&p).is_ok());
-        check("@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\nmidhook zz\n", "bad.sites:2: expected \"<kind> <guest address in hex>\"");
+        // a kind a mod cannot add here (another port's, or a later one) is skipped, not a problem (fefw-recomp issue #165), nor is a bad
+        // line in a file for another version of the game
+        for text in [format!("{us}patch 0x7100000000\ndynimm 0x7100000004\n"), "midhook zz\n@nsobid 45EAC7636FFC32C7\n".to_string()] {
+            fs::write(&bad, text).unwrap();
+            assert!(mod_sites(&p).1.is_empty());
+        }
+        check(&format!("{us}midhook zz\n"), "bad.sites:2: expected \"<kind> <guest address in hex>\"");
+        check(&format!("{us}midhook 0x{MAIN_BASE:017x}\n"), "bad.sites:2: expected");
         check("midhook 0x71016f21f4\n", "Some_Mod/exefs/bad.sites has no @nsobid line");
-        check("@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\nmidhook 0x71016f21f2\n", "is not an instruction address in main");
+        check("@nsobid\n", "bad.sites:1: @nsobid takes one build ID");
+        check(&format!("{us}midhook 0x71016f21f2\n"), "is not an instruction address in main");
         // main's code: .text at memory offset 0 with 0x1000 bytes (NSO header +0x14 / +0x18)
         nso[0x18..0x1C].copy_from_slice(&0x1000u32.to_le_bytes());
         fs::write(p.plain_exefs().join("main"), &nso).unwrap();
-        check("@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\nmidhook 0x7100002000\n", "0x7100002000 is outside main's code");
+        fs::remove_file(ex.join("some.sites")).unwrap();
+        check(&format!("{us}midhook 0x7100002000\n"), "0x7100002000 is outside main's code");
+        // the Mods page judges by the main of the last Set up; without one it says nothing
+        assert!(hooks_left_out(&game, &p.mods()).is_empty());
+        fs::create_dir_all(game.join("exefs")).unwrap();
+        fs::write(game.join("exefs").join("main"), &nso).unwrap();
+        assert_eq!(hooks_left_out(&game, &p.mods()), mod_sites(&p).1);
         let _ = fs::remove_dir_all(&root);
     }
 }

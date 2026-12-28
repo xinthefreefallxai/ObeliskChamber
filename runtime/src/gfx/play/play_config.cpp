@@ -730,16 +730,32 @@ void apply_default_additions(Settings* s, int file_rev, std::string* added) {
     }
 }
 
+// In a bindings section "[" can be the input before the last "=" instead of a header. See fefw-recomp #101 (metrist38).
+bool bracket_binding(const std::string& line, Sec sec) {
+    if (sec != Sec::Bindings) return false;
+    const size_t eq = line.rfind('=');
+    InputId probe;
+    return eq != kNpos && parse_input(trim(line.substr(0, eq)), &probe);
+}
+
 // The core reader. Applies `text` on top of `*s`. Only writes what it parsed into `*s`; the caller decides what to keep.
 // If the text has no [bindings.*] section and with_default_bindings is set, the factory bindings are loaded first.
-bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vector<std::string>* warnings, bool with_default_bindings) {
+// A line that cannot be read is left out, the rest still applies, and it is listed in *skipped ("line 4: ..."); the caller decides
+// whether such a file is good enough.
+bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vector<std::string>* warnings,
+                std::vector<std::string>* skipped, bool with_default_bindings, bool report_unknown_bindings = false) {
     const std::vector<std::string> lines = split_lines(text);
 
     // Any [bindings.*] section means the file is the whole truth about bindings, so the defaults never apply.
     bool has_bindings = false;
     for (const std::string& raw : lines) {
         const std::string l = trim(raw);
-        if (!l.empty() && l[0] == '[' && lower(l).compare(0, 10, "[bindings.") == 0) has_bindings = true;
+        // a header with a context this build knows (a misspelled one must not leave the player with no keys at all)
+        if (l.empty() || l[0] != '[' || lower(l).compare(0, 10, "[bindings.") != 0) continue;
+        std::string name = trim(strip_inline_comment(l));
+        name = name.substr(0, name.find(']'));
+        Ctx c;
+        if (name.size() > 10 && parse_ctx(trim(name.substr(10)), &c)) has_bindings = true;
     }
     if (has_bindings) {
         s->bindings.clear();
@@ -747,15 +763,17 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
         Settings factory = builtin_settings();
         std::string ferr;
         // The factory text has bindings sections, so this inner call never comes back here.
-        if (!parse_onto(default_settings_text(), &factory, &ferr, nullptr, false)) {
+        std::vector<std::string> fskipped;
+        if (!parse_onto(default_settings_text(), &factory, &ferr, nullptr, &fskipped, false) || !fskipped.empty()) {
+            if (ferr.empty() && !fskipped.empty()) ferr = fskipped.front();
             if (err) *err = "internal: factory bindings do not parse: " + ferr;
             return false;
         }
         s->bindings = factory.bindings;
     }
 
-    auto bail = [&](size_t i, const std::string& m) {
-        if (err) *err = "line " + std::to_string(i + 1) + ": " + m;
+    auto skip = [&](size_t i, const std::string& m) {
+        skipped->push_back("line " + std::to_string(i + 1) + ": " + m);
     };
     auto warn = [&](size_t i, const std::string& m) {
         if (warnings) warnings->push_back("line " + std::to_string(i + 1) + ": " + m);
@@ -763,6 +781,8 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
 
     Sec sec = Sec::None;
     Ctx ctx = Ctx::All;
+    bool ctx_seen[kCtxCount] = {};
+    bool misspelled_bindings = false;
     // Which of the two dead-zone keys the [pad] section has, for the rule after the loop (right_deadzone takes deadzone's value when only deadzone is there).
     bool pad_has_deadzone = false, pad_has_right_deadzone = false;
     for (size_t i = 0; i < lines.size(); ++i) {
@@ -783,23 +803,24 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
             line = strip_inline_comment(line);
         }
 
-        // In a bindings section the left-bracket key ("[") is a real binding, as ";" above: a line whose key before the last '=' parses
-        // as an input is not a section header (a header has no '='). Technique from fefw-recomp #101 (metrist38).
-        bool bracket_binding = false;
-        if (line[0] == '[' && sec == Sec::Bindings) {
-            const size_t eq = line.rfind('=');
-            InputId probe;
-            bracket_binding = eq != kNpos && parse_input(trim(line.substr(0, eq)), &probe);
-        }
-        if (line[0] == '[' && !bracket_binding) {
-            if (line.back() != ']') {
-                bail(i, "section header without ']'");
-                return false;
-            }
-            const std::string name = trim(line.substr(1, line.size() - 2));
+        if (line[0] == '[' && !bracket_binding(line, sec)) {
+            // The name ends at the first ']', as ini_merge reads it. A header without one still names its section when the name is one
+            // we know, so the lines under it are not lost.
+            const size_t close = line.find(']');
+            const bool closed = close != kNpos;
+            const std::string name = trim(line.substr(1, closed ? close - 1 : kNpos));
             const std::string key = lower(name);
-            if (key.compare(0, 9, "bindings.") == 0 && parse_ctx(name.substr(9), &ctx)) sec = Sec::Bindings;
-            else if ((sec = fixed_sec(key)) == Sec::Unknown) warn(i, "unknown section '[" + name + "]'");
+            if (closed && close + 1 != line.size()) warn(i, "text after the section header");
+            if (!closed) skip(i, "section header without ']'");
+            if (key.compare(0, 9, "bindings.") == 0 && parse_ctx(name.substr(9), &ctx)) {
+                sec = Sec::Bindings;
+                ctx_seen[static_cast<int>(ctx)] = true;
+            } else if ((sec = fixed_sec(key)) == Sec::Unknown) {
+                const bool bindings = key.compare(0, 9, "bindings.") == 0;
+                misspelled_bindings = misspelled_bindings || bindings;
+                if (bindings && report_unknown_bindings) skip(i, "unknown section '[" + name + "]'");
+                else warn(i, "unknown section '[" + name + "]'");
+            }
             continue;
         }
 
@@ -808,8 +829,8 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
         // Bindings keep the key before the LAST '=' (the key may itself be "="); their value never contains '='.
         const size_t eq = sec == Sec::Bindings ? line.rfind('=') : line.find('=');
         if (eq == kNpos) {
-            bail(i, "expected 'key = value', got '" + line + "'");
-            return false;
+            skip(i, "expected 'key = value', got '" + line + "'");
+            continue;
         }
         const std::string key = trim(line.substr(0, eq));
         const std::string val = trim(line.substr(eq + 1));
@@ -821,33 +842,33 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
         if (sec == Sec::Bindings) {
             InputId id;
             if (!parse_input(key, &id)) {
-                bail(i, "unknown input '" + key + "'");
-                return false;
+                skip(i, "unknown input '" + key + "'");
+                continue;
             }
             // value: action [trigger [ms]]
             std::vector<std::string> tok;
             std::istringstream words(val);
             for (std::string w; words >> w;) tok.push_back(w);
             if (tok.empty() || tok.size() > 3) {
-                bail(i, "expected '<action> [trigger [ms]]', got '" + val + "'");
-                return false;
+                skip(i, "expected '<action> [trigger [ms]]', got '" + val + "'");
+                continue;
             }
             Binding b;
             b.in = id;
             b.ctx = ctx;
             if (!parse_act(tok[0], &b.act)) {
-                bail(i, "unknown action '" + tok[0] + "'");
-                return false;
+                skip(i, "unknown action '" + tok[0] + "'");
+                continue;
             }
             if (tok.size() >= 2 && !parse_trig(tok[1], &b.trig)) {
-                bail(i, "unknown trigger '" + tok[1] + "'");
-                return false;
+                skip(i, "unknown trigger '" + tok[1] + "'");
+                continue;
             }
             if (tok.size() == 3) {
                 long long ms = 0;
                 if (!to_int(tok[2], &ms) || ms < 1 || ms > 5000) {
-                    bail(i, "ms must be 1..5000, got '" + tok[2] + "'");
-                    return false;
+                    skip(i, "ms must be 1..5000, got '" + tok[2] + "'");
+                    continue;
                 }
                 b.ms = static_cast<int>(ms);
             }
@@ -858,8 +879,8 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
         bool known = false;
         std::string msg;
         if (!apply_fixed(sec, lower(key), val, s, &known, &msg)) {
-            bail(i, msg);
-            return false;
+            skip(i, msg);
+            continue;
         }
         if (!known) warn(i, "unknown key '" + key + "' in " + sec_label(sec));
         if (sec == Sec::Pad) {
@@ -870,6 +891,18 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
 
     // A file written before right_deadzone existed has one dead zone (deadzone), so the right stick takes its value.
     if (pad_has_deadzone && !pad_has_right_deadzone) s->pad.right_deadzone = s->pad.stick_deadzone;
+
+    // A misspelled bindings header must not leave the player without the keys that section was for: each context the file has no
+    // readable header for gets its factory bindings.
+    if (has_bindings && misspelled_bindings && report_unknown_bindings) {
+        Settings factory = builtin_settings();
+        std::string ferr;
+        std::vector<std::string> fskipped;
+        if (parse_onto(default_settings_text(), &factory, &ferr, nullptr, &fskipped, false)) {
+            for (const Binding& b : factory.bindings)
+                if (!ctx_seen[static_cast<int>(b.ctx)]) s->bindings.push_back(b);
+        }
+    }
 
     if (has_bindings) {
         // A file with bindings written by an older revision gets the newer factory bindings it lacks (see GameDefaults).
@@ -886,6 +919,75 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
         s->defaults_rev = defaults_rev();   // the factory bindings were applied, so the result is at the current revision
     }
     return true;
+}
+
+// The merge only corrects a bad value when the writer uses the same key in the same section.
+// Some older names are read only, and some keys are written only for particular settings.
+bool writes_key(const std::string& formatted, Sec sec, const std::string& key) {
+    std::istringstream lines(formatted);
+    std::string line;
+    bool in_section = false;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line[0] == '[') {
+            if (in_section) break;
+            in_section = line == sec_label(sec);
+        } else if (in_section) {
+            const size_t eq = line.find('=');
+            if (eq != kNpos && lower(trim(line.substr(0, eq))) == key) return true;
+        }
+    }
+    return false;
+}
+
+// Close a known header that parse_onto could still read. Comment out only skipped lines the merge would otherwise
+// keep reporting. A bad header must take its whole block with it so its keys cannot change the preceding section.
+std::string repair_settings_lines(const std::string& text, const std::string& formatted, bool* changed) {
+    Settings scratch;
+    std::string out, before;
+    Sec sec = Sec::None;
+    bool bad_section = false, replacing = false;
+    size_t start = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+    while (start < text.size()) {
+        const size_t nl = text.find('\n', start);
+        const size_t end = nl == std::string::npos ? text.size() : nl + 1;
+        std::string line = text.substr(start, end - start);
+        const std::string l = strip_inline_comment(trim(line));
+        if (!l.empty() && l[0] != '#' && l[0] != ';') {
+            bool skipped = false;
+            if (l[0] == '[' && !bracket_binding(l, sec)) {
+                const size_t close = l.find(']');
+                const std::string name = lower(trim(l.substr(1, close == kNpos ? kNpos : close - 1)));
+                const bool bindings = name.compare(0, 9, "bindings.") == 0;
+                sec = bindings && parse_ctx(name.substr(9), nullptr) ? Sec::Bindings : fixed_sec(name);
+                bad_section = sec == Sec::Unknown && (bindings || close == kNpos);
+                if (!bad_section) replacing = sec == Sec::Bindings;
+                if (!bad_section && close == kNpos) {
+                    line.insert(line.find(l) + l.size(), "]");
+                    *changed = true;
+                }
+            } else if (sec != Sec::Bindings && sec != Sec::Unknown) {
+                const size_t eq = l.find('=');
+                if (eq == kNpos) {
+                    skipped = true;
+                } else if (sec != Sec::None) {
+                    const std::string key = lower(trim(l.substr(0, eq)));
+                    bool known = false;
+                    std::string msg;
+                    skipped = !apply_fixed(sec, key, trim(l.substr(eq + 1)), &scratch, &known, &msg)
+                              && !writes_key(formatted, sec, key);
+                }
+            }
+            if (bad_section || skipped) {
+                line.insert(0, "; ");
+                *changed = true;
+            }
+        }
+        // The merge replaces bindings wholesale. Move rejected sections that would be lost there to the top as comments.
+        (bad_section && replacing ? before : out) += line;
+        start = end;
+    }
+    if (!before.empty() && before.back() != '\n') before += '\n';
+    return before + out;
 }
 
 }  // namespace
@@ -924,15 +1026,46 @@ Settings default_settings() {
     return s;
 }
 
-bool parse_settings(const std::string& text, Settings* out, std::string* err, std::vector<std::string>* warnings) {
+bool parse_settings(const std::string& text, Settings* out, std::string* err, std::vector<std::string>* warnings,
+                    std::vector<std::string>* skipped) {
     Settings s = builtin_settings();
     std::string perr;
-    if (!parse_onto(text, &s, &perr, warnings, true)) {
+    std::vector<std::string> bad;
+    if (!parse_onto(text, &s, &perr, warnings, &bad, true, skipped != nullptr)) {
         if (err) *err = perr;
+        return false;
+    }
+    if (skipped) {
+        *skipped = bad;
+    } else if (!bad.empty()) {
+        if (err) *err = bad.front();
         return false;
     }
     *out = s;
     return true;
+}
+
+static std::string keep_bad_copy(const std::string& path, const std::string& now) {
+    namespace fs = std::filesystem;
+    // .bad, then .bad2 ... .bad9: an earlier copy may be the only one that still has the player's lines, so it is not replaced
+    for (int n = 1; n <= 9; ++n) {
+        const std::string bad = path + ".bad" + (n == 1 ? std::string() : std::to_string(n));
+        std::error_code ec;
+        if (fs::exists(bad, ec)) {
+            std::string old;
+            if (read_ini_for_update(bad, &old, nullptr) && old == now) return bad;
+            continue;
+        }
+        if (ec) return {};
+        return write_file_flushed(bad, now, true) ? bad : std::string();
+    }
+    return {};   // no free recovery slot, so the caller leaves the original file alone
+}
+
+std::string keep_bad_copy(const std::string& path) {
+    std::string now;
+    if (!read_ini_for_update(path, &now, nullptr)) return {};
+    return keep_bad_copy(path, now);
 }
 
 std::string format_settings(const Settings& s) {
@@ -1102,7 +1235,7 @@ std::string format_settings(const Settings& s) {
     return o;
 }
 
-bool load_settings(const std::string& path, Settings* out, std::string* err) {
+bool load_settings(const std::string& path, Settings* out, std::string* err, std::vector<std::string>* skipped) {
     namespace fs = std::filesystem;
     if (err) err->clear();
     std::error_code ec;
@@ -1117,18 +1250,16 @@ bool load_settings(const std::string& path, Settings* out, std::string* err) {
         return false;
     }
 
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
+    std::string text;
+    if (!read_ini_for_update(path, &text, err)) {
         *out = default_settings();
-        if (err) *err = "cannot open " + path;
         return false;
     }
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);   // a UTF-8 byte order mark, written by some editors
 
     Settings s;
     std::string perr;
-    if (!parse_settings(text, &s, &perr)) {
+    if (!parse_settings(text, &s, &perr, nullptr, skipped)) {
         *out = default_settings();
         if (err) *err = path + ": " + perr;
         return false;
@@ -1152,32 +1283,27 @@ bool save_settings(const std::string& path, const Settings& s, std::string* err)
     // the bindings sections are written whole (an input may appear in several lines).
     std::string text = format_settings(s);
     {
-        std::ifstream in(path, std::ios::binary);
-        if (in) {
-            std::string old((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-            if (old.compare(0, 3, "\xEF\xBB\xBF") == 0) old.erase(0, 3);
+        std::string old;
+        if (!read_ini_for_update(path, &old, err)) return false;
+        if (!old.empty()) {
+            bool changed = false;
+            const std::string base = repair_settings_lines(old, text, &changed);
+            if (changed && keep_bad_copy(path, old).empty()) {
+                if (err) *err = "cannot keep a recovery copy of " + path + " (left as it is)";
+                return false;
+            }
             std::vector<std::string> whole;
             for (int c = 0; c < kCtxCount; ++c) whole.push_back(std::string("bindings.") + ctx_name(static_cast<Ctx>(c)));
             for (std::string& w : whole)
                 for (char& ch : w) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            text = ini_merge(old, text, whole);
+            text = ini_merge(base, text, whole);
         }
     }
     // Write the whole file to a temp name first, then rename it over the target, so a crash never leaves half a file.
     const std::string tmp = path + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            if (err) *err = "cannot write " + tmp;
-            return false;
-        }
-        out << text;
-        out.flush();
-        if (!out) {
-            if (err) *err = "cannot write " + tmp;
-            fs::remove(tmp, ec);
-            return false;
-        }
+    if (!write_file_flushed(tmp, text)) {
+        if (err) *err = "cannot write " + tmp;
+        return false;
     }
     fs::rename(tmp, target, ec);   // replaces an existing file on Windows
     if (ec) {

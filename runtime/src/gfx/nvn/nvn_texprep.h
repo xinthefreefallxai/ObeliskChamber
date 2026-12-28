@@ -66,9 +66,10 @@ bool peek_entry_format(Texture* t, VkFormat& entry);
 // src_hash, when set: the content hash the result was checked against (the storage as the upload uses it).
 bool take(Texture* t, PreparedTexture& out, gfx::Buffer* staged = nullptr, uint64_t* src_hash = nullptr);
 // Render thread. wants_provisional: t may get a quick stand-in now (texprep is on, t is a job candidate, and no stand-in was made for its current
-// content). provisional_uploaded: a stand-in went into the image; the real data follows (a job is queued unless one exists). final_uploaded: real data went in.
+// content). provisional_uploaded: a stand-in went into the image; the real data follows (a job is queued unless one exists). read_gen is the generation
+// before the storage was read, so a later write still needs an upload. final_uploaded: real data went in.
 bool wants_provisional(Texture* t);
-void provisional_uploaded(Texture* t);
+void provisional_uploaded(Texture* t, uint32_t read_gen);
 void final_uploaded(Texture* t);
 // Render thread. standin_on_screen: the image holds a stand-in of the texture's current content (tex_async = standin). standin_kept: an upload of
 // such a texture found no result of its job; the stand-in stays and the job is queued again at the front unless one is queued, running or done

@@ -24,6 +24,9 @@ std::vector<Case>& cases();
 std::vector<Child>& children();
 void fail(const char* file, int line, const char* expr, const std::string& detail);
 void skip(const char* why);  // mark the running case as skipped (counts as pass, printed as SKIP)
+// The C++ exceptions thrown since the case began, caught ones too: the stack of each of the last few as module+offset, innermost first. A case that
+// fails prints them, as whoever catches an exception can no longer say where it came from. `llvm-symbolizer --relative-address --obj=MODULE OFFSET` names a line.
+std::string throws();
 struct Registrar {
     Registrar(const char* g, const char* n, void (*f)()) { cases().push_back({g, n, f}); }
 };

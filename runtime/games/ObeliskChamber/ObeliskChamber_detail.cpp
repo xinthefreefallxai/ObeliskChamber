@@ -5,7 +5,7 @@
 //
 //   Graphics/Settings/**/*.set     (a keyframed value per setting: <section>.<key>[n].value)
 //     SSR.Enabled true -> false               [fefw] reflections = off
-//     SSR.RaySamplingCount 32 -> 8            [fefw] reflections = reduced  (a little grainier; mostly helps in the hubs)
+//     SSR.RaySamplingCount up to 8            [fefw] reflections = reduced
 //     AO.SSAO_Enabled true -> false           [fefw] ambient_occlusion = 0  (flatter corners, saves GPU time everywhere)
 //     MotionBlur.Alpha 1 -> 0.5 / 0           [fefw] motion_blur = reduced / off  (accessibility: motion sickness; only Preset/Base.set
 //                                             turns it on, Bmap and Gmap already set 0. Reduced writes the value as a float, 4 bytes longer)
@@ -36,7 +36,7 @@ namespace {
 constexpr const char* kTag = "fefw";
 
 struct Detail {
-    int reflections = 0;          // 0 full, 1 reduced (8 rays), 2 off
+    int reflections = 0;          // 0 full, 1 reduced (8 steps per ray), 2 off
     bool ao = true;
     bool crowd_reduced = false;
     bool scenery_reduced = false;
@@ -293,7 +293,8 @@ Detail read_detail() {
 
 void detail_install() {
     g_detail = read_detail();
-    static const char* const kRefl[] = {"full", "reduced (8 rays)", "off"};
+    detail_corners = g_detail.ao;
+    static const char* const kRefl[] = {"full", "reduced (8 steps per ray)", "off"};
     if (!g_detail.any()) return;
     static const char* const kBlur[] = {"full", "reduced", "off"};
     const bool sets = g_detail.reflections != 0 || !g_detail.ao || g_detail.motion_blur != 0, lod = g_detail.crowd_reduced || g_detail.scenery_reduced;
@@ -309,7 +310,7 @@ void detail_install() {
 std::string detail_summary() {
     if (!g_detail.any()) return "";
     char b[256];
-    std::snprintf(b, sizeof b, "graphics detail: %d files changed (reflections off in %d, 8 rays in %d, ambient occlusion off in %d, motion blur "
+    std::snprintf(b, sizeof b, "graphics detail: %d files changed (reflections off in %d, 8 steps per ray in %d, ambient occlusion off in %d, motion blur "
                                "values changed %d, %d crowd and %d scenery thresholds)%s",
                   g_counts.files, g_counts.ssr_off, g_counts.ssr_rays, g_counts.ao_off, g_counts.blur, g_counts.crowd, g_counts.scenery,
                   g_counts.unparsed ? ", some files did not parse" : "");

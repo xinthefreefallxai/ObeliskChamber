@@ -41,6 +41,19 @@ void diag_threads_release(std::vector<ThreadRecord>& recs);   // closes the dupl
 // A ring of the last 32 file/dir opens of any thread, printed by the crash handler: what the game was loading.
 void diag_note_file(const char* what, const char* path);       // what: "open", "dir", "read", ...
 std::vector<std::string> diag_recent_files();                  // oldest first, "[tid] what path"
+
+// What a thread is at, for as long as this lives: the crash report names it, so that a fault inside a driver tells which call it was. Takes no memory
+// and no lock. `what` must outlive the program's threads (a literal). Beyond 64 at a time they are not named.
+class DiagAt {
+public:
+    explicit DiagAt(const char* what);
+    ~DiagAt();
+    DiagAt(const DiagAt&) = delete;
+    DiagAt& operator=(const DiagAt&) = delete;
+private:
+    int slot_ = -1;
+};
+std::string diag_at_text(uint32_t tid);                        // a line for each, that of `tid` first and marked. "" = none
 void diag_clear_recent_files();
 
 // ---- GPU failure & dispatch diagnostics (src/diag/gpu_diag.cpp, from fefw-recomp #100) -----------------------------------------------------------------------------------
@@ -88,12 +101,14 @@ void crash_uninstall();
 //   HOST EXCEPTION 0x<code> at host address 0x<addr> on thread <name> (tid N)
 //     in <module> at offset 0x..        (symbolised through symbols.h: "module+0x.. (symbol+0x..)")
 //     reading|writing|executing address 0x...        (access violations only)
+//   at work in the driver: one line per thread inside a DiagAt, the crashed one first   (left out when there is none)
 //   last guest function entered: f_<hex>             (guest_function_of(rip), else Ctx-based when the ABI has one)
 //   guest registers: x0..x30, sp, pc-ish, tpidr, tpidrro   (from the thread's registered Ctx)
 //   bad call target 0x.., returning to 0x..; x0 and vtable words   (guest traps on an indirect call to no function only)
 //   guest frame chain (x29): lr=<hex> <- <hex> ...
 //   host call stack (innermost first): module+0xOFFSET (symbol+0x..)   up to 32 frames, via RtlVirtualUnwind
 //   guest call stack (innermost first): f_<hex> ...        (lifted functions found on the host stack)
+//   host registers: the processor's at the fault; with [diag] minidump also the words they point to
 //   threads: one line per registered thread (name, guest tid, lr)
 //   last files opened (oldest first): ...
 std::string crash_build_report(void* exception_pointers /* EXCEPTION_POINTERS* */);

@@ -25,6 +25,7 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
 #include "nxrt/memory.h"
+#include "nxrt/services.h"
 #include "nxrt/svc.h"
 #include "test_framework.h"
 
@@ -688,6 +689,78 @@ NXTEST(wait_for_address_blocked_hook_preserves_timeout) {
     CHECK_EQ(rc, ks::kTimedOut);
     CHECK_MSG(slept_at_least(el, 100.0), "a sliced 100 ms wait returned before 100 ms");
     CHECK_MSG(el < 2000.0, "a sliced 100 ms wait took far longer than 100 ms");
+    end();
+}
+
+// The next three are after EmblemWeave b37b5024 (Kefu Chai, GPL-3.0-or-later), which fixed the keyboard applet's hang in sleep_locked.
+// The window's thread can wait for something only its own hook delivers.
+NXTEST(blocked_hook_can_wake_address_wait) {
+    begin();
+    alignas(4) static uint32_t w;
+    w = 0;
+    ks::set_blocked_hook(GetCurrentThreadId(), +[] { ks::signal_to_address(addr_of(&w), 0, 0, 1); });
+    const uint32_t rc = ks::wait_for_address(addr_of(&w), 2, 0, 2000 * kMs);
+    ks::set_blocked_hook(0, nullptr);
+    CHECK_EQ(rc, ks::kOk);
+    end();
+}
+
+// An event set from inside the hook ends the wait: it is seen when the hook returns.
+NXTEST(blocked_hook_can_signal_the_event_waited_on) {
+    begin();
+    static std::unique_ptr<nxrt::services::ServiceEvent> event;
+    static int calls;
+    calls = 0;
+    event = std::make_unique<nxrt::services::ServiceEvent>();
+    const uint32_t h = event->new_handle();
+    int32_t index = -1;
+    ks::set_blocked_hook(GetCurrentThreadId(), +[] {
+        if (++calls == 1) event->signal();
+    });
+    const uint32_t rc = ks::wait_synchronization(&h, 1, 2000 * kMs, &index);
+    ks::set_blocked_hook(0, nullptr);
+    CHECK_EQ(rc, ks::kOk);
+    CHECK_EQ(index, 0);
+    CHECK_EQ(calls, 1);
+    ks::handle_close(h);
+    event.reset();
+    end();
+}
+
+// Other threads' events, closer together than the 10 ms slice, must not keep the hook from running. The address wait first leaves
+// KThread::wake set, as in a game: that must not be taken for the end of this wait. The notifier spins between its calls, because a 2 ms
+// sleep can last 15 ms on Windows; 20 calls, so that a busy machine stopping the notifier a few times does not pass for the fix.
+NXTEST(blocked_hook_runs_during_frequent_notifications) {
+    begin();
+    static std::unique_ptr<nxrt::services::ServiceEvent> event;
+    alignas(4) static uint32_t w;
+    static int calls;
+    w = 0;
+    ks::set_blocked_hook(GetCurrentThreadId(), +[] { ks::signal_to_address(addr_of(&w), 0, 0, 1); });
+    CHECK_EQ(ks::wait_for_address(addr_of(&w), 2, 0, 2000 * kMs), ks::kOk);
+    calls = 0;
+    event = std::make_unique<nxrt::services::ServiceEvent>();
+    const uint32_t h = event->new_handle();
+    int32_t index = -1;
+    ks::set_blocked_hook(GetCurrentThreadId(), +[] {
+        if (++calls == 20) event->signal();
+    });
+    std::atomic<bool> stop{false};
+    std::thread notifier([&] {
+        while (!stop.load()) {
+            ks::notify_waitable_changed();
+            const auto t0 = Clock::now();
+            while (ms_since(t0) < 2.0 && !stop.load()) std::this_thread::yield();
+        }
+    });
+    const uint32_t rc = ks::wait_synchronization(&h, 1, 5000 * kMs, &index);
+    ks::set_blocked_hook(0, nullptr);
+    stop = true;
+    notifier.join();
+    CHECK_EQ(rc, ks::kOk);
+    CHECK_EQ(index, 0);
+    ks::handle_close(h);
+    event.reset();
     end();
 }
 

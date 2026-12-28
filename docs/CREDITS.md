@@ -115,6 +115,38 @@ are brought in here with Stephen Jayakar's commits, so the history shows Stephen
 
 </details>
 
+## Tessera (our 3D renderer)
+
+- The tiled material shader adapts [FAST32_hash_2D](https://github.com/BrianSharpe/GPU-Noise-Lib/blob/e67f60e82291b604d61eba599e4b38053e98bfef/gpu_noise_lib.glsl)
+  from Brian Sharpe's GPU-Noise-Lib to place repeated ground textures. The order of rounding matters here.
+- The medium disk in Keijiro Takahashi's [KinoBokeh](https://github.com/keijiro/KinoBokeh/blob/34d807576baeb6ba64a6637f447e29a9a3860c4e/Assets/Kino/Bokeh/Shader/DiskKernel.cginc)
+  gives the focus blur its pattern. We compute the seven and fourteen points on the two rings. See the
+  [notices](../runtime/THIRD_PARTY_NOTICES.md) for both projects.
+- Inigo Quilez's [Noise – gradient – 2D](https://www.shadertoy.com/view/XdXGW8) inspired the water's moving light.
+  We now generate the gradients and moon grain with our own integer arithmetic.
+- Daniel Rákos, *Efficient Gaussian blur with linear sampling* (2010). The sky and bloom blurs pair neighbouring
+  binomial weights so that five reads cover nine texels.
+- J. Chen, S. Paris and F. Durand, *Real-time edge-aware image processing with the bilateral grid* (2007).
+  Local contrast uses a bilateral grid to average nearby pixels of similar brightness across the image.
+- Jorge Jimenez, *Next Generation Post Processing in Call of Duty: Advanced Warfare* (SIGGRAPH 2014).
+  Interleaved gradient noise varies the shadow samples and motion blur from pixel to pixel.
+- Hajime Uchimura, *HDR theory and practice* (CEDEC 2017). A power curve in the shadows blends into a straight
+  middle, then an exponential shoulder with the same slope at the join.
+- M. Krystek (1985) and B. Kang et al. (2002) for the black-body colour fits. Our white balance uses Krystek's
+  CIE 1960 uv rational functions for tint and Kang's xy polynomials above 4000 K, then the Bradford transform.
+- Brian Karis, *Real Shading in Unreal Engine 4* (2013), and Eric Heitz, *Understanding the Masking-Shadowing
+  Function in Microfacet-Based BRDFs* (2014). We integrate the GGX distribution with Smith masking and Schlick
+  Fresnel to make our own reflection table. Sébastien Lagarde and Charles de Rousiers, *Moving Frostbite to
+  Physically Based Rendering* (2014), for the rough surface reflection direction.
+- Karis (2013) also for the rays of our light cubes, and Mark Colbert and Jaroslav Křivánek, *GPU-Based Importance
+  Sampling* (GPU Gems 3, 2007), for the level of the cube that each ray reads.
+- Emmanuel Turquin, *Practical multiple scattering compensation for microfacet models* (2019).
+  The reflection shader compensates for light lost when the model accounts for only one bounce.
+- Yusuke Tokuyoshi and Anton S. Kaplanyan, *Improved Geometric Specular Antialiasing* (2019).
+  The character shader adds normal variance capped at 0.18 to the fourth power of perceptual roughness.
+- Bryce Bayer's ordered dither for fades, John Halton's sequence in bases 2 and 3 for camera jitter,
+  ITU-R BT.709 and BT.2020 primaries and SMPTE ST 2084 for HDR output.
+
 ## Techniques from other ports and mods
 
 The idea and its findings; our own code, written here.
@@ -146,6 +178,7 @@ The idea and its findings; our own code, written here.
 - **Eden** and **Eglantine** (GPL-3.0-or-later): how mods are loaded, read and matched for the emulator mod parity work (code
   patch rules, RomFS patches, add-on mods, the module layout and the SD card); behaviour only, no code taken.
 - **sigmabeta** (Eder Bastos, their #384, brought in as #409): the FSR 4 device features on RDNA 4 and the residency feedback barrier.
+- **sigmabeta** (their #385, the native Linux port, landing in parts): the Windows/Linux file layer that save data and game files go through.
 - **Ryujinx** TextureScaling: the idea behind host-side dynamic resolution (`[nvn] dynres_host`).
 - **TCMalloc**: the design idea behind the small-allocation slots (no code).
 - **xc2-recomp** (PR 215): lifting only the functions a mod changes into a DLL that is swapped in at game start; **N64: Recompiled**

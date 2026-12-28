@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "sky.glsl"
+// The clouds over the whole upper half of the sky, by direction (cloud_uv in sky.glsl): how much of the light gets through to them, and how
+// dense they are. The light is dimmed by what lies on the way towards it. It changes with the light and the weather only.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 3, binding = 2) uniform sampler2D u_map;       // four kinds of clouds, one in each channel
+layout(set = 3, binding = 3, rgba16f) uniform writeonly image2D u_out;
+const int kSteps = 4;
+const float kStep = 0.00431, kNew = 0.293;   // of the way, in units of the sky's radius; share of each step's result
+float density(vec2 uv) { return dot(sky.cloud_weights, textureLod(u_map, uv, 0.0)); }
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), size = imageSize(u_out);
+    vec2 uv = (vec2(at) + 0.5) / vec2(size);
+    float azimuth = uv.x * 2.0 * kPi, height = (1.0 - uv.y) * 0.5 * kPi, here = density(uv), light = 1.0;
+    vec3 p = vec3(cos(height) * cos(azimuth), sin(height), cos(height) * sin(azimuth)), way = sky.cloud_light_direction.xyz - p;
+    float far = length(way);
+    way /= max(far, 1e-6);
+    for (int i = 1; i <= kSteps; ++i) {
+        float there = density(cloud_uv(normalize(p + way * min(far, float(i) * kStep))));
+        light = mix(light, clamp(here - there, 0.0, 1.0) * 0.98 + 0.02, kNew);
+    }
+    imageStore(u_out, at, vec4(light, here, 0.0, 0.0));
+}

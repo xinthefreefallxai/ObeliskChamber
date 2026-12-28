@@ -35,6 +35,7 @@
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn_backend.h"
+#include "nxrt/own_scene.h"
 #include "nxrt/render_status.h"
 
 namespace nxrt::nvn::be {
@@ -113,7 +114,18 @@ render_status::Backend status_backend(Upscaler u) {
     }
 }
 
-std::atomic<int> g_in_use{-1};   // the Upscaler the last evaluation ran (dlss_upscaler_in_use, the F1 menu); -1 = none yet
+Upscaler chosen_upscaler() {
+    const int live = g_upscaler_live.load(std::memory_order_relaxed);
+    return live >= 0 ? static_cast<Upscaler>(live) : settings().upscaler;
+}
+Upscaler resolve_auto(Upscaler u) {
+    if (u != Upscaler::Auto) return u;
+    return extras::temporal_dlss_started()  ? Upscaler::Dlss
+         : extras::temporal_xess_ready()    ? Upscaler::Xess
+         : extras::temporal_ffx_available() ? Upscaler::Fsr3
+                                            : Upscaler::Taau;
+}
+
 
 // An image of ours, kept in GENERAL layout.
 struct Img {
@@ -736,6 +748,7 @@ void feed_framegen(Frame& f, NetGpu& n, const extras::TaauPrepFrame& prep, VkExt
     fi.reset = reset;
     fi.depth_inverted = depth_inverted;
     fi.flip_y = gpu::window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+    fi.hold = own::wanted();     // our own picture may go over this one
     extras::framegen_inputs(&device(), f.cb, fi);
     gpu::fg_note_eval(out);   // the HUD-less capture has to be of this size (nvn_framegen_select.h)
 }
@@ -768,15 +781,11 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     NetGpu& n = *net_gpu(net);
     History& h = n.hist;
 
-    const int live_u = g_upscaler_live.load(std::memory_order_relaxed);
-    const Upscaler chosen = live_u >= 0 ? static_cast<Upscaler>(live_u) : s.upscaler;
-    Upscaler u = chosen;
+    const Upscaler chosen = chosen_upscaler();
     const render_status::Backend configured = status_backend(chosen);
-    if (u == Upscaler::Auto)
-        u = extras::temporal_dlss_started() ? Upscaler::Dlss
-          : extras::temporal_xess_ready()   ? Upscaler::Xess
-          : extras::temporal_ffx_available() ? Upscaler::Fsr3
-                                            : Upscaler::Taau;
+    char fallback[128];
+    fallback[0] = 0;
+    Upscaler u = resolve_auto(chosen);
     if (!n.logged) {
         n.logged = true;
         log_first(*e, c, ro, u);
@@ -893,7 +902,6 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             n.resets += sdk_reset ? 1 : 0;
             h.valid = false;   // the built-in history is not kept meanwhile
             ++n.evals;
-            g_in_use.store(static_cast<int>(u), std::memory_order_relaxed);
             render_status::set_upscaler(configured, status_backend(u), static_cast<int>(in_img.width), static_cast<int>(in_img.height),
                                         static_cast<int>(out_img.width), static_cast<int>(out_img.height));
             if (!direct) maybe_dump(f, n, *e, c, rm, n.sdk[3].img);   // (sdk_direct: no scratch image to dump)
@@ -909,10 +917,8 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         {
             // The SDK's own wording when it got as far as evaluating ("slEvaluateFeature failed (39): DLSS off" is a VRAM budget, not a missing
             // DLL); the generic sentence only when the backend or its images could not be had at all.
-            char msg[128];
-            if (why && why[0]) std::snprintf(msg, sizeof(msg), "%s", why);
-            else std::snprintf(msg, sizeof(msg), "%s could not run (its DLLs, or Streamline not started)", upscaler_name(u));
-            render_status::set_fallback(true, msg);
+            if (why && why[0]) std::snprintf(fallback, sizeof(fallback), "%s", why);
+            else std::snprintf(fallback, sizeof(fallback), "%s could not run (its DLLs, or Streamline not started)", upscaler_name(u));
         }
         u = Upscaler::Taau;   // what runs from here on, for the log lines below
     }
@@ -951,9 +957,8 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     h.prev_jitter[1] = jy;
     n.resets += reset ? 1 : 0;
     ++n.evals;
-    g_in_use.store(static_cast<int>(tf.spatial ? Upscaler::Bilinear : Upscaler::Taau), std::memory_order_relaxed);
     render_status::set_upscaler(configured, status_backend(tf.spatial ? Upscaler::Bilinear : Upscaler::Taau), static_cast<int>(in_img.width),
-                                static_cast<int>(in_img.height), static_cast<int>(out_img.width), static_cast<int>(out_img.height));
+                                static_cast<int>(in_img.height), static_cast<int>(out_img.width), static_cast<int>(out_img.height), fallback);
     gpu::counters().dispatches.fetch_add(1, std::memory_order_relaxed);
     maybe_dump(f, n, *e, c, rm, dst.img);
     feed_framegen(f, n, prep, in_img, out_img, tf.jitter, reset, tf.depth_inverted, false);
@@ -962,9 +967,21 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
                 static_cast<unsigned long long>(n.resets), upscaler_name(u), in_img.width, in_img.height, out_img.width, out_img.height);
 }
 
-const char* dlss_upscaler_in_use() {
-    const int u = g_in_use.load(std::memory_order_relaxed);
-    return u < 0 ? nullptr : upscaler_name(static_cast<Upscaler>(u));
+void dlss_left_out(Obj* eval) {
+    const auto* e = static_cast<const DlssEval*>(eval);
+    auto* n = e && e->net ? static_cast<NetGpu*>(e->net->gpu) : nullptr;
+    if (n) n->hist.valid = n->sdk_valid = false;
+    dlss_nr_idle();   // [dlss] dlss5 has no part in our own renderer's picture: its model is let go
+}
+
+bool dlss_goes_on(const DlssNet& net) {
+    const auto* n = static_cast<const NetGpu*>(net.gpu);
+    return n && (n->hist.valid || n->sdk_valid);
+}
+
+DlssChoice dlss_choice() {
+    const Upscaler chosen = chosen_upscaler();
+    return {status_backend(resolve_auto(chosen)), live_max_weight(), live_sharpness(), status_backend(chosen)};
 }
 
 void dlss_replay_shutdown() {

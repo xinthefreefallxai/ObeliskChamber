@@ -28,7 +28,6 @@ using namespace be;
 namespace {
 
 constexpr const char* kTag = "nvn";
-constexpr uint64_t kBufferMagic = 0x4e58425546ull;      // "NXBUF"
 constexpr uint64_t kVirtualBase = 0x0000200000000000ull; // synthetic GPU range for virtual pools
 constexpr uint64_t kVirtualAlign = 64ull << 10;         // 64 KiB: the range length and its start
 constexpr uint64_t kPageSize = 4096;
@@ -121,7 +120,7 @@ MemoryPool* pool_of_guest(const void* guest) { return host_of<MemoryPool>(guest)
 bool buffer_load(const void* guest, BufferData& d) {
     if (!guest) return false;
     std::memcpy(&d, guest, sizeof d);
-    return d.magic == kBufferMagic;
+    return d.magic == BufferData::kMagic;
 }
 void buffer_store(void* guest, const BufferData& d) { std::memcpy(guest, &d, sizeof d); }
 
@@ -290,7 +289,7 @@ NVNboolean nvnBufferInitialize(NVNbuffer* buffer, const NVNbufferBuilder* builde
     d.address = pool->gpu_base + off;
     d.size = info.size;
     d.pool = reinterpret_cast<uint64_t>(info.pool);
-    d.magic = kBufferMagic;
+    d.magic = BufferData::kMagic;
     buffer_store(buffer, d);
     if (!was_live) g_buffers.add(1);
     if (gpu::active()) gpu::prefetch_pool(pool);   // a pool that backs a buffer is going to be read by the GPU: import it in the background

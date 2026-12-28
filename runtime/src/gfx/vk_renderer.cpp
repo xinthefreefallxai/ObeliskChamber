@@ -31,6 +31,7 @@
 #include "nxrt/runtime.h"
 #include "extras/framegen.h"
 #include "present_log.h"
+#include "submit_again.h"
 #include "submit_timeline.h"
 #include "extras/framegen_ffx.h"
 #include "extras/hdr_capture.h"
@@ -840,6 +841,27 @@ struct Renderer::Impl {
         return true;
     }
 
+    // For the second try of a present submission that was refused (submit_again.h): until the GPU has finished the frames before it and the game's work
+    // that went before it. The fence of `now` itself is not signalled by anything yet.
+    VkResult wait_earlier(const Slot& now, const SubmitPrefix* prefix, uint64_t ns) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(ns);
+        const auto left = [&] { return static_cast<uint64_t>(std::max<int64_t>(0, std::chrono::nanoseconds(until - std::chrono::steady_clock::now()).count())); };
+        for (const Slot& o : slots)
+            if (&o != &now && o.fence)
+                if (const VkResult r = vkWaitForFences(vk(), 1, &o.fence, VK_TRUE, left()); r != VK_SUCCESS) return r;
+        const auto reached = [&](VkSemaphore semaphore, uint64_t value) {
+            if (!semaphore || !value) return VK_SUCCESS;
+            VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &semaphore;
+            wi.pValues = &value;
+            return vkWaitSemaphores(vk(), &wi, left());
+        };
+        if (!prefix) return VK_SUCCESS;
+        const VkResult r = reached(prefix->wait, prefix->wait_value);
+        return r == VK_SUCCESS ? reached(prefix->timeline, prefix->before) : r;
+    }
+
     // A slot whose present submission (and its stand-in) failed: its fence was reset and will never be signalled, its acquire semaphore
     // holds a signal nothing will wait for. Both are made again (the fence signalled), after the queue has gone idle.
     void reset_slot_sync(Slot& s) {
@@ -942,7 +964,7 @@ bool Renderer::begin_frame(FrameInfo* out) {
     if (s.in_frame) end_frame();   // a forgotten end_frame must not wedge the slot
     int pw = static_cast<int>(s.headless_w), ph = static_cast<int>(s.headless_h);
     if (!s.headless) platform::pixel_size(&pw, &ph);
-    if (!s.headless && (pw == 0 || ph == 0)) {
+    if (pw == 0 || ph == 0) {
         s.st.skipped++;
         return false;
     }
@@ -1167,12 +1189,12 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     bool present_ok = true;
     uint64_t tl_qsubmit = 0;   // [prof] submit_timeline
     {
-        std::lock_guard<std::mutex> lk(s.dev->queue_mutex());
+        std::unique_lock<std::mutex> lk(s.dev->queue_mutex());
         if (timeline::recording()) tl_qsubmit = timeline::cpu_now();
-        VkResult r = vkQueueSubmit2(s.dev->queue(), 1, &si, slot.fence);
+        VkResult r = submit_or_again(s.dev->queue(), si, slot.fence, lk, "the present's submission", [&](uint64_t ns) { return s.wait_earlier(slot, prefix, ns); });
         if (r != VK_SUCCESS) {
-            NXLOG_E(kTag, "vkQueueSubmit2 failed (%d)", static_cast<int>(r));
-            diag_vk_note(static_cast<int>(r), "vkQueueSubmit2 (present)", __FILE__, __LINE__);
+            log_if_possible([&] { NXLOG_E(kTag, "vkQueueSubmit2 failed (%d)", static_cast<int>(r)); });
+            log_if_possible([&] { diag_vk_note(static_cast<int>(r), "vkQueueSubmit2 (present)", __FILE__, __LINE__); });
             if (r == VK_ERROR_DEVICE_LOST) device_lost("vkQueueSubmit2 (present)", r, s.st.frames);
             // The fence was reset in begin_frame and the present below waits for render_done: an empty submission stands in (it waits
             // for the acquire and signals both), so neither the next begin_frame nor the present hangs on something never signalled.
@@ -1184,11 +1206,13 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
                 stand.pSignalSemaphoreInfos = &signal;
             }
             const VkResult r2 = vkQueueSubmit2(s.dev->queue(), 1, &stand, slot.fence);
-            if (r2 != VK_SUCCESS) diag_vk_note(static_cast<int>(r2), "vkQueueSubmit2 (present stand-in)", __FILE__, __LINE__);
+            if (r2 != VK_SUCCESS) log_if_possible([&] { diag_vk_note(static_cast<int>(r2), "vkQueueSubmit2 (present stand-in)", __FILE__, __LINE__); });
             if (r2 == VK_ERROR_DEVICE_LOST) device_lost("vkQueueSubmit2 (present stand-in)", r2, s.st.frames);
             if (r2 != VK_SUCCESS) {
-                NXLOG_E(kTag, "the stand-in submission failed too (%d): the frame is not presented, the slot's sync objects are made again",
-                        static_cast<int>(r2));
+                log_if_possible([&] {
+                    NXLOG_E(kTag, "the stand-in submission failed too (%d): the frame is not presented, the slot's sync objects are made again",
+                            static_cast<int>(r2));
+                });
                 present_ok = false;
             }
         } else if (probe_value) {
@@ -1215,14 +1239,14 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             r = vkQueuePresentKHR(s.dev->queue(), &pi);
             s.st.presents++;
             if (s.plog && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) s.plog->presented(s.swapchain, present_id);
-            if (r != VK_SUCCESS) diag_vk_note(static_cast<int>(r), "vkQueuePresentKHR", __FILE__, __LINE__);
+            if (r != VK_SUCCESS) log_if_possible([&] { diag_vk_note(static_cast<int>(r), "vkQueuePresentKHR", __FILE__, __LINE__); });
             if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
                 s.dirty = true;
                 s.st.out_of_date++;
             } else if (r == VK_ERROR_DEVICE_LOST) {
                 device_lost("vkQueuePresentKHR", r, s.st.frames);
             } else if (r != VK_SUCCESS) {
-                NXLOG_E(kTag, "vkQueuePresentKHR failed (%d)", static_cast<int>(r));
+                log_if_possible([&] { NXLOG_E(kTag, "vkQueuePresentKHR failed (%d)", static_cast<int>(r)); });
             }
         }
     }
@@ -1322,7 +1346,7 @@ bool Renderer::present_mode_supported(PresentMode m) const {
 
 bool Renderer::resize_headless(uint32_t w, uint32_t h) {
     Impl& s = *impl_;
-    if (!s.headless || !w || !h) return false;
+    if (!s.headless || (w == 0) != (h == 0)) return false;
     s.headless_w = w;
     s.headless_h = h;
     s.dirty = true;

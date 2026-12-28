@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Fire Emblem: Fortune's Weave: the graphics presets (Low, Handheld, Medium, High, Ultra) and the output sizes the menus offer.
 //
-// A preset is not a key of its own: picking one writes seven ObeliskChamber.ini keys, and the preset shown is the one whose seven values
-// the file holds now ("Custom" when none matches). So a file edited by hand, the launcher, the F1 menu and Recomp Options always agree.
+// A preset writes all seven keys so it still matches after switching back to Game. Native ignores reflections on the older update.
+// The menus show Custom when no preset matches.
 // Output size, the upscaler and frame generation are left alone: they depend on the display and the GPU, not on how much detail is wanted.
 //
 //            [fefw] render_ratio   [fefw] shadow_size   [fefw] quality
@@ -16,8 +16,8 @@
 //
 // and the graphics data (ObeliskChamber_detail.cpp, applies at the next start):
 //            [fefw] reflections    ambient_occlusion    crowd_detail    scenery_detail
-//   Low      reduced (8 rays)      0                    reduced         reduced
-//   Handheld reduced (8 rays)      0                    full            reduced
+//   Low      reduced (8 steps)     0                    reduced         reduced
+//   Handheld reduced (8 steps)     0                    full            reduced
 //   others   full                  1                    full            full
 //
 // Handheld is for handheld PCs. The console's handheld mode draws the 3D picture at 960x540 and upscales it to 1080p; render_ratio = handheld
@@ -34,10 +34,59 @@
 #include <cstdlib>
 #include <string>
 
+#include "ObeliskChamber_build.h"
 #include "nxrt/config.h"
 #include "nxrt/platform.h"
+#include "nxrt/menu_i18n.h"
+#include "nxrt/own_scene.h"
 
 namespace nxrt::games::ObeliskChamber {
+
+inline constexpr const char* kRendererNames[] = {"Game", "{renderer}"};
+inline constexpr const char* kRendererVals[] = {"0", "1"};
+inline constexpr const char* kGlowNames[] = {"Wide (Console)", "Narrow"};
+inline constexpr const char* kGlowVals[] = {"console", "picture"};
+
+// Game is a renderer name here, but a translated tab title elsewhere in F1.
+inline const char* option_label(const char* const* names, int i) {
+    return names == kRendererNames && i == 0 ? names[i] : gfx::tr(names[i]);
+}
+
+// Comparing pictures does not change the renderer or the settings it accepts.
+inline const char* scene_view_note() {
+    if (const char* problem = own::start_problem()) return problem;
+    return own::enabled() && !own::wanted() ? "The comparison view shows Game. Switch back to {renderer} to see glow changes." : nullptr;
+}
+
+inline const char* scene_setting_reason(std::string_view key) {
+    const char* problem = own::start_problem();
+    const bool native = own::enabled() && !problem;
+    if (!native && key == "own_glow_width")
+        return problem ? problem : "Game sets glow width in pixels. Choose {renderer} and restart to adjust it.";
+    if (native && key == "reflections" && (!g_build.own || !own_addresses().draws_water_reflections()))
+        return "{renderer} uses room reflections on this update. Nearby reflections need 1.2.0.";
+    if (native && key == "shading_rate") return "Scene shading rate only affects Game.";
+    return nullptr;
+}
+
+// Restore Defaults also prepares the renderer that will run after a restart.
+enum class OptionReset { SaveOnly, Apply };
+inline OptionReset option_reset(const char* section, const char* key) {
+    if (std::string_view(config_source(section, key)) == "env") return OptionReset::SaveOnly;
+    return scene_setting_reason(key) ? OptionReset::SaveOnly : OptionReset::Apply;
+}
+
+inline void apply_glow() {
+    own::set_glow_as_drawn(own::configured_glow_as_drawn());
+}
+
+// A memory retry reuses the current glow width without reloading the ini. An override keeps the running value.
+template<class Write>
+inline bool save_option_default(const char* section, const char* key, const char* value, Write write) {
+    if (!write(section, key, value)) return false;
+    if (std::string_view(key) == "own_glow_width" && std::string_view(config_source(section, key)) != "env") apply_glow();
+    return true;
+}
 
 struct GraphicsPreset {
     const char* name;
@@ -72,6 +121,14 @@ inline const char* preset_value(const GraphicsPreset& p, int i) {
 inline constexpr const char* kPresetDefaults[7] = {"0", "0", "console", "full", "1", "full", "full"};
 inline constexpr int kGraphicsPresetCount = static_cast<int>(sizeof kGraphicsPresets / sizeof kGraphicsPresets[0]);
 
+// Stop at the first failed edit. Both menus must report partial saves even when the last key would succeed.
+template <class Write>
+int save_graphics_preset(const GraphicsPreset& p, Write write) {
+    for (int i = 0; i < 7; ++i)
+        if (!write(i, preset_value(p, i))) return i;
+    return 7;
+}
+
 namespace preset_detail {
 inline bool same_number(const std::string& a, const char* b) { return std::atof(a.c_str()) == std::atof(b); }
 inline bool same_text(std::string a, const char* b) {
@@ -92,6 +149,7 @@ inline bool same_ratio(const std::string& a, const char* b) {
 
 // The preset ObeliskChamber.ini holds now, -1 for none (Custom).
 inline int graphics_preset_current() {
+    const bool skip_reflections = scene_setting_reason("reflections") != nullptr;
     const std::string ratio = config_get_str("fefw", "render_ratio", "0");
     const std::string shadow = config_get_str("fefw", "shadow_size", "0");
     const std::string quality = config_get_str("fefw", "quality", "console");
@@ -100,7 +158,7 @@ inline int graphics_preset_current() {
     for (int i = 0; i < kGraphicsPresetCount; ++i) {
         const GraphicsPreset& p = kGraphicsPresets[i];
         if (preset_detail::same_ratio(ratio, p.render_ratio) && preset_detail::same_number(shadow, p.shadow_size) &&
-            preset_detail::same_text(quality, p.quality) && preset_detail::same_text(refl, p.reflections) &&
+            preset_detail::same_text(quality, p.quality) && (skip_reflections || preset_detail::same_text(refl, p.reflections)) &&
             preset_detail::same_bool(ao, p.ambient_occlusion) && preset_detail::same_text(crowd, p.crowd_detail) &&
             preset_detail::same_text(scenery, p.scenery_detail))
             return i;

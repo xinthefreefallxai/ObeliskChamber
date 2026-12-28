@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import rendererNames from '../../runtime/docs/renderer.json' with { type: 'json' };
 import { en } from './locales/en.js';
 import { zh } from './locales/zh.js';
 
@@ -39,6 +40,7 @@ export function t(key, vars) {
   let s = table[key];
   if (s === undefined || s === '') s = en.strings[key];   // a pack made from template.json keeps "" for what it has not translated yet
   if (s === undefined) return key;
+  if (s.includes('{renderer}')) s = s.replaceAll('{renderer}', () => rendererNames[current] || rendererNames.en);
   if (vars) s = s.replace(/\{(\w+)\}/g, (m, k) => (vars[k] === undefined ? m : String(vars[k])));
   return s;
 }

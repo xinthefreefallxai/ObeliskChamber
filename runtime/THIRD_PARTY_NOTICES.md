@@ -410,3 +410,56 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Brian Sharpe, GPU-Noise-Lib (FAST32)
+
+The tiled material shader adapts [FAST32_hash_2D](https://github.com/BrianSharpe/GPU-Noise-Lib/blob/e67f60e82291b604d61eba599e4b38053e98bfef/gpu_noise_lib.glsl)
+from Brian Sharpe's GPU-Noise-Lib to place repeated ground textures.
+It computes two neighbouring offsets in the order needed for consistent texture placement.
+The author's notice follows.
+
+```
+Code repository for GPU noise development blog
+http://briansharpe.wordpress.com
+https://github.com/BrianSharpe
+
+I'm not one for copyrights.  Use the code however you wish.
+All I ask is that credit be given back to the blog or myself when appropriate.
+And also to let me know if you come up with any changes, improvements, thoughts or interesting uses for this stuff. :)
+Thanks!
+
+Brian Sharpe
+brisharpe CIRCLE_A yahoo DOT com
+http://briansharpe.wordpress.com
+https://github.com/BrianSharpe
+```
+
+## KinoBokeh (MIT)
+
+The focus blur computes the medium disk pattern from [DiskKernel.cginc](https://github.com/keijiro/KinoBokeh/blob/34d807576baeb6ba64a6637f447e29a9a3860c4e/Assets/Kino/Bokeh/Shader/DiskKernel.cginc)
+as two rings around a central sample.
+
+```
+Kino/Bokeh - Depth of field effect
+
+Copyright (C) 2016 Unity Technologies
+Copyright (C) 2015 Keijiro Takahashi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```

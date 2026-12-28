@@ -179,6 +179,9 @@ uint32_t main_thread_adopt(uint64_t stack_size, const char* name) {
     p.core = 0;
     const uint64_t stack = mem::alloc_kernel(stack_size, mem::kAllocGranularity);
     if (!stack) return 0;
+    // This dedicated kernel allocation lives until memory shutdown.
+    // Guest stack remapping operates in the separate stack view.
+    mem::mark_main_stack(stack, stack_size);
     mem::vm_set(stack, stack_size, mem::kMemStack, 3);
     p.stack_top = stack + stack_size;
     uint32_t h = thread_create(p);

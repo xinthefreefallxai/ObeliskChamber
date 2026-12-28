@@ -32,6 +32,9 @@ still here: see [what Goldoire's fefw-recomp gives players](CREDITS.md#the-origi
   and the render thread's Vulkan calls run on a worker (much of it from Stephen Jayakar's fork, see [CREDITS.md](CREDITS.md)).
 
 ### Picture
+- **[3D Renderer](SETTINGS_GUIDE.md#3d-renderer-and-glow)** defaults to **Game**. **Tessera** is our experimental 3D renderer for updates 131072 and 1.2.0.
+  Choose it under **Picture** in the launcher or **Graphics** in the game and restart. **F1 > Graphics > Live render state** shows which renderer drew the scene.
+  If the picture goes black or play becomes unstable, choose **Game** in the launcher and restart.
 - **Graphics presets** (Low / Handheld / Medium / High / Ultra) in the launcher, the F1 menu and Recomp Options, including the game's own
   reflections, ambient occlusion, crowd and scenery detail.
 - **The game's own HDR picture** (`[hdr] mode = native`): its 10-bit frames go to an HDR display unchanged. In the runtime's own

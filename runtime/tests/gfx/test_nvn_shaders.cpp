@@ -289,6 +289,42 @@ NXTEST(corpus_all_blocks_through_shader_cache) {
     CHECK_EQ(mismatches, size_t(0));
 }
 
+// The fingerprint the pipeline lists carry: it follows the translator build (journal.tsv's first line) and the edited modules, not
+// the timings in results.tsv. No real shaders needed.
+NXTEST(cache_fingerprint_follows_translation) {
+    const fs::path root = fs::temp_directory_path() / "nxrt_test_fingerprint";
+    const fs::path dir = root / "spirv", edited = root / "edited";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(dir);
+    fs::create_directories(edited);
+    nxrt::config_set("nvn", "shader_order", "");
+    auto put = [](const fs::path& p, const std::string& s) { std::ofstream(p, std::ios::binary | std::ios::trunc) << s; };
+    auto of = [&dir] {
+        ShaderCache c;
+        CHECK(c.open(dir.generic_string()));
+        return c.fingerprint();
+    };
+    const std::string tsv = "hash\tms\tresources\n0123456789abcdef\t1.0\t\n";
+    put(dir / "results.tsv", tsv);
+    put(dir / "journal.tsv", "# spirv_harness journal\t3\taaaaaaaaaaaa\t\nbegin\t0123456789abcdef\n");
+    const std::string first = of();
+    CHECK_EQ(first.size(), 16u);
+    put(dir / "results.tsv", "hash\tms\tresources\n0123456789abcdef\t25.0\t\n");
+    put(dir / "journal.tsv", "# spirv_harness journal\t3\taaaaaaaaaaaa\t\n");
+    CHECK(of() == first);                                                    // same translator: other timings, resumed journal
+    put(dir / "journal.tsv", "# spirv_harness journal\t3\tbbbbbbbbbbbb\t\n");
+    const std::string translated = of();
+    CHECK(translated != first);
+    put(edited / "0123456789abcdef.spv", "one");
+    const std::string edit_one = of();
+    CHECK(edit_one != translated);
+    put(edited / "0123456789abcdef.spv", "two");
+    CHECK(of() != edit_one);
+    nxrt::config_set("nvn", "shader_order", "shader_order.txt");
+    fs::remove_all(root, ec);
+}
+
 // The preload pack (nvn_shaders.cpp "the preload pack") round trip: a cache whose order file lists 40 real shaders writes
 // <dir>.preload.pack.new after its boot preload; the next cache renames it to preload.pack and serves those shaders from it with the
 // .spv files gone. Real .spv files because load_stub reflects them; skipped without a shader cache.

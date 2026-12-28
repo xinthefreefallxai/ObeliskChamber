@@ -59,6 +59,7 @@ endif()
 
 file(GLOB_RECURSE NXRT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/gfx/")   # the graphics shell is its own library (cmake/gfx.cmake)
+list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/os/posix/")   # nxrt::os for Linux: built only by tests/os until the rest of the runtime is ported
 add_library(nxrt STATIC ${NXRT_SOURCES})
 # The guest interpreter ([mods] interp_fallback) computes as the lifted code does, so it is built with the lifted code's options
 # (recomp/cmake/NxRecomp.cmake): no fused multiply-adds the guest did not ask for, 128-bit exclusives as cmpxchg16b.
@@ -143,6 +144,7 @@ if(NXRT_BUILD_TESTS)
         set_tests_properties(${g} PROPERTIES TIMEOUT 120)
     endforeach()
     message(STATUS "nxrt test groups: ${NXRT_GROUPS}")
+    add_subdirectory(tests/os)
 
     # Lifted-code integration tests (tests/lift): need the recompiler, its Python environment and the AArch64 clang.
     option(NXRT_BUILD_LIFT_TESTS "Lift test programs with nxrecomp and run them on the runtime (CTest entries lift_*)" ON)

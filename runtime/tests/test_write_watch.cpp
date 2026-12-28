@@ -436,7 +436,9 @@ NXTEST(guarded_pages_boundaries_and_mapping_changes) {
     REQUIRE(b != nullptr);
     REQUIRE(ww::arm(a, 0, 1));
     REQUIRE(ww::arm(b, 0, 1));
+    const uint64_t epoch = ww::guard_epoch();
     REQUIRE(ww::guard(b, 0, 1));
+    CHECK(ww::guard_epoch() > epoch);
     CHECK(!ww::arm(a, 1, 1)); // cannot take another owner's guard
     CHECK(ww::describe_page(mem::kHeapBase + kPg).find("guard=1") != std::string::npos);
     // One native store crosses both region and page boundaries. Each fault must

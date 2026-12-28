@@ -130,6 +130,9 @@ def one_launch(cfg, case, case_dir, exe, run_tag):
         # the prewarm's pipeline key file too, of the run's own: a first start has none, and the run folder's file gets nothing from the
         # run. (The ASTC to BC7 transcodes stay shared: a cache of its own per run would take gigabytes each.)
         env['NXRT_NVN_PIPELINE_KEYS'] = os.path.join(case_dir, 'pipeline_keys.bin')
+        # and for our own renderer: its shaders get a salt too, and what it keeps goes into the case folder
+        env['NXRT_GFX_OWN_SPIRV_SALT'] = env['NXRT_NVN_SPIRV_SALT']
+        env['NXRT_GFX_OWN_PIPELINE_CACHE'] = os.path.join(case_dir, 'own_pipeline_cache.bin')
     if 'PROF.SAMPLE_OUT' not in [str(k).strip().upper() for k in case.get('ini', {})]:   # the runtime ignores case and spaces in keys
         # the sampling profiler's stacks ([prof] sample_hz / hitch_ms) into the case folder (launch.py); it writes nothing when off
         env['NXRT_PROF_SAMPLE_OUT'] = 'prof_samples.folded'

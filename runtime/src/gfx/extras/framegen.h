@@ -5,7 +5,12 @@
 #pragma once
 #include <volk.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <optional>
+
+#include "framegen_choice.h"
+#include "temporal.h"
 
 namespace nxrt::extras {
 
@@ -33,19 +38,40 @@ bool framegen_vsync_paused();   // generation is paused by that rule (F1 page)
 
 // The Streamline frame token for DLSS SR's constants (viewport 0). Without frame_gen: a new token per call, as before. With it: the frame
 // the render thread is building (its index advances at each present; a second evaluation before the present takes the next index, since
-// Streamline refuses two sets of constants in one frame). Null without Streamline.
-void* sl_frame_token();
+// Streamline refuses two sets of constants for one viewport in one frame). user (temporal.h) has a viewport of its own, so the game's picture
+// and our renderer's share the frame. Null without Streamline.
+void* sl_frame_token(int user = 0);
 
 // The frame's depth (r32f) and motion vectors (rg16f, render UV units, previous minus current) of the rendered region, GENERAL layout, in
 // the game's orientation (flip_y: the window is presented upside down, so these are flipped for the backbuffer). Render thread, from the
-// DLSS evaluation; they are copied, so the caller may reuse its images.
+// DLSS evaluation; they are copied, so the caller may reuse its images. Our own renderer's take the place of the game's (framegen_choice.h).
 struct FramegenInputs {
     VkImage depth = VK_NULL_HANDLE, motion = VK_NULL_HANDLE;
     VkExtent2D size = {};
     float jitter_px[2] = {};
     bool reset = false, depth_inverted = true, flip_y = false;
+    FgSource source = FgSource::Game;
+    bool hold = false;                    // others may take their place: Streamline, which takes only one set for a frame, gets them at the present
+    std::optional<TemporalCamera> camera;   // of this picture, in its orientation. Nothing: not known, as for the game's
 };
+// The camera as frame generation is told of it, which is of the backbuffer's orientation. Where it is not known, one that stands still.
+inline TemporalCamera framegen_camera(const FramegenInputs& in) {
+    TemporalCamera c = in.camera.value_or(TemporalCamera{});
+    if (!in.camera) {
+        for (float* m : {c.view_to_clip, c.clip_to_view, c.clip_to_prev_clip, c.prev_clip_to_clip})
+            for (int i = 0; i < 4; ++i) m[i * 5] = 1.0f;
+        c.cam_right[0] = c.cam_up[1] = c.cam_fwd[2] = 1.0f;
+        c.aspect = static_cast<float>(in.size.width) / static_cast<float>(std::max(in.size.height, 1u));
+    } else if (in.flip_y) {   // y the other way round, in clip space and to the camera
+        for (float* m : {c.view_to_clip, c.clip_to_view, c.clip_to_prev_clip, c.prev_clip_to_clip})
+            for (const int i : {1, 4, 6, 7, 9, 13}) m[i] = -m[i];
+        for (float& v : c.cam_up) v = -v;
+    }
+    return c;
+}
 void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs& in);
+bool framegen_has_inputs();   // the frame being built has them already
+void framegen_leave_out();    // the frame being built shows a picture that no inputs fit: nothing is generated from it
 
 // The scene without the UI at the backbuffer's size and format (GENERAL layout), drawn as the present draws (nvn_framegen.cpp). Render
 // thread, before framegen_present_begin; tagged only when the frame's depth and motion were.
@@ -56,7 +82,13 @@ void framegen_hudless(VkCommandBuffer cb, VkImage image, VkImageView view, VkFor
 // new inputs: generation pauses).
 // cb: the present's command buffer (still recording).
 void framegen_present_begin(VkCommandBuffer cb, VkExtent2D backbuffer, VkExtent2D src, const int32_t crop[4], bool keep_aspect, bool again);
-void framegen_present_end();
+// The graphics card's work: the last that was recorded, and how far it is for certain. Asked only while an old image waits to be freed.
+struct GpuProgress {
+    uint64_t (*submitted)();
+    uint64_t (*done)();
+};
+void framegen_present_end(const GpuProgress& gpu);
+void framegen_present_skipped(const GpuProgress& gpu);   // instead of both: the frame is not shown (no window to draw into, no image in time)
 void framegen_swapchain_reset();   // renderer is idle, before replacing/destroying a swapchain
 void framegen_shutdown(void* gfx_device);
 // Shown frames per game frame over the last 2 s report (DLSS-G or FSR 3), 0 while generation was on for less than half of them: the

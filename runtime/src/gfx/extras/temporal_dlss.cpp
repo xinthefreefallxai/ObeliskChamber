@@ -17,7 +17,10 @@
 #include <cstdio>
 #include <string>
 
+#include "extras/dlss_instances.h"
 #include "extras/framegen.h"
+#include "extras/framegen_ffx.h"
+#include "extras/sl_camera.h"
 #include "extras/ngx_dlss_nr.h"
 #include "extras/temporal.h"
 #include "nxrt/boot_timeline.h"
@@ -26,6 +29,7 @@
 #include "nxrt/gfx.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
+#include "nvn/nvn_gpu_internal.h"
 
 #include "../../../third_party/nvidia_streamline/include/sl.h"
 #include "../../../third_party/nvidia_streamline/include/sl_consts.h"
@@ -172,12 +176,6 @@ sl::Resource resource(const TemporalImage& t) {
     return r;
 }
 
-sl::float4x4 mat(const float* cm) {   // column-major column-vector matrix -> Streamline's row-major row-vector matrix (the same 16 floats)
-    sl::float4x4 m;
-    for (int i = 0; i < 4; ++i) m.row[i] = sl::float4(cm[i * 4 + 0], cm[i * 4 + 1], cm[i * 4 + 2], cm[i * 4 + 3]);
-    return m;
-}
-
 // [upscale] dlss_preset_auto (default true): with no model preset chosen ([upscale] dlss_preset / [dlss] preset left at default), RTX 20 and 30
 // cards (Turing, Ampere) get the convolutional preset E instead of the library's default. DLSS 310 picks its transformer models by default,
 // which Turing and Ampere run slowly: Savage Wind measured an RTX 3060 at 5.1 ms a frame in Quality (11 ms in Performance at 4K) against
@@ -202,7 +200,7 @@ int effective_preset() {
 
 class Dlss final : public TemporalBackend {
 public:
-    explicit Dlss(gfx::Device& dev) : dev_(&dev) { note_gpu_generation(dev.properties().deviceName); }
+    Dlss(gfx::Device& dev, int user) : dev_(&dev), user_(user), instances_(user) { note_gpu_generation(dev.properties().deviceName); }
     const char* name() const override { return dlaa_ ? "DLAA" : "DLSS"; }
     void set_dlaa(bool on) { dlaa_ = on; }
 
@@ -212,18 +210,22 @@ public:
         // After a failure of one frame's work (slEvaluateFeature 39 beside Streamline's "Exceeded VRAM budget", upstream issue 21) the caller
         // runs the built-in upscaler until the retry time; the retry starts from no history (the caller resets it when the backend changes).
         // DLSS-G consumes viewport 0 at present; keep SR tags/constants separate.
-        const sl::ViewportHandle vp(framegen_dlss() ? 1u : 0u);
+        const uint32_t first_vp = user_ ? 1u + static_cast<uint32_t>(user_) : framegen_dlss() ? 1u : 0u;
+        sl::ViewportHandle vp(instances_.viewport(first_vp));
         if (retry_pending_) {
             const auto now = std::chrono::steady_clock::now();
             // DLSS's memory goes back half a second after the failure, when no frame in flight can still use it (frames_in_flight is 2)
             if (free_pending_ && now >= free_at_) {
                 free_pending_ = false;
-                if (s.free_resources && s.free_resources(sl::kFeatureDLSS, vp) == sl::Result::eOk) NXLOG_I(kTag, "DLSS's memory released until the retry");
+                if (s.free_resources && s.free_resources(sl::kFeatureDLSS, vp) == sl::Result::eOk) {
+                    instances_.freed();
+                    NXLOG_I(kTag, "DLSS's memory released until the retry");
+                }
             }
             if (now < retry_at_) return false;
         }
         if (test_failure()) return fail_frame(s, vp, "slEvaluateFeature (test: [dlss] test_fail_after_s)", 39);
-        sl::FrameToken* frame = static_cast<sl::FrameToken*>(sl_frame_token());
+        sl::FrameToken* frame = static_cast<sl::FrameToken*>(sl_frame_token(user_));
         if (!frame) return fail("slGetNewFrameToken");
         // The mode: kept while the input size stays in its dynamic range (the game may change its render size per frame), else the one
         // whose scale is nearest the actual ratio and whose range holds the input (DLAA at the same size).
@@ -233,8 +235,7 @@ public:
         const float host_scale = gfx::tuning().dynres_host_scale.load(std::memory_order_relaxed);   // [nvn] dynres_host (0: off)
         // [nvn] dynres_host: one mode for every scale, so a step never re-creates the feature (DLSS's dynamic range takes the input)
         const bool one_mode = host_scale > 0.0f && gfx::tuning().dynres_host_one_mode.load(std::memory_order_relaxed);
-        const bool dlaa_back = !one_mode && last_mode_ != sl::DLSSMode::eDLAA && host_scale >= 1.0f && f.render.width > 0 &&
-                               static_cast<double>(f.out.width) / static_cast<double>(f.render.width) <= (dlaa_ ? 1e9 : 1.01);
+        const bool dlaa_back = return_to_dlaa(user_, dlaa_, last_mode_ == sl::DLSSMode::eDLAA, one_mode, host_scale, f.render, f.out);
         if (!same_out || !in_range(range_, f.render) || effective_preset() != last_preset_ || dlaa_back || one_mode != picked_one_) {   // also when the model preset changed (F1)
             picked_one_ = one_mode;
             sl::DLSSMode m = sl::DLSSMode::eDLAA;
@@ -290,6 +291,10 @@ public:
             }
             const int preset = effective_preset();
             const bool new_opts = m != last_mode_ || !same_out || preset != last_preset_;
+            // Streamline does not see FSR 3's presents, and would keep the old instance (dlss_instances.h)
+            if (new_opts && s.free_resources && ffx_fg_owns_swapchain() && nvn::be::gpu::counters_ready() &&
+                instances_.move(first_vp, nvn::be::gpu::defer_destroy, &free_instance))
+                vp = sl::ViewportHandle(instances_.viewport(first_vp));
             if (new_opts && s.set_options(vp, options(m, f.out)) != sl::Result::eOk) return fail("slDLSSSetOptions");
             {
                 static bool modules_logged = false;
@@ -309,42 +314,32 @@ public:
             range_ = rg;
         }
         sl::Constants c;
-        c.cameraViewToClip = mat(f.view_to_clip);
-        c.clipToCameraView = mat(f.clip_to_view);
-        c.clipToLensClip = mat(kIdentity);
-        c.clipToPrevClip = mat(f.clip_to_prev_clip);
-        c.prevClipToClip = mat(f.prev_clip_to_clip);
+        sl_camera(f, c);
         c.jitterOffset = sl::float2(f.jitter_px[0], f.jitter_px[1]);
         // the prepared motion vectors are already in UV units ([-1, 1] of the render size): 1; the game's own ([dlss] sdk_direct_inputs): its scale
         c.mvecScale = sl::float2(f.dlss_mvec_scale[0], f.dlss_mvec_scale[1]);
-        c.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
-        c.cameraPos = sl::float3(f.cam_pos[0], f.cam_pos[1], f.cam_pos[2]);
-        c.cameraUp = sl::float3(f.cam_up[0], f.cam_up[1], f.cam_up[2]);
-        c.cameraRight = sl::float3(f.cam_right[0], f.cam_right[1], f.cam_right[2]);
-        c.cameraFwd = sl::float3(f.cam_fwd[0], f.cam_fwd[1], f.cam_fwd[2]);
-        c.cameraNear = f.near_z;
-        c.cameraFar = f.far_z;
-        c.cameraFOV = f.fov_y;
-        c.cameraAspectRatio = f.aspect;
         c.depthInverted = sl::Boolean::eTrue;
         c.cameraMotionIncluded = sl::Boolean::eTrue;
         c.motionVectors3D = sl::Boolean::eFalse;
         c.reset = f.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
         c.motionVectorsJittered = sl::Boolean::eFalse;
         if (s.constants(c, *frame, vp) != sl::Result::eOk) return fail_frame(s, vp, "slSetConstants");
-        sl::Resource col = resource(f.color), dep = resource(f.depth), mv = resource(f.motion), out = resource(f.output);
+        sl::Resource col = resource(f.color), dep = resource(f.depth), mv = resource(f.motion), out = resource(f.output), bias = resource(f.mask);
         // sl::Extent is {top, left, ...}; an input's x, y are 0 except for a game image tagged directly ([dlss] sdk_direct_inputs)
         const sl::Extent col_ext{f.color.y, f.color.x, f.render.width, f.render.height}, dep_ext{f.depth.y, f.depth.x, f.render.width, f.render.height},
-            mv_ext{f.motion.y, f.motion.x, f.render.width, f.render.height}, out_ext{f.output.y, f.output.x, f.out.width, f.out.height};
-        sl::ResourceTag tags[4] = {sl::ResourceTag(&col, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent, &col_ext),
+            mv_ext{f.motion.y, f.motion.x, f.render.width, f.render.height}, out_ext{f.output.y, f.output.x, f.out.width, f.out.height},
+            bias_ext{f.mask.y, f.mask.x, f.render.width, f.render.height};
+        sl::ResourceTag tags[5] = {sl::ResourceTag(&col, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent, &col_ext),
                                    sl::ResourceTag(&dep, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &dep_ext),
                                    sl::ResourceTag(&mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &mv_ext),
-                                   sl::ResourceTag(&out, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent, &out_ext)};
+                                   sl::ResourceTag(&out, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent, &out_ext),
+                                   sl::ResourceTag(&bias, sl::kBufferTypeBiasCurrentColorHint, sl::ResourceLifecycle::eValidUntilPresent, &bias_ext)};
         auto* slcb = reinterpret_cast<sl::CommandBuffer*>(cb);
-        if (s.tag(*frame, vp, tags, 4, slcb) != sl::Result::eOk) return fail_frame(s, vp, "slSetTagForFrame");
+        if (s.tag(*frame, vp, tags, f.mask.image ? 5 : 4, slcb) != sl::Result::eOk) return fail_frame(s, vp, "slSetTagForFrame");
         const sl::BaseStructure* inputs[] = {&vp};
         const sl::Result er = s.evaluate(sl::kFeatureDLSS, *frame, inputs, 1, slcb);
         if (er != sl::Result::eOk) return fail_frame(s, vp, "slEvaluateFeature", static_cast<int>(er));
+        instances_.made();
         if (retry_pending_) {
             NXLOG_I(kTag, "%s is back after %u failed attempt(s)", name(), fail_streak_);
             retry_pending_ = false;
@@ -393,7 +388,13 @@ private:
             default: return "?";
         }
     }
-    static constexpr float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    static void free_instance(uint32_t viewport) {
+        Sl& s = sl_state();
+        if (!s.started) return;   // slShutdown freed everything
+        const sl::Result r = s.free_resources(sl::kFeatureDLSS, sl::ViewportHandle(viewport));
+        if (r == sl::Result::eOk) NXLOG_I(kTag, "the last DLSS instance's memory released (viewport %u)", viewport);
+        else NXLOG_W(kTag, "slFreeResources failed (%d) for viewport %u: its memory stays in use", static_cast<int>(r), viewport);
+    }
     bool fail(const char* what, int code = -1) {
         NXLOG_E(kTag, "%s failed (%d): DLSS off", what, code);
         // The F1 page shows this beside the fallback: Streamline's own wording, not a guess about the DLLs.
@@ -440,6 +441,8 @@ private:
     }
     const char* last_failure() const override { return failure_; }
     [[maybe_unused]] gfx::Device* dev_;
+    const int user_;
+    DlssInstances instances_;
     bool dlaa_ = false, failed_ = false, retry_pending_ = false, free_pending_ = false, test_done_ = false;
     unsigned fail_streak_ = 0;
     std::chrono::steady_clock::time_point retry_at_{}, free_at_{}, first_eval_{};
@@ -452,6 +455,8 @@ private:
 };
 
 }  // namespace
+
+int temporal_dlss_effective_preset() { return effective_preset(); }
 
 bool temporal_dlss_available() {
     const std::wstring dir = sl_dir();
@@ -653,9 +658,11 @@ void streamline_shutdown() {
     // Vulkan dispatch pointers still refer into the interposer until instance destruction.
 }
 
-TemporalBackend* temporal_dlss(void* gfx_device, bool dlaa) {
-    static Dlss* inst = nullptr;
-    static bool tried = false;
+TemporalBackend* temporal_dlss(void* gfx_device, bool dlaa, int user) {
+    static Dlss* insts[kTemporalUsers] = {};
+    static bool tries[kTemporalUsers] = {};
+    Dlss*& inst = insts[user];
+    bool& tried = tries[user];
     Sl& s = sl_state();
     if (!tried && gfx_device) {
         tried = true;
@@ -676,7 +683,7 @@ TemporalBackend* temporal_dlss(void* gfx_device, bool dlaa) {
             NXLOG_E(kTag, "the DLSS plugin functions are missing");
             return nullptr;
         }
-        inst = new Dlss(dev);
+        inst = new Dlss(dev, user);
         NXLOG_I(kTag, "DLSS available");
     }
     if (inst) inst->set_dlaa(dlaa);

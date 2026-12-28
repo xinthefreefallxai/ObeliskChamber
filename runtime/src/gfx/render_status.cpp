@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The live render state (render_status.h). One mutex around the struct, because there is more than one writer: the DLSS evaluation
-// publishes from the render thread (src/gfx/nvn/api_dlss_replay.cpp), frame generation from the present path
-// (src/gfx/extras/framegen.cpp), and the backbuffer extent from src/gfx/nvn/nvn_present.cpp. The readers are the F1 page, which takes a
-// copy, and the once-a-second log line. The critical sections are a struct copy each, and the write paths call in at most four times a
-// second, so a mutex costs nothing measurable here and keeps the code free of a hand-rolled lock-free protocol.
+// and the picture at present come from the render thread, frame generation from the present path. The F1 page takes one copy for both
+// readouts. A translated evaluation may run under Native or stop for many frames, so keep it apart from what was shown.
 #include "nxrt/render_status.h"
 
 #include <cstdio>
@@ -15,6 +13,8 @@ namespace {
 
 std::mutex g_mu;
 Snapshot g_snap;
+Evaluation g_live;
+bool g_evaluated = false;   // a Game evaluation since the last new present
 
 // The caller already holds g_mu: read the current state, change it, write it back. Every setter below follows this shape.
 Snapshot& writable() { return g_snap; }
@@ -72,17 +72,20 @@ Snapshot snapshot() {
     return g_snap;   // a copy: the caller keeps it across frames
 }
 
-void set_upscaler(Backend configured, Backend actual, int render_w, int render_h, int output_w, int output_h) {
+Snapshot live_snapshot() {
     std::lock_guard<std::mutex> lk(g_mu);
-    Snapshot& s = writable();
-    if (s.seen && s.configured == configured && s.actual == actual && s.render_w == render_w && s.render_h == render_h && s.output_w == output_w &&
-        s.output_h == output_h)
-        return;
+    Snapshot s = g_snap;
+    static_cast<Evaluation&>(s) = g_live;
+    return s;
+}
+
+static void evaluation(Evaluation& s, Backend configured, Backend actual, int render_w, int render_h, int output_w, int output_h, const char* reason) {
     s.seen = true;
     s.configured = configured;
     s.actual = actual;
-    s.fallback = configured != Backend::Auto && configured != actual;
-    if (!s.fallback) s.reason[0] = '\0';   // the backend recovered: the old wording would be a lie
+    s.fallback = *reason || (actual != Backend::Unknown && configured != Backend::Auto && configured != actual);
+    if (*reason) std::snprintf(s.reason, sizeof(s.reason), "%s", reason);
+    else s.reason[0] = '\0';
     s.render_w = render_w;
     s.render_h = render_h;
     s.output_w = output_w;
@@ -90,19 +93,44 @@ void set_upscaler(Backend configured, Backend actual, int render_w, int render_h
     s.percent = output_w > 0 ? static_cast<int>(render_w * 100.0 / output_w + 0.5) : 0;
 }
 
-void set_fallback(bool fallback, const char* reason) {
+void set_upscaler(Backend configured, Backend actual, int render_w, int render_h, int output_w, int output_h, const char* reason) {
     std::lock_guard<std::mutex> lk(g_mu);
-    Snapshot& s = writable();
-    if (s.fallback == fallback && !std::strcmp(s.reason, reason ? reason : "")) return;
-    s.fallback = fallback;
-    std::snprintf(s.reason, sizeof(s.reason), "%s", reason ? reason : "");
+    g_evaluated = true;
+    const auto& s = g_snap;
+    if (s.seen && s.configured == configured && s.actual == actual && s.render_w == render_w && s.render_h == render_h && s.output_w == output_w &&
+        s.output_h == output_h && !std::strcmp(s.reason, reason))
+        return;
+    evaluation(g_snap, configured, actual, render_w, render_h, output_w, output_h, reason);
 }
 
-void set_screen(int w, int h) {
+void skip_screen() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_evaluated = false;
+}
+
+void set_screen(int w, int h, bool again, const Scene& scene) {
     std::lock_guard<std::mutex> lk(g_mu);
     Snapshot& s = writable();
     s.screen_w = w;
     s.screen_h = h;
+    if (again) return;
+    s.picture = scene.picture;
+    s.why = scene.why;
+    s.detail = scene.detail;
+    s.failed_native = scene.actual != Backend::Unknown && scene.actual != scene.selected ? scene.selected : Backend::Unknown;
+    if (scene.picture == Picture::Game && g_evaluated) {
+        g_live = s;
+    } else {
+        g_live = {};
+        if (scene.output_w > 0) {
+            char reason[128];
+            reason[0] = 0;
+            if (s.failed_native != Backend::Unknown)
+                std::snprintf(reason, sizeof(reason), "%s could not run on this scene.", backend_name(scene.selected));
+            evaluation(g_live, scene.configured, scene.actual, scene.render_w, scene.render_h, scene.output_w, scene.output_h, reason);
+        }
+    }
+    g_evaluated = false;
 }
 
 void set_framegen(FrameGen fg, bool dlss, bool ffx, Pause pause, uint32_t status, uint32_t shown_frames, uint32_t game_frames, double game_fps,

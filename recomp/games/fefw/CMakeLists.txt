@@ -62,19 +62,20 @@ configure_file("${FEFW_SITES}" "${CMAKE_BINARY_DIR}/main.sites" COPYONLY)
 # the lifts run one at a time, each with FEFW_LIFT_JOBS processes, and every compile waits for all of them (target fefw_lift)
 set(FEFW_LIFT_JOBS 10 CACHE STRING "lifter processes")
 set_property(GLOBAL APPEND PROPERTY JOB_POOLS fefw_lift=1)
+set(lift_lists "${CMAKE_CURRENT_LIST_DIR}/builds/${FEFW_BUILD}/hot.txt" "${CMAKE_CURRENT_LIST_DIR}/builds/${FEFW_BUILD}/inline.txt")
 
 nxrecomp_add_module(fefw_main INPUT "${FEFW_EXEFS}/main" NAME main INDEX 0 BASE 0x7100000000 GAME fefw SHARDS ${FEFW_SHARDS_MAIN}
-                    SITES "${FEFW_SITES}" JOBS ${FEFW_LIFT_JOBS} JOB_POOL fefw_lift OUTDIR "${FEFW_GEN}/main")
+                    SITES "${FEFW_SITES}" JOBS ${FEFW_LIFT_JOBS} JOB_POOL fefw_lift DEPENDS ${lift_lists} OUTDIR "${FEFW_GEN}/main")
 nxrecomp_add_module(fefw_sdk INPUT "${FEFW_EXEFS}/sdk" NAME sdk INDEX 1 BASE 0x7500000000 GAME fefw SHARDS ${FEFW_SHARDS_SDK}
-                    JOBS ${FEFW_LIFT_JOBS} JOB_POOL fefw_lift OUTDIR "${FEFW_GEN}/sdk")
+                    JOBS ${FEFW_LIFT_JOBS} JOB_POOL fefw_lift DEPENDS ${lift_lists} OUTDIR "${FEFW_GEN}/sdk")
 nxrecomp_add_module(fefw_subsdk0 INPUT "${FEFW_EXEFS}/subsdk0" NAME subsdk0 INDEX 2 BASE 0x7600000000 GAME fefw SHARDS ${FEFW_SHARDS_SUBSDK0}
-                    JOBS ${FEFW_LIFT_JOBS} JOB_POOL fefw_lift OUTDIR "${FEFW_GEN}/subsdk0")
+                    JOBS ${FEFW_LIFT_JOBS} JOB_POOL fefw_lift DEPENDS ${lift_lists} OUTDIR "${FEFW_GEN}/subsdk0")
 nxrecomp_add_module(fefw_subsdk1 INPUT "${FEFW_EXEFS}/subsdk1" NAME subsdk1 INDEX 3 BASE 0x7640000000 GAME fefw SHARDS ${FEFW_SHARDS_SUBSDK1}
-                    JOBS ${FEFW_LIFT_JOBS} JOB_POOL fefw_lift OUTDIR "${FEFW_GEN}/subsdk1")
+                    JOBS ${FEFW_LIFT_JOBS} JOB_POOL fefw_lift DEPENDS ${lift_lists} OUTDIR "${FEFW_GEN}/subsdk1")
 nxrecomp_add_module(fefw_subsdk2 INPUT "${FEFW_EXEFS}/subsdk2" NAME subsdk2 INDEX 4 BASE 0x7680000000 GAME fefw SHARDS ${FEFW_SHARDS_SUBSDK2}
-                    JOBS ${FEFW_LIFT_JOBS} JOB_POOL fefw_lift OUTDIR "${FEFW_GEN}/subsdk2")
+                    JOBS ${FEFW_LIFT_JOBS} JOB_POOL fefw_lift DEPENDS ${lift_lists} OUTDIR "${FEFW_GEN}/subsdk2")
 nxrecomp_add_module(fefw_rtld INPUT "${FEFW_EXEFS}/rtld" NAME rtld INDEX 5 BASE 0x7700000000 GAME fefw SHARDS 1
-                    JOBS ${FEFW_LIFT_JOBS} JOB_POOL fefw_lift OUTDIR "${FEFW_GEN}/rtld")
+                    JOBS ${FEFW_LIFT_JOBS} JOB_POOL fefw_lift DEPENDS ${lift_lists} OUTDIR "${FEFW_GEN}/rtld")
 set(FEFW_MODULES fefw_main fefw_sdk fefw_subsdk0 fefw_subsdk1 fefw_subsdk2 fefw_rtld)
 set(lifted "")
 foreach(m main sdk subsdk0 subsdk1 subsdk2 rtld)
@@ -84,7 +85,32 @@ add_custom_target(fefw_lift DEPENDS ${lifted})
 foreach(t ${FEFW_MODULES})
     add_dependencies(${t} fefw_lift)
 endforeach()
-add_custom_target(fefw_modules DEPENDS ${FEFW_MODULES})
+# Checkout Set up configures before every lift. An interruption after building main
+# must not leave an earlier set of the other five libraries marked complete.
+file(REMOVE "${CMAKE_BINARY_DIR}/modules.ready")
+add_custom_target(fefw_modules
+    COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_BINARY_DIR}/main.build" "${CMAKE_BINARY_DIR}/modules.ready"
+    DEPENDS ${FEFW_MODULES} VERBATIM)
+
+# Verify the sources actually passed to the compiler. Editing a shard also invalidates
+# this object, even when the requested sites and the module descriptor have not changed.
+get_target_property(main_sources fefw_main SOURCES)
+set(check_hooks "${CMAKE_CURRENT_LIST_DIR}/../../../game-build/scripts/check_renderer_hooks.py")
+set(hooks_cpp "${CMAKE_BINARY_DIR}/main.hooks.cpp")
+add_custom_command(OUTPUT "${hooks_cpp}"
+    COMMAND "${CMAKE_COMMAND}" -E rm -f "${CMAKE_BINARY_DIR}/main.hooks.ready"
+    COMMAND "${NX_PYTHON}" -B "${check_hooks}" "${FEFW_EXEFS}/main" "${FEFW_BUILD}" "${FEFW_SITES}"
+            "${FEFW_GEN}/main" "${FEFW_SHARDS_MAIN}" "${hooks_cpp}"
+    DEPENDS "${check_hooks}" "${FEFW_EXEFS}/main" "${FEFW_SITES}" "${CMAKE_CURRENT_LIST_DIR}/builds/${FEFW_BUILD}/main.sites"
+            "${CMAKE_BINARY_DIR}/main.sites" ${lift_lists} ${main_sources}
+    COMMENT "Checking 3D renderer hooks in the lifted main module"
+    VERBATIM)
+set_source_files_properties("${hooks_cpp}" PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/../../../runtime/include")
+target_sources(fefw_main PRIVATE "${hooks_cpp}")
+add_custom_command(TARGET fefw_main POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_BINARY_DIR}/main.build" "${CMAKE_BINARY_DIR}/main.hooks.ready"
+    COMMAND "${CMAKE_COMMAND}" -E touch "${CMAKE_BINARY_DIR}/main.hooks.ready"
+    BYPRODUCTS "${CMAKE_BINARY_DIR}/main.hooks.ready" VERBATIM)
 # FMA3 code generation: the lifted FMADD / FMLA family is std::fma, which without it is a call into the CRT's fmaf (16 % of the game's
 # job workers in Dagsion, notes/pacing.md). A fused result is exactly rounded either way; -ffp-contract=off still keeps separate
 # multiplies and adds apart. Needs an x64 CPU with FMA3 (2013 on).

@@ -51,14 +51,31 @@ set(NXRT_A2B_DLLS "${NXRT_A2B_DLLS}" CACHE INTERNAL "astcdec DLLs of the prebuil
 file(GLOB_RECURSE NXRT_GFX_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/*.cpp")
 list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "nvn_gpu_stub[.]cpp$")   # unit-test stand-in of the GPU boundary (scripts/nvn_unit.ps1)
 list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "nvn_a2b_off[.]cpp$")    # the transcoder's stand-in (NXRT_ASTC2BC7=OFF above)
+# The launcher imports the same display names. Keep them out of configuration values and log identifiers.
+set(_names "${CMAKE_CURRENT_SOURCE_DIR}/docs/renderer.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_names}")
+file(READ "${_names}" _names_json)
+foreach(lang en zh)
+    string(JSON name GET "${_names_json}" ${lang})
+    if(name MATCHES "[%{}]" OR name STREQUAL "")
+        message(FATAL_ERROR "Invalid renderer display name for ${lang}")
+    endif()
+    set_property(SOURCE src/gfx/menu_i18n.cpp APPEND PROPERTY COMPILE_DEFINITIONS "RENDERER_${lang}=R\"(${name})\"")
+endforeach()
 add_library(nxrt_gfx STATIC ${NXRT_GFX_SOURCES})
-# The About page of the F1 menu shows the commit this build was made from (read when CMake configures; absent without git).
+# The About page of the F1 menu and the marks of [gfx] own_mark_key name the commit this build was made from (read when CMake configures; absent without git).
 find_package(Git QUIET)
 if(GIT_FOUND)
     execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short=10 HEAD
         OUTPUT_VARIABLE NXRT_BUILD_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _nxrt_git_rc)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" status --porcelain --untracked-files=no
+        OUTPUT_VARIABLE _nxrt_git_changes OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
     if(_nxrt_git_rc EQUAL 0 AND NXRT_BUILD_COMMIT)
-        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/play/play_ui_about.cpp" PROPERTIES COMPILE_DEFINITIONS "NXRT_BUILD_COMMIT=\"${NXRT_BUILD_COMMIT}\"")
+        if(_nxrt_git_changes)
+            string(APPEND NXRT_BUILD_COMMIT "-dirty")   # files that git knows were changed and not committed
+        endif()
+        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/play/play_ui_about.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/own/own_mark.cpp"
+            PROPERTIES COMPILE_DEFINITIONS "NXRT_BUILD_COMMIT=\"${NXRT_BUILD_COMMIT}\"")
     endif()
 endif()
 target_include_directories(nxrt_gfx PUBLIC include src/gfx/nvn/third_party PRIVATE src/gfx src/gfx/nvn)
@@ -132,6 +149,9 @@ if(NXRT_BUILD_TESTS)
     foreach(g ${NXRT_GFX_GROUPS})
         add_test(NAME ${g} COMMAND nxrt_gfx_tests ${g} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
         set_tests_properties(${g} PROPERTIES TIMEOUT 300 ENVIRONMENT "NXRT_GFX_HIDDEN=1")
+        if(g MATCHES "^gfx_own_")
+            set_tests_properties(${g} PROPERTIES TIMEOUT 900)   # the first run with new shaders: the driver compiles all of them
+        endif()
     endforeach()
     # Timing oracles must not share the machine with another test of this suite.
     foreach(g gfx_limiter gfx_pacing)

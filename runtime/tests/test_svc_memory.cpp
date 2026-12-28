@@ -267,6 +267,88 @@ NXTEST(map_unmap_round_trip) {
     teardown();
 }
 
+// The guest calls that take pages away ask the GPU back end first (mem::set_restrict_hook, after fefw-recomp #288), while the pages are still
+// writable. Where it answers that a memory pool still needs them, the calls succeed, the guest sees what it asked for, and the pages stay
+// read-write on the host.
+NXTEST(restrict_hook_is_asked_before_pages_go) {
+    setup();
+    CHECK_EQ(svc(0x01, 0, 4 * kMiB).rc, 0u);
+    static uint64_t addr, size;
+    static int calls, writable;
+    static bool answer;
+    calls = writable = 0;
+    answer = true;
+    mem::set_restrict_hook(+[](uint64_t a, uint64_t n) {
+        addr = a, size = n;
+        ++calls;
+        writable += touch(a, true);
+        return answer;
+    });
+    const uint64_t src = mem::kHeapBase + 2 * kPg, dst = mem::kStackBase + 0x10000;
+    CHECK_EQ(svc(0x04, dst, src, 2 * kPg).rc, 0u);
+    CHECK_EQ(calls, 1);
+    CHECK_EQ(writable, 1);
+    CHECK_EQ(addr, src);
+    CHECK_EQ(size, 2 * kPg);
+    CHECK_EQ(touch(src, false), 0);
+    CHECK_EQ(svc(0x05, dst, src, 2 * kPg).rc, 0u);
+    calls = 0;
+    CHECK_EQ(svc(0x02, src, kPg, 1).rc, 0u);   // read-only
+    CHECK_EQ(calls, 1);
+    CHECK_EQ(touch(src, true), 0);
+    CHECK_EQ(svc(0x02, src, kPg, 3).rc, 0u);   // back to read-write: nothing is taken away, so nobody is asked
+    CHECK_EQ(calls, 1);
+
+    answer = false;
+    word_at(src)[0] = 0x12345678u;
+    CHECK_EQ(svc(0x04, dst, src, 2 * kPg).rc, 0u);
+    CHECK_EQ(touch(src, true), 1);
+    CHECK_EQ(query(src).perm, 0u);             // the guest still sees it as no-access
+    CHECK_EQ(word_at(dst)[0], 0x12345678u);
+    word_at(dst)[0] = 0x87654321u;
+    CHECK_EQ(svc(0x05, dst, src, 2 * kPg).rc, 0u);
+    CHECK_EQ(word_at(src)[0], 0x87654321u);
+    CHECK_EQ(query(src).perm, 3u);
+    CHECK_EQ(svc(0x02, src, 2 * kPg, 1).rc, 0u);
+    CHECK_EQ(touch(src, true), 1);
+    CHECK_EQ(query(src).perm, 1u);
+    CHECK_EQ(svc(0x04, dst, src, 2 * kPg).rc, 0u);   // a read-only source goes back to read-only, for the guest
+    calls = 0;
+    CHECK_EQ(svc(0x05, dst, src, 2 * kPg).rc, 0u);
+    CHECK_EQ(calls, 1);
+    CHECK_EQ(touch(src, true), 1);
+    CHECK_EQ(query(src).perm, 1u);
+    CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
+    CHECK_EQ(touch(mem::kHeapBase + 3 * kMiB, true), 1);
+    CHECK_EQ(query(mem::kHeapBase + 3 * kMiB).type, kTypeFree);
+    CHECK_EQ(svc(0x01, 0, 4 * kMiB).rc, 0u);
+    answer = true;
+    CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
+    CHECK_EQ(touch(mem::kHeapBase + 3 * kMiB, false), 0);
+
+    // UnmapPhysicalMemory: pages kept on the host are free for the guest, zero when it maps them again, and go at the next unmap.
+    const uint64_t phys = mem::kAliasBase + 0x40000;
+    CHECK_EQ(svc(0x2C, phys, 2 * kPg).rc, 0u);
+    word_at(phys)[0] = 0x11111111u;
+    word_at(phys + kPg)[0] = 0x22222222u;
+    answer = false;
+    CHECK_EQ(svc(0x2D, phys, 2 * kPg).rc, 0u);
+    CHECK_EQ(word_at(phys)[0], 0x11111111u);
+    CHECK_EQ(query(phys).type, kTypeFree);
+    CHECK_EQ(svc(0x2C, phys, kPg).rc, 0u);
+    CHECK_EQ(word_at(phys)[0], 0u);
+    CHECK_EQ(word_at(phys + kPg)[0], 0x22222222u);   // still kept
+    answer = true;
+    CHECK_EQ(svc(0x2C, phys + 16 * kPg, kPg).rc, 0u);   // the next call anywhere gives back what is no longer needed
+    CHECK_EQ(touch(phys + kPg, false), 0);
+    CHECK_EQ(touch(phys, true), 1);
+    CHECK_EQ(svc(0x2D, phys, 17 * kPg).rc, 0u);
+    CHECK_EQ(touch(phys, false), 0);
+    CHECK_EQ(touch(phys + 16 * kPg, false), 0);
+    mem::set_restrict_hook(nullptr);
+    teardown();
+}
+
 // A module's static buffer (state CodeData) mapped as a stack and unmapped again is CodeData afterwards, not heap, and can be mapped again
 // (UnmapMemory used to write heap state over any source).
 NXTEST(unmap_restores_code_data_source) {

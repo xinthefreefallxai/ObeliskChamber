@@ -1,4 +1,5 @@
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
+import { setNintendoButtons } from '../menu.js';
 import { t, getLang, listLangs, setLang } from '../i18n.js';
 import { fileDetail } from '../rusttext.js';
 import { FEATURES, valueOf, valueOn, isOn, textOf } from '../experimental.js';
@@ -20,6 +21,10 @@ const SECTIONS = [
   {
     title: 'settings.sec.picture', tab: 'settings.tab.picture', icon: 'monitor', file: 'game',
     fields: [
+      { id: 'own_renderer', type: 'select', label: 'settings.renderer.label', sec: 'gfx', key: 'own_renderer', def: '0',
+        options: [['0', 'settings.renderer.game'], ['1', 'settings.renderer.native']], hint: 'settings.renderer.hint' },
+      { id: 'own_glow_width', type: 'select', label: 'settings.glow.label', sec: 'gfx', key: 'own_glow_width', def: 'console',
+        options: [['console', 'settings.glow.wide'], ['picture', 'settings.glow.narrow']], hint: 'settings.glow.hint' },
       // Low / Handheld / Medium / High / Ultra: render scale, shadow map size, quality and the four detail keys together (PRESETS below). Not a key of its
       // own: it shows the preset those seven hold, Custom when they hold anything else, as the F1 menu and Recomp Options do (games/ObeliskChamber/ObeliskChamber_presets.h).
       { id: 'preset', type: 'preset', label: 'settings.preset.label', hint: 'settings.preset.hint' },
@@ -105,7 +110,8 @@ const SECTIONS = [
       { id: 'fps_target', type: 'rate', label: 'settings.fpsTarget.label', sec: 'fefw', keys: ['fps60', 'fps120'],
         options: [['30', 'settings.fpsTarget.30'], ['60', 'settings.fpsTarget.60'], ['120', 'settings.fpsTarget.120']],
         hint: 'settings.fpsTarget.hint' },
-      { id: 'smooth_step', type: 'toggle', label: 'settings.smoothStep.label', sec: 'fefw', key: 'smooth_step', def: '0', hint: 'settings.smoothStep.hint' },
+      { id: 'smooth_step', type: 'select', label: 'settings.smoothStep.label', sec: 'fefw', key: 'smooth_step', def: 'auto',
+        options: [['auto', 'settings.smoothStep.auto'], ['1', 'common.on'], ['0', 'common.off']], hint: 'settings.smoothStep.hint' },
       { id: 'frame_gen', type: 'select', label: 'settings.frameGen.label', sec: 'dlss', key: 'frame_gen', def: '0',
         options: [['0', 'settings.frameGen.off'], ['dlss', 'settings.frameGen.dlss'], ['fsr3', 'settings.frameGen.fsr3']],
         hint: 'settings.frameGen.hint' },
@@ -118,9 +124,9 @@ const SECTIONS = [
         options: [['windowed', 'settings.windowMode.windowed'], ['borderless', 'settings.windowMode.borderless'], ['exclusive', 'settings.windowMode.exclusive']],
         hint: 'settings.windowMode.hint' },
       { id: 'size', type: 'size', label: 'settings.windowSize.label', sec: 'display', keys: ['width', 'height'], def: ['1280', '720'] },
-      { id: 'fps_limit', type: 'autonum', label: 'settings.fpsLimit.label', sec: 'display', key: 'fps_limit', def: 'auto',
+      { id: 'fps_limit', type: 'autonum', label: 'settings.fpsLimit.label', sec: 'display', key: 'fps_limit', def: '60',
         min: 0, max: 1000, numDefault: 60, unit: 'settings.fpsLimit.unit', autoLabel: 'settings.fpsLimit.auto', hint: 'settings.fpsLimit.hint' },
-      { id: 'vsync', type: 'toggle', label: 'settings.vsync.label', sec: 'display', key: 'vsync', def: '1' },
+      { id: 'vsync', type: 'toggle', label: 'settings.vsync.label', sec: 'display', key: 'vsync', def: '0' },
     ],
   },
   {
@@ -174,6 +180,7 @@ const SECTIONS = [
       { id: 'save_backups', type: 'toggle', label: 'settings.saveBackups.label', sec: '', key: 'save_backups', def: '1', hint: 'settings.saveBackups.hint' },
       // S1: Play first runs ObeliskChamber.exe --build-pipelines when a build is due (launcher/src-tauri/src/pipelines.rs). Off unless ticked.
       { id: 'build_pipelines', type: 'toggle', label: 'settings.buildPipelines.label', sec: '', key: 'build_pipelines', def: '0', hint: 'settings.buildPipelines.hint' },
+      { id: 'nintendo_buttons', type: 'toggle', label: 'settings.nintendoButtons.label', sec: '', key: 'nintendo_buttons', def: '0', hint: 'settings.nintendoButtons.hint' },
       // The launcher drawn with the game's own menu art, read from the dump at start (src/gameart.js). Read once, when the launcher starts.
       { id: 'game_art', type: 'toggle', label: 'settings.gameArt.label', sec: '', key: 'game_art', def: '0', hint: 'settings.gameArt.hint' },
       // The Mods page's Browse tab (pages/mods.js, src-tauri/src/mod_browse.rs): off unless ticked; the featured list is the player's own choice.
@@ -212,10 +219,10 @@ const aoOn = (x) => !['0', 'false', 'off', 'no'].includes(String(x).trim().toLow
 const sameNum = (a, b) => Number(a) === Number(b);
 const sameRatio = (a, b) => String(a).trim().toLowerCase() === b || sameNum(a, b);   // a number, or the word handheld
 /** The preset the Picture fields hold now ('' = Custom). */
-const presetOf = (m) => {
+const presetOf = (m, skipReflections) => {
   const hit = PRESETS.find(([, , v]) => sameRatio(m.render_ratio, v.render_ratio) && sameNum(m.shadow_size, v.shadow_size)
     && String(m.quality).trim().toLowerCase() === v.quality
-    && DETAIL_KEYS.every((k) => String(m[k]).trim().toLowerCase() === v[k]) && aoOn(m.ambient_occlusion) === (v.ambient_occlusion === '1'));
+    && DETAIL_KEYS.every((k) => (skipReflections && k === 'reflections') || String(m[k]).trim().toLowerCase() === v[k]) && aoOn(m.ambient_occlusion) === (v.ambient_occlusion === '1'));
   return hit ? hit[0] : '';
 };
 
@@ -261,19 +268,28 @@ export async function render(el, ctx) {
   if (ctx.tab === 'experimental' && EXP_TAB >= 0) openTab = EXP_TAB;   // the Play page's "experimental features on" chip
   let showAll = false;   // rows meant for another GPU vendor can be ticked too
   const data = await api('read_settings').catch(() => ({ game_dir: '', game: {}, controls: {}, controls_exists: false }));
-  const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', build_pipelines: cfg.build_pipelines ? '1' : '0', game_art: cfg.game_art ? '1' : '0', runner: cfg.runner || '', mods_browse: cfg.mods_browse ? '1' : '0', mods_registry: cfg.mods_registry || '', save_backups: cfg.no_save_backups ? '0' : '1' } };
+  const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', build_pipelines: cfg.build_pipelines ? '1' : '0', nintendo_buttons: cfg.nintendo_buttons ? '1' : '0', game_art: cfg.game_art ? '1' : '0', runner: cfg.runner || '', mods_browse: cfg.mods_browse ? '1' : '0', mods_registry: cfg.mods_registry || '', save_backups: cfg.no_save_backups ? '0' : '1' } };
   const exists = { game: true, controls: data.controls_exists, config: true };
   const keyOf = (f, k) => (f.file === 'config' ? k : `${f.sec}.${k}`);
   const get = (f, k, def) => files[f.file][keyOf(f, k)] ?? def;
 
   // ----- model: one UI value per field -----
   const READ = {
-    select: (f) => get(f, f.key, f.def),
+    select: (f) => {
+      const v = data.scene_env?.[f.id] ?? get(f, f.key, f.def);
+      if (f.id === 'own_renderer') return truthy(v) ? '1' : '0';
+      if (f.id === 'own_glow_width') return String(v).toLowerCase() === 'picture' ? 'picture' : 'console';
+      if (f.id === 'smooth_step') {
+        const mode = String(v).trim().toLowerCase();
+        return !mode || mode === 'auto' ? 'auto' : truthy(mode) ? '1' : '0';
+      }
+      return v;
+    },
     toggle: (f) => (f.off !== undefined ? ![f.off, '0', 'false', 'no'].includes(String(get(f, f.key, f.def)).trim().toLowerCase()) : truthy(get(f, f.key, f.def))),
     size: (f) => ({ w: get(f, f.keys[0], f.def[0]), h: get(f, f.keys[1], f.def[1]) }),
-    rate: (f) => (truthy(get(f, f.keys[1], '0')) ? '120' : truthy(get(f, f.keys[0], '0')) ? '60' : '30'),
+    rate: (f) => truthy(get(f, 'fps240', '0')) ? '240' : truthy(get(f, f.keys[1], '0')) ? '120' : truthy(get(f, f.keys[0], '0')) ? '60' : '30',
     autonum: (f) => {
-      const v = String(get(f, f.key, f.def));
+      const v = String(get(f, f.key, get(f, 'fps_cap', f.def)));
       return v.toLowerCase() === 'auto' ? { auto: true, num: String(f.numDefault) } : { auto: false, num: v };
     },
     range: (f) => Math.round(clamp(parseFloat(get(f, f.key, f.def)) || 0, 0, f.max ?? 1) * 100),
@@ -286,7 +302,7 @@ export async function render(el, ctx) {
   };
   const WRITE = {
     select: (f, x) => [[f.sec, f.key, x]],
-    // [fefw] fps240 (testing, set in the game's F1 menu) wins over both: a choice made here turns it off
+    // The file-only fps240 override wins over both. A choice made here turns it off.
     rate: (f, x) => [[f.sec, f.keys[0], x === '60' ? '1' : '0'], [f.sec, f.keys[1], x === '120' ? '1' : '0'], [f.sec, 'fps240', '0']],
     toggle: (f, x) => [[f.sec, f.key, x ? (f.on ?? '1') : (f.off ?? '0')]],
     size: (f, x) => [
@@ -310,11 +326,22 @@ export async function render(el, ctx) {
     model[f.id] = READ[f.type](f);
     orig[f.id] = JSON.stringify(model[f.id]);
   }
-  const dirtyFields = () => all.filter((f) => f.type !== 'preset' && JSON.stringify(model[f.id]) !== orig[f.id]);
+  const native = () => model.own_renderer === '1' && !data.native_hooks && (data.game_version == null || ['131072', '1.2.0'].includes(data.game_version));
+  const roomOnly = () => native() && data.game_version === '131072';
+  const nativeReason = () => t('settings.renderer.' + (data.native_hooks || 'fallback'));
+  const blocked = (f) => {
+    if (data.scene_env?.[f.id]) return t('settings.renderer.env', { name: ('NXRT_' + f.sec + '_' + f.key).toUpperCase() });
+    if (f.id === 'own_glow_width' && !native()) return model.own_renderer === '1' ? nativeReason() : t('settings.glow.game');
+    if (f.id === 'reflections' && roomOnly()) return t('settings.reflections.native');
+    return '';
+  };
+  // Keep edits to Game's reflections even if Native was selected before saving.
+  const dirtyFields = () => all.filter((f) => f.type !== 'preset' && !data.scene_env?.[f.id] && (f.id === 'reflections' || !blocked(f))
+    && JSON.stringify(model[f.id]) !== orig[f.id]);
   const monitor = monitorSize();
 
   // ----- markup -----
-  const dis = (f) => (exists[f.file] ? '' : 'disabled');
+  const dis = (f) => (exists[f.file] && !blocked(f) ? '' : 'disabled');
   const CONTROL = {
     // ['--', label] starts an option group. The output list also offers the monitor the launcher is on: marked on the entry of its size,
     // or added to the last group when the list has no such size.
@@ -328,21 +355,22 @@ export async function render(el, ctx) {
         if (same) mark[same[0]] = t('settings.output.thisMonitor');
         else opts = [...opts, [v, label]];
       }
+      if (f.type === 'rate' && x === '240') opts = [[x, 'settings.fpsTarget.240', true], ...opts];
       if (!opts.some(([v]) => v !== '--' && String(v) === String(x))) opts = [...opts, [x, x]];
       let open = false;
-      const html = opts.map(([v, l]) => {
+      const html = opts.map(([v, l, disabled]) => {
         if (v === '--') {
           const start = `${open ? '</optgroup>' : ''}<optgroup label="${esc(optName(l))}">`;
           open = true;
           return start;
         }
         const name = optName(l) + (mark[v] ? ` \u2014 ${mark[v]}` : '');
-        return `<option value="${esc(v)}" ${String(v) === String(x) ? 'selected' : ''}>${esc(name)}</option>`;
+        return `<option value="${esc(v)}" ${String(v) === String(x) ? 'selected' : ''}${disabled ? ' disabled' : ''}>${esc(name)}</option>`;
       }).join('') + (open ? '</optgroup>' : '');
       return `<select data-f="${f.id}" ${dis(f)}>${html}</select>`;
     },
     preset: (f) => {
-      const cur = presetOf(model);
+      const cur = presetOf(model, roomOnly());
       const opts = PRESETS.map(([v, l]) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${esc(t(l))}</option>`).join('');
       const custom = cur ? '' : `<option value="" selected disabled>${esc(t('settings.preset.custom'))}</option>`;
       return `<select data-f="${f.id}" ${dis(f)}>${custom}${opts}</select>`;
@@ -361,7 +389,7 @@ export async function render(el, ctx) {
   // One tab per section, as the game's Settings; the open one survives a redraw.
   let tab = Math.min(openTab, SECTIONS.length - 1);
   const step = (dir) => `<button class="step" tabindex="-1" data-step="${dir}" aria-hidden="true">${dir < 0 ? '\u00AB' : '\u00BB'}</button>`;
-  const stepped = (f) => ['select', 'rate', 'toggle', 'language', 'preset', 'exp'].includes(f.type);
+  const stepped = (f) => !blocked(f) && ['select', 'rate', 'toggle', 'language', 'preset', 'exp'].includes(f.type);
 
   // A line under a field that says what the chosen values mean together (warn: shown as a warning).
   const NOTES = {
@@ -390,7 +418,11 @@ export async function render(el, ctx) {
     },
   };
   const noteHtml = (f) => {
-    const n = f.note && NOTES[f.note] ? NOTES[f.note]() : null;
+    const reason = blocked(f);
+    const fallback = f.id === 'own_renderer' && model.own_renderer === '1' && !native();
+    const n = reason || fallback
+      ? { text: [reason, fallback && nativeReason()].filter(Boolean).join(' '), warn: fallback }
+      : NOTES[f.note]?.();
     // shown under the name as the file checks are (data-status); a warning in the warning colour
     return n ? `<span class="hint" data-status="note-${f.id}">${n.warn ? `<span class="status-warn">${esc(n.text)}</span>` : esc(n.text)}</span>` : '';
   };
@@ -564,6 +596,7 @@ export async function render(el, ctx) {
       const f = byId[input.dataset.f];
       const part = input.dataset.part;
       const onChange = async () => {
+        if (blocked(f)) return;
         const v = input.type === 'checkbox' ? input.checked : input.value;
         // The first experimental feature a player ever turns on asks first (launcher.json experimental_ack).
         if (f.type === 'exp' && v && !cfg.experimental_ack) {
@@ -590,7 +623,7 @@ export async function render(el, ctx) {
             model.render_ratio = model.sr_tier = p[2].render_ratio;
             model.shadow_size = p[2].shadow_size;
             model.quality = p[2].quality;
-            for (const k of [...DETAIL_KEYS, 'ambient_occlusion']) model[k] = p[2][k];
+            for (const k of [...DETAIL_KEYS, 'ambient_occlusion']) if (!data.scene_env?.[k]) model[k] = p[2][k];
           }
           draw();
           return;
@@ -683,7 +716,7 @@ export async function render(el, ctx) {
         if (f.file === 'config' && key === 'save_backups') {
           cfgNew.no_save_backups = value !== '1'; // stored inverted, so a launcher.json without it makes backups
         } else if (f.file === 'config') {
-          cfgNew[key] = key === 'minimize_on_play' || key === 'game_art' || key === 'build_pipelines' || key === 'mods_browse' ? value === '1' : key === 'jobs' ? parseInt(value, 10) || 0 : key === 'runner' || key === 'mods_registry' ? String(value).trim() : fwd(value);
+          cfgNew[key] = key === 'minimize_on_play' || key === 'nintendo_buttons' || key === 'game_art' || key === 'build_pipelines' || key === 'mods_browse' ? value === '1' : key === 'jobs' ? parseInt(value, 10) || 0 : key === 'runner' || key === 'mods_registry' ? String(value).trim() : fwd(value);
         } else if (value === null) {
           edits.push({ file: f.file, section: sec, key, value: '', remove: true });   // an experimental feature turned off
         } else {
@@ -694,6 +727,7 @@ export async function render(el, ctx) {
     try {
       if (edits.length) await api('write_settings', { edits });
       if (JSON.stringify(cfgNew) !== JSON.stringify(cfg)) await api('save_config', { config: cfgNew });
+      setNintendoButtons(cfgNew.nintendo_buttons);
       toast(t('common.settingsSaved'), 'ok');
       ctx.go('settings');
     } catch (e) {

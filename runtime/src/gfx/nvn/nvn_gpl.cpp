@@ -356,10 +356,10 @@ struct SelfHandle {
     }
 };
 thread_local SelfHandle t_self;
-void boost_thread(void* handle) {
+void boost_thread(void* handle, int priority = THREAD_PRIORITY_ABOVE_NORMAL) {
     if (!handle) return;
     HANDLE h = static_cast<HANDLE>(handle);
-    SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
+    SetThreadPriority(h, priority);
     THREAD_POWER_THROTTLING_STATE st = {};
     st.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
     st.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
@@ -734,13 +734,29 @@ void pace_shader_work() {
     if (n == 1) NXLOG_I(kTag, "compile threads step aside for late frames: up to %lld ms after a frame over %.0f ms ([nvn] compile_pace_ms)", static_cast<long long>(cap), after);
 }
 
+void* compile_thread() { return self_handle(); }
+
+#if defined(_WIN32)
+static int compile_priority() {
+    static const int priority = [] {
+        const std::string mode = config_get_str("nvn", "compile_priority", "below");
+        return mode == "normal" ? THREAD_PRIORITY_NORMAL : mode == "idle" ? THREAD_PRIORITY_IDLE : THREAD_PRIORITY_BELOW_NORMAL;
+    }();
+    return priority;
+}
+#endif
+
+void boost_compile_thread(void* thread) {
+#if defined(_WIN32)
+    if (compile_priority() != THREAD_PRIORITY_IDLE) boost_thread(thread, THREAD_PRIORITY_NORMAL);
+#else
+    (void)thread;
+#endif
+}
+
 void set_compile_thread_priority(bool background) {
 #if defined(_WIN32)
-    static const std::string mode = config_get_str("nvn", "compile_priority", "below");
-    int p = THREAD_PRIORITY_BELOW_NORMAL;
-    if (mode == "normal") p = THREAD_PRIORITY_NORMAL;
-    else if (mode == "idle") p = THREAD_PRIORITY_IDLE;
-    SetThreadPriority(GetCurrentThread(), p);
+    SetThreadPriority(GetCurrentThread(), compile_priority());
     // Efficiency mode (EcoQoS): Windows runs the thread on the efficiency cores of a hybrid CPU and at a lower clock elsewhere, so a burst of
     // shader compiles does not take the fast cores from the game's own threads. Not for the shader preparation, which wants all the speed.
     // [nvn] compile_eco: auto (default) = on only for a hybrid CPU; true / false force it.

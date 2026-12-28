@@ -4,17 +4,23 @@
 // layout transitions, samplers and border colours, CPU and GPU write rules, the download of a render target, the failure path and
 // the dummy views. Each case builds its own device and textures and checks that validation reports nothing and that no VMA
 // allocation is left after shutdown.
+#include <windows.h>
+
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nxrt/config.h>
@@ -30,6 +36,8 @@
 #include "nxrt/gfx.h"
 #include "nxrt/gfx_tuning.h"
 #include "tegra_tiling.h"
+#include "texture_upload_readiness.h"
+#include <tuple>
 #include "test_framework.h"
 NXTEST_GROUP(gfx_nvn_texgpu)
 
@@ -181,6 +189,7 @@ struct Rig {
 
 bool bring_up(Rig& r) {
     no_cache();
+    config_set("gfx", "texture_detail", "full");   // the tests read every level back: "auto" leaves the largest out on a card under 9 GiB
     DeviceDesc dd;
     dd.validation = 1;
     dd.headless = 1;
@@ -453,6 +462,56 @@ NXTEST(color_target_transitions) {
         });
         CHECK_EQ(after_first, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         CHECK_EQ(after_back, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    teardown(r);
+}
+
+// Barriers of a recording that is thrown away never happen: the layouts are the ones from before it, but not from before a part of it that
+// was already handed to the GPU. The validation of the next use would say so too.
+NXTEST(layouts_after_a_recording_that_threw) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    {
+        const auto kRead = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kColor = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, kSource = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        Tex x, y;
+        CHECK(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 64, 32, 1, 1, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_DISPLAY)));
+        CHECK(make_tex(y, info(NVN_TEXTURE_TARGET_2D, 64, 32, 1, 1, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_DISPLAY)));
+        fill_random(x.lin, 11);
+        tile_into_storage(x);
+        Texture *t = x.t.get(), *u = y.t.get();
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_ensure_current(t, f);
+            gpu::tex_transition(t, f, kRead);
+        });
+        CHECK_EQ(gpu::tex_layout(t), kRead);
+        bool ran = false, split = false;
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_transition(t, f, kColor);
+            gpu::tex_transition(t, f, kSource);
+            gpu::tex_transition(u, f, kColor);   // its image is made here
+            ran = gpu::tex_layout(t) == kSource && gpu::tex_layout(u) == kColor;
+            throw std::bad_alloc();
+        });
+        CHECK(ran);
+        CHECK_EQ(gpu::tex_layout(t), kRead);
+        CHECK_EQ(gpu::tex_layout(u), VK_IMAGE_LAYOUT_UNDEFINED);
+        std::vector<uint8_t> px;
+        CHECK(read_back(*r.dev, t, x.L, px) && px == x.lin);   // nothing of it was lost
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_transition(t, f, kColor);
+            split = gpu::split_submission(f);
+            gpu::tex_transition(t, f, kSource);
+            throw std::bad_alloc();
+        });
+        CHECK(split);
+        CHECK_EQ(gpu::tex_layout(t), kColor);
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_transition(t, f, kSource); });
+        gpu::run_frame_sync([&](Frame&) { throw std::bad_alloc(); });   // one that does not touch it
+        CHECK_EQ(gpu::tex_layout(t), kSource);
+        CHECK(read_back(*r.dev, t, x.L, px) && px == x.lin);
     }
     teardown(r);
 }
@@ -1195,6 +1254,200 @@ NXTEST(shutdown_detaches_live_textures_from_freed_images) {
     be::texture_registry_remove(a.t.get());
 }
 
+// Textures over the same memory share one image. One that joins when the CPU wrote the memory since brings that in, whichever of them it was that
+// had been used before. One that joins an image that is current uploads nothing, though others may still have the mark of the write.
+NXTEST(a_texture_that_joins_an_image_sees_the_last_write) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    {
+        const TextureBuilderInfo b = info(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 1, NVN_FORMAT_RGBA8);
+        Tex a;
+        REQUIRE(make_tex(a, b));
+        std::vector<Tex> all(8);
+        for (Tex& x : all) {
+            REQUIRE(make_tex(x, b));
+            x.t->mem = a.mem.data();
+        }
+        const auto live = [](Tex& x) { be::texture_registry_add(x.t.get()); return x.t.get(); };
+        const auto gone = [](Tex& x) {                   // finalized
+            x.t->destroyed.store(true);
+            gpu::release_texture_gpu(x.t.get());
+            be::texture_registry_remove(x.t.get());
+        };
+        const auto write = [&](uint32_t seed) {
+            fill_random(a.lin, seed);
+            tile_into_storage(a);
+            be::textures_cpu_wrote(a.mem.data(), a.mem.size());
+        };
+        const auto uploads = [&](Texture* t) {           // of its next use, after which the image has what the CPU wrote last
+            uint64_t n0 = 0, n1 = 0;
+            gpu::run_on_render_thread([&] { n0 = gpu::tex_stats().uploads; });
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
+            gpu::run_on_render_thread([&] { n1 = gpu::tex_stats().uploads; });
+            std::vector<uint8_t> got;
+            CHECK(read_back(*r.dev, t, a.L, got));
+            CHECK(first_diff(got, a.lin) < 0);
+            return n1 - n0;
+        };
+        write(1);
+        CHECK_EQ(uploads(live(a)), 1ull);
+        CHECK_EQ(uploads(live(all[0])), 0ull);
+        CHECK(all[0].t->gpu == a.t->gpu);
+        write(2);
+        CHECK_EQ(uploads(live(all[1])), 1ull);           // the two before have not looked
+        CHECK(a.t->cpu_dirty.load() && all[0].t->cpu_dirty.load());
+        CHECK_EQ(uploads(live(all[2])), 0ull);
+        CHECK_EQ(uploads(live(all[3])), 0ull);
+        for (int i : {1, 2, 3}) gone(all[i]);            // those that had looked
+        CHECK_EQ(uploads(live(all[4])), 0ull);
+        write(4);                                        // and the next write is seen again
+        gone(all[4]);
+        Tex next[3];
+        for (Tex& x : next) {
+            REQUIRE(make_tex(x, b));
+            x.t->mem = a.mem.data();
+        }
+        CHECK_EQ(uploads(live(next[0])), 1ull);
+        gone(next[0]);
+        CHECK_EQ(uploads(live(next[1])), 0ull);
+        gone(all[0]);                                    // a is left, which has not looked, and next[1], which has
+        gone(next[1]);
+        CHECK_EQ(uploads(live(next[2])), 0ull);
+        gone(next[2]);
+        CHECK_EQ(uploads(a.t.get()), 1ull);
+        CHECK_EQ(uploads(live(all[6])), 0ull);
+        // Finalized ones that are still drawn borrow the image: the first brings the write in for the others.
+        write(3);
+        gone(all[5]);
+        gone(all[7]);
+        CHECK_EQ(uploads(all[5].t.get()), 1ull);
+        CHECK_EQ(uploads(all[7].t.get()), 0ull);
+        CHECK(all[5].t->gpu && all[5].t->gpu == a.t->gpu && all[7].t->gpu == a.t->gpu);
+        // What the card drew after the write is newer than the memory for one that joins as well.
+        gpu::run_on_render_thread([&] { gpu::tex_mark_gpu_written(a.t.get()); });
+        gone(all[6]);
+        Tex late;
+        REQUIRE(make_tex(late, b));
+        late.t->mem = a.mem.data();
+        CHECK_EQ(uploads(live(late)), 0ull);
+        gone(late);
+        gone(a);
+    }
+    teardown(r);
+}
+
+// A scaled target never takes anything from memory. After a CPU write there what was drawn into it stays, for a texture that joins it and for the one that
+// it was drawn through.
+NXTEST(a_scaled_target_keeps_what_was_drawn) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    {
+        const TextureBuilderInfo b = info(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 1, NVN_FORMAT_RGBA8);
+        Tex a, z;
+        REQUIRE(make_tex(a, b) && make_tex(z, b));
+        z.t->mem = a.mem.data();
+        Texture* t = a.t.get();
+        be::texture_registry_add(t);
+        gpu::run_frame_sync([&](Frame& f) {
+            CHECK(gpu::tex_gpu_scaled(t, 2.0f));
+            gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            const VkClearColorValue white = {{1, 1, 1, 1}};
+            const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(f.cb, gpu::tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &white, 1, &range);
+            gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            gpu::tex_mark_gpu_written(t);
+        });
+        gpu::run_on_render_thread([&] { CHECK(gpu::tex_scale(t) == 2.0f); });
+        be::textures_cpu_wrote(a.mem.data(), a.mem.size());
+        CHECK(t->cpu_dirty.load());
+        be::texture_registry_add(z.t.get());
+        const std::vector<uint8_t> white(a.lin.size(), 255);
+        for (Texture* x : {z.t.get(), t}) {
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(x, f); });
+            CHECK(x->gpu == t->gpu && !x->cpu_dirty.load());
+            std::vector<uint8_t> got;
+            CHECK(read_back(*r.dev, x, x == t ? a.L : z.L, got));
+            CHECK(first_diff(got, white) < 0);
+        }
+        for (Texture* x : {z.t.get(), t}) be::texture_registry_remove(x);
+    }
+    teardown(r);
+}
+
+// A texture gets a mark when the real content for its quick stand-in is ready. That is not a write: one that joins the image then puts no stand-in of its
+// own into it. A write is still seen, also one while the stand-in was made. When the one that the stand-in is of goes, its real content goes with it, and
+// one that joined brings that in itself.
+NXTEST(a_texture_that_joins_a_stand_in_makes_none) {
+    struct Restore {
+        ~Restore() { config_set("gfx", "astc_gpu", "auto"); }
+    } restore;
+    config_set("gfx", "astc_gpu", "off");
+    Rig r;
+    REQUIRE(bring_up(r));
+    namespace tp = nxrt::nvn::be::texprep;
+    {
+        const TextureBuilderInfo b = info(NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8);
+        Tex x, y, z, w;
+        REQUIRE(make_tex(x, b) && make_tex(y, b) && make_tex(z, b) && make_tex(w, b));
+        y.t->mem = z.t->mem = w.t->mem = x.mem.data();
+        Texture* t = x.t.get();
+        if (!r.dev->features().bc || r.dev->features().astc_ldr || !tp::wants_provisional(t)) {
+            nxtest::skip("needs BC, no native ASTC and background preparation");
+            teardown(r);
+            return;
+        }
+        const auto uploads = [&](Texture* of) {
+            uint64_t n0 = 0, n1 = 0;
+            gpu::run_on_render_thread([&] { n0 = gpu::tex_stats().uploads; });
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(of, f); });
+            gpu::run_on_render_thread([&] { n1 = gpu::tex_stats().uploads; });
+            return n1 - n0;
+        };
+        const auto wrote = [&] { be::textures_cpu_wrote(x.mem.data(), x.mem.size()); };
+        be::texture_registry_add(t);
+        CHECK_EQ(uploads(t), 1ull);
+        tp::wait_idle_for_test();
+        CHECK(tp::standin_on_screen(t) && t->cpu_dirty.load());
+        be::texture_registry_add(y.t.get());
+        CHECK_EQ(uploads(y.t.get()), 0ull);
+        CHECK(y.t->gpu == t->gpu && !tp::standin_on_screen(y.t.get()));
+        CHECK_EQ(uploads(t), 1ull);
+        CHECK(!tp::standin_on_screen(t));
+        const auto gone = [](Texture* of) {              // finalized
+            of->destroyed.store(true);
+            gpu::release_texture_gpu(of);
+            be::texture_registry_remove(of);
+            gpu::run_on_render_thread([of] { CHECK(!of->gpu); });
+        };
+        gone(y.t.get());
+        wrote();
+        CHECK_EQ(uploads(t), 1ull);
+        tp::wait_idle_for_test();
+        CHECK(tp::standin_on_screen(t));
+        const uint32_t read = t->prep_gen.load();
+        wrote();
+        CHECK(!tp::standin_on_screen(t));
+        tp::provisional_uploaded(t, read);               // of what was there before that write
+        CHECK(!tp::standin_on_screen(t));
+        be::texture_registry_add(z.t.get());
+        gpu::run_on_render_thread([&] { CHECK(gpu::tex_gpu(z.t.get())); });
+        CHECK(z.t->gpu == t->gpu && z.t->cpu_dirty.load());
+        CHECK_EQ(uploads(z.t.get()), 1ull);
+        tp::wait_idle_for_test();
+        CHECK(tp::standin_on_screen(z.t.get()));
+        be::texture_registry_add(w.t.get());
+        CHECK_EQ(uploads(w.t.get()), 0ull);
+        gone(z.t.get());
+        CHECK_EQ(uploads(w.t.get()), 1ull);
+        tp::wait_idle_for_test();
+        uploads(w.t.get());
+        CHECK(!w.t->cpu_dirty.load() && !tp::standin_on_screen(w.t.get()) && w.t->gpu == t->gpu);
+        gpu::finish();
+        for (Texture* o : {w.t.get(), t}) be::texture_registry_remove(o);
+    }
+    teardown(r);
+}
+
 // ---- background preparation (S21, src/gfx/nvn/nvn_texprep.cpp) -------------------------------------------------------------
 // A bound texture is prepared on a worker; the render thread uses the result when the storage is unchanged and prepares the texture itself when the storage
 // changed under the job (content hash) or the CPU reported a write (generation). Either way the image holds exactly what the storage holds at the first use.
@@ -1342,7 +1595,17 @@ NXTEST(compact_standin_upload_and_replacement) {
         CHECK_MSG(be::prepare_texture(*t, si, want_si), want_si.error);
         CHECK_MSG(be::prepare_texture(*t, be::TexCaps(), want_full), want_full.error);
         uint64_t up0 = 0, up1 = 0, up2 = 0;
-        gpu::run_on_render_thread([&] { up0 = gpu::tex_stats().uploads; });
+        gpu::UploadBudget budget{6, 24, 64, 256, 30, true, false, false};
+        gpu::run_on_render_thread([&] {
+            up0 = gpu::tex_stats().uploads;
+            CHECK(gpu::tex_gpu(t));
+            CHECK(budget.covers(t, true) && !budget.covers(t, false));
+            budget.firsts_n = 0;              // even one first asset starts a burst
+            budget.start(1, 0);
+            CHECK(budget.scene_upload(t) && budget.burst);
+            budget.burst = budget.bound_defer = true;
+            CHECK(budget.covers(t, false));
+        });
         gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
         gpu::run_on_render_thread([&] { up1 = gpu::tex_stats().uploads; });
         CHECK_EQ(up1 - up0, 1ull);
@@ -1353,7 +1616,12 @@ NXTEST(compact_standin_upload_and_replacement) {
         CHECK_MSG(d0 < 0, (std::string(arr ? "array" : "2D") + ": the image differs from the whole stand-in at byte " + std::to_string(d0)).c_str());
         // asked again before the job is done (cpu_dirty without a write): the stand-in stays, or the job's result is already there
         t->cpu_dirty.store(true);
-        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
+        gpu::run_frame_sync([&](Frame& f) {
+            CHECK(budget.scene_upload(t) && budget.covers(t, false));
+            budget.swap_budget = false;
+            CHECK(!budget.scene_upload(t) && !budget.covers(t, false));
+            gpu::tex_ensure_current(t, f);
+        });
         gpu::run_on_render_thread([&] { up2 = gpu::tex_stats().uploads; });
         std::printf("    %s: second upload %s\n", arr ? "array" : "2D", up2 == up1 ? "kept the stand-in" : "took the job's result");
         tp::wait_idle_for_test();
@@ -1362,6 +1630,102 @@ NXTEST(compact_standin_upload_and_replacement) {
         CHECK_MSG(read_back_tight(*r.dev, t, want_full.level, x.L.layers, got), "final readback failed");
         const long d1 = first_diff(got, want_full.data);
         CHECK_MSG(d1 < 0, (std::string(arr ? "array" : "2D") + ": the image differs from the full transcode at byte " + std::to_string(d1)).c_str());
+    }
+    teardown(r);
+}
+
+// A quick stand-in whose submission is dropped is made again at the next use, not the full transcode, and it waits its turn like a first upload. After two
+// drops close together there is no longer time for a burst, for a while.
+NXTEST(a_dropped_stand_in_is_made_again) {
+    struct Restore {
+        ~Restore() { config_set("gfx", "astc_gpu", "auto"); }
+    } restore;
+    config_set("gfx", "astc_gpu", "off");
+    Rig r;
+    REQUIRE(bring_up(r));
+    namespace tp = nxrt::nvn::be::texprep;
+    Tex x;
+    CHECK(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8)));
+    Texture* t = x.t.get();
+    if (!r.dev->features().bc || r.dev->features().astc_ldr || !tp::wants_provisional(t)) {
+        nxtest::skip("needs BC, no native ASTC and background preparation");
+        teardown(r);
+        return;
+    }
+    be::texture_registry_add(t);
+    auto& presents = gpu::counters().presents;
+    presents.fetch_add(1000);
+    for (int drop = 1; drop <= 2; ++drop) {
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_ensure_current(t, f);
+            throw std::runtime_error("test");
+        });
+        gpu::run_on_render_thread([&] {
+            CHECK(gpu::tex_wants_refill(t) && !gpu::tex_has_content(t));
+            CHECK(tp::wants_provisional(t) && !tp::standin_on_screen(t));
+            CHECK(gpu::tex_first_upload_deferrable(t));
+            CHECK(gpu::tex_refill_slowly() == (drop == 2));
+            gpu::UploadBudget b{6, 24, 64, 0, 30, true, false, false};
+            b.start(1, 100, gpu::tex_refill_slowly());
+            CHECK(b.scene_upload(t));
+            CHECK(b.burst == (drop == 1) && b.cap == std::chrono::milliseconds(drop == 1 ? 24 : 6));
+        });
+        presents.fetch_add(1);
+    }
+    gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
+    gpu::run_on_render_thread([&] { CHECK(gpu::tex_has_content(t) && !gpu::tex_wants_refill(t) && gpu::tex_refill_slowly()); });
+    presents.fetch_add(100);
+    gpu::run_on_render_thread([&] { CHECK(!gpu::tex_refill_slowly()); });
+    tp::wait_idle_for_test();
+    gpu::finish();
+    be::texture_registry_remove(t);
+    teardown(r);
+}
+
+NXTEST(distinct_first_uploads_can_extend_a_spent_budget) {
+    using namespace std::chrono_literals;
+    gpu::UploadBudget b{6, 24, 64, 256, 30, true, false, false};
+    Texture textures[257];
+    for (const auto& [unpaced, at, limit] : {std::tuple{true, 0, 64}, {false, 71, 64}, {false, 70, 256}, {false, 0, 256}}) {
+        b.start(100, 0);
+        CHECK_EQ(b.first_limit(unpaced, at), static_cast<size_t>(limit));
+        b.spent = b.cap;
+        for (int i = 0; i < limit; ++i) {
+            b.first(&textures[i], limit);
+            b.first(&textures[i], limit);
+        }
+        CHECK(!b.burst && b.cap == 6ms);
+        b.first(&textures[limit], limit);
+        CHECK(b.burst && b.cap == 24ms && b.spent == 6ms);
+    }
+    b.loadin_frames = 0;
+    CHECK_EQ(b.first_limit(true, 100), 256u);
+    b.own_waiting = 1;
+    b.start(101, 64);
+    CHECK(b.burst && b.firsts_frame.empty() && b.spent == 0ms);
+    b.start(102, 64);
+    CHECK(!b.burst);
+}
+
+NXTEST(only_first_uploads_and_replacements_can_wait) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    {
+        Tex plain;
+        CHECK(make_tex(plain, info(NVN_TEXTURE_TARGET_2D, 16, 16, 1, 1, NVN_FORMAT_RGBA8)));
+        Texture* t = plain.t.get();
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::UploadBudget b{6, 24, 64, 256, 30, true, false, false};
+            CHECK(gpu::tex_gpu(t));
+            CHECK(!b.scene_upload(t));
+            b.burst_uncompressed = true;
+            CHECK(!b.scene_upload(t));
+            b.burst = true;
+            CHECK(b.scene_upload(t) && !b.covers(t, false));
+            gpu::tex_ensure_current(t, f);
+            t->cpu_dirty.store(true);
+            CHECK(!b.scene_upload(t));     // a rewrite, even in a burst
+        });
     }
     teardown(r);
 }
@@ -1760,4 +2124,109 @@ NXTEST(sparse_texture_segments) {
     Texture plain;
     uint64_t hp = 0;
     CHECK(!texture_hash_virtual(plain, hp));
+}
+
+// ---- pages taken away under a pool (after fefw-recomp #288, metrist38, GPL-3.0-or-later) -------------------------------------------
+// A pool outside the heap section is imported at its own address, as every pool is under Wine. pool_prepare_host_restrict must say no while
+// the pool is in use, and once it is finalized wait for the submissions before it and destroy the import, so the pages can go.
+NXTEST(host_restrict_retires_a_finished_pool) {
+    namespace be = nxrt::nvn::be;
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    const uint64_t kSize = 64ull << 10, kPg = 4096;
+    void* const p = VirtualAlloc(nullptr, kSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(p != nullptr);
+    const uint64_t addr = reinterpret_cast<uint64_t>(p);
+    Ref<be::MemoryPool> mp(new be::MemoryPool());
+    mp->base = static_cast<uint8_t*>(p);
+    mp->gpu_base = addr;
+    mp->size = kSize;
+    mp->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    be::pool_register(mp.get());
+    bool imported = false;
+    gpu::run_on_render_thread([&] {
+        (void)gpu::resolve_buffer(addr, kPg);
+        imported = gpu::resolve_buffer_imported(addr, kPg).ok;
+    });
+    if (imported) {
+        CHECK(!gpu::pool_prepare_host_restrict(addr + kPg, kPg));
+        // Finalized but still referenced (the game's texture pools and command lists do that): the pages are still needed.
+        be::pool_unregister(mp.get());
+        CHECK(!gpu::pool_prepare_host_restrict(addr + kPg, kPg));
+        CHECK(!gpu::pool_prepare_host_restrict(addr + kPg, kPg));    // asked again: no second wait, the same answer
+        CHECK(gpu::pool_prepare_host_restrict(addr + kSize, kPg));   // next to it: nothing there
+        be::pool_register(mp.get());
+    }
+    // The render thread is held up while the pool is finalized: the import is still there.
+    std::mutex mu;
+    std::condition_variable cv;
+    bool paused = false, release = false;
+    std::thread blocker([&] {
+        gpu::run_on_render_thread([&] {
+            std::unique_lock<std::mutex> lk(mu);
+            paused = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release; });
+        });
+    });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return paused; });
+    }
+    be::pool_unregister(mp.get());
+    mp->dead.store(true);
+    be::lifetime_pool_retired(mp.get());
+    mp = Ref<be::MemoryPool>();
+    std::thread unblocker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::lock_guard<std::mutex> lk(mu);
+        release = true;
+        cv.notify_all();
+    });
+    CHECK(gpu::pool_prepare_host_restrict(addr + kPg, kPg));
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (imported) CHECK(release);   // it waited
+    }
+    unblocker.join();
+    blocker.join();
+    DWORD old = 0;
+    CHECK(VirtualProtect(static_cast<uint8_t*>(p) + kPg, kPg, PAGE_NOACCESS, &old));
+    gpu::run_frame_sync([](gpu::Frame&) {});   // the GPU still takes work
+    gpu::finish();
+    CHECK(VirtualFree(p, 0, MEM_RELEASE));
+    if (!imported) nxtest::skip("the driver refused a host pointer import");
+    teardown(r);
+}
+
+// A pool still queued for the background importer when it is finalized: the call waits for the importer to let go of it.
+NXTEST(host_restrict_waits_for_the_background_import) {
+    namespace be = nxrt::nvn::be;
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    const uint64_t kSize = 4ull << 20;
+    for (int i = 0; i < 8; ++i) {
+        void* const p = VirtualAlloc(nullptr, kSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(p != nullptr);
+        Ref<be::MemoryPool> mp(new be::MemoryPool());
+        mp->base = static_cast<uint8_t*>(p);
+        mp->gpu_base = reinterpret_cast<uint64_t>(p);
+        mp->size = kSize;
+        mp->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+        be::pool_register(mp.get());
+        gpu::prefetch_pool(mp.get());
+        be::pool_unregister(mp.get());
+        if (i & 1) mp->dead.store(true);   // the importer skips a dead pool; the others it imports, and drops with the last reference
+        if (i & 1) be::lifetime_pool_retired(mp.get());
+        mp = Ref<be::MemoryPool>();
+        CHECK(gpu::pool_prepare_host_restrict(reinterpret_cast<uint64_t>(p), kSize));
+        CHECK(VirtualFree(p, 0, MEM_RELEASE));
+    }
+    teardown(r);
 }

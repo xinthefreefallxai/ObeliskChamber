@@ -2,6 +2,8 @@
 // Thread registry and recent-file ring (declared in nxrt/diag.h).
 #include <windows.h>
 
+#include <atomic>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -100,6 +102,42 @@ void diag_threads_release(std::vector<ThreadRecord>& recs) {
     for (ThreadRecord& r : recs)
         if (r.host_handle) CloseHandle(static_cast<HANDLE>(r.host_handle));
     recs.clear();
+}
+
+namespace {
+struct At {
+    std::atomic<uint32_t> tid{0};         // 0: free
+    std::atomic<const char*> what{nullptr};
+};
+At g_at[64];
+}  // namespace
+
+DiagAt::DiagAt(const char* what) {
+    const uint32_t me = GetCurrentThreadId();
+    for (size_t i = 0; i < std::size(g_at); ++i) {
+        uint32_t none = 0;
+        if (g_at[i].tid.load(std::memory_order_relaxed) || !g_at[i].tid.compare_exchange_strong(none, me)) continue;
+        g_at[i].what.store(what, std::memory_order_release);
+        slot_ = static_cast<int>(i);
+        return;
+    }
+}
+
+DiagAt::~DiagAt() {
+    if (slot_ < 0) return;
+    g_at[slot_].what.store(nullptr, std::memory_order_relaxed);
+    g_at[slot_].tid.store(0, std::memory_order_release);
+}
+
+std::string diag_at_text(uint32_t tid) {
+    std::string mine, others;
+    for (const At& a : g_at) {
+        const char* const what = a.what.load(std::memory_order_acquire);
+        const uint32_t t = a.tid.load(std::memory_order_acquire);
+        if (!what || !t) continue;
+        (t == tid ? mine : others) += "  [" + std::to_string(t) + "] " + what + (t == tid ? " (this thread)\n" : "\n");
+    }
+    return mine + others;
 }
 
 void diag_note_file(const char* what, const char* path) {

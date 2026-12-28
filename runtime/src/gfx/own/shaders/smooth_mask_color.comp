@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The mask, and the picture's colour for the upscalers, in one pass: both read the whole scene.
+#define WITH_COLOR
+#include "smooth_mask.glsl"

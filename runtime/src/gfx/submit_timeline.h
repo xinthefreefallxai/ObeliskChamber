@@ -20,6 +20,20 @@ namespace nxrt::gfx::timeline {
 bool wanted();              // [prof] submit_timeline > 0 (read once): the device asks for VK_EXT_calibrated_timestamps
 bool recording();           // inside the window: callers take their CPU stamps only then
 uint64_t cpu_now();         // QueryPerformanceCounter ticks
+// Valid only during one guest SyncWait. Even a poll that returns immediately
+// must not attribute the next unrelated wait on this thread to the guest.
+struct SyncSite {
+    inline static thread_local const SyncSite* current = nullptr;
+    const SyncSite* previous = current;
+    uint64_t serial, lr, timeout;
+    SyncSite(uint64_t s, uint64_t address, uint64_t ns) : serial(s), lr(address), timeout(ns) { current = this; }
+    ~SyncSite() { current = previous; }
+    SyncSite(const SyncSite&) = delete;
+    SyncSite& operator=(const SyncSite&) = delete;
+};
+void serial_wait(uint64_t serial, unsigned age, uint64_t recorded, uint64_t flushed, uint64_t start,
+                 uint64_t driver_return, uint64_t end, bool render_thread, bool success);
+void queue_idle(uint64_t start, uint64_t end, uint64_t reserved, bool job);
 void set_qpc_domain(bool ok);   // the device: VK_EXT_calibrated_timestamps with the QPC domain is enabled
 void attach(const Device* dev);   // the NVN back end's device, for calibration (nvn_gpu.cpp init)
 
@@ -31,6 +45,9 @@ void on_present(uint64_t present);
 // GPU ticks between its split parts (0 without split_submit_ms). t_enq = 0 when it was made on the render thread itself.
 void nvn_submission(uint64_t present, uint64_t serial, uint64_t t_enq, uint64_t t_rec0, uint64_t t_rec1, uint64_t t_sub, uint64_t gpu0,
                     uint64_t gpu1, uint64_t inside_idle, uint32_t parts);
+
+void split_part(uint64_t serial, uint32_t index, uint64_t ready, uint64_t submit, uint64_t returned,
+                uint64_t gpu_end, uint64_t gpu_next, bool truncated);
 
 // The present's CPU side, in two halves on the render thread: present_begin (nvn_present.cpp: entered the present, left the frame limiter,
 // acquired the swapchain image) and present_end (vk_renderer.cpp end_frame: vkQueueSubmit2 called, vkQueuePresentKHR returned), which

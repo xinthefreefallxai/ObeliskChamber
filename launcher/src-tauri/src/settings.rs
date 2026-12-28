@@ -8,6 +8,7 @@ use crate::setup::Paths;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const GAME_INI: &str = "ObeliskChamber.ini";
@@ -32,6 +33,9 @@ pub struct SettingsDump {
     pub game_dir: String,
     pub game_exists: bool,
     pub controls_exists: bool,
+    pub game_version: Option<String>,
+    pub native_hooks: Option<&'static str>,
+    pub scene_env: HashMap<String, String>,
     pub game: HashMap<String, String>,
     pub controls: HashMap<String, String>,
 }
@@ -75,11 +79,18 @@ fn file_for(dir: &Path, which: &str) -> Result<PathBuf, String> {
     }
 }
 
-pub fn read(dir: &Path) -> SettingsDump {
+pub fn read(dir: &Path, game_version: Option<String>) -> SettingsDump {
     let game = load(&game_ini(dir));
     let controls = load(&dir.join(CONTROLS_INI));
     SettingsDump {
         game_dir: crate::dump::fwd(dir),
+        game_version,
+        native_hooks: None,
+        scene_env: ["own_renderer", "own_glow_width", "reflections"].into_iter().filter_map(|key| {
+            let section = if key == "reflections" { "FEFW" } else { "GFX" };
+            let value = std::env::var(format!("NXRT_{section}_{}", key.to_ascii_uppercase())).ok()?;
+            (!value.is_empty()).then(|| (key.to_string(), value))
+        }).collect(),
         game_exists: game.is_some(),
         controls_exists: controls.is_some(),
         game: map_of(&game),
@@ -87,12 +98,48 @@ pub fn read(dir: &Path) -> SettingsDump {
     }
 }
 
+/// A refusal is specific to the last program and version. Ignore older sessions after
+/// Set up, including a mod swap, and do not infer a problem from a missing log line.
+pub fn native_hooks(dir: &Path, exe: &Path, version: Option<&str>) -> Option<&'static str> {
+    use std::io::Read;
+    let version = version.filter(|v| matches!(*v, "131072" | "1.2.0"))?;
+    let file = fs::File::open(dir.join("ObeliskChamber.log")).ok()?;
+    if file.metadata().ok()?.modified().ok()? <= crate::setup::built_at(dir, exe)? {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(256 * 1024).read_to_end(&mut bytes).ok()?;
+    let log = String::from_utf8_lossy(&bytes);
+    let mut lines = log.lines();
+    let id = lines.find(|line| line.contains("main build ID: "))?;
+    if !id.contains(&format!("({version})")) {
+        return None;
+    }
+    for line in lines.take(8) {
+        if line.ends_with("No Native hook record in this build") {
+            return Some("noRecord");
+        }
+        if let Some((_, reason)) = line.split_once("Native renderer hooks unavailable: ") {
+            return Some(match reason {
+                "wrong record size" => "wrongRecordSize",
+                "mod site conflict" => "modHook",
+                "function changed" => "changedCode",
+                _ => "unverified",
+            });
+        }
+    }
+    None
+}
+
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     if let Some(d) = path.parent() {
         fs::create_dir_all(d).map_err(|e| format!("cannot create {}: {}", d.display(), e))?;
     }
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {}", tmp.display(), e))?;
+    // flushed to disk before the rename: without it, a power cut can leave the renamed file empty
+    fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
+        .map_err(|e| format!("cannot write {}: {}", tmp.display(), e))?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("cannot replace {}: {}", path.display(), e)
@@ -453,6 +500,50 @@ mod tests {
         fs::write(repo.join("locales").join("zh.ini"), "shipped zh, newest").unwrap();
         install_locales(&game, &p);
         assert_eq!(fs::read_to_string(game.join("locales").join("zh.ini")).unwrap(), "the player's own");
+    }
+
+    #[test]
+    fn native_hooks_follow_the_built_version() {
+        let d = tmp("hooks");
+        let exe = d.join("program");
+        let log = d.join("ObeliskChamber.log");
+        let write = |version, result| {
+            fs::write(&log, format!("[boot] main build ID: id ({version})\n[boot] {result}\n")).unwrap();
+        };
+        fs::write(&exe, []).unwrap();
+        fs::OpenOptions::new().write(true).open(&exe).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        write("131072", "No Native hook record in this build");
+        assert_eq!(native_hooks(&d, &exe, Some("131072")), Some("noRecord"));
+        write("1.2.0", "No Native hook record in this build");
+        assert_eq!(native_hooks(&d, &exe, Some("1.2.0")), Some("noRecord"));
+        assert_eq!(native_hooks(&d, &exe, Some("131072")), None);
+        write("131072", "Native renderer hooks unavailable: wrong record size");
+        assert_eq!(native_hooks(&d, &exe, Some("131072")), Some("wrongRecordSize"));
+        write("131072", "Native renderer hooks unavailable: mod hook");
+        assert_eq!(native_hooks(&d, &exe, Some("131072")), Some("unverified"));
+        write("131072", "Native renderer hooks unavailable: mod site conflict");
+        assert_eq!(native_hooks(&d, &exe, Some("131072")), Some("modHook"));
+        fs::OpenOptions::new().write(true).open(&log).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(native_hooks(&d, &exe, Some("131072")), None);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn scene_choices_keep_developer_overrides_and_other_settings() {
+        let d = tmp("scene");
+        fs::write(d.join(GAME_INI), "[gfx]\nown_renderer_only = 0\nown_renderer_uncalled = 0\n[fefw]\nreflections = reduced\n").unwrap();
+        let edit = |key: &str, value: &str| Edit {
+            file: "game".into(), section: "gfx".into(), key: key.into(), value: value.into(), remove: false,
+        };
+        apply(&d, &[edit("own_renderer", "1"), edit("own_glow_width", "picture")]).unwrap();
+        let result = read(&d, Some("131072".into()));
+        assert_eq!(result.game["gfx.own_renderer"], "1");
+        assert_eq!(result.game["gfx.own_glow_width"], "picture");
+        assert_eq!(result.game["gfx.own_renderer_only"], "0");
+        assert_eq!(result.game["gfx.own_renderer_uncalled"], "0");
+        assert_eq!(result.game["fefw.reflections"], "reduced");
+        assert!(!result.controls_exists);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

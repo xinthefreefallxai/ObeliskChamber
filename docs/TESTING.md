@@ -272,5 +272,5 @@ the display and the PC awake while it runs.
 ## Test aids in the game
 
 `[test] crash_kind` and `crash_after_s` (five crash kinds), `[test] freeze_after_s` (the frame thread stops), `[diag]
-fail_small_vk_allocation`, `[diag] fail_small_pool_import`, `[nvn] test_throw_every`, `[nvn] astc_gpu_fail_test`, `[dlss]
+fail_small_vk_allocation`, `[diag] refuse_own_picture`, `[diag] fail_small_pool_import`, `[nvn] test_throw_every`, `[nvn] astc_gpu_fail_test`, `[dlss]
 test_fail_after_s`: runtime/docs/CONFIG_DEV.md, "Test aids" and "Test tooling keys".

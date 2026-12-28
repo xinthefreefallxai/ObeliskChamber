@@ -56,6 +56,7 @@
 #include "nxrt/memory.h"
 #include "nxrt/nvn_backend.h"
 #include "nxrt/mod_api.h"
+#include "nxrt/mod_notice.h"
 #include "nxrt/platform.h"
 #include "nxrt/services_api.h"
 #include "play_selftest.h"   // play::exit_process (Quit Game)
@@ -233,10 +234,15 @@ std::string norm(const std::string& v) {
     return l;
 }
 std::string ini(const char* sec, const char* key, const char* def) { return config_get_str(sec, key, def); }
-void ini_write(const char* sec, const char* key, const std::string& value) {
+bool ini_write(const char* sec, const char* key, const std::string& value, bool warn = true) {
     std::string err;
-    if (config_write(sec, key, value, &err)) NXLOG_I(kTag, "[%s] %s = %s written to %s", sec, key, value.c_str(), config_file_path().c_str());
-    else NXLOG_W(kTag, "cannot write [%s] %s: %s", sec, key, err.c_str());
+    if (!config_write(sec, key, value, &err)) {
+        NXLOG_W(kTag, "cannot write [%s] %s: %s", sec, key, err.c_str());
+        if (warn) modnotice::post(modnotice::kHostOwner, modnotice::kLevelWarning, "Could not save the setting. Check that the game can write its ini file.");
+        return false;
+    }
+    NXLOG_I(kTag, "[%s] %s = %s written to %s", sec, key, value.c_str(), config_file_path().c_str());
+    return true;
 }
 
 play::Settings settings() { return play::ui_host()->settings(); }
@@ -302,8 +308,7 @@ int cam_index(const char* key) {
 void cam_write(const char* key, int i) {
     char buf[32];
     std::snprintf(buf, sizeof buf, "%g", (kCamLo + std::clamp(i, 0, kCamCount - 1) * kCamStep) / 100.0);
-    ini_write("fefw", key, buf);
-    camera_live();
+    if (ini_write("fefw", key, buf)) camera_live();
 }
 void cam_name(int i, char* out, size_t n) { std::snprintf(out, n, "%d%%", kCamLo + std::clamp(i, 0, kCamCount - 1) * kCamStep); }
 
@@ -424,17 +429,32 @@ void output_set(int i) {
     const std::string v = output_val(i);
     if (!v.empty()) ini_write("fefw", "output", v);
 }
-// Graphics Preset: render scale, shadow resolution and quality together (ObeliskChamber_presets.h); -1 (Custom) when they hold anything else.
+// Keep the failure visible through the row redraws that follow a render target rebuild.
+const char* g_preset_error = nullptr;
 int preset_count() { return kGraphicsPresetCount; }
 int preset_get() { return graphics_preset_current(); }
 void preset_set(int i) {
     const GraphicsPreset& p = kGraphicsPresets[std::clamp(i, 0, kGraphicsPresetCount - 1)];
-    for (int k = 0; k < 7; ++k) ini_write("fefw", kPresetKeys[k], preset_value(p, k));
+    for (const char* key : kPresetKeys) {
+        if (!std::strcmp(config_source("fefw", key), "env")) {
+            g_preset_error = "Not saved (environment)";
+            return;
+        }
+    }
+    const int saved = save_graphics_preset(p, [](int k, const char* value) { return ini_write("fefw", kPresetKeys[k], value); });
+    if (saved) rebuild_after();
+    if (saved < 7) {
+        g_preset_error = saved ? "Partly saved" : "Not saved";
+        return;
+    }
+    g_preset_error = nullptr;
     NXLOG_I(kTag, "graphics preset %s: render_ratio %s, shadow_size %s, quality %s, reflections %s, ambient_occlusion %s, crowd_detail %s, scenery_detail %s", p.name,
                 p.render_ratio, p.shadow_size, p.quality, p.reflections, p.ambient_occlusion, p.crowd_detail, p.scenery_detail);
-    rebuild_after();     // one live rebuild for all three
 }
-void preset_name(int i, char* out, size_t n) { std::snprintf(out, n, "%s", i >= 0 && i < kGraphicsPresetCount ? kGraphicsPresets[i].name : "Custom"); }
+void preset_name(int i, char* out, size_t n) {
+    const char* name = i >= 0 && i < kGraphicsPresetCount ? kGraphicsPresets[i].name : "Custom";
+    std::snprintf(out, n, "%s", g_preset_error ? g_preset_error : name);
+}
 int fg_get() {
     std::string v = lower(ini("dlss", "frame_gen", "0"));
     if (v == "1") v = "dlss";
@@ -454,9 +474,19 @@ constexpr int kFpsChoices[] = {-1, 0, 30, 60, 72, 90, 120, 144, 165, 240, 360}; 
 constexpr const char* kSmoothNames[] = {"Auto", "On", "Off"};
 constexpr const char* kSmoothVals[] = {"auto", "1", "0"};
 constexpr const char* kLatencyNames[] = {"Off", "Auto", "On", "Boost"};
-bool ini_on(const char* key) { return norm(ini("fefw", key, "0")) == "1"; }
-int rate_get() { return ini_on("fps120") ? 2 : ini_on("fps60") ? 1 : 0; }
+bool ini_on(const char* key) { return config_get_bool("fefw", key, false); }
+bool rate_locked() {
+    for (const char* key : {"fps60", "fps120", "fps240"})
+        if (!std::strcmp(config_source("fefw", key), "env")) return true;
+    return false;
+}
+int rate_get() { return ini_on("fps240") ? -1 : ini_on("fps120") ? 2 : ini_on("fps60") ? 1 : 0; }
+void apply_saved_rate() {
+    const int rate = rate_get();
+    play_set_rate(rate < 0 ? 240 : rate == 2 ? 120 : rate == 1 ? 60 : 30);
+}
 void rate_set(int i) {
+    if (rate_locked()) return;
     if (ini_on("fps240")) ini_write("fefw", "fps240", "0");   // the F1 menu's 240 (testing) gives way to a choice made here
     if (i == 2) {
         ini_write("fefw", "fps120", "1");
@@ -464,9 +494,12 @@ void rate_set(int i) {
         ini_write("fefw", "fps60", i == 1 ? "1" : "0");
         if (ini_on("fps120")) ini_write("fefw", "fps120", "0");
     }
-    play_set_rate(i == 2 ? 120 : i == 1 ? 60 : 30);
+    apply_saved_rate();
 }
-void rate_name(int i, char* out, size_t n) { std::snprintf(out, n, "%s", i == 2 ? "120 fps" : i == 1 ? "60 fps" : "30 fps"); }
+void rate_name(int i, char* out, size_t n) {
+    const char* value = i < 0 ? "240 fps (testing)" : i == 2 ? "120 fps" : i == 1 ? "60 fps" : "30 fps";
+    std::snprintf(out, n, "%s%s", value, rate_locked() ? " (env)" : "");
+}
 int cap_count() { return static_cast<int>(std::size(kFpsChoices)); }
 int cap_get() {
     const int v = settings().display.fps_cap;
@@ -611,7 +644,11 @@ const Row kRows[] = {
     FN_ROW(kPageDisplay, "Camera Speed (Mouse)", "How fast the mouse turns the camera, on top of the game's own Camera Speed (Mouse). 100% is the game's own. Applies at once.",
            cam_count, [] { return cam_index("camera_speed_mouse"); }, [](int i) { cam_write("camera_speed_mouse", i); }, cam_name),
     // Graphics
-    FN_ROW(kPageGraphics, "Graphics Preset", "Sets Render Scale, Shadow Resolution and Quality together. Medium uses the console's settings, Handheld suits a handheld PC. Applies at once.",
+    INI_ROW(kPageGraphics, "3D Renderer", "{renderer} is our experimental renderer for 3D scenes. Restart to switch renderers. Menus and movies stay the same.",
+            "gfx", "own_renderer", "0", kRendererNames, kRendererVals, nullptr),
+    INI_ROW(kPageGraphics, "Glow", "Wide keeps the console look. Narrow uses the picture's pixels, so glows shrink at higher resolutions. Applies at once.",
+            "gfx", "own_glow_width", "console", kGlowNames, kGlowVals, apply_glow),
+    FN_ROW(kPageGraphics, "Graphics Preset", "Render Scale, Shadow Resolution and Quality apply now. Reflections, Ambient Occlusion, Crowd Detail and Scenery Detail apply on restart.",
            preset_count, preset_get, preset_set, preset_name),
     INI_ROW(kPageGraphics, "Render Scale", "The 3D render size per side as a share of the output. Handheld: 540p, or half an output above 1080p. Applies at once, with a short pause.", "fefw", "render_ratio", "0",
             kRatioNames, kRatioVals, scale_after),
@@ -619,7 +656,7 @@ const Row kRows[] = {
             kShadowNames, kShadowVals, rebuild_after),
     INI_ROW(kPageGraphics, "Quality", "Docked: the docked shadows and effects always. Handheld: the lighter handheld ones, for frame rate. Applies with two short pauses.", "fefw", "quality", "console",
             kQualityNames, kQualityVals, rebuild_after),
-    INI_ROW(kPageGraphics, "Reflections", "Reflections on floors and water. Reduced takes 8 rays instead of 32 and helps in the hubs. Applies on restart.", "fefw",
+    INI_ROW(kPageGraphics, "Reflections", "Both scene renderers show nearby reflections in water from 1.2.0. Reduced limits each ray to 8 steps. Applies on restart.", "fefw",
             "reflections", "full", kReflNames, kReflVals, nullptr),
     INI_ROW(kPageGraphics, "Ambient Occlusion", "The soft shading in corners. Off saves GPU time everywhere, with flatter lighting. Applies on restart.", "fefw",
             "ambient_occlusion", "1", kOnOffAoNames, kOnOffAoVals, nullptr),
@@ -727,19 +764,38 @@ int page_of(const Row& r) { return r.page == kPageAccess && !five_tabs() ? kPage
 int row_count(const Row& r) { return r.sec ? r.n : r.count(); }
 int row_get(const Row& r) {
     if (!r.sec) return r.get();
-    const std::string now = norm(ini(r.sec, r.key, r.def));
+    if (r.vals == kRendererVals) return config_get_bool(r.sec, r.key, false) ? 1 : 0;
+    const std::string now = r.after == preset_after ? extras::dlss_preset_word(extras::dlss_preset()) : norm(ini(r.sec, r.key, r.def));
     for (int i = 0; i < r.n; ++i)
         if (norm(r.vals[i]) == now) return i;
     return -1;
 }
-void row_set(const Row& r, int i) {
+const char* row_blocked(const Row& r) {
+    if (!r.sec) return nullptr;
+    if (const char* reason = scene_setting_reason(r.key)) return reason;
+    if ((r.vals == kRendererVals || r.vals == kGlowVals || r.after == preset_after) && !std::strcmp(config_source(r.sec, r.key), "env"))
+        return "Set by the environment. Change the override before starting the game.";
+    return nullptr;
+}
+bool preset_field(const Row& r) {
+    if (!r.sec || std::strcmp(r.sec, "fefw")) return false;
+    for (const char* key : kPresetKeys)
+        if (!std::strcmp(r.key, key)) return true;
+    return false;
+}
+bool row_set(const Row& r, int i, bool warn = true) {
+    if (row_blocked(r)) return false;
     if (!r.sec) r.set(i);
-    else ini_write(r.sec, r.key, r.vals[i]);
+    else if (!ini_write(r.sec, r.key, r.vals[i], warn)) return false;
+    else if (preset_field(r)) g_preset_error = nullptr;
     if (r.after) r.after();
+    return true;
 }
 void row_name(const Row& r, int i, char* out, size_t n) {
     if (!r.sec) r.name(i, out, n);
-    else if (i >= 0 && i < r.n) std::snprintf(out, n, "%s", r.names[i]);
+    else if (r.after == preset_after && i >= 0 && i < r.n && !std::strcmp(config_source(r.sec, r.key), "env"))
+        std::snprintf(out, n, "%s (env)", r.names[i]);
+    else if (i >= 0 && i < r.n) std::snprintf(out, n, "%s", r.vals == kRendererVals ? gfx::renderer_text(r.names[i]) : r.names[i]);
     else std::snprintf(out, n, "%.24s", ini(r.sec, r.key, r.def).c_str());
 }
 // One step along the row's values; false at an end without wrap (and for a row with one value).
@@ -752,8 +808,7 @@ bool row_step(const Row& r, int dir, bool wrap) {
         next = next < 0 ? n - 1 : 0;
     }
     if (next == cur) return false;
-    row_set(r, next);
-    return true;
+    return row_set(r, next);
 }
 
 // ---- the game side -----------------------------------------------------------------------------------------------------------------------
@@ -803,6 +858,12 @@ void item_text(::Ctx* c) {
     const Row* r = row_of(c->x[0]);
     c->x[0] = ptr(r ? r->label : kEmpty);
 }
+// The game asks slot 58 on focus as well as before a step. The pick list retains the original slot.
+void item_ready(::Ctx* c) {
+    const Row* r = row_of(c->x[0]);
+    if (r && row_blocked(*r)) c->x[0] = 0;
+    else pass(c, g_ivt2[2 + kISlotReady]);
+}
 // slot 70: the value's name into the row's "T_Txt"
 void item_value(::Ctx* c) {
     const uint64_t item = c->x[0];
@@ -810,17 +871,15 @@ void item_value(::Ctx* c) {
     const uint64_t base = part_alive(item + kItemBase);
     if (!r || !base) return;
     char* text = g_value[r - kRows];
-    row_name(*r, row_get(*r), text, sizeof g_value[0]);
+    const bool blocked = row_blocked(*r) != nullptr;
+    if (blocked && scene_setting_reason(r->key))
+        std::snprintf(text, sizeof g_value[0], "%s", r->vals == kGlowVals ? "Set by Game" : "Game only");
+    else row_name(*r, row_get(*r), text, sizeof g_value[0]);
     call(c, g_base + kSetText, {base, g_base + kStrTxt, ptr(text)});
+    if (blocked && g_arrows_ok) call(c, g_base + kArrowsShow, {base, 0});
 }
-// Graphics Preset writes three other rows' keys, and those three decide what the preset row shows: after a step on any of them every row on
-// screen shows its value again (item_update).
-bool links_rows(const Row* r) {
-    if (!r) return false;
-    if (r->set == preset_set) return true;
-    return r->sec && !std::strcmp(r->sec, "fefw") &&
-           (!std::strcmp(r->key, "render_ratio") || !std::strcmp(r->key, "shadow_size") || !std::strcmp(r->key, "quality"));
-}
+// A preset changes seven rows. Editing any one of them can change the preset name.
+bool links_rows(const Row* r) { return r && (r->set == preset_set || preset_field(*r)); }
 // The rows' update (slot 18, every frame for a row on screen; the game's own, then ours). After a step on Graphics Preset, Render Scale, Shadow
 // Resolution or Quality, and after Restore Defaults, every row on screen draws its value again a few times over 1.5 s (long enough for a render-target rebuild that holds frames): those steps rebuild
 // the render targets (twice: the second rebuild a few frames later), and on a PC the preset row kept showing its old name though the step
@@ -888,6 +947,11 @@ void rows_redraw_soon() { g_rows_until = std::chrono::steady_clock::now() + std:
 void item_update(::Ctx* c) {
     const uint64_t item = c->x[0];
     pass(c, g_update_orig);
+    static const char* last_note = nullptr;
+    if (const char* note = scene_view_note(); note != last_note) {
+        last_note = note;
+        rows_redraw_soon();
+    }
     const Row* r = row_of(item);
     const auto now = std::chrono::steady_clock::now();
     if (!r || now >= g_rows_until) return;
@@ -1443,11 +1507,28 @@ void menu_help(::Ctx* c) {
     const int li = cur ? list_row(cur) : -1;
     if (!r && li < 0) return;
     const char* text = r && r->help ? r->help : kEmpty;
+    std::string dynres_help;
+    if (r) {
+        if (const char* reason = row_blocked(*r)) text = reason;
+        else if (r->vals == kGlowVals) {
+            if (const char* note = scene_view_note()) text = note;
+        } else if (r->key && !std::strcmp(r->key, "dynres") && res_rebuild_steps()) {
+            dynres_help = text;
+            dynres_help += own::running() ? " {renderer} rebuilds at each step, which can pause play." : " Rebuilding at each step can pause play.";
+            text = dynres_help.c_str();
+        } else if (r->vals == kRendererVals) {
+            if (const char* problem = scene_view_note()) {
+                std::snprintf(g_list_help, sizeof g_list_help, "%s Restart to apply changes.", problem);
+                text = g_list_help;
+            }
+        }
+    }
     if (li >= 0) {
         g_list_help[0] = 0;
         if (g_list.help) g_list.help(li, g_list_help, sizeof g_list_help);
         text = g_list_help;
     }
+    if (r && li < 0) text = gfx::renderer_text(text);
     text = help_wrap(text);
     call(c, g_base + kSetText, {menu + kMenuLayout, g_base + kStrInfoTxt, ptr(text)});
     if (const uint64_t align = call(c, g_base + kFindAlign, {menu + kMenuLayout, g_base + kStrInfo})) call(c, g_base + kAlignUpdate, {align});
@@ -1467,32 +1548,60 @@ bool row_shown(const Row& r) {
     return true;
 }
 
-// Every row back to its default. The rows over ObeliskChamber.ini keys know theirs; the others are the play settings' own defaults.
+void assign_option_pages() {
+    g_preset_error = nullptr;
+    for (int i = 0; i < kRowCount; ++i) g_entries[i].page = row_shown(kRows[i]) ? static_cast<uint8_t>(page_of(kRows[i])) : 0xff;
+}
+
+// Reset the rows offered when the menu opened. Resetting the upscaler can itself change which rows would be shown.
 void reset_all() {
-    int changed = 0;
+    g_preset_error = nullptr;
+    int changed = 0, failed = 0;
+    const auto record = [&](bool saved) {
+        if (saved) ++changed;
+        else ++failed;
+        return saved;
+    };
+    const auto quiet_write = [](const char* sec, const char* key, const char* value) { return ini_write(sec, key, value, false); };
     // a handheld PC goes back to the Handheld preset, what the launcher's first Set up gives it (launcher/src-tauri/src/settings.rs)
     const GraphicsPreset* preset = nullptr;
     if (host_is_handheld())
         for (const GraphicsPreset& p : kGraphicsPresets)
             if (!std::strcmp(p.name, "Handheld")) preset = &p;
     for (const Row& r : kRows) {
-        if (!r.sec) continue;
+        if (!r.sec || g_entries[&r - kRows].page == 0xff) continue;
+        if (r.after == preset_after && !config_has(r.sec, r.key)) continue;   // leave an inherited model alone
+        const OptionReset reset = option_reset(r.sec, r.key);
         const char* def = r.def;
         for (int k = 0; preset && k < 7; ++k)
             if (!std::strcmp(r.sec, "fefw") && !std::strcmp(r.key, kPresetKeys[k])) def = preset_value(*preset, k);
         const std::string want = norm(def);
-        for (int i = 0; i < r.n; ++i)
-            if (norm(r.vals[i]) == want && row_get(r) != i) {
-                row_set(r, i);      // writes the key and applies it to the running game where the row can
-                ++changed;
-            }
+        for (int i = 0; i < r.n; ++i) {
+            if (norm(r.vals[i]) != want) continue;
+            // The effective value can hide a different value on disk, even when it matches the default.
+            if (row_get(r) != i || !std::strcmp(config_source(r.sec, r.key), "env"))
+                record(reset == OptionReset::SaveOnly ? save_option_default(r.sec, r.key, def, quiet_write) : row_set(r, i, false));
+            break;
+        }
     }
-    if (output_get() != 0) ini_write("fefw", "output", kOutputChoices[0].value), ++changed;
-    if (fg_get() != 0) ini_write("dlss", "frame_gen", kFgVals[0]), ++changed;
-    if (rate_get() != 0) rate_set(0), ++changed;
+    // These controls are not simple ini rows. Restore overridden keys on disk without changing the live setting.
+    const auto restore = [&](const char* sec, const char* key, const char* value, bool already_default) {
+        const bool overridden = !std::strcmp(config_source(sec, key), "env");
+        if (already_default && !overridden) return false;
+        return record(ini_write(sec, key, value, false)) && !overridden;
+    };
+    restore("fefw", "output", kOutputChoices[0].value, output_get() == 0);
+    // A fixed size would otherwise keep overriding the restored Render Scale.
+    if (restore("fefw", "render", "", ini("fefw", "render", "").empty())) scale_after();
+    restore("dlss", "frame_gen", kFgVals[0], fg_get() == 0);
+    bool rate_changed = false;
+    for (const char* key : {"fps60", "fps120", "fps240"})
+        if (restore("fefw", key, "0", !ini_on(key))) rate_changed = true;
+    if (rate_changed && !rate_locked()) apply_saved_rate();
+    bool camera_changed = false;
     for (const char* key : {"camera_speed_pad", "camera_speed_mouse"})
-        if (norm(ini("fefw", key, "1")) != "1") ini_write("fefw", key, "1"), ++changed;
-    camera_live();
+        if (restore("fefw", key, "1", norm(ini("fefw", key, "1")) == "1")) camera_changed = true;
+    if (camera_changed) camera_live();
     audio::set_post_test(-1);
     const play::Settings d;
     audio::set_master_volume(static_cast<float>(d.audio.volume));
@@ -1511,7 +1620,8 @@ void reset_all() {
         s.audio.device = d.audio.device;
         s.audio.channels = d.audio.channels;
     });
-    NXLOG_I(kTag, "Recomp Options reset to the defaults (%d ObeliskChamber.ini rows changed, the display, frame rate and audio settings put back)", changed);
+    if (failed) modnotice::post(modnotice::kHostOwner, modnotice::kLevelWarning, "Could not save all defaults. Check that the game can write its ini file.");
+    NXLOG_I(kTag, "Recomp Options restore defaults: %d ini settings saved, %d failed", changed, failed);
 }
 
 // "Yes" on the reset prompt. The prompt's choice (class vtable 0x20b0530) calls it from its A handler (0x167a880) as (this, &item) with
@@ -1694,8 +1804,7 @@ void build_ours(::Ctx* c, uint64_t menu, int screen) {
         std::fill(std::begin(g_list_seen), std::end(g_list_seen), g_list_gen - 1);   // each row is drawn again once (list_update)
         g_list_pos.menu = 0, g_list_pos.pos.clear(), g_list_pos_at = {};          // the old list's rows are gone: positions read again
         g_list_opened_at = std::chrono::steady_clock::now();
-    } else
-        for (int i = 0; i < kRowCount; ++i) g_entries[i].page = row_shown(kRows[i]) ? static_cast<uint8_t>(page_of(kRows[i])) : 0xff;   // 0xff: on no tab
+    } else assign_option_pages();
     wr<uint64_t>(menu, ptr(list ? &g_mvt2[2] : &g_mvt[2]));
     wr<int32_t>(menu + kMenuTab, list ? std::clamp(g_list.pages, 1, kListPages) - 1 : pages() - 1);   // the last tab's index
     wr<int32_t>(menu + kMenuCount, 0);                     // no entries of the game's table
@@ -1749,6 +1858,23 @@ int mod_open_list(::Ctx* c, uint64_t item, const ::NxModList* list);   // below:
 void optmenu_install(uint64_t base) {
     g_base = base;
     g_on = config_get_bool("fefw", "native_options", true);
+}
+
+// Exercise the same rows as the game, without a menu layout or a controller.
+std::string option_for_tests(const char* label, int step, const char** help) {
+    for (const Row& r : kRows) {
+        if (std::strcmp(label, r.label)) continue;
+        if (help) *help = r.help;
+        if (step) row_step(r, step, true);
+        char value[64];
+        row_name(r, row_get(r), value, sizeof value);
+        return value;
+    }
+    return {};
+}
+void reset_options_for_tests() {
+    assign_option_pages();
+    reset_all();
 }
 
 // Main thread, once per frame: checks this is the build the addresses are for, then makes the vtables and hooks the builder.
@@ -1812,6 +1938,7 @@ void optmenu_frame() {
     g_ivt[2 + kISlotText] = hle_register("fefw.optmenu.item_text", item_text);
     g_ivt[2 + kISlotNext] = hle_register("fefw.optmenu.item_next", item_next);
     g_ivt[2 + kISlotPrev] = hle_register("fefw.optmenu.item_prev", item_prev);
+    g_ivt[2 + kISlotReady] = hle_register("fefw.optmenu.item_ready", item_ready);
     g_ivt[2 + kISlotValue] = hle_register("fefw.optmenu.item_value", item_value);
     g_update_orig = g_ivt[2 + kISlotUpdate];
     g_ivt[2 + kISlotUpdate] = hle_register("fefw.optmenu.item_update", item_update);
@@ -1901,6 +2028,7 @@ bool optmenu_ask_quit(::Ctx* c, uint64_t item) {
 
 // From the Recomp Options entry's ACall (item = the entry): opens the screen as the game's own Options entry does. False: not available.
 bool optmenu_open(::Ctx* c, uint64_t item) {
+    menu_remember_start(*play::ui_host());
     if (!g_ready) return false;
     uint64_t menu = 0, root = 0;
     if (!rd(item + 0x8, &menu) || !menu) return false;

@@ -205,7 +205,7 @@ uint32_t cancel_synchronization(uint32_t thread_handle);
 // (Waking only the waiters of the changed object, [kernel] per_object_wakes, measured within 1% on a 13700K, 2026-11-20, and was removed.)
 void notify_waitable_changed();
 // A host function that one host thread runs while it is blocked in a kernel wait (WaitSynchronization, mutex, condition variable and address
-// waits, and SleepThread longer than 10 ms): its wait is cut into 10 ms slices and fn runs between them, without the kernel lock. The play layer gives the window's thread one,
+// waits, and SleepThread longer than 10 ms): its wait is cut into 10 ms slices and fn runs between them, about every 10 ms also while other events keep waking it, without the kernel lock. The play layer gives the window's thread one,
 // so the window keeps working while the game waits on something the player must do (the software keyboard applet). fn null: off.
 void set_blocked_hook(uint32_t host_tid, void (*fn)());
 

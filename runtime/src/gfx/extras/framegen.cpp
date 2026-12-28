@@ -2,6 +2,7 @@
 // Frame generation (framegen.h, notes/framegen.md): DLSS-G through Streamline, or FSR 3 (framegen_ffx.cpp).
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
+#include "extras/sl_camera.h"
 #include "extras/temporal.h"
 
 #include <windows.h>
@@ -65,7 +66,10 @@ struct Fns {
 
 struct Pair {
     gfx::Image depth, motion;
-    bool init = false;
+};
+struct Pairs {
+    Pair pair[2];
+    uint32_t cur = 0;
 };
 
 struct State {
@@ -76,16 +80,17 @@ struct State {
     Fns f;
     gfx::Device* dev = nullptr;
     uint32_t index = 1;
-    uint32_t sr_index = 0;              // the index DLSS SR last set constants for
+    uint32_t sr_index[kTemporalUsers] = {};   // the index DLSS SR last set constants for, by user
     bool open = false;
     bool inputs = false;                // this frame's depth and motion were tagged
-    int streak = 0;
     bool on = false;
     int32_t rect[4] = {};
     VkExtent2D bb = {};
-    Pair pair[2];
-    uint32_t cur = 0;
-    std::vector<std::pair<uint32_t, gfx::Image>> retired;
+    Pairs pairs[2];                     // the game's, our own renderer's: one frame can have both
+    FgChoice choice;                    // whose `inputs` are
+    Pair* held = nullptr;               // DLSS-G: they are not tagged yet
+    FramegenInputs held_in;
+    std::vector<std::pair<FgRetired, gfx::Image>> retired;
     uint64_t t0 = 0;
     uint32_t n_game = 0, n_shown = 0, n_on = 0, n_extra_inputs = 0, n_extra_sr = 0;
     uint32_t status = 0;
@@ -258,7 +263,7 @@ void publish_status_throttled(State& s) {
 
 bool ensure(State& s, gfx::Image& img, VkExtent2D e, VkFormat fmt, const char* name) {
     if (img.image && img.extent.width == e.width && img.extent.height == e.height) return true;
-    if (img.image) s.retired.emplace_back(s.index, img);
+    if (img.image) s.retired.emplace_back(FgRetired(), img);
     img = gfx::Image();
     gfx::ImageDesc d;
     d.format = fmt;
@@ -303,11 +308,12 @@ sl::Resource resource(const gfx::Image& i) {
 
 // The frame's depth and motion into the next pair of our images, flipped to the backbuffer's orientation when asked. Null: not made.
 Pair* copy_inputs(State& s, VkCommandBuffer cb, const FramegenInputs& in) {
-    Pair& p = s.pair[s.cur];
-    s.cur ^= 1u;
-    const bool fresh = !p.depth.image || p.depth.extent.width != in.size.width || p.depth.extent.height != in.size.height;
+    Pairs& of = s.pairs[in.source == FgSource::Own];
+    Pair& p = of.pair[of.cur];
+    of.cur ^= 1u;
     if (!ensure(s, p.depth, in.size, VK_FORMAT_R32_SFLOAT, "framegen depth") || !ensure(s, p.motion, in.size, VK_FORMAT_R16G16_SFLOAT, "framegen motion")) return nullptr;
-    if (fresh) p.init = false;
+    // Both are written whole below, so nothing of what they hold is kept. That is right for an image of any state: a new one, one whose partner
+    // could not be made, and one whose commands never ran.
     VkImageMemoryBarrier2 ib[2] = {};
     for (int i = 0; i < 2; ++i) {
         ib[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -315,14 +321,13 @@ Pair* copy_inputs(State& s, VkCommandBuffer cb, const FramegenInputs& in) {
         ib[i].srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
         ib[i].dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         ib[i].dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-        ib[i].oldLayout = p.init ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        ib[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         ib[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
         ib[i].srcQueueFamilyIndex = ib[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         ib[i].image = i ? p.motion.image : p.depth.image;
         ib[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
     barrier(cb, ib, 2);
-    p.init = true;
     const int32_t w = static_cast<int32_t>(in.size.width), h = static_cast<int32_t>(in.size.height);
     VkImageBlit b = {};
     b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -425,20 +430,48 @@ bool framegen_support_override(int sl_result) {
 }
 bool framegen_running() { return fg_setting() == 3 ? ffx_fg_present_count() > 0 || st().fg : st().fg; }
 
-void* sl_frame_token() {
+void* sl_frame_token(int user) {
     if (!temporal_dlss_started() || !base_init()) return nullptr;
     State& s = st();
     sl::FrameToken* t = nullptr;
     if (!dlss_fg()) return s.f.token(t, nullptr) == sl::Result::eOk ? t : nullptr;
-    if (s.sr_index == s.index) {
+    if (s.sr_index[user] == s.index) {
         ++s.n_extra_sr;
         ++s.index;
         s.open = false;
-        s.inputs = false;
+        if (!s.held) {                  // what is held goes to the index the present has
+            s.inputs = false;
+            s.choice.forget();
+        }
         open_frame(s);
     }
-    s.sr_index = s.index;
+    s.sr_index[user] = s.index;
     return s.f.token(t, &s.index) == sl::Result::eOk ? t : nullptr;
+}
+
+bool framegen_has_inputs() { return st().inputs; }
+
+namespace {
+void drop_inputs(State& s) {
+    s.inputs = false;
+    s.held = nullptr;
+    s.ffx = FfxFgFrame();
+    s.ffx_hudless = VK_NULL_HANDLE;
+}
+void inputs_failed(State& s) {
+    s.choice.failed();
+    drop_inputs(s);
+}
+}  // namespace
+
+void framegen_leave_out() {
+    State& s = st();
+    s.choice.leave_out();
+    drop_inputs(s);
+}
+
+namespace {
+bool tag_inputs(State& s, VkCommandBuffer cb, Pair& p, const FramegenInputs& in);
 }
 
 void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs& in) {
@@ -446,10 +479,11 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
     if (fg_setting() == 3) {
         if (!ffx_fg_wanted() || !in.depth || !in.motion || !in.size.width || !in.size.height) return;
         s.dev = static_cast<gfx::Device*>(gfx_device);
-        if (s.inputs) {
-            ++s.n_extra_inputs;
+        if (s.choice.offer(in.source) == FgChoice::Take::No) {
+            s.n_extra_inputs += s.inputs;
             return;
         }
+        s.inputs = false;
         if (Pair* p = copy_inputs(s, cb, in)) {
             s.ffx = FfxFgFrame();
             s.ffx.depth = p->depth.image;
@@ -460,54 +494,56 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
             s.ffx.jitter[1] = in.jitter_px[1] * fy;
             s.ffx.mv_scale[0] = static_cast<float>(in.size.width);
             s.ffx.mv_scale[1] = static_cast<float>(in.size.height) * fy;
-            s.ffx.reset = in.reset;
+            s.ffx.reset = in.reset || s.choice.switched();
             s.ffx.depth_inverted = in.depth_inverted;
+            s.ffx.camera = framegen_camera(in);
             s.ffx.inputs = true;
             s.inputs = true;
+        } else {
+            inputs_failed(s);
         }
         return;
     }
     if (!dlss_fg() || !temporal_dlss_started() || !base_init()) return;
     if (!fg_init(s, static_cast<gfx::Device*>(gfx_device)) || !in.depth || !in.motion || !in.size.width || !in.size.height) return;
     open_frame(s);
-    if (s.inputs) {
-        ++s.n_extra_inputs;
+    const FgChoice::Take take = s.choice.offer(in.source);
+    if (take == FgChoice::Take::No) {
+        s.n_extra_inputs += s.inputs;
         return;
     }
-    if (!copy_inputs(s, cb, in)) return;
-    Pair& p = s.pair[s.cur ^ 1u];
-    const int32_t w = static_cast<int32_t>(in.size.width), h = static_cast<int32_t>(in.size.height);
+    // Streamline has the game's already, or there is no memory for these.
+    Pair* p = take == FgChoice::Take::Instead && !s.held ? nullptr : copy_inputs(s, cb, in);
+    if (!p) {
+        inputs_failed(s);
+        return;
+    }
+    s.held = in.hold ? p : nullptr;
+    s.held_in = in;
+    s.inputs = in.hold || tag_inputs(s, cb, *p, in);
+    if (!s.inputs) inputs_failed(s);
+}
 
-
-
+namespace {
+// The constants and tags of the frame for DLSS-G.
+bool tag_inputs(State& s, VkCommandBuffer cb, Pair& p, const FramegenInputs& in) {
     sl::FrameToken* t = nullptr;
-    if (s.f.token(t, &s.index) != sl::Result::eOk || !t) return;
+    if (s.f.token(t, &s.index) != sl::Result::eOk || !t) return false;
     const float fy = in.flip_y ? -1.0f : 1.0f;
     sl::Constants c;
-    sl::float4x4 id;
-    for (int i = 0; i < 4; ++i) id.row[i] = sl::float4(i == 0, i == 1, i == 2, i == 3);
-    c.cameraViewToClip = c.clipToCameraView = c.clipToLensClip = c.clipToPrevClip = c.prevClipToClip = id;
+    sl_camera(framegen_camera(in), c);
     c.jitterOffset = sl::float2(in.jitter_px[0], in.jitter_px[1] * fy);
     c.mvecScale = sl::float2(1.0f, fy);
-    c.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
-    c.cameraPos = sl::float3(0.0f, 0.0f, 0.0f);
-    c.cameraUp = sl::float3(0.0f, 1.0f, 0.0f);
-    c.cameraRight = sl::float3(1.0f, 0.0f, 0.0f);
-    c.cameraFwd = sl::float3(0.0f, 0.0f, 1.0f);
-    c.cameraNear = 0.1f;
-    c.cameraFar = 1000.0f;
-    c.cameraFOV = 1.0f;
-    c.cameraAspectRatio = static_cast<float>(w) / static_cast<float>(h);
     c.depthInverted = in.depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     c.cameraMotionIncluded = sl::Boolean::eTrue;
     c.motionVectors3D = sl::Boolean::eFalse;
-    c.reset = in.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    c.reset = in.reset || s.choice.switched() ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     c.motionVectorsJittered = sl::Boolean::eFalse;
     const sl::ViewportHandle vp(0u);
     sl::Result r = s.f.constants(c, *t, vp);
     if (r != sl::Result::eOk) {
         NXLOG_E(kTag, "slSetConstants failed (%d)", static_cast<int>(r));
-        return;
+        return false;
     }
     sl::Resource dep = resource(p.depth), mv = resource(p.motion);
     const sl::Extent ext{0, 0, in.size.width, in.size.height};
@@ -516,10 +552,11 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
     r = s.f.tag(*t, vp, tags, 2, reinterpret_cast<sl::CommandBuffer*>(cb));
     if (r != sl::Result::eOk) {
         NXLOG_E(kTag, "slSetTagForFrame failed (%d)", static_cast<int>(r));
-        return;
+        return false;
     }
-    s.inputs = true;
+    return true;
 }
+}  // namespace
 
 void framegen_hudless(VkCommandBuffer cb, VkImage image, VkImageView view, VkFormat format, VkExtent2D size) {
     State& s = st();
@@ -572,8 +609,7 @@ void ffx_present_begin(State& s, VkCommandBuffer cb, VkExtent2D backbuffer, cons
     f.frame_ms = s.last_present_ns ? static_cast<float>(std::clamp(static_cast<double>(now - s.last_present_ns) * 1e-6, 1.0, 100.0)) : 16.7f;
     s.last_present_ns = now;
     const bool want = s.inputs && !again && !s.vsync_paused;
-    s.streak = want ? s.streak + 1 : 0;
-    f.enable = want && s.streak >= 2;
+    f.enable = s.choice.generate(want);
     f.inputs = s.inputs;
     f.hudless = s.ffx_hudless;
     f.bb = backbuffer;
@@ -595,6 +631,11 @@ void framegen_present_begin(VkCommandBuffer cb, VkExtent2D backbuffer, VkExtent2
     if (!dlss_fg() || !temporal_dlss_started() || !base_init()) return;
     State& s = st();
     open_frame(s);
+    if (s.held) {
+        s.inputs = tag_inputs(s, cb, *s.held, s.held_in);
+        s.held = nullptr;
+        if (!s.inputs) inputs_failed(s);
+    }
     if (s.fg) {
         int32_t rect[4];
         picture_rect(backbuffer, src, crop, keep_aspect, rect);
@@ -607,8 +648,7 @@ void framegen_present_begin(VkCommandBuffer cb, VkExtent2D backbuffer, VkExtent2
                               : small ? render_status::Pause::SmallBackbuffer
                               : unfocused ? render_status::Pause::Unfocused
                               : render_status::Pause::NoInputs;
-        s.streak = want ? s.streak + 1 : 0;
-        const bool on = want && s.streak >= 2;
+        const bool on = s.choice.generate(want);
         const bool moved = backbuffer.width != s.bb.width || backbuffer.height != s.bb.height || !std::equal(rect, rect + 4, s.rect);
         if (moved && s.on) set_mode(s, false);
         s.bb = backbuffer;
@@ -628,7 +668,38 @@ void framegen_present_begin(VkCommandBuffer cb, VkExtent2D backbuffer, VkExtent2
     }
 }
 
-void framegen_present_end() {
+namespace {
+// The frame is over: nothing of it is left for the next.
+void close_frame(State& s) {
+    ++s.index;
+    s.open = false;
+    s.inputs = false;
+    s.held = nullptr;
+    s.ffx = FfxFgFrame();
+    s.ffx_hudless = VK_NULL_HANDLE;
+    open_frame(s);
+}
+
+void free_retired(State& s, bool shown, const GpuProgress& gpu) {
+    if (s.retired.empty()) return;
+    const uint64_t submitted = gpu.submitted(), done = gpu.done();
+    std::erase_if(s.retired, [&](auto& r) {
+        if (!r.first.present(shown, submitted, done)) return false;
+        s.dev->destroy_image(r.second);
+        return true;
+    });
+}
+}  // namespace
+
+void framegen_present_skipped(const GpuProgress& gpu) {
+    if (!framegen_requested()) return;
+    State& s = st();
+    s.choice.skipped();
+    close_frame(s);
+    free_retired(s, false, gpu);
+}
+
+void framegen_present_end(const GpuProgress& gpu) {
     State& s = st();
     if (fg_setting() == 3) {
         if (!ffx_fg_wanted()) {
@@ -693,20 +764,9 @@ void framegen_present_end() {
         report(s);
         publish_status_throttled(s);
     }
-    for (size_t i = 0; i < s.retired.size();) {
-        if (s.index - s.retired[i].first > 8) {
-            s.dev->destroy_image(s.retired[i].second);
-            s.retired.erase(s.retired.begin() + static_cast<ptrdiff_t>(i));
-        } else {
-            ++i;
-        }
-    }
-    ++s.index;
-    s.open = false;
-    s.inputs = false;
-    s.ffx = FfxFgFrame();
-    s.ffx_hudless = VK_NULL_HANDLE;
-    open_frame(s);
+    free_retired(s, true, gpu);
+    s.choice.next_frame();
+    close_frame(s);
 }
 
 void framegen_swapchain_reset() {
@@ -722,8 +782,10 @@ void framegen_swapchain_reset() {
         if (s.f.token(t, &s.index) == sl::Result::eOk && t)
             s.f.tag(*t, sl::ViewportHandle(0u), tags, 4, nullptr);
     }
-    s.streak = 0;
+    s.choice.break_off();
     s.inputs = false;
+    s.held = nullptr;
+    s.choice.forget();
     s.bb = {};
 }
 
@@ -731,9 +793,11 @@ void framegen_shutdown(void* gfx_device) {
     State& s = st();
     if (s.dev != gfx_device) return;
     framegen_swapchain_reset();
-    for (auto& p : s.pair) {
-        s.dev->destroy_image(p.depth);
-        s.dev->destroy_image(p.motion);
+    for (auto& of : s.pairs) {
+        for (auto& p : of.pair) {
+            s.dev->destroy_image(p.depth);
+            s.dev->destroy_image(p.motion);
+        }
     }
     for (auto& p : s.retired) s.dev->destroy_image(p.second);
     s = State();

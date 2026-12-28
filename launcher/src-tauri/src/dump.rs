@@ -60,6 +60,18 @@ pub struct DumpReport {
     pub versions: Vec<(String, String)>,
 }
 
+impl DumpReport {
+    /// Settings can still explain an unsupported build when setup rejected every candidate.
+    /// Leave the version unknown when the build cannot be read.
+    pub fn scene_version(&self) -> Option<String> {
+        if let Some(c) = &self.chosen {
+            return Some(c.game_version.clone());
+        }
+        let readable = self.candidates.iter().any(|c| c.build.is_some());
+        (readable && self.candidates.iter().all(|c| c.game_version.is_empty())).then(String::new)
+    }
+}
+
 pub fn fwd(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
@@ -409,6 +421,19 @@ mod tests {
         let d = top.join("t");
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn settings_distinguish_missing_files_from_an_unsupported_build() {
+        let d = tmp("scene_version");
+        assert_eq!(scan(&fwd(&d), &builds(), &[], "").scene_version(), None);
+        put_dump(&d, "1111111111111111111111111111111111111111", true);
+        let report = scan(&fwd(&d), &builds(), &[], "");
+        assert!(report.chosen.is_none());
+        assert_eq!(report.scene_version().as_deref(), Some(""));
+        put_dump(&d, NEW, true);
+        assert_eq!(scan(&fwd(&d), &builds(), &[], "").scene_version().as_deref(), Some("1.2.0"));
+        let _ = fs::remove_dir_all(d.parent().unwrap());
     }
 
     #[test]

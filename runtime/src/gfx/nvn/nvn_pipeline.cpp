@@ -2,6 +2,8 @@
 // Pipeline layouts, shader modules and pipelines (see nvn_pipeline.h). Pipeline creation is synchronous on the render thread; a
 // VkPipelineCache persists between runs ([nvn] pipeline_cache, default "pipeline_cache.bin").
 #include "nvn_pipeline.h"
+#include "../native/pipeline_lifecycle.h"
+#include <process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -65,10 +67,16 @@ std::atomic<bool> g_cache_dirty{false};
 std::atomic<uint32_t> g_new_since_save{0};      // pipelines and parts created since the cache file was last written
 bool g_cache_big = false;                       // the file loaded at start was large (a shader preparation made it): rewritten rarely, see pipeline_cache_dirty
 // Producer modules with extra outputs (nvn_spirv_patch.h): (shader, slots as location * 4 + scalar type).
-std::map<std::pair<const ShaderInfo*, std::vector<uint32_t>>, VkShaderModule> g_variants;
-std::unordered_map<const ShaderInfo*, VkShaderModule> g_dual_src;
+std::map<std::pair<const ShaderInfo*, std::vector<uint32_t>>, std::pair<VkShaderModule, bool>> g_variants;   // (module, owned), fallback borrows the plain module
+std::unordered_map<const ShaderInfo*, std::pair<VkShaderModule, bool>> g_dual_src;
 std::unordered_map<const ShaderInfo*, std::pair<VkShaderModule, bool>> g_no_out;   // (module, owned by this map)      // fragment shaders with private outputs (passes without colour attachments)
 std::unordered_map<const ShaderInfo*, std::pair<VkShaderModule, uint32_t>> g_xfb_mod;   // vertex shaders with the captured outputs, their stride       // fragment shaders with the second blend source at Location 0, Index 1
+// The HDR and alpha-test variant caches, under g_module_mu. They were function-local statics that no teardown reached, so after
+// module_cache_clear or pipeline_shutdown they returned destroyed handles and leaked the modules they made. `second`: this map made the
+// module with create_module and destroys it; false: an unpatched fallback borrowed from g_modules, or (alpha test) from g_hdr_frag.
+static std::unordered_map<const ShaderInfo*, std::pair<VkShaderModule, bool>> g_hdr_frag;               // hdr_fragment_module
+static std::unordered_map<const ShaderInfo*, VkShaderModule> g_hdr_gain;                               // hdr_gain_module: always owned
+static std::map<std::pair<const ShaderInfo*, uint32_t>, std::pair<VkShaderModule, bool>> g_alpha_mod;  // alpha_test_module
 // One pipeline per key. `up`: a linked pipeline (nvn_gpl.cpp) that a background thread is replacing with an optimised one; the lookup swaps it in.
 struct GfxEntry {
     GraphicsKey first;
@@ -131,18 +139,6 @@ std::string cache_identity() {
     return s;
 }
 
-// The file's header (VkPipelineCacheHeaderVersionOne): length 32 or more, version 1, then vendor, device and the driver's cache UUID.
-PipelineCacheOrigin check_header(const std::vector<char>& data, std::string* why) {
-    struct Hdr { uint32_t len, ver, vendor, device; uint8_t uuid[VK_UUID_SIZE]; } h;
-    if (data.size() < sizeof h) { *why = "shorter than its header"; return PipelineCacheOrigin::unreadable; }
-    std::memcpy(&h, data.data(), sizeof h);
-    if (h.len < sizeof h || h.ver != VK_PIPELINE_CACHE_HEADER_VERSION_ONE) { *why = "not a pipeline cache header"; return PipelineCacheOrigin::unreadable; }
-    const VkPhysicalDeviceProperties& p = device().properties();
-    if (h.vendor != p.vendorID || h.device != p.deviceID) { *why = "made on another GPU"; return PipelineCacheOrigin::stale; }
-    if (std::memcmp(h.uuid, p.pipelineCacheUUID, VK_UUID_SIZE) != 0) { *why = "made by another driver build (a driver update)"; return PipelineCacheOrigin::stale; }
-    return PipelineCacheOrigin::loaded;
-}
-
 void ensure_cache() {
     if (g_cache_ready.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(g_cache_mu);       // the prewarm workers and the render thread may get here together
@@ -151,20 +147,11 @@ void ensure_cache() {
     g_cache_path = config_get_str("nvn", "pipeline_cache", "pipeline_cache.bin");
     std::vector<char> data;
     if (!g_cache_path.empty()) {
-        if (FILE* f = std::fopen(g_cache_path.c_str(), "rb")) {          // one read: the file can be hundreds of MB after a shader preparation
-            _fseeki64(f, 0, SEEK_END);                                   // 64-bit: std::ftell is a long, 32 bits on Windows
-            const int64_t len = _ftelli64(f);
-            _fseeki64(f, 0, SEEK_SET);
-            if (len > 0) {
-                data.resize(static_cast<size_t>(len));
-                if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
-            }
-            std::fclose(f);
-        }
+        data = pipeline_file_read(g_cache_path);
     }
     if (!data.empty()) {
         std::string why;
-        g_cache_origin = check_header(data, &why);
+        g_cache_origin = pipeline_cache_check(data, device().properties(), &why);
         if (g_cache_origin != PipelineCacheOrigin::loaded) {
             NXLOG_W(kTag, "pipeline cache %s (%zu bytes) is %s: not used, pipelines build again from scratch this time (%s)", g_cache_path.c_str(), data.size(),
                     g_cache_origin == PipelineCacheOrigin::stale ? "out of date" : "unreadable", why.c_str());
@@ -222,24 +209,88 @@ bool save_cache() {
             return failed();
         }
     }
-    // written to a temporary file and renamed, so a process that ends in the middle of it leaves the old cache intact
-    const std::string tmp = g_cache_path + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) return failed();
-        f.write(data.data(), static_cast<std::streamsize>(n));
-        if (!f) return failed();
-    }
+    data.resize(n);
+    return pipeline_file_write(g_cache_path, data) || failed();
+}
+
+// The temporary files of programs that ended in the middle of a write. A program that writes now had its file in hand a moment ago.
+void drop_leftovers(const std::string& path) {
+    namespace fs = std::filesystem;
     std::error_code ec;
-    std::filesystem::rename(tmp, g_cache_path, ec);
-    if (ec) {
-        std::filesystem::remove(g_cache_path, ec);
-        std::filesystem::rename(tmp, g_cache_path, ec);
+    const fs::path file(path), folder = file.has_parent_path() ? file.parent_path() : fs::path(".");
+    const std::wstring name = file.filename().wstring() + L".";
+    const std::wstring legacy = name + L"tmp";
+    const auto old = fs::file_time_type::clock::now() - std::chrono::minutes(10);
+    for (fs::directory_iterator i(folder, ec), end; !ec && i != end; i.increment(ec)) {
+        std::error_code e;
+        const std::wstring n = i->path().filename().wstring();
+        if (n != legacy) {
+            if (!n.starts_with(name) || !n.ends_with(L".tmp")) continue;
+            const size_t dot = n.size() - 4;
+            if (dot <= name.size() || n.find_first_not_of(L"0123456789", name.size()) != dot) continue;
+        }
+        if (!fs::is_regular_file(i->symlink_status(e)) || e) continue;
+        if (i->last_write_time(e) < old && !e) fs::remove(i->path(), e);
     }
-    return ec ? failed() : true;
 }
 
 }  // namespace
+
+std::vector<char> pipeline_file_read(const std::string& path, size_t most) {
+    std::vector<char> data;
+    drop_leftovers(path);
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {                  // one read: the file can be hundreds of MB after a shader preparation
+        _fseeki64(f, 0, SEEK_END);                                   // 64-bit: std::ftell is a long, 32 bits on Windows
+        const int64_t len = _ftelli64(f);
+        _fseeki64(f, 0, SEEK_SET);
+        if (len > 0 && static_cast<uint64_t>(len) <= most) {
+            data.resize(static_cast<size_t>(len));
+            if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
+        }
+        std::fclose(f);
+    }
+    return data;
+}
+
+bool pipeline_file_write(const std::string& path, const std::vector<char>& data) {
+    const std::string tmp = path + "." + std::to_string(_getpid()) + ".tmp";   // another program may write the same file now
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(data.data(), static_cast<std::streamsize>(data.size()));
+    f.close();                                                       // the last bytes go out here, and can fail too
+    std::error_code ec, ignored;
+    if (f) std::filesystem::rename(tmp, path, ec);                   // over the old one, which stays when this fails
+    if (f && !ec) return true;
+    std::filesystem::remove(tmp, ignored);
+    return false;
+}
+
+PipelineCacheOrigin pipeline_cache_check(const std::vector<char>& data, const VkPhysicalDeviceProperties& p, std::string* why) {
+    struct Hdr { uint32_t len, ver, vendor, device; uint8_t uuid[VK_UUID_SIZE]; } h;
+    if (data.size() < sizeof h) { *why = "shorter than its header"; return PipelineCacheOrigin::unreadable; }
+    std::memcpy(&h, data.data(), sizeof h);
+    if (h.len < sizeof h || h.ver != VK_PIPELINE_CACHE_HEADER_VERSION_ONE) { *why = "not a pipeline cache header"; return PipelineCacheOrigin::unreadable; }
+    if (h.vendor != p.vendorID || h.device != p.deviceID) { *why = "made on another GPU"; return PipelineCacheOrigin::stale; }
+    if (std::memcmp(h.uuid, p.pipelineCacheUUID, VK_UUID_SIZE) != 0) { *why = "made by another driver build (a driver update)"; return PipelineCacheOrigin::stale; }
+    return PipelineCacheOrigin::loaded;
+}
+
+std::vector<uint32_t> salted_spirv(const uint32_t* code, size_t words, const std::string& salt) {
+    std::vector<uint32_t> salted(code, code + words);
+    if (salt.empty() || words <= 5) return salted;
+    size_t at = 5;
+    while (at < salted.size()) {
+        const uint32_t op = salted[at] & 0xffff, len = salted[at] >> 16;
+        if (len == 0) break;
+        if (op != 17 && op != 10 && op != 11 && op != 14 && op != 15 && op != 16 && op != 331) break;   // capability .. execution mode
+        at += len;
+    }
+    std::vector<uint32_t> ins((salt.size() + 1 + 3) / 4 + 1, 0);
+    ins[0] = (static_cast<uint32_t>(ins.size()) << 16) | 4u;                 // OpSourceExtension
+    std::memcpy(&ins[1], salt.c_str(), salt.size());
+    salted.insert(salted.begin() + static_cast<std::ptrdiff_t>(at), ins.begin(), ins.end());
+    return salted;
+}
 
 std::shared_mutex& pipeline_cache_mutex() {
     static std::shared_mutex m;
@@ -280,7 +331,7 @@ PipelineCacheOrigin pipeline_cache_peek() {
     if (n == 0) return PipelineCacheOrigin::none;                 // ensure_cache treats an empty file as no file
     head.resize(n);
     std::string why;
-    return check_header(head, &why);
+    return pipeline_cache_check(head, device().properties(), &why);
 }
 // The write at the end of a session: skipped when the cache is the big one of a preparation and little was added.
 void pipeline_cache_flush() {
@@ -463,18 +514,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words_in, const
     static const std::string salt = config_get_str("nvn", "spirv_salt", "");
     std::vector<uint32_t> salted;
     if (!salt.empty() && code->size() > 5) {
-        salted = *code;
-        size_t at = 5;
-        while (at < salted.size()) {
-            const uint32_t op = salted[at] & 0xffff, len = salted[at] >> 16;
-            if (len == 0) break;
-            if (op != 17 && op != 10 && op != 11 && op != 14 && op != 15 && op != 16 && op != 331) break;   // capability .. execution mode
-            at += len;
-        }
-        std::vector<uint32_t> ins((salt.size() + 1 + 3) / 4 + 1, 0);
-        ins[0] = (static_cast<uint32_t>(ins.size()) << 16) | 4u;                 // OpSourceExtension
-        std::memcpy(&ins[1], salt.c_str(), salt.size());
-        salted.insert(salted.begin() + static_cast<std::ptrdiff_t>(at), ins.begin(), ins.end());
+        salted = salted_spirv(code->data(), code->size(), salt);
         code = &salted;
     }
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -546,19 +586,22 @@ static VkShaderModule no_output_module(const ShaderInfo* fs) {
 static VkShaderModule hdr_fragment_module(const ShaderInfo* fs) {
     if (!extras::hdr_scene_active() || fs->spirv.size() > 65536) return shader_module(fs);   // Pokopia's composite tone map is about 24.5k words
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
-    static std::unordered_map<const ShaderInfo*, VkShaderModule> cache;
-    auto it = cache.find(fs);
-    if (it != cache.end()) return it->second;
+    auto it = g_hdr_frag.find(fs);
+    if (it != g_hdr_frag.end()) return it->second.first;
     std::vector<uint32_t> patched;
-    VkShaderModule m = extras::hdr_tonemap_variant(fs->spirv, fs->hash, patched) ? create_module(patched, fs->hash.c_str()) : shader_module(fs);
-    cache[fs] = m;
-    return m;
+    const bool hdr = extras::hdr_tonemap_variant(fs->spirv, fs->hash, patched);
+    const std::pair<VkShaderModule, bool> e = hdr ? std::make_pair(create_module(patched, fs->hash.c_str()), true)   // owned
+                                                  : std::make_pair(shader_module(fs), false);                     // g_modules'
+    g_hdr_frag[fs] = e;
+    return e.first;
 }
 
 // [hdr] ui_nits (by moistman7 in fefw-recomp, 63667db / 13e27c9). The answers are kept on the shader (ShaderInfo::hdr_ui, render thread)
 // once the HDR scene runs; before that nothing is kept, so a shader first seen while the HDR scene is off or switching is looked at again.
 // The gain variant's words (the fragment shader, or its HDR variant when it is the tone-map shader, with colour output 0's rgb times the
-// push constant) wait in g_gain_words for hdr_gain_module.
+// push constant) are kept in g_gain_words for hdr_gain_module. They stay after the module is made: ShaderInfo::hdr_ui keeps
+// kHdrUiGainKnown through module_cache_clear and pipeline_shutdown, so hdr_gain_shader never makes them again, and the variant must be
+// rebuilt from here after a clear (erasing them made every later key fall back to the module without the gain).
 enum : uint8_t { kHdrUiTonemapKnown = 1, kHdrUiTonemap = 2, kHdrUiGainKnown = 4, kHdrUiGain = 8 };
 static std::unordered_map<const ShaderInfo*, std::vector<uint32_t>> g_gain_words;   // under g_module_mu
 
@@ -584,7 +627,7 @@ bool hdr_gain_shader(const ShaderInfo* fs) {
         if (!extras::hdr_scene_active()) return false;
         if (ok) {
             std::lock_guard<std::recursive_mutex> lk(g_module_mu);
-            g_gain_words.emplace(fs, std::move(scaled));
+            g_gain_words.insert_or_assign(fs, std::move(scaled));
             NXLOG_I(kTag, "%s: the scene's last pass before the UI gets the HDR scene gain ([hdr] ui_nits) from a push constant", fs->hash.c_str());
         } else {
             NXLOG_W(kTag, "%s: the scene's last pass before the UI has no vec4 colour output 0 to scale: no scene gain ([hdr] ui_nits)", fs->hash.c_str());
@@ -597,50 +640,48 @@ bool hdr_gain_shader(const ShaderInfo* fs) {
 // The scene-gain variant (GraphicsKey::scene_gain). Only keys of draws whose shader passed hdr_gain_shader have it, so the words are there.
 static VkShaderModule hdr_gain_module(const ShaderInfo* fs) {
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
-    static std::unordered_map<const ShaderInfo*, VkShaderModule> cache;
-    auto it = cache.find(fs);
-    if (it != cache.end()) return it->second;
-    auto w = g_gain_words.find(fs);
-    if (w == g_gain_words.end()) return hdr_fragment_module(fs);   // not kept: never expected
-    VkShaderModule m = create_module(w->second, fs->hash.c_str());
-    g_gain_words.erase(w);
-    cache[fs] = m;
+    auto it = g_hdr_gain.find(fs);
+    if (it != g_hdr_gain.end()) return it->second;
+    const auto* words = native_life::retained_gain(g_gain_words, fs);
+    if (!words) return hdr_fragment_module(fs);
+    VkShaderModule m = create_module(*words, fs->hash.c_str());
+    g_hdr_gain[fs] = m;
     return m;
 }
 
 // The fragment shader with the game's alpha test (func; the reference is a push constant) as a kill before each return: one module per shader and function.
 static VkShaderModule alpha_test_module(const ShaderInfo* fs, uint32_t func) {
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
-    static std::map<std::pair<const ShaderInfo*, uint32_t>, VkShaderModule> cache;
     const auto key = std::make_pair(fs, func);
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-    VkShaderModule m = VK_NULL_HANDLE;
+    auto it = g_alpha_mod.find(key);
+    if (it != g_alpha_mod.end()) return it->second.first;
+    std::pair<VkShaderModule, bool> e = {VK_NULL_HANDLE, false};
     std::vector<uint32_t> patched;
     if (spirv_alpha_test(fs->spirv, func, patched)) {
-        m = create_module(patched, fs->hash.c_str());
+        e = {create_module(patched, fs->hash.c_str()), true};   // owned
         NXLOG_I(kTag, "%s: alpha test (function %u, reference from a push constant) added to the fragment shader", fs->hash.c_str(), func);
     } else {
         NXLOG_W(kTag, "%s: alpha test (function %u) is on but the fragment shader has no vec4 float output at Location 0; the unpatched module is used", fs->hash.c_str(), func);
-        m = hdr_fragment_module(fs);
+        e = {hdr_fragment_module(fs), false};                    // g_hdr_frag's or g_modules'
     }
-    cache[key] = m;
-    return m;
+    g_alpha_mod[key] = e;
+    return e.first;
 }
 
 static VkShaderModule dual_source_module(const ShaderInfo* fs) {
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
     auto it = g_dual_src.find(fs);
-    if (it != g_dual_src.end()) return it->second;
+    if (it != g_dual_src.end()) return it->second.first;
     VkShaderModule m = VK_NULL_HANDLE;
     std::vector<uint32_t> patched;
-    if (spirv_dual_source_output(fs->spirv, patched)) {
+    const bool owned = spirv_dual_source_output(fs->spirv, patched);
+    if (owned) {
         m = create_module(patched, fs->hash.c_str());
     } else {
         NXLOG_W(kTag, "%s: dual-source blending is on but the fragment shader has no second output; the unpatched module is used", fs->hash.c_str());
         m = shader_module(fs);
     }
-    g_dual_src[fs] = m;
+    g_dual_src[fs] = {m, owned};
     return m;
 }
 
@@ -676,7 +717,7 @@ static VkShaderModule producer_module(const ShaderInfo* producer, const ShaderIn
     for (const SpvIntSlot& n : ints) id.push_back(0x80000000u | (n.location * 2 + (n.is_signed ? 1u : 0u)));
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
     auto it = g_variants.find({producer, id});
-    if (it != g_variants.end()) return it->second;
+    if (it != g_variants.end()) return it->second.first;
     VkShaderModule m = VK_NULL_HANDLE;
     std::vector<uint32_t> base_words;
     const std::vector<uint32_t>* words = &producer->spirv;
@@ -684,27 +725,28 @@ static VkShaderModule producer_module(const ShaderInfo* producer, const ShaderIn
         // integer vertex attributes: the shader gets the raw bits the console delivers (nvn_spirv_patch.h)
         if (!spirv_int_attributes(producer->spirv, ints, base_words)) {
             NXLOG_E(kTag, "%s: the integer vertex attributes could not be patched in; draws with this shader are skipped", producer->hash.c_str());
-            g_variants[{producer, id}] = VK_NULL_HANDLE;
+            g_variants[{producer, id}] = {};
             return VK_NULL_HANDLE;
         }
         words = &base_words;
         if (missing.empty()) {
             m = create_module(base_words, producer->hash.c_str());
-            g_variants[{producer, id}] = m;
+            g_variants[{producer, id}] = {m, true};
             return m;
         }
     }
     std::vector<uint32_t> patched;
     // a passthrough geometry shader: the hardware forwards the attributes of the input vertices, the translation has no code for it
     const bool pass = producer->stage == ShaderStage::Geometry && spirv_gs_passthrough(*words, missing, patched);
-    if (pass || spirv_add_outputs(*words, missing, patched)) {
+    const bool owned = pass || spirv_add_outputs(*words, missing, patched);
+    if (owned) {
         m = create_module(patched, producer->hash.c_str());
         NXLOG_D(kTag, "%s: %zu outputs added for the next stage%s", producer->hash.c_str(), missing.size(), pass ? " (copied from the input vertices)" : "");
     } else {
         NXLOG_W(kTag, "%s: the %zu varyings the next stage reads could not be added; the unpatched module is used", producer->hash.c_str(), missing.size());
         m = shader_module(producer);
     }
-    g_variants[{producer, id}] = m;
+    g_variants[{producer, id}] = {m, owned};
     return m;
 }
 
@@ -1987,6 +2029,10 @@ void pool_note_layout(Texture* t, VkImageLayout layout) {
     g_layout_moves.push_back(Ref<Texture>::share(t));
 }
 
+void pool_look_at_all() noexcept {
+    for (auto& r : g_pool_res) r->all = true;
+}
+
 void pool_note_cpu_write(Texture* t) {
     if (!t) return;
     {
@@ -2036,6 +2082,19 @@ void pool_texture_remade(Texture* t) {
         for (size_t id = 0; id < n; ++id) {
             Texture* x = tp->entries[id].used ? tp->entries[id].tex.get() : nullptr;
             if (x && (x == t || (g && x->gpu == g))) pool_note_change(*tp, static_cast<int>(id));
+        }
+    }
+}
+
+void pool_textures_remade(bool (*which)(const Texture*)) {
+    for (auto& pp : g_pool_pairs) {
+        TexturePool* tp = pp->tp.get();
+        if (!tp) continue;
+        std::unique_lock<std::shared_mutex> lk(tp->lock);
+        const size_t n = std::min<size_t>(tp->entries.size(), kPoolTextureCount);
+        for (size_t id = 0; id < n; ++id) {
+            const Texture* x = tp->entries[id].used ? tp->entries[id].tex.get() : nullptr;
+            if (x && which(x)) pool_note_change(*tp, static_cast<int>(id));
         }
     }
 }
@@ -2235,14 +2294,24 @@ void pool_sets_shutdown() {
 
 size_t pipeline_count() { return static_cast<size_t>(g_pipeline_count.get()); }
 
+// Destroy each owned HDR and alpha-test module once. Leave borrowed
+// entries to their owner and clear the maps so no later lookup returns a destroyed handle. Only handles are read, never the
+// ShaderInfo keys (a prepare batch's stubs have had their SPIR-V released by then). g_gain_words is kept (see its comment).
+static void destroy_special_modules(VkDevice d) {
+    // Called under g_module_mu, before clearing the identity and subgroup tables.
+    native_life::clear_special_modules(g_alpha_mod, g_hdr_gain, g_hdr_frag, g_int_samplers,
+        [d](VkShaderModule m) { vkDestroyShaderModule(d, m, nullptr); });
+}
+
 void module_cache_clear() {
     VkDevice d = vkdev();
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
+    destroy_special_modules(d);
     for (auto& [k, m] : g_modules) if (m) vkDestroyShaderModule(d, m, nullptr);
     g_modules.clear();
-    for (auto& [k, m] : g_variants) if (m) vkDestroyShaderModule(d, m, nullptr);
+    for (auto& [k, m] : g_variants) if (m.first && m.second) vkDestroyShaderModule(d, m.first, nullptr);
     g_variants.clear();
-    for (auto& [k, m] : g_dual_src) if (m) vkDestroyShaderModule(d, m, nullptr);
+    for (auto& [k, m] : g_dual_src) if (m.first && m.second) vkDestroyShaderModule(d, m.first, nullptr);
     g_dual_src.clear();
     for (auto& [k, e] : g_no_out) if (e.first && e.second) vkDestroyShaderModule(d, e.first, nullptr);
     g_no_out.clear();
@@ -2287,9 +2356,6 @@ void pipeline_shutdown() {
         if (p) vkDestroyPipeline(d, p, nullptr);
     g_compute.clear();
     g_compute_retry.clear();
-    for (auto& [k, m] : g_int_samplers)
-        if (m) vkDestroyShaderModule(d, m, nullptr);
-    g_int_samplers.clear();
     g_compute_keys.sub(g_compute_keys.get());
     for (auto& [k, a] : g_alpha_layouts)
         if (a.layout) vkDestroyPipelineLayout(d, a.layout, nullptr);
@@ -2302,26 +2368,7 @@ void pipeline_shutdown() {
     }
     g_shared_layouts.clear();
     pool_sets_shutdown();
-    for (auto& [k, m] : g_modules)
-        if (m) vkDestroyShaderModule(d, m, nullptr);
-    g_modules.clear();
-    for (auto& [k, m] : g_variants)
-        if (m) vkDestroyShaderModule(d, m, nullptr);
-    g_variants.clear();
-    for (auto& [k, m] : g_dual_src)
-        if (m) vkDestroyShaderModule(d, m, nullptr);
-    g_dual_src.clear();
-    for (auto& [k, e] : g_no_out)
-        if (e.first && e.second) vkDestroyShaderModule(d, e.first, nullptr);
-    g_no_out.clear();
-    for (auto& [k, v] : g_xfb_mod)
-        if (v.first) vkDestroyShaderModule(d, v.first, nullptr);
-    g_xfb_mod.clear();
-    {
-        std::lock_guard<std::mutex> lk(g_module_id_mu);
-        g_module_ids.clear();
-        g_module_subgroups.clear();
-    }
+    module_cache_clear();   // same handle ownership and metadata lifetime as a preparation batch
     for (auto& [k, b] : g_const_bufs) device().destroy_buffer(b.first);
     g_const_bufs.clear();
     g_const_n.sub(g_const_n.get());

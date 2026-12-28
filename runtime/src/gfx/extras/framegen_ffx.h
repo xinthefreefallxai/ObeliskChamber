@@ -7,6 +7,8 @@
 
 #include <cstdint>
 
+#include "temporal.h"
+
 namespace nxrt::gfx {
 class Device;
 }
@@ -29,6 +31,7 @@ struct FfxFgFrame {
     VkExtent2D bb = {};
     int32_t rect[4] = {};
     float frame_ms = 16.7f;
+    TemporalCamera camera;                                      // framegen_camera
 };
 // Render thread, before the present (cb: the present's command buffer, recording): configure and, with inputs, the prepare dispatch.
 // False: FSR 3 frame generation is not running (no FFX swapchain).

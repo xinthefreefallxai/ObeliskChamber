@@ -40,3 +40,49 @@ NXTEST(clear_color_reaches_the_screen) {
     CHECK(st.clears >= 1);
     app.shutdown();
 }
+
+// A clear opening a new pass may replace the load only when the entire area is covered.
+// Use a second command buffer to ensure the partial clear actually opens its own pass.
+NXTEST(partial_opening_clear_preserves_background) {
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    REQUIRE(app.init(o));
+    const int idx = app.acquire();
+    REQUIRE(idx >= 0);
+    NVNtexture* targets[] = {app.window_textures[idx]->obj.get()};
+    auto first = app.make_cmdbuf();
+    auto second = app.make_cmdbuf();
+    REQUIRE(first && second);
+    const float red[4] = {1, 0, 0, 1};
+    const float green[4] = {0, 1, 0, 1};
+    const float blue[4] = {0, 0, 1, 1};
+    for (int i = 0; i < 2; ++i) {
+        auto& cb = i ? second : first;
+        auto* cmd = cb->obj.get();
+        app.api.nvnCommandBufferBeginRecording(cmd);
+        app.api.nvnCommandBufferSetRenderTargets(cmd, 1, targets, nullptr, nullptr, nullptr);
+        app.api.nvnCommandBufferSetViewport(cmd, 0, 0, 64, 48);
+        app.api.nvnCommandBufferSetScissor(cmd, 0, 0, i ? 32 : 64, 48);
+        app.api.nvnCommandBufferClearColor(cmd, 0, i ? green : red, NVN_CLEAR_COLOR_MASK_RGBA);
+        if (i) {
+            app.api.nvnCommandBufferSetScissor(cmd, 0, 0, 16, 48);
+            app.api.nvnCommandBufferClearColor(cmd, 0, blue, NVN_CLEAR_COLOR_MASK_RGBA);
+        }
+        app.end_and_submit(*cb);
+        app.finish();
+    }
+    std::vector<uint8_t> px;
+    REQUIRE(app.present_and_capture(idx, &px));
+    REQUIRE(px.size() == 64u * 48u * 4u);
+    size_t wrong = 0;
+    for (size_t i = 0; i < px.size(); i += 4) {
+        const size_t x = (i / 4) % 64;
+        if (px[i] != (x >= 32 ? 255 : 0) || px[i + 1] != (x >= 16 && x < 32 ? 255 : 0) ||
+            px[i + 2] != (x < 16 ? 255 : 0)) ++wrong;
+    }
+    CHECK_EQ(wrong, 0u);
+    CHECK_EQ(app.validation().errors, 0ull);
+    app.shutdown();
+}

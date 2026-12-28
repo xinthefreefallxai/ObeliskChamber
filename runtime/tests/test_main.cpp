@@ -2,8 +2,20 @@
 #include "test_framework.h"
 #include "project_root.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <mutex>
 #include <set>
 
 #ifdef NXRT_TEST_GAME_REGISTER
@@ -19,16 +31,70 @@ std::vector<Child>& children() {
     static std::vector<Child> v;
     return v;
 }
-static thread_local int t_failures = 0;
-static thread_local bool t_skipped = false;
+// For the whole process: a check on a thread that a case starts counts for the case too.
+static std::atomic<int> g_failures = 0;
+static std::atomic<bool> g_skipped = false;
 void fail(const char* file, int line, const char* expr, const std::string& detail) {
     std::printf("    FAILED %s:%d: %s %s\n", file, line, expr, detail.c_str());
     std::fflush(stdout);
-    t_failures++;
+    g_failures++;
 }
 void skip(const char* why) {
     std::printf("    SKIP: %s\n", why);
-    t_skipped = true;
+    g_skipped = true;
+}
+
+namespace {
+// A frame is named when the exception is thrown: a module (a Vulkan layer above all) can be unloaded before its case ends.
+struct Throw {
+    unsigned long thread;
+    int frames;
+    char where[24][64];
+};
+std::mutex g_throws_mutex;
+Throw g_throws[4];
+unsigned g_thrown = 0;      // since the case began
+
+LONG WINAPI note_throw(EXCEPTION_POINTERS* e) {
+    if (e->ExceptionRecord->ExceptionCode != 0xE06D7363u) return EXCEPTION_CONTINUE_SEARCH;   // only C++ exceptions
+    const DWORD error = GetLastError();
+    void* at[48];
+    const int n = CaptureStackBackTrace(0, static_cast<DWORD>(std::size(at)), at, nullptr);
+    int first = 0;                                    // behind this handler and what called it: from where RaiseException was
+    for (int i = 0; i < n; ++i)
+        if (at[i] == e->ExceptionRecord->ExceptionAddress || reinterpret_cast<DWORD64>(at[i]) == e->ContextRecord->Rip) first = i;
+    Throw t;
+    t.thread = GetCurrentThreadId();
+    t.frames = std::min<int>(n - first, static_cast<int>(std::size(t.where)));
+    for (int i = 0; i < t.frames; ++i) {
+        void* base = nullptr;
+        char path[MAX_PATH] = "?";
+        RtlPcToFileHeader(at[first + i], &base);
+        if (base) GetModuleFileNameA(static_cast<HMODULE>(base), path, sizeof path);
+        const char* name = std::strrchr(path, '\\');
+        const char* const pc = static_cast<char*>(at[first + i]) - (i ? 1 : 0);   // a caller: in its call, not behind it, where the next line may begin
+        std::snprintf(t.where[i], sizeof t.where[i], "%.44s+0x%llx", name ? name + 1 : path, static_cast<unsigned long long>(pc - static_cast<char*>(base)));
+    }
+    {
+        const std::lock_guard lk(g_throws_mutex);     // not before the names: asking for them may wait for the loader
+        g_throws[g_thrown++ % std::size(g_throws)] = t;
+    }
+    SetLastError(error);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+}  // namespace
+
+std::string throws() {
+    const std::lock_guard lk(g_throws_mutex);
+    std::string s;
+    const unsigned kept = std::min<unsigned>(g_thrown, std::size(g_throws));
+    for (unsigned k = g_thrown - kept; k < g_thrown; ++k) {
+        const Throw& t = g_throws[k % std::size(g_throws)];
+        s += "    thrown (" + std::to_string(k + 1) + " of " + std::to_string(g_thrown) + ", thread " + std::to_string(t.thread) + "):";
+        for (int i = 0; i < t.frames; ++i) s += std::string(" ") + t.where[i];
+        s += "\n";
+    }
+    return s;
 }
 }  // namespace nxtest
 
@@ -50,6 +116,8 @@ int main(int argc, char** argv) {
     // The graphics validation oracles count every validation error: [gfx] validation_fixes on (its two fixes are SyncVal/VUID errors
     // otherwise) unless the environment says otherwise. Players get it once the A/B says so (runtime/docs/config/frame-rate.md).
     if (!std::getenv("NXRT_GFX_VALIDATION_FIXES")) _putenv_s("NXRT_GFX_VALIDATION_FIXES", "1");
+    // A shader of our own renderer that reads a texture where there is none shows magenta instead of white.
+    if (!std::getenv("NXRT_GFX_OWN_LOUD_GAPS")) _putenv_s("NXRT_GFX_OWN_LOUD_GAPS", "1");
     if (argc >= 2 && !std::strcmp(argv[1], "--list")) {
         std::set<std::string> groups;
         for (auto& c : cases()) groups.insert(c.group);
@@ -65,18 +133,24 @@ int main(int argc, char** argv) {
     const char* want = argc >= 2 ? argv[1] : "--all";
     bool all = !std::strcmp(want, "--all");
     int passed = 0, failed = 0, skipped = 0, ran = 0;
+    AddVectoredExceptionHandler(0, note_throw);
     for (auto& c : cases()) {
         std::string full = std::string(c.group) + "." + c.name;
         if (!all && full != want && std::strcmp(c.group, want) != 0) continue;
         ran++;
-        t_failures = 0;
-        t_skipped = false;
+        g_failures = 0;
+        g_skipped = false;
+        {
+            const std::lock_guard lk(g_throws_mutex);
+            g_thrown = 0;
+        }
         std::printf("[ RUN  ] %s\n", full.c_str());
         c.fn();
-        if (t_failures) {
+        if (const int failures = g_failures) {
             failed++;
-            std::printf("[ FAIL ] %s (%d check(s) failed)\n", full.c_str(), t_failures);
-        } else if (t_skipped) {
+            std::printf("%s", throws().c_str());
+            std::printf("[ FAIL ] %s (%d check(s) failed)\n", full.c_str(), failures);
+        } else if (g_skipped) {
             skipped++;
             std::printf("[ SKIP ] %s\n", full.c_str());
         } else {

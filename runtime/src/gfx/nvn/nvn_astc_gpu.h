@@ -125,6 +125,9 @@ void astc_gpu_pump(Frame& f);
 // Render thread: adds every texture with a transcode still to land (queued, or a pass in flight on the async queue). Their regions were
 // planned for the image's levels as they are now, so the image must keep them until then (texture residency's demotion skips these).
 void astc_gpu_pending_textures(std::unordered_set<const Texture*>& out);
+// Any thread, before the submission counts as done: its commands, or a part of them, never run. No transcode that may be among them reaches the cache.
+void astc_gpu_lost() noexcept;
+uint64_t astc_gpu_readback_for_test();   // the bytes of the buffers that are to be stored
 void astc_gpu_shutdown();          // device idle: frees the pipelines and buffers; astc_gpu_start builds them again
 
 // nvn_gpu_texture.cpp: copies buffer regions into the image of t (as an upload does) and leaves it sampled. False: t has no usable image.
@@ -134,6 +137,9 @@ const void* tex_gpu_identity(Texture* t);
 // nvn_gpu_texture.cpp: a value new to every image t gets, also when it is remade in place with another shape or format (rescale, demotion,
 // BC5 remake); 0: none. A queued transcode that finds another value drops its regions (fefw-recomp #250, metrist38).
 uint64_t tex_gpu_image_id(Texture* t);
+// t's transcode into that image is given up. If that is because t was finalized, the others over the image (all that is in it is a stand-in, or a part of
+// the bands) bring the content in themselves. Render thread.
+void tex_transcode_given_up(Texture* t, uint64_t image);
 
 }  // namespace gpu
 }  // namespace nxrt::nvn::be

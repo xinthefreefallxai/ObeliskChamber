@@ -25,7 +25,7 @@ constexpr uint64_t kFlushEvery = 600;     // presents between two writes of the 
 
 struct Row {
     char kind;          // 's' submission, 'c' present CPU, 'g' present GPU, 'k' calibration
-    uint64_t v[10];
+    uint64_t v[12];
 };
 
 struct State {
@@ -59,7 +59,7 @@ void push(char kind, std::initializer_list<uint64_t> v) {
     Row r{kind, {}};
     size_t i = 0;
     for (uint64_t x : v)
-        if (i < 10) r.v[i++] = x;
+        if (i < 12) r.v[i++] = x;
     State& s = st();
     std::lock_guard<std::mutex> lk(s.mu);
     s.rows.push_back(r);
@@ -99,10 +99,25 @@ void write_file(bool last) {
     }
     for (const Row& r : rows) {
         switch (r.kind) {
+            case 'w':
+            case 'i': {
+                const bool wait = r.kind == 'w';
+                std::fputs(wait ? "wait" : "idle", f);
+                for (unsigned j = 0; j < (wait ? 12u : 4u); ++j)
+                    std::fprintf(f, ",%llu", static_cast<unsigned long long>(r.v[j]));
+                std::fputc('\n', f);
+                break;
+            }
             case 's':   // present,serial,t_enq,t_rec0,t_rec1,t_sub,gpu0,gpu1,inside_idle,parts
                 std::fprintf(f, "sub,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", (unsigned long long)r.v[0], (unsigned long long)r.v[1],
                              (unsigned long long)r.v[2], (unsigned long long)r.v[3], (unsigned long long)r.v[4], (unsigned long long)r.v[5],
                              (unsigned long long)r.v[6], (unsigned long long)r.v[7], (unsigned long long)r.v[8], (unsigned long long)r.v[9]);
+                break;
+            case 'p':
+                std::fprintf(f, "part,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+                             (unsigned long long)r.v[0], (unsigned long long)r.v[1], (unsigned long long)r.v[2],
+                             (unsigned long long)r.v[3], (unsigned long long)r.v[4], (unsigned long long)r.v[5],
+                             (unsigned long long)r.v[6], (unsigned long long)r.v[7]);
                 break;
             case 'c':   // present,frame,t_enter,t_limited,t_acquired,t_qsubmit,t_presented
                 std::fprintf(f, "pcpu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", (unsigned long long)r.v[0], (unsigned long long)r.v[1],
@@ -128,6 +143,18 @@ void write_file(bool last) {
 
 bool wanted() { return st().frames > 0; }
 bool recording() { return g_rec.load(std::memory_order_relaxed); }
+
+void serial_wait(uint64_t serial, unsigned age, uint64_t recorded, uint64_t flushed, uint64_t start,
+                 uint64_t driver_return, uint64_t end, bool render_thread, bool success) {
+    if (!recording()) return;
+    const auto* site = SyncSite::current;
+    if (site && site->serial != serial) site = nullptr;
+    push('w', {serial, age, recorded, flushed, start, driver_return, end, GetCurrentThreadId(), render_thread,
+               success, site ? site->lr : 0, site ? site->timeout : 0});
+}
+void queue_idle(uint64_t start, uint64_t end, uint64_t reserved, bool job) {
+    if (recording()) push('i', {start, end, reserved, job});
+}
 
 uint64_t cpu_now() {
     LARGE_INTEGER c;
@@ -162,6 +189,11 @@ void on_present(uint64_t present) {
         s.done = true;
         write_file(true);
     }
+}
+
+void split_part(uint64_t serial, uint32_t index, uint64_t ready, uint64_t submit, uint64_t returned,
+                uint64_t gpu_end, uint64_t gpu_next, bool truncated) {
+    push('p', {serial, index, ready, submit, returned, gpu_end, gpu_next, uint64_t(truncated)});
 }
 
 void nvn_submission(uint64_t present, uint64_t serial, uint64_t t_enq, uint64_t t_rec0, uint64_t t_rec1, uint64_t t_sub, uint64_t gpu0,

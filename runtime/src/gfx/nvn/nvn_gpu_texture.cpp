@@ -92,6 +92,13 @@ struct TexGpu {
     bool create_known = false;                          // create_flags was recorded (not for sparse images)
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;   // tracked layout (the same for every level and layer)
+    VkImageLayout layout_before = VK_IMAGE_LAYOUT_UNDEFINED;   // the one before the commands numbered layout_in, the last that changed it
+    uint64_t layout_in = 0;
+    uint64_t filled_in = 0, drawn_in = 0;               // the same number for the last commands that filled it with what memory has, and for those that set gpu_written
+    bool zeroed = false;                                // ... filled it with zeros, as nothing can be read
+    bool refill = false;                                // ... never ran (fill_again)
+    bool had = false;                                   // and the image on the card still has what earlier commands put there, though layout says that nothing is in it
+    const Texture* was_dirty = nullptr;                 // whose cpu_dirty the drawing that set gpu_written cleared; only compared, never read through
     bool failed = false;                                // no image: the texture is not usable on the GPU (logged once)
     uint32_t retry_at = 0;                              // failed for want of memory: present count from which tex_or_null makes it again (0: never)
     uint32_t retries = 0;                               // times it was made again after such a failure
@@ -103,6 +110,7 @@ struct TexGpu {
     bool uploaded = false;                              // the image holds the storage's content (or the black fallback)
     bool gpu_written = false;                           // rendered by the GPU since the CPU last wrote the storage
     uint64_t write_gen = 0;                             // [nvn] compute_memo: bumped by every write except those of memoised dispatches
+    uint64_t landed = 0;                                // ... and those of tex_copy_buffer_regions, which are counted here: write_gen also says which upload is wanted
     bool presented = false;                             // also read by the renderer, outside the NVN submission timeline
     float scale = 1.0f;                                 // resolution scale: base is the NVN size times this ([gfx] render_scale, render targets only)
     bool scale_blocked = false;                         // was scaled, brought back to 1 (bound as a storage image, or paired with an unscaled target)
@@ -125,11 +133,15 @@ struct TexGpu {
     // borrower holds the image only while an owner does: the last owner's release takes it from every borrower (render thread).
     int owners = 1;
     std::vector<Ref<Texture>> borrowers;
+    uint32_t vouched = 0, vouched_gen = 0;              // the id of one whose cpu_dirty is older than the content, and its prep_gen then (tex_release); 0: none
     struct SparseState* sparse = nullptr;               // a sparse-residency image (a big texture of a virtual pool), else null
     // CPU-streamed textures (tex_ensure_current): uploads for CPU writes that came at most kStreamGap presents apart, in a row
     uint32_t cpu_streak = 0, cpu_upload_at = 0;
     bool streamed = false;                              // rewritten by the CPU frame after frame: not write-watched, read again once per present
     uint32_t streamed_at = 0;                           // present count of the last read in that mode
+    uint64_t stream_hash = 0;
+    bool stream_hash_valid = false;
+    bool stream_logged = false;
     bool untiled = false;                               // the last upload went through gpu_untile (cheap enough to repeat every frame)
     // the nvn.tex.* gauges (tex_census): what the image costs, what its ASTC source would cost on a GPU that samples ASTC, and when a
     // draw last asked for a sampled view of it
@@ -993,6 +1005,31 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     return made();
 }
 
+// Whether t has looked at the memory since the CPU last wrote it, or one that left had (tex_release).
+static bool has_read(const Texture& t, const TexGpu& g) { return !t.cpu_dirty.load() || (g.vouched && t.id == g.vouched && t.prep_gen.load() == g.vouched_gen); }
+
+// Whether t put its quick stand-in for what the memory has now into its image, and its real content is still to come.
+static bool has_standin(const Texture& t) { return t.prep_prov.load() == (t.prep_gen.load() | 0x80000000u); }
+
+// Whether one of the textures that share an image over mem has. A write to the memory marks all of them and an upload clears only the mark of the one it
+// came through, so one is enough. One whose quick stand-in is in the image has as well: the mark that it gets when its real content is ready is not a
+// write, and a write counts prep_gen up. n: how many there are, without the borrowers.
+static bool read_by_a_user(const void* mem, const TexGpu& g, int& n) {
+    for (const Ref<Texture>& u : texture_registry_image_users(mem, &g)) {
+        if (has_read(*u, g) || has_standin(*u)) return true;
+        ++n;
+    }
+    return std::any_of(g.borrowers.begin(), g.borrowers.end(), [&](const Ref<Texture>& b) { return b->gpu == &g && !b->cpu_dirty.load(); });
+}
+
+// The CPU wrote the memory and the image does not have it yet. False when it is not known, as one that may have read it is leaving, and for images that
+// never take anything from memory. Two writes are not seen here: one after a texture was finalized and before its release has run, when that one was the
+// last that had looked, and one after a borrower has looked, as no write marks a borrower. A texture that joins then has the content before the write.
+static bool unread_write(const Texture& t, const TexGpu& g) {
+    int n = 0;
+    return t.mem && !g.depth && t.b.samples <= 1 && !g.promoted && g.scale == 1.0f && !read_by_a_user(t.mem, g, n) && n >= g.owners;
+}
+
 // The texture's image, created on first use. Null when the texture has no usable image (the failure is counted and logged once).
 TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
     if (!t || !active()) return nullptr;
@@ -1024,7 +1061,9 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
         TexGpu* ag = alias->gpu;
         if (ag && !ag->failed) {
             // the same bytes under another texture object: one image (the object rendered to and the one that is sampled are not the same
-            // object); what the image holds is as current for this object as for the one it was made for
+            // object); what the image holds is as current for this object as for the others over it: also not, if the CPU wrote since
+            const bool marked = t->cpu_dirty.exchange(false);   // before the others' marks are read: a write that comes after that sets it again
+            const bool unread = unread_write(*alias, *ag);
             t->gpu = ag;
             ++ag->refs;
             t->image_format.store(static_cast<uint32_t>(ag->format), std::memory_order_release);
@@ -1038,7 +1077,9 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
             } else {
                 ++ag->owners;
             }
-            if (ag->uploaded || ag->gpu_written) t->cpu_dirty.store(false);
+            if (!(ag->uploaded || ag->gpu_written) ? marked
+                                                   : ag->streamed ? ag->streamed_at != static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed)) : unread)
+                t->cpu_dirty.store(true);
             static int logged = 0;
             if (logged++ < 20) NXLOG_I(kTag, "texture %u shares the image of texture %u (the same storage)%s", t->id, alias->id,
                                        borrow && t->released ? ", borrowed by a finalized texture" : "");
@@ -1248,7 +1289,8 @@ bool g_pending = false;                 // a present happened: dynres_host_frame
 bool g_fresh = false;                   // targets became scene targets at the last present
 std::vector<Ref<Texture>> g_before;     // targets first seen this frame before its evaluation, not classified yet
 uint32_t g_scene_n = 0, g_output_n = 0;
-std::atomic<bool> g_live{false};         // dynres_enable ran: the host path is live (read on the render thread and the main thread)
+std::atomic<bool> g_live{false};         // dynres_enable chose the host path (read on the render thread and the main thread)
+std::atomic<bool> g_next{false};         // ... later, instead of the game's rebuilds: dynres_tick goes over to it
 // [nvn] dynres_host (render thread)
 std::vector<Ref<Texture>> g_prep;       // scene targets still to look at for spare images
 size_t g_prep_i = 0;
@@ -1298,19 +1340,39 @@ bool scalable_shape(const Texture& t) {
 }
 
 // ---- barriers and copies ----------------------------------------------------------------------------------------------------
+// A recording can be thrown away, and then its barriers never happen. So every image keeps the layout that it had before the commands that
+// are not handed to the GPU yet; this is their number. An image that they made starts with nothing in it.
+static uint64_t g_layouts_in = 1;
+static void note_filled(TexGpu& g, bool zeroed = false, bool whole = true) {
+    g.filled_in = g_layouts_in;
+    g.zeroed = zeroed;
+    if (whole) g.refill = false;
+}
+static void track_layout(TexGpu& g, VkImageLayout now, bool new_image = false) {
+    if (new_image) {
+        g.layout_before = VK_IMAGE_LAYOUT_UNDEFINED;
+        g.had = false;
+    } else if (g.layout_in != g_layouts_in) {
+        g.layout_before = g.layout;
+    }
+    g.layout_in = g_layouts_in;
+    g.layout = now;
+}
+
 void move_layout(Frame& f, TexGpu& g, VkImageLayout to) {
     if (g.layout == to) return;
     // A 3D image created with 2D_ARRAY_COMPATIBLE: without maintenance9 the layer range of a barrier means all depth slices.
     const uint32_t layer_count = g.type == VK_IMAGE_TYPE_3D ? VK_REMAINING_ARRAY_LAYERS : g.layers;
     image_barrier(f.cb, g.img.image, g.layout, to, g.aspect, 0, g.levels, 0, layer_count);
-    g.layout = to;
+    track_layout(g, to);
 }
 
-// Copies buffer regions (already offset to the staging buffer) into every level of the image, then leaves it readable by shaders.
-void copy_regions_to_image(Frame& f, TexGpu& g, VkBuffer buf, const std::vector<VkBufferImageCopy>& regions) {
+// Copies buffer regions (already offset to the staging buffer) into every level of the image (whole), or into parts of it, then leaves it readable by shaders.
+void copy_regions_to_image(Frame& f, TexGpu& g, VkBuffer buf, const std::vector<VkBufferImageCopy>& regions, bool whole = true) {
     move_layout(f, g, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdCopyBufferToImage(f.cb, buf, g.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()), regions.data());
     move_layout(f, g, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    note_filled(g, false, whole);
 }
 
 
@@ -1495,6 +1557,7 @@ void sparse_update(Texture* t, TexGpu& g, Frame& f) {
         move_layout(f, g, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     sp.tiles_uploaded += static_cast<uint64_t>(done);
+    note_filled(g);
     g.uploaded = true;
     if (!later.empty()) {
         std::lock_guard<std::mutex> lk(t->sparse_mu);
@@ -1540,6 +1603,7 @@ void fill_zero(Frame& f, TexGpu& g) {
         std::memset(st.ptr, 0, static_cast<size_t>(total));
         for (VkBufferImageCopy& r : regions) r.bufferOffset += st.offset;
         copy_regions_to_image(f, g, st.buffer, regions);
+        note_filled(g, true);
         return;
     }
     move_layout(f, g, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1547,6 +1611,7 @@ void fill_zero(Frame& f, TexGpu& g) {
     const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, g.levels, 0, g.layers};
     vkCmdClearColorImage(f.cb, g.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
     move_layout(f, g, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    note_filled(g, true);
 }
 
 // ---- views ----------------------------------------------------------------------------------------------------------------
@@ -1837,9 +1902,11 @@ namespace {
 // image uploaded once kept the old glyph set and every later new glyph drew as nothing. The storage pages of an uploaded coherent texture
 // are therefore armed in one write-watch region over the heap (nxrt/write_watch.h), before the storage is read for the upload. At the start
 // of every submission the pages the CPU wrote since are handed to textures_cpu_wrote, as a flush of them would be: the textures there are
-// uploaded again before their next use (and armed again). A texture the GPU renders to is not armed. [nvn] tex_write_watch = false: off.
+// uploaded again before their next use (and armed again). Drawing into a texture does not arm it: the next upload of what the CPU wrote does,
+// and for one that is read once per present the drawing itself. [nvn] tex_write_watch = false: off.
 mem::ww::Region* g_tex_ww = nullptr;
 bool g_tex_ww_tried = false;
+bool g_sync_watch_for_test = false;
 std::vector<uint64_t> g_tex_ww_pages;
 
 mem::ww::Region* tex_ww() {
@@ -1851,15 +1918,17 @@ mem::ww::Region* tex_ww() {
     return g_tex_ww;
 }
 
-bool tex_ww_wanted(const Texture& t, const TexGpu& g) { return t.cpu_coherent && t.mem && t.storage_size && !g.gpu_written && tex_ww(); }
+// The caller is taking ownership for a CPU upload or explicitly restoring the watch. The previous
+// contents may still be marked GPU-written until the new upload succeeds.
+bool tex_ww_wanted(const Texture& t) { return t.cpu_coherent && t.mem && t.storage_size && tex_ww(); }
 
-void tex_ww_arm(const Texture& t, const TexGpu& g) {
-    if (!tex_ww_wanted(t, g)) return;
+bool tex_ww_arm(const Texture& t) {
+    if (!tex_ww_wanted(t)) return false;
     mem::ww::Region* r = tex_ww();
     const uint64_t a = reinterpret_cast<uint64_t>(t.mem), base = mem::ww::region_base(r);
-    if (a < base) return;
+    if (a < base) return false;
     const uint64_t first = (a - base) >> 12, last = (a + t.storage_size - 1 - base) >> 12;
-    mem::ww::arm(r, first, last - first + 1);   // false: a page it cannot protect (another view, a file read in progress): not watched
+    return mem::ww::arm(r, first, last - first + 1);   // false: a page it cannot protect (another view, a file read in progress): not watched
 }
 
 // ---- arming off the render thread ([nvn] tex_ww_async, default on) ---------------------------------------------------------------
@@ -1889,7 +1958,7 @@ const bool g_arm_hitch_registered =
 
 bool tex_ww_async_on() {
     static const bool on = nxrt::config_get_bool("nvn", "tex_ww_async", true);
-    return on;
+    return on && !g_sync_watch_for_test;
 }
 
 void arm_worker() {
@@ -1928,9 +1997,9 @@ void arm_worker() {
 }
 
 // Render thread, after the storage was read for an upload of content `hash` (have_hash false: unknown). Arms the pages on the worker.
-void tex_ww_arm_later(Texture* t, const TexGpu& g, bool have_hash, uint64_t hash) {
-    if (!tex_ww_wanted(*t, g)) return;
-    if (!have_hash) { tex_ww_arm(*t, g); return; }      // nothing to compare with after the arm (storage not readable): as before
+void tex_ww_arm_later(Texture* t, bool have_hash, uint64_t hash) {
+    if (!tex_ww_wanted(*t)) return;
+    if (!have_hash) { tex_ww_arm(*t); return; }      // nothing to compare with after the arm (storage not readable): as before
     mem::ww::Region* r = tex_ww();
     const uint64_t a = reinterpret_cast<uint64_t>(t->mem), base = mem::ww::region_base(r);
     if (a < base) return;
@@ -1991,6 +2060,21 @@ void sparse_bind_for_copy(Texture* t, TexGpu& g, uint32_t layer, uint32_t level)
 // ---- texture interface (gpu::*, internal.h) -----------------------------------------------------------------------------
 TexGpu* tex_gpu(Texture* t) { return tex_or_null(t); }
 
+// This test creates its heap after earlier devices have gone away. Keep its arms synchronous so the heap
+// and the watch can be released together without leaving a job that reads either of them.
+bool tex_watch_heap_for_test(bool start) {
+    if (start) {
+        if (g_tex_ww) return false;
+        g_tex_ww_tried = false;
+        g_sync_watch_for_test = tex_ww() != nullptr;
+    } else if (g_sync_watch_for_test) {
+        mem::ww::region_destroy(g_tex_ww);
+        g_tex_ww = nullptr;
+        g_tex_ww_tried = g_sync_watch_for_test = false;
+    }
+    return g_sync_watch_for_test;
+}
+
 TexGpu* tex_gpu_attachment(Texture* t) {
     if (!t || t->gpu || !active()) return tex_or_null(t);
     if (texture_registry_find_alias(t)) return tex_or_null(t);   // shares the image (and its scale) of the texture it aliases
@@ -2003,13 +2087,14 @@ float render_scale() { return render_scale_now(); }
 
 bool scale_in_use() { return dynhost::g_ever || render_scale_now() != 1.0f; }
 
+void scale_used() { dynhost::g_ever = true; }
+
 bool tex_dyn_scene(Texture* t) { return dynres_host_on() && t && t->gpu && !t->gpu->failed && t->gpu->dyn_class == 1; }
 
 bool dynres_host_on() {
     // from the first dynres_enable on (at start with [nvn] dynres, or when the game module turns it on from the menu after its render size
     // is cut): before that, players with dynamic resolution off run none of this
-    static const bool cfg = nxrt::config_get_bool("nvn", "dynres_host", true);
-    return cfg && dynhost::g_live.load(std::memory_order_relaxed);
+    return dynhost::g_live.load(std::memory_order_relaxed);
 }
 
 // [nvn] dynres_host: images for the neighbouring scales are made ahead, a few per present, and the image a step leaves is kept, so a
@@ -2229,17 +2314,23 @@ void dynres_host_prepare() {
     }
 }
 
-void dynres_enable(void (*apply)(float scale)) {
-    if (!apply || dynres::g_apply.exchange(apply)) return;
+static void dynres_host_start() {
     dynhost::g_live.store(true, std::memory_order_relaxed);
-    if (dynres_host_on()) {
-        gfx::tuning().dynres_host_scale.store(1.0f, std::memory_order_relaxed);   // the upscaler: host dynres at full size
-        gfx::tuning().dynres_host_one_mode.store(true, std::memory_order_relaxed);
+    gfx::tuning().dynres_host_scale.store(1.0f, std::memory_order_relaxed);   // the upscaler: host dynres at full size
+    gfx::tuning().dynres_host_one_mode.store(dynres::g_on.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+void dynres_enable(void (*apply)(float scale), bool host) {
+    if (!apply) return;
+    if (dynres::g_apply.exchange(apply)) {
+        // It ran with the game's rebuilds for the Native renderer, which turned out not to start. The other direction does not happen in a session.
+        if (host && !dynres_host_on()) dynhost::g_next.store(true, std::memory_order_release);
+        return;
     }
+    if (host) dynres_host_start();
     NXLOG_I(kTag, "[dynres] on: target %.0f fps, lowest scale %.2f, least gain per step %.1f%%, steps of %.0f%%%s", dynres::target(),
             static_cast<double>(dynres::floor_scale()), dynres::min_gain(), static_cast<double>(dynres::kStep) * 100.0,
             dynres_host_on() ? "; the host scales the scene's targets with images for the neighbouring scales made ahead, DLSS keeps one mode"
-                             : "; [nvn] dynres_host off: the game rebuilds its targets at each step");
+                             : "; the game rebuilds its targets at each step (host scaling only works with the Game renderer)");
 }
 void dynres_on(bool on) {
     if (dynres::g_on.exchange(on) != on) NXLOG_I(kTag, "[dynres] %s (the menu)", on ? "on" : "off");
@@ -2250,11 +2341,32 @@ void dynres_set(double target_fps, double min_scale, double min_gain_pct) {
     if (min_scale > 0.0) dynres::g_min_x100.store(static_cast<int>(std::lround(min_scale * 100.0)));
     if (min_gain_pct >= 0.0) dynres::g_gain_x10.store(static_cast<int>(std::lround(min_gain_pct * 10.0)));
 }
+void dynres_reset_for_test() {
+    dynres::g_apply.store(nullptr);
+    dynres::g_on.store(true);
+    dynres::g_cur = 1.0f;
+    dynres::g_cur_x100.store(100);
+    dynres::g_ctl = dynres::Ctl();
+    dynhost::g_live.store(false);
+    dynhost::g_next.store(false);
+    gfx::tuning().dynres_host_scale.store(0.0f);
+    gfx::tuning().dynres_host_one_mode.store(false);
+}
 int dynres_scale_percent() { return dynres::active() ? dynres::g_cur_x100.load(std::memory_order_relaxed) : 0; }
 
 // Render thread, at the start of a submission (no pass open): counts presented frames into half-second windows for the controller.
 void dynres_tick(uint64_t presents) {
     resid_tick();      // the residency clock, once per submission
+    if (dynhost::g_next.load(std::memory_order_relaxed) && dynhost::g_next.exchange(false, std::memory_order_acquire)) {
+        if (dynres::g_cur != 1.0f) dynres::apply(1.0f);   // still the game's way: its targets get their size back
+        dynres::g_cur = 1.0f;
+        dynres::g_cur_x100.store(100, std::memory_order_relaxed);
+        dynres::g_ctl = dynres::Ctl();
+        dynres_host_start();
+        NXLOG_I(kTag, "[dynres] the host scales the scene's targets from now on, instead of rebuilds by the game");
+    }
+    // Also when the menu's switch and the line above came at the same time.
+    if (dynres_host_on()) gfx::tuning().dynres_host_one_mode.store(dynres::g_on.load(std::memory_order_relaxed), std::memory_order_relaxed);
     if (!dynres::active()) {
         // switched off in the menu: the configured render size comes back, and the controller starts afresh when it is switched on again
         if (auto fn = dynres::g_apply.load(std::memory_order_relaxed); fn && dynres::g_cur != 1.0f) {
@@ -2400,7 +2512,7 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why, bool for_good)
     g->img = ni;
     g->image_id = next_image_id();
     g->base = s.base;
-    g->layout = nl;
+    track_layout(*g, nl, true);
     g->scale = to;
     if (to == 1.0f && for_good) g->scale_blocked = true;
     pool_texture_remade(t);
@@ -2503,8 +2615,9 @@ uint64_t tex_demote(Texture* t, TexGpu* g, Frame& f) {
     g->base = ns.base;
     g->levels = ns.levels;
     g->drop += k;
-    g->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    track_layout(*g, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
     move_layout(f, *g, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    note_filled(*g, g->zeroed);
     const uint64_t before = g->est_bytes;
     g->est_bytes = std::max<uint64_t>(before >> (2 * k), 1);
     g->est_native_bytes >>= 2 * k;
@@ -2572,8 +2685,9 @@ uint64_t tex_move(Texture* t, TexGpu* g, Frame& f) {
         device().destroy_image(old);
     });
     g->img = ni;
-    g->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    track_layout(*g, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
     move_layout(f, *g, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    note_filled(*g, g->zeroed);
     pool_texture_remade(t);
     return std::max<uint64_t>(g->est_bytes, 1);
 }
@@ -2671,7 +2785,7 @@ bool tex_remake_from_bc5(Texture* t, TexGpu* g) {
     g->usage = usage;
     g->create_flags = flags;
     g->mutable_fmt = srgb_partner(chosen) != VK_FORMAT_UNDEFINED || bit_alias_class(chosen);
-    g->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    track_layout(*g, VK_IMAGE_LAYOUT_UNDEFINED, true);
     g->uploaded = false;
     g->gpu_written = false;
     const bool bc8 = chosen >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && chosen <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
@@ -2787,8 +2901,9 @@ static bool tex_move_at(Texture* t, TexGpu* g, Frame& f, VmaAllocation dst, std:
     g->last_view = VK_NULL_HANDLE;
     g->last_key = {};
     g->img.image = ni;
-    g->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    track_layout(*g, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
     move_layout(f, *g, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    note_filled(*g, g->zeroed);
     pool_texture_remade(t);
     return true;
 }
@@ -2975,7 +3090,7 @@ const bool g_load_uploads_hitch = (nxrt::hitch_add_counter("load_uploads", []() 
 
 void tex_load_uploads(Frame& f) {
     static const int64_t budget_ms = std::clamp<int64_t>(nxrt::config_get_int("nvn", "load_uploads_ms", 16), 0, 1000);
-    if (budget_ms <= 0 || !nxrt::frame_limiter_unpaced()) return;
+    if (budget_ms <= 0 || !nxrt::frame_limiter_unpaced() || tex_refill_slowly()) return;
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
     std::unordered_set<const Texture*> reg;
     // keep: the game thread loading the next scene re-registers pool slots meanwhile and could free a texture of reg under this loop
@@ -3263,7 +3378,36 @@ void tex_residency_restore(Frame& f) {
     }
 }
 
+// The next read belongs to the shared image, whichever handle is sampled. Entries live only on the render thread
+// and tex_destroy removes them before freeing the image. The address is a registry key and is never dereferenced.
+struct StreamRead { TexGpu* image; const void* storage; };
+static std::vector<StreamRead> g_stream_reads;
+
+static bool stream_notice(TexGpu& image, const void* storage, bool due, bool arm = false) {
+    bool armed = false;
+    const auto notify = [&](Texture* t) {
+        t->cpu_dirty.store(due);
+        if (due) pool_note_cpu_write(t);
+        if (arm && t->cpu_coherent) {
+            armed = tex_ww_arm(*t);
+            arm = false;
+        }
+    };
+    for (const auto& t : texture_registry_image_users(storage, &image)) notify(t.get());
+    for (const auto& b : image.borrowers) if (b->gpu == &image) notify(b.get());
+    return armed;
+}
+
 void tex_poll_cpu_writes() {
+    if (!g_stream_reads.empty()) {
+        const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+        std::erase_if(g_stream_reads, [now](const StreamRead& r) {
+            if (!r.image->streamed) return true;
+            if (r.image->streamed_at == now) return false;
+            stream_notice(*r.image, r.storage, true);
+            return true;
+        });
+    }
     if (!g_tex_ww) return;
     // [nvn] tex_poll_scan_all (default false): the whole heap's written bitmap is scanned only when a watched page was written since the
     // last poll (take_written_if_any); true scans it at every submission as before, for the A/B.
@@ -3529,29 +3673,58 @@ void tex_ensure_current(Texture* t, Frame& f) {
         g->uploaded = true;
         return;
     }
-    if (t->cpu_no_access && !t->cpu_dirty.load()) {   // in a pool the CPU cannot access and never written through the runtime: no bytes to upload
+    // In a pool the CPU cannot access and never written through the runtime: no bytes to upload, except again those that a dropped submission uploaded.
+    if (t->cpu_no_access && !t->cpu_dirty.load() && !(g->refill && g->filled_in && !g->zeroed)) {
         if (!g->uploaded && !g->gpu_written) fill_zero(f, *g);
         g->uploaded = true;
         return;
     }
     // A coherent texture the CPU rewrites every frame (Pokopia: three 1024x1024 RGBA8 textures in turn) cost one write-watch fault per 4 KiB
     // page per rewrite (~3500 a second on the main thread, inside the game's writes) because each upload armed its pages again. Once its CPU
-    // uploads come kStreamGap presents apart or closer kStreamAfter times in a row, and the GPU untile path takes it, it is "streamed": never
-    // armed again, and read from the pool once per present at its first use (a compute untile; the bytes the CPU wrote that frame, as a
+    // uploads come kStreamGap presents apart or closer kStreamAfter times in a row, and the GPU untile path takes it, it is "streamed": briefly
+    // leave the write watch off and read from the pool once per present at its first use (a compute untile; the bytes the CPU wrote that frame, as a
     // console GPU sampling the memory would see them). [nvn] tex_stream = false: off.
     constexpr uint32_t kStreamGap = 4, kStreamAfter = 8;   // gap 4: Pokopia rewrites its three in turn (every third present each)
     static const bool stream_on = nxrt::config_get_bool("nvn", "tex_stream", true);
     const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
     if (g->streamed) {
         if (g->streamed_at == now && g->uploaded) return;
-        t->cpu_dirty.exchange(false);
-        if (gpu_untile(t, *g, f)) {
-            g->uploaded = true;
-            g->gpu_written = false;
+        // Compare only at the end of an interval. A moving image need not pay for another round of page faults.
+        // If the GPU took over while the watch was unavailable, keep its picture until the storage actually changes.
+        constexpr uint32_t kWatchAgain = 300;
+        const bool compare = g->gpu_written || now - g->cpu_upload_at >= kWatchAgain;
+        bool changed = false;
+        if (compare) {
+            // When preserving a GPU write, protect the storage before comparing it so a write between the
+            // comparison and the arm cannot be lost. CPU-owned images always get one last read after the arm.
+            const bool watched = g->gpu_written && stream_notice(*g, t->mem, false, true);
+            uint64_t hash = 0;
+            const bool valid = texprep::hash_storage(*t, hash);
+            changed = valid && g->stream_hash_valid && hash != g->stream_hash;
+            g->cpu_upload_at = now;
+            const bool stable = valid && g->stream_hash_valid && !changed;
+            g->stream_hash_valid = valid;
+            g->stream_hash = hash;
+            if (watched || (!g->gpu_written && stream_notice(*g, t->mem, false, stable))) {
+                g->streamed = false;
+                g->cpu_streak = 0;
+            }
+        } else {
+            stream_notice(*g, t->mem, false);
+        }
+        const bool keep_gpu = g->gpu_written && !changed;
+        if (keep_gpu || gpu_untile(t, *g, f)) {
+            if (!keep_gpu) {
+                ++g->write_gen;
+                g->uploaded = true;
+                g->gpu_written = false;
+            }
             g->streamed_at = now;
+            if (g->streamed) g_stream_reads.push_back({g, t->mem});
             return;
         }
-        g->streamed = false;                     // the untile path no longer takes it: back to write-watched uploads below
+        g->streamed = false;
+        g->cpu_streak = 0;
         t->cpu_dirty.store(true);
     }
     const bool dirty = t->cpu_dirty.load();
@@ -3563,10 +3736,19 @@ void tex_ensure_current(Texture* t, Frame& f) {
         if (g->cpu_streak >= kStreamAfter && g->untiled) {
             g->streamed = true;
             g->streamed_at = now;
-            NXLOG_I(kTag, "texture %u (%ux%u, %llu KiB): rewritten by the CPU every frame: read once per present, no longer write-watched", t->id,
-                    g->base.width, g->base.height, static_cast<unsigned long long>(t->storage_size >> 10));
+            g->stream_hash_valid = texprep::hash_storage(*t, g->stream_hash);
+            if (!std::exchange(g->stream_logged, true))
+                NXLOG_I(kTag, "texture %u (%ux%u, %llu KiB): rewritten by the CPU every frame: read once per present until the write watch resumes", t->id,
+                        g->base.width, g->base.height, static_cast<unsigned long long>(t->storage_size >> 10));
+            stream_notice(*g, t->mem, false);
             t->cpu_dirty.exchange(false);
-            if (gpu_untile(t, *g, f)) { g->uploaded = true; g->gpu_written = false; return; }
+            if (gpu_untile(t, *g, f)) {
+                ++g->write_gen;
+                g->uploaded = true;
+                g->gpu_written = false;
+                g_stream_reads.push_back({g, t->mem});
+                return;
+            }
             g->streamed = false;
             t->cpu_dirty.store(true);
         }
@@ -3574,6 +3756,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
     if (g->gpu_written && !dirty) return;        // the GPU rendered it and the CPU did not write since
     if (g->sparse) {                             // a sparse-residency image: the dirty tiles only
         t->cpu_dirty.exchange(false);
+        ++g->write_gen;
         sparse_update(t, *g, f);
         return;
     }
@@ -3584,15 +3767,16 @@ void tex_ensure_current(Texture* t, Frame& f) {
     // A float16 render target of the HDR scene, or a scaled one: the NVN bytes in memory do not fit the image. It starts cleared.
     if (g->promoted || g->scale != 1.0f) {
         t->cpu_dirty.exchange(false);
-        if (!g->uploaded) fill_zero(f, *g);
+        if (!g->uploaded && !g->gpu_written) fill_zero(f, *g);
         g->uploaded = true;
         return;
     }
     t->cpu_dirty.exchange(false);
+    const uint32_t read_gen = t->prep_gen.load(std::memory_order_acquire);
     // before the storage is read: a write from now on makes it dirty again. Off the render thread (tex_ww_arm_later): the content hash of what
     // the upload reads is taken here instead, and the worker compares it after arming.
-    const bool arm_later = tex_ww_async_on() && tex_ww_wanted(*t, *g);
-    if (!arm_later) tex_ww_arm(*t, *g);
+    const bool arm_later = tex_ww_async_on() && tex_ww_wanted(*t);
+    if (!arm_later) tex_ww_arm(*t);
     uint64_t content_hash = 0;
     bool have_hash = false;
     if (g->gpu_written) {
@@ -3606,7 +3790,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
         have_hash = texprep::hash_storage(*t, content_hash);
     if (gpu_untile(t, *g, f, false)) {
         g_rt_gpu_untiles.fetch_add(1, std::memory_order_relaxed);
-        if (arm_later) tex_ww_arm_later(t, *g, have_hash, content_hash);
+        if (arm_later) tex_ww_arm_later(t, have_hash, content_hash);
         g->untiled = true;
         ft::mark("tex.untile", t->id);
         be::tx_mark("tx.use", t);
@@ -3725,8 +3909,9 @@ void tex_ensure_current(Texture* t, Frame& f) {
         staged = gfx::Buffer{};
         if (r == AstcGpu::Done || (r == AstcGpu::Deferred && g->uploaded)) {
             be::tx_mark("tx.use", t);
-            if (arm_later) tex_ww_arm_later(t, *g, have_hash, content_hash);
+            if (arm_later) tex_ww_arm_later(t, have_hash, content_hash);
             if (r == AstcGpu::Done) {
+                note_filled(*g);                 // all its parts are in f
                 g->uploaded = true;
                 g->gpu_written = false;
                 texprep::note_uploaded(t);
@@ -3770,7 +3955,8 @@ void tex_ensure_current(Texture* t, Frame& f) {
         NXLOG_E(kTag, "texture %u: not uploaded (%s): the image is cleared", t->id,
                 !ok ? prep.error.c_str() : "the image format differs from the storage format or the image cannot be written");
         if (staged) device().destroy_buffer(staged);
-        if (arm_later) tex_ww_arm_later(t, *g, have_hash, content_hash);   // as the synchronous arm: a later write tries again
+        if (arm_later) tex_ww_arm_later(t, have_hash, content_hash);   // as the synchronous arm: a later write tries again
+        ++g->write_gen;
         fill_zero(f, *g);
         g->uploaded = true;
         g->gpu_written = false;
@@ -3815,11 +4001,11 @@ void tex_ensure_current(Texture* t, Frame& f) {
         regions.push_back(r);
     }
     copy_regions_to_image(f, *g, st.buffer, regions);
-    if (arm_later) tex_ww_arm_later(t, *g, have_hash, content_hash);
+    if (arm_later) tex_ww_arm_later(t, have_hash, content_hash);
     g->uploaded = true;
     g->gpu_written = false;
     texprep::note_uploaded(t);
-    if (prep.provisional && !gpu_queued) texprep::provisional_uploaded(t);   // (queued for the GPU transcode: no background job is needed)
+    if (prep.provisional && !gpu_queued) texprep::provisional_uploaded(t, read_gen);
     else if (!prep.provisional) texprep::final_uploaded(t);
     ++g->write_gen;
     counters().texture_uploads.fetch_add(1);
@@ -3840,12 +4026,95 @@ bool tex_copy_buffer_regions(Texture* t, Frame& f, VkBuffer buf, const std::vect
             static_cast<uint32_t>(r.imageOffset.z) + r.imageExtent.depth > std::max(1u, e.depth))
             return false;
     }
-    copy_regions_to_image(f, *g, buf, regions);
+    copy_regions_to_image(f, *g, buf, regions, false);
+    ++g->landed;
     return true;
 }
 
 const void* tex_gpu_identity(Texture* t) { return t && t->gpu && !t->gpu->failed ? t->gpu : nullptr; }
 uint64_t tex_gpu_image_id(Texture* t) { return t && t->gpu && !t->gpu->failed && t->gpu->img.image ? t->gpu->image_id : 0; }
+
+// What the commands that never run brought into images from memory is brought in again at the next use. What they drew there after that never came
+// either. An image that they were the first to draw into is taken as it was before them (a sparse one is filled again), and one that earlier commands
+// drew into is left as it is: memory does not have that. Not marked as written by the CPU, because another texture over the same image would keep
+// the mark and put memory over what is drawn later: without a layout every texture over it is looked at again.
+// A submission is often dropped for want of memory. After two of them close together every upload that can wait gets the short time only, for a while.
+constexpr uint32_t kDropsInARow = 4, kCarefulPresents = 60;   // presents
+static uint32_t g_dropped_at = 0, g_careful_until = 0;        // the present of the last drop + 1 (0: none), and until when. Render thread
+static void fill_again() noexcept try {
+    const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+    if (g_dropped_at && now - (g_dropped_at - 1) <= kDropsInARow) g_careful_until = now + kCarefulPresents;
+    g_dropped_at = now + 1;
+    uint32_t n = 0;
+    std::vector<Ref<Texture>> all = texture_registry_all();
+    size_t undrawn = 0;                                      // the first ones of `all`: put in front there, as this may run without memory
+    for (size_t i = 0; i < all.size(); ++i) {
+        Texture* t = all[i].get();
+        TexGpu* g = t->gpu;
+        if (!g || g->failed) continue;
+        const bool drawn = g->gpu_written && g->drawn_in == g_layouts_in;
+        if (!g->refill) {                                    // refill: another texture over it was here before
+            if (g->gpu_written ? !drawn : g->filled_in != g_layouts_in) continue;
+        }
+        if (drawn && !g->refill && !g->sparse && g->filled_in != g_layouts_in && (!g->filled_in || g->layout != VK_IMAGE_LAYOUT_UNDEFINED)) {
+            std::swap(all[undrawn++], all[i]);               // as it was before they drew into it: with what earlier commands filled it with, or never used
+            continue;
+        }
+        ++n;
+        g->uploaded = g->untiled = g->gpu_written = false;
+        g->refill = true;
+        g->image_id = next_image_id();                       // parts of it that are still queued for the GPU's transcoder are not enough
+        t->prep_prov.store(0, std::memory_order_release);    // and its stand-in is gone, if it had one: it may have one again
+        if (g->sparse) {
+            std::lock_guard<std::mutex> lk(t->sparse_mu);
+            t->sparse_all = true;
+            t->cpu_dirty.store(true);
+        } else {
+            if (g->layout != VK_IMAGE_LAYOUT_UNDEFINED) g->had = true;
+            g->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        }
+        pool_note_cpu_write(t);
+        for (const Ref<Texture>& b : g->borrowers) {
+            b->prep_prov.store(0, std::memory_order_release);
+            pool_note_cpu_write(b.get());
+        }
+    }
+    for (size_t i = 0; i < undrawn; ++i) {
+        Texture* t = all[i].get();
+        TexGpu* g = t->gpu;
+        g->gpu_written = false;
+        if (!g->filled_in) g->uploaded = false;              // a use after the drawing took it for filled
+        if (g->was_dirty == t) t->cpu_dirty.store(true);
+        pool_note_cpu_write(t);
+        for (const Ref<Texture>& b : g->borrowers) {
+            if (g->was_dirty == b.get()) b->cpu_dirty.store(true);
+            pool_note_cpu_write(b.get());
+        }
+    }
+    // The dropped commands had their views in the pools' descriptor sets already. An image that had nothing before them is not read until it is filled:
+    // that can wait for its turn. One that had content still has it, also when the commands that were to fill it again are dropped too.
+    pool_textures_remade([](const Texture* t) {
+        const TexGpu* g = t->gpu;
+        return g && !g->failed && !g->had && g->layout_in == g_layouts_in && g->layout_before == VK_IMAGE_LAYOUT_UNDEFINED;
+    });
+    if (n) NXLOG_W(kTag, "%u textures of a dropped submission are uploaded again", n);
+} catch (const std::exception& e) {
+    NXLOG_E(kTag, "textures of a dropped submission may stay without their content: %s", e.what());
+}
+
+void tex_settle_layouts(bool dropped) noexcept {
+    if (dropped) {
+        {
+            std::lock_guard<std::mutex> lk(g_live_mu);
+            for (TexGpu* g : g_live_set)
+                if (g->layout_in == g_layouts_in) g->layout = g->layout_before;
+        }
+        compute_memo_forget();                   // the dispatches in it never ran
+        fill_again();
+    }
+    ++g_layouts_in;
+    if (dropped) pool_look_at_all();             // one of them may be back in a layout it cannot be sampled in
+}
 
 void tex_transition(Texture* t, Frame& f, VkImageLayout layout) {
     TexGpu* g = tex_or_null(t);
@@ -3865,20 +4134,39 @@ void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level) {
 // [nvn] compute_memo (nvn_replay.cpp): every write to an image bumps its write generation, except the writes of the memoised dispatches
 // themselves (g_tex_write_quiet while one is recorded), so a memoised dispatch can tell that nothing else changed its inputs or outputs.
 bool g_tex_write_quiet = false;
+uint64_t g_memo_skipped = 0;
+uint64_t compute_memo_skipped() { return g_memo_skipped; }
+MemoCheck g_memo_check;
 void tex_note_write(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (g && !g_tex_write_quiet) ++g->write_gen;
 }
 uint64_t tex_write_gen(Texture* t) {
     const TexGpu* g = t ? t->gpu : nullptr;
-    return (g && !g->failed) ? g->write_gen : ~0ull;
+    return (g && !g->failed) ? g->write_gen + g->landed : ~0ull;   // both only grow
 }
 
 void tex_mark_gpu_written(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
     if (!g_tex_write_quiet) ++g->write_gen;
+    if (!g->gpu_written) {
+        g->drawn_in = g_layouts_in;
+        g->was_dirty = t->cpu_dirty.load(std::memory_order_relaxed) ? t : nullptr;
+    }
+    if (g->streamed) {
+        // The attachment can be a different handle from the one that was due to read CPU storage.
+        g->cpu_streak = 0;
+        g->streamed = !stream_notice(*g, t->mem, false, true);
+        if (g->streamed) {
+            g->stream_hash_valid = texprep::hash_storage(*t, g->stream_hash);
+            g->streamed_at = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+            if (std::none_of(g_stream_reads.begin(), g_stream_reads.end(), [g](const StreamRead& r) { return r.image == g; }))
+                g_stream_reads.push_back({g, t->mem});
+        }
+    }
     g->gpu_written = true;
+    g->refill = false;
     t->cpu_dirty.store(false);                   // the GPU data is the newer one until the CPU writes again
 }
 
@@ -3911,8 +4199,11 @@ uint32_t tex_layers(Texture* t) { return t->layers; }
 
 bool tex_is_depth(Texture* t) { return t->fmt && t->fmt->aspect != kAspectColor; }
 
+// Its content is to come from memory: the CPU wrote it, or the submission that brought it in was dropped.
+static bool wants_memory(const Texture* t) { return t->cpu_dirty.load(std::memory_order_relaxed) || tex_wants_refill(t); }
+
 bool tex_first_upload_deferrable(Texture* t) {
-    if (!t || !t->fmt || !(t->fmt->astc || t->fmt->bc) || !(t->mem || t->vpool) || !t->cpu_dirty.load(std::memory_order_relaxed)) return false;
+    if (!t || !t->fmt || !(t->fmt->astc || t->fmt->bc) || !(t->mem || t->vpool) || !wants_memory(t)) return false;
     const TexGpu* g = t->gpu;
     if (!g) {
         // no image yet ([nvn] pool_image_lazy): it is made when the upload's turn comes, not at the pool scan (a load-in made 3093 images in one
@@ -3930,7 +4221,7 @@ bool tex_early_upload_ok(Texture* t) {
 }
 
 bool tex_first_upload_uncompressed_deferrable(Texture* t) {
-    if (!t || !t->fmt || t->fmt->astc || t->fmt->bc || t->fmt->compressed || !t->mem || t->is_display || !t->cpu_dirty.load(std::memory_order_relaxed)) return false;
+    if (!t || !t->fmt || t->fmt->astc || t->fmt->bc || t->fmt->compressed || !t->mem || t->is_display || !wants_memory(t)) return false;
     const TexGpu* g = t->gpu;
     return g && !g->failed && !g->uploaded && !g->gpu_written && !g->depth && !g->promoted && g->scale == 1.0f;
 }
@@ -4029,6 +4320,18 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
     if (!g->last_sampled_ok) return bad_view(*t, "view format does not support sampling");
     return view_for(*g, req.type, bl, nl, bly, nly, fmt, asp, req.swizzle);
 }
+
+bool tex_has_content(const Texture* t) {
+    const TexGpu* g = t ? t->gpu : nullptr;
+    return g && !g->failed && (g->uploaded || g->gpu_written);
+}
+
+bool tex_wants_refill(const Texture* t) {
+    const TexGpu* g = t ? t->gpu : nullptr;
+    return g && !g->failed && g->refill;
+}
+
+bool tex_refill_slowly() { return static_cast<int32_t>(g_careful_until - static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed))) > 0; }
 
 uint64_t tex_view_gen(Texture* t) {
     const TexGpu* g = t ? t->gpu : nullptr;
@@ -4245,6 +4548,26 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
     return v;
 }
 
+// What was to come into the image of t goes with t: the others over it bring that in themselves.
+static void left_to_the_others(const Texture& t, TexGpu& g) {
+    g.vouched = 0;
+    for (const Ref<Texture>& u : texture_registry_image_users(t.mem, &g)) {
+        u->cpu_dirty.store(true);
+        pool_note_cpu_write(u.get());
+    }
+}
+
+void tex_transcode_given_up(Texture* t, uint64_t image) {
+    if (!t || !t->destroyed.load()) return;
+    const Ref<Texture> other = texture_registry_find_alias(t);
+    TexGpu* g = other ? other->gpu : nullptr;
+    if (!g || g->image_id != image || g->gpu_written) return;
+    static int logged = 0;
+    if (logged++ < 20) NXLOG_I(kTag, "texture %u was finalized before its turn on the GPU: texture %u over the same image brings the content in", t->id, other->id);
+    if (t->gpu == g) t->cpu_dirty.store(true);           // its release is still to come: it must not vouch for the others then
+    left_to_the_others(*t, *g);
+}
+
 static std::atomic<uint64_t> g_borrows_ended{0};   // finalized textures whose borrowed image went with its last owner (tex_release)
 
 void tex_release(Texture* t) {
@@ -4254,7 +4577,17 @@ void tex_release(Texture* t) {
     t->gpu = nullptr;
     pool_texture_remade(t);
     destroy_texture_gpu(img);
-    if (--img->owners > 0) return;
+    if (--img->owners > 0) {
+        int n = 0;
+        if (has_standin(*t) && !img->gpu_written) {      // its real content goes with it: the others bring that in themselves
+            left_to_the_others(*t, *img);
+        } else if (has_read(*t, *img) && !read_by_a_user(t->mem, *img, n)) {   // the last one that had: one of the others keeps it, until the next write
+            const auto users = texture_registry_image_users(t->mem, img);
+            img->vouched = users.empty() ? 0 : users.front()->id;
+            if (img->vouched) img->vouched_gen = users.front()->prep_gen.load();
+        }
+        return;
+    }
     // No live texture holds the image any more. A finalized one still drawn through it (a pool entry the game has not registered again)
     // lets go too, or the image would stay for as long as that entry does: in fefw-recomp #174 sets of 8192 x 8192 shadow maps piled up
     // until video memory ran out. Its entry then reads the dummy, or the image of the next live texture on the storage.
@@ -4278,6 +4611,7 @@ void tex_destroy(TexGpu* g) {
         std::lock_guard<std::mutex> lk(g_live_mu);
         if (!g_live_set.erase(g)) return;   // already destroyed by tex_shutdown
     }
+    if (!g_stream_reads.empty()) std::erase_if(g_stream_reads, [g](const StreamRead& r) { return r.image == g; });
     g_gauge_textures_live.sub(1);
     for (const Ref<Texture>& b : g->borrowers)
         if (b->gpu == g) b->gpu = nullptr;   // still listed only at shutdown
@@ -4413,6 +4747,15 @@ TexStats tex_stats() {
 // Frees every cached object this module made (samplers, dummy views and images). Render thread, device idle, no texture alive:
 // called by the tests before shutdown_for_test (the back end's teardown does not call it yet).
 void tex_shutdown() {
+    g_stream_reads.clear();
+    g_dropped_at = g_careful_until = 0;   // the presents are counted from 0 again
+    for (auto& entry : g_untile.ring) if (entry.scratch) device().destroy_buffer(entry.scratch);
+    if (g_untile.pool) vkDestroyDescriptorPool(vkdev(), g_untile.pool, nullptr);
+    if (g_untile.pipe) vkDestroyPipeline(vkdev(), g_untile.pipe, nullptr);
+    if (g_untile.layout) vkDestroyPipelineLayout(vkdev(), g_untile.layout, nullptr);
+    if (g_untile.set_layout) vkDestroyDescriptorSetLayout(vkdev(), g_untile.set_layout, nullptr);
+    g_untile = {};
+    g_untile_scratch_bytes.store(0, std::memory_order_relaxed);
     texup::shutdown();                // the cache upgrade threads stop (their work is dropped, never half written)
     texprep::release_staging();       // upload buffers of finished background results belong to the device that is going away
     astc_gpu_shutdown();              // [gfx] astc_gpu: its pipelines, scratch buffer and queued textures
@@ -4578,6 +4921,33 @@ int snapshot_record(Texture* t, Frame& fr) {
     g_snaps.push_back(std::move(s));
     g_gauge_texture_snapshots.add(1);
     return static_cast<int>(g_snaps.size()) - 1;
+}
+
+uint64_t tex_copy_out(Texture* t, uint32_t level, uint32_t layer, uint32_t layers, Frame& fr, gfx::Buffer* to) {
+    TexGpu* g = t ? t->gpu : nullptr;
+    VkImageAspectFlags aspect = 0;
+    const uint64_t bpp = g && !g->failed && g->layout != VK_IMAGE_LAYOUT_UNDEFINED && g->type != VK_IMAGE_TYPE_3D ? dump_bpp(g->format, &aspect) : 0;
+    if (!bpp) return 0;
+    const VkExtent3D e = level_extent(g->base, level);
+    const uint64_t size = bpp * e.width * e.height * layers;
+    if (device().create_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, to, "nvn memo check") != VK_SUCCESS) return 0;
+    const VkImageLayout prev = g->layout;
+    move_layout(fr, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy r = {};
+    r.imageSubresource = {aspect, level, layer, layers};
+    r.imageExtent = {e.width, e.height, 1};
+    vkCmdCopyImageToBuffer(fr.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to->buffer, 1, &r);
+    VkMemoryBarrier2 b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};   // the processor reads it once the submission is over
+    b.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    b.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(fr.cb, &di);
+    move_layout(fr, *g, prev);
+    return size;
 }
 
 // A block-compressed image: every level and layer, copied as blocks (for comparing what the GPU holds with trace_dump_prepared's data).

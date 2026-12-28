@@ -46,6 +46,11 @@ def main():
             write(os.path.join(gen, n, 'funcs.h'), 'funcs of ' + n)
             for u in ('c_000', 'module_%s' % n):
                 write(os.path.join(gen, n, u + '.cpp'), '%s %s' % (n, u))
+        f.SDK = os.path.join(d, 'sdk')
+        write(os.path.join(f.SDK, 'fefw_rt_api.h'), 'record layout')
+        write(os.path.join(gen, 'main', 'renderer_hooks.cpp'), 'record')
+        every.append('main/renderer_hooks.cpp')
+        every.sort()
         zig = FakeZig()
 
         def build(variant='fma'):
@@ -91,7 +96,7 @@ def main():
         keys = f.lift_keys(exefs, sites)
         assert sorted(keys) == sorted(names) and len(set(keys.values())) == len(names)
         assert f.kept_objects(cache, keys, shared) == {}                 # no record yet
-        f.write_units(cache, keys, shared, objects)
+        f.write_units(cache, keys, shared, objects, 'verified')
 
         def same(a, b):
             return {n: sorted(p) for n, p in a.items()} == {n: sorted(p) for n, p in b.items()}
@@ -117,7 +122,7 @@ def main():
                 args = json.loads(cmd[-1])
                 name = args[args.index('--name') + 1]
                 lifted.append(name)
-                for u in ('c_000', 'module_%s' % name):
+                for u in ('c_000', 'module_%s' % name, 'renderer_hooks'):
                     write(os.path.join(args[2], u + '.cpp'), '%s %s with a mod' % (name, u))
                 write(os.path.join(args[2], 'funcs.h'), 'funcs of ' + name)
                 return 0, ''
@@ -127,17 +132,17 @@ def main():
         assert lifted == ['main'] and os.listdir(gen2) == ['main']
         zig.compiled = []
         modded = f.compile_all(zig, gen2, cache, 2, {}, 'fma', some)
-        assert sorted(zig.compiled) == ['main/c_000.cpp', 'main/module_main.cpp']
+        assert sorted(zig.compiled) == ['main/c_000.cpp', 'main/module_main.cpp', 'main/renderer_hooks.cpp']
         assert same({n: modded[n] for n in without('main')}, {n: objects[n] for n in without('main')})
-        assert len(modded['main']) == 2 and not set(modded['main']) & set(objects['main'])
+        assert len(modded['main']) == 3 and not set(modded['main']) & set(objects['main'])
         f.prune_objects(cache, modded)
         assert all(os.path.isfile(p) for ps in modded.values() for p in ps)
-        f.write_units(cache, f.lift_keys(exefs, sites), shared, modded)
+        f.write_units(cache, f.lift_keys(exefs, sites), shared, modded, 'verified')
         assert kept() == sorted(names)                                   # the next build only links
         write(sites, 'inline 7100000000\n')                              # the mod removed: main again
         assert kept() == without('main')
         objects = build()[1]
-        f.write_units(cache, keys, shared, objects)
+        f.write_units(cache, keys, shared, objects, 'verified')
         assert kept() == sorted(names)
 
         plain = open(os.path.join(exefs, 'sdk'), encoding='utf-8').read()
@@ -175,12 +180,12 @@ def main():
         assert f.modules_to_keep(d, cache, keys, shared) == {} and not os.path.exists(units)
         del os.environ['FEFW_BUILD_ALWAYS_LIFT']
         assert f.modules_to_keep(d, cache, keys, shared) == {}
-        f.write_units(cache, keys, shared, objects)                      # a finished build records them again
+        f.write_units(cache, keys, shared, objects, 'verified')                      # a finished build records them again
         os.remove(done)                                                  # the launcher's Rebuild
         assert f.modules_to_keep(d, cache, keys, shared) == {} and not os.path.exists(units)
         write(done, '{}')                                                # paused: the launcher puts it back
         assert f.modules_to_keep(d, cache, keys, shared) == {}
-        f.write_units(cache, keys, shared, objects)
+        f.write_units(cache, keys, shared, objects, 'verified')
 
         os.remove(objects['subsdk1'][0])                                 # an object gone, another damaged: those modules
         with open(objects['rtld'][0], 'ab') as o:

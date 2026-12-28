@@ -630,6 +630,11 @@ void log_thread() {
 
 }  // namespace
 
+bool instruction_reads_through(const uint8_t* code, const uint64_t regs[16], int* base, uint64_t* address) {
+    const Operand o = decode_operand(code);
+    *base = o.base;
+    return effective_address(o, regs, *address);
+}
 int unmapped_base_register_for_test(const uint8_t* code) { return decode_operand(code).base; }
 void unmapped_set_eden_for_test(bool on) { g_eden.store(on, std::memory_order_relaxed); }
 bool unmapped_knows_lifted_for_test(uint64_t host_fn) {

@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "light_cube.glsl"
+// Light cubes for what is rough and for what mirrors softly: for each direction the mean of many rays around it. The rays are those of the game, so that the
+// little that so few of them leave of a pattern is the game's as well. They are worked out once (own_light_cubes.cpp).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 0, binding = 1) readonly buffer Rays { vec4 ray[]; } rays;   // around +z, and the level of u_from that it reads
+layout(set = 0, binding = 2) uniform samplerCube u_from;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2DArray u_out0;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2DArray u_out1;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2DArray u_out2;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2DArray u_out3;
+layout(push_constant) uniform Push {
+    uint first, count;    // of the rays
+    int edge, to;         // of the cube that is made, and which one it is: 0 the rough one, whose rays all count the same
+} push;
+void main() {
+    ivec3 at = ivec3(gl_GlobalInvocationID);
+    if (at.x >= push.edge || at.y >= push.edge) return;
+    vec3 d = normalize(cube_way(at, float(push.edge)));
+    vec3 across = normalize(cross(abs(d.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0), d)), up = cross(d, across);
+    vec3 sum = vec3(0.0);
+    float weights = 0.0;
+    for (uint i = push.first; i < push.first + push.count; ++i) {
+        vec4 ray = rays.ray[i];
+        float weight = push.to == 0 ? 1.0 : ray.z;
+        sum += textureLod(u_from, cube_read(across * ray.x + up * ray.y + d * ray.z), ray.w).rgb * weight;
+        weights += weight;
+    }
+    vec4 mean = vec4(small_floats(sum / weights), 1.0);
+    if (push.to == 0) imageStore(u_out0, at, mean);
+    else if (push.to == 1) imageStore(u_out1, at, mean);
+    else if (push.to == 2) imageStore(u_out2, at, mean);
+    else imageStore(u_out3, at, mean);
+}

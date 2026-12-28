@@ -7,10 +7,118 @@
 // two builds' code and checked against the same tests the files make when they install (vtable slots, strings, instruction words).
 #pragma once
 #include <cstdint>
+#include <string_view>
 
 namespace nxrt::games::ObeliskChamber {
 
+// Offsets from main for our renderer. Select once before installing hooks or starting readers.
+struct Own {
+    bool draws_water_reflections() const;
+    enum Pass : uint32_t {
+#define OC_PASS(symbol, name, old_pc, new_pc) symbol,
+#include "ObeliskChamber_graphpasses.inc"
+#undef OC_PASS
+        PassCount
+    };
+    uint32_t pass[PassCount];
+    uint32_t kEmitter;
+    uint32_t kFocalLength;
+    uint32_t kEnter;
+    uint32_t kBefore;
+    uint32_t kAfter;
+    uint32_t kLeave;
+    uint32_t kDepthListReady;
+    uint32_t kEffectFirst;
+    uint32_t kEffectSecond;
+    uint32_t kDepthReturn;
+    uint32_t kSightBody;
+    uint32_t kListReady;
+    uint32_t kCurve;
+    uint32_t kTransparentOutline;
+    uint32_t kMapMask;
+    uint32_t kMask;
+    uint32_t kOutline;
+    uint32_t kSpeeds;
+    uint32_t kPrimitiveModes;
+    uint32_t kColorBuffer;
+    uint32_t kSystemTable;
+    uint32_t kMeshTable;
+    uint32_t kViewTable;
+    uint32_t kDecalObject;
+    uint32_t kDecalCallback;
+    uint32_t kAO;
+    uint32_t kWorldAO;
+    uint32_t kCharaSetting;
+    uint32_t kCharaSceneSetting;
+    uint32_t kSilhouette;
+    uint32_t kShadowColor;
+    uint32_t kContact;
+    uint32_t kWaterReflection;
+    uint32_t kProbeTask;
+    uint32_t kDisplayUnits;
+    uint32_t kShadowCamera;
+    uint32_t kOutlineClosure;
+    uint32_t kOutlineTable;
+    uint32_t kCharaDepthClosure;
+    uint32_t kCharaDepthTable;
+    uint32_t kColorClosure;
+    uint32_t kColorTable;
+    uint32_t kTransparentClosure;
+    uint32_t kTransparentTable;
+    uint32_t kTransparentOutlineClosure;
+    uint32_t kDepthClosure;
+    uint32_t kDepthTable;
+    uint32_t kSkyNode;
+    uint32_t kBufferHolder;
+    uint32_t kForwardNode;
+    uint32_t kSpotNode;
+    uint32_t kExposureNode;
+    uint32_t kFogNode;
+    uint32_t kHeightFogNode;
+    uint32_t kSkyBlurNode;
+    uint32_t kSightClosure;
+    uint32_t kSightNode;
+    uint32_t kBloomGenerateNode;
+    uint32_t kBloomCompositeNode;
+    uint32_t kLutNode;
+    uint32_t kCapsuleClosure;
+    uint32_t kCapsuleNode;
+    uint32_t kDeferredClosure;
+    uint32_t kDeferredNode;
+    uint32_t kShadowClosure;
+    uint32_t kShadowNode;
+    uint32_t kShadowClearClosure;
+    uint32_t kShadowClearNode;
+    uint32_t kLocalShadowClosure;
+    uint32_t kLocalShadowNode;
+    uint32_t kCharaShadowClosure;
+    uint32_t kCharaShadowNode;
+    uint32_t kSelfShadowClosure;
+    uint32_t kSelfShadowNode;
+    uint32_t kCrowdTable;
+    uint32_t kGrassNear;
+    uint32_t kGrassFar;
+    uint32_t kScreenArea;
+    uint32_t kScreenAreaType;
+    uint32_t kPropsTable;
+    uint32_t kWorldSlot;
+    uint32_t kBattleSlot;
+    uint32_t kDisplayBase;
+    uint32_t kDisplayStandard;
+    uint32_t kDisplayPeak;
+    uint32_t kDisplayWhite;
+    uint32_t kGraphics;
+    uint32_t kTasks;
+    uint32_t kViewKind;
+    uint32_t kLayerNames;
+    uint32_t kClock;
+    uint32_t kManager;
+    uint32_t kStepClock;
+    uint32_t kNameLookup;             // finds a parameter of a material by its name (ObeliskChamber_own_guard.h)
+};
+
 struct BuildTable {
+    const Own* own = nullptr;
     const char* version = nullptr;    // the update, as players see it
     const char* build_id = nullptr;   // main's build ID: the first 20 bytes, upper-case hex
     struct Play {   // ObeliskChamber_play.cpp (main offsets)
@@ -281,6 +389,11 @@ extern BuildTable g_build;   // the running build's table; all zero until build_
 
 // Picks the table of the build in nxrt::game::main_build_id() and copies it into g_build. False (and g_build zero) for a build of main this
 // module has no table for.
-bool build_select();
+bool build_select(uint64_t base);
+// Existing snapshots record the depth hook PC, with no separate build ID.
+const Own* own_snapshot_table(uint64_t pc);
+// Also used by tools and tests with an explicit build. An unknown ID or base has no renderer addresses.
+const Own* own_table(std::string_view id, uint64_t base);
+inline const Own& own_addresses() { return *g_build.own; }
 
 }  // namespace nxrt::games::ObeliskChamber

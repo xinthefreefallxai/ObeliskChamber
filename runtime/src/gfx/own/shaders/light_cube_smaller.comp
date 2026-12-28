@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "light_cube.glsl"
+// A room's three smaller levels, for the filters: each texel is the mean of four of the level before, on the same face.
+layout(local_size_x = 4, local_size_y = 4) in;
+layout(set = 0, binding = 5, rgba16f) uniform readonly image2DArray u_from;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2DArray u_half;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2DArray u_quarter;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2DArray u_eighth;
+shared vec3 kept[16], again[4];
+void main() {
+    ivec3 at = ivec3(gl_GlobalInvocationID);
+    ivec2 in_group = ivec2(gl_LocalInvocationID.xy);
+    int me = in_group.y * 4 + in_group.x, mine = (in_group.y / 2) * 2 + in_group.x / 2;
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 4; ++i) sum += imageLoad(u_from, ivec3(at.xy * 2 + ivec2(i & 1, i >> 1), at.z)).rgb;
+    kept[me] = small_floats(sum * 0.25);
+    imageStore(u_half, at, vec4(kept[me], 1.0));
+    barrier();
+    if (((in_group.x | in_group.y) & 1) == 0) {
+        again[mine] = small_floats((kept[me] + kept[me + 1] + kept[me + 4] + kept[me + 5]) * 0.25);
+        imageStore(u_quarter, ivec3(at.xy / 2, at.z), vec4(again[mine], 1.0));
+    }
+    barrier();
+    if (me == 0) imageStore(u_eighth, ivec3(at.xy / 4, at.z), vec4(small_floats((again[0] + again[1] + again[2] + again[3]) * 0.25), 1.0));
+}

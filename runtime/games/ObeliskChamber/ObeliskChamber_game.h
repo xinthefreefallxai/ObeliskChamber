@@ -8,6 +8,7 @@
 // (game-build/fefw/fefw_main.cpp) calls nxrt_register_game_ObeliskChamber() before nxrt::init().
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -36,6 +37,8 @@ const game::Info& full_info();     // ObeliskChamber_game.cpp
 
 // ObeliskChamber_play.cpp
 void play_install(uint64_t base, play::GameHost* host, const play::Settings& s);
+void own_scene_install(uint64_t base);
+void own_scene_check();   // once the lifted functions have been registered
 void play_remove();
 // The game's clock against real time over the last few seconds (sampled once a second) and the frame-rate options read at start.
 struct ClockInfo {
@@ -72,6 +75,7 @@ const char* frame_group_name(int g);
 // ObeliskChamber_detail.cpp: [fefw] reflections / ambient_occlusion / crowd_detail / scenery_detail, edits of the game's graphics settings
 // files as the RomFS is set up (play mode install, before the game starts; applies at the next start)
 void detail_install();
+inline bool detail_corners = true;    // fixed at startup, also for the offline scene reader
 std::string detail_summary();      // "" when nothing is changed
 void shake_install(uint64_t base);  // [fefw] camera_shake (ObeliskChamber_shake.cpp): the camera shake hooks
 void shake_live();                  // re-read [fefw] camera_shake (Recomp Options)
@@ -79,17 +83,58 @@ void shake_remove();
 
 // ObeliskChamber_menu.cpp: the F1 menu (GamePlay::settings_menu)
 void settings_menu(play::UiHost& host, gfx::Overlay& overlay);
+void menu_remember_start(play::UiHost& host);
 
 // ObeliskChamber_res.cpp: [fefw] output / render_ratio / render / shadow_size / quality (the render configs, notes/resolution.md)
+// The render thread only requests steps. The main thread applies the latest one between game frames.
+struct DynamicScale {
+    void request(float scale) { pending.store(scale, std::memory_order_relaxed); }
+    float current() const { return active.load(std::memory_order_relaxed); }
+    bool begin_frame() {
+        if (!pending.load(std::memory_order_relaxed)) return false;
+        active.store(pending.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+        return true;
+    }
+
+private:
+    std::atomic<float> pending{0}, active{1};
+};
+// F1 and Recomp Options may both edit settings before the next frame. Preserve any forced rebuild
+// and take only the last on/off selection.
+struct ResolutionChanges {
+    enum Edit : unsigned { None = 0, Size = 1, Force = 2 };
+    void request(bool force) { pending.fetch_or(force ? Force : Size); }
+    void toggle(bool on) { enabled.store(on ? 1 : 0); }
+    Edit take_edit() {
+        if (!pending.load(std::memory_order_relaxed)) return None;
+        return pending.exchange(0) & Force ? Force : Size;
+    }
+    int take_toggle() { return enabled.load(std::memory_order_relaxed) < 0 ? -1 : enabled.exchange(-1); }
+
+private:
+    std::atomic<unsigned> pending{0};
+    std::atomic<int> enabled{-1};
+};
 void res_install(uint64_t base);
-// Settings the Recomp Options screen changes while the game runs (main thread).
+void res_dynres_install();           // after the scene hooks have been accepted or refused
+void res_keep_depth_pass();          // the scene's early depth pass runs in every render config, also in the smaller ones that leave it out. After res_install, before the game asks for its scale
+// Both menus request changes. Only res_frame writes to the game.
 void res_live_apply(bool force);     // [fefw] render_ratio, shadow_size, quality were written; force: rebuild though the size is the same
-void res_frame();                    // once per frame: the second half of a forced rebuild
+void res_frame();                    // main thread: pending dynamic steps and the second half of a forced rebuild
 bool res_dynres_live(bool on);       // [nvn] dynres; false: it cannot run (no [fefw] output)
 void play_set_rate(int fps);         // 30, 60, 120 or 240 (testing)
 void play_set_smooth(int mode);      // -1 auto, 0 off, 1 on
 // The render-target pool's allocator was given room past the pool ([fefw] rt_pool_overflow_mb): renders above half of a 2160p output fit.
 bool res_rt_pool_extended();
+bool res_host_scaling();
+void res_session_for_test(uint64_t base, bool depth_pass);   // the game's main is at base and nothing was changed in it yet. 0: there is none
+bool res_rebuild_steps();
+// Next start, including the pool limit and the host dynamic resolution cut. Zero output means the game picks a profile.
+struct RenderSize {
+    int output_w = 0, output_h = 0, render_w = 0, render_h = 0;
+    bool capped = false, mismatch = false, host = false;
+};
+RenderSize res_preview(bool extended);
 // ObeliskChamber_crowd.cpp: [fefw] npc_distance scales the hub crowd's NPC model limit, display distance and draw budget (1 = the game's own:
 // nothing installed). Installed from play_install, removed from play_remove.
 void crowd_install(uint64_t base);

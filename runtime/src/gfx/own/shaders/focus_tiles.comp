@@ -1,0 +1,31 @@
+#version 450
+// Where the focus blur has anything to do (own_focus.h): one bit for each square of 8 points of the half-size picture, and a list of those squares. All
+// others stay as they are, for the steps after this one would write there what is there already.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 0, binding = 0) buffer Marks { uint marks[]; };   // focus_soft.comp's: 1 something soft behind the focus, 2 before it. From pc.first on ours
+layout(std430, set = 0, binding = 1) buffer List { uvec4 groups; uint squares[]; } list;   // as in focus_list.glsl
+layout(push_constant) uniform Push {
+    vec2 to_soft;                                          // points of the scene in one of the half size
+    ivec2 size, soft_size;                                 // squares, and focus_soft.comp's groups
+    uint first, soft_across;                               // where ours start; of a row in memory
+    float behind, before;                                  // so many points around what is soft can change
+    uint dense;                                            // 1: all squares
+} pc;
+bool any_of(ivec2 at, float around, uint bit) {
+    ivec2 low = max(ivec2(floor(((vec2(at * 8) - around) * pc.to_soft - 1.0) / 8.0)), ivec2(0));
+    ivec2 high = min(ivec2(floor(((vec2(at * 8 + 8) + around) * pc.to_soft + 1.0) / 8.0)), pc.soft_size - 1);
+    for (int y = low.y; y <= high.y; ++y)
+        for (int x = low.x; x <= high.x; ++x)
+            if ((marks[uint(y) * pc.soft_across + uint(x)] & bit) != 0u) return true;
+    return false;
+}
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, pc.size))) return;
+    bool soft = pc.dense != 0u || any_of(at, pc.behind, 1u) || (pc.before > 0.0 && any_of(at, pc.before, 2u));
+    marks[pc.first + uint(at.y * pc.size.x + at.x)] = soft ? 1u : 0u;
+    if (!soft) return;
+    uint i = atomicAdd(list.groups.w, 1u);
+    list.squares[i] = uint(at.x) | uint(at.y) << 16;
+    atomicMax(list.groups.y, i / 64u + 1u);
+}

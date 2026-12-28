@@ -1,0 +1,28 @@
+#version 460
+// The least and the greatest depth of each 8 x 8 points of a sun map, for the way out in lighting.glsl. They are measured from a level plane:
+// flat ground then has the same value everywhere, however low the sun is. Rounded outwards into 16 bits each.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D map;
+layout(set = 0, binding = 1, r32ui) uniform writeonly uimage2DArray bounds;
+layout(push_constant) uniform Push {
+    vec2 slope;      // of the plane, for each point
+    float low, unit; // least value and step of what is stored
+    uint layer;
+};
+
+void main() {
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, uvec2(imageSize(bounds).xy)))) return;
+    vec2 edge = vec2(textureSize(map, 0)), first = 8.0 * vec2(gl_GlobalInvocationID.xy);
+    float least = 1e9, most = -1e9;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            vec2 corner = first + 2.0 * vec2(x, y) + 1.0, at = corner - 0.5 * edge;
+            vec4 d = textureGather(map, corner / edge) - dot(at, slope);
+            d -= 0.5 * (vec4(-1.0, 1.0, 1.0, -1.0) * slope.x + vec4(1.0, 1.0, -1.0, -1.0) * slope.y);
+            least = min(least, min(min(d.x, d.y), min(d.z, d.w)));
+            most = max(most, max(max(d.x, d.y), max(d.z, d.w)));
+        }
+    // One step more on each side for the rounding of the sums.
+    uvec2 v = uvec2(clamp(vec2(floor((least - low) / unit) - 1.0, ceil((most - low) / unit) + 1.0), 0.0, 65535.0));
+    imageStore(bounds, ivec3(gl_GlobalInvocationID.xy, layer), uvec4(v.x | v.y << 16));
+}

@@ -7,6 +7,7 @@
 
 #include "ObeliskChamber_build.h"
 #include "nxrt/log.h"
+#include "nxrt/own_scene.h"
 #include "play_display.h"
 #include "play_game.h"
 #include "play_types.h"
@@ -97,11 +98,13 @@ constexpr uint64_t kPresentWrapper = 0x5d170;
 // play mode's install / remove / frame: the game hooks (ObeliskChamber_play.cpp) and the button glyphs (ObeliskChamber_prompts.cpp)
 // On a build of main without a table (ObeliskChamber_build.h) only the button glyphs are installed: every other part needs the game's addresses.
 bool g_build_known = false;
+bool g_check_scene = false;
 void install_all(uint64_t base, play::GameHost* host, const play::Settings& s) {
-    g_build_known = build_select();
+    g_build_known = build_select(base);
     if (g_build_known) {
         NXLOG_I("fefw", "main is update %s (build %.8s...): its addresses are used", g_build.version, g_build.build_id);
         play_install(base, host, s);
+        g_check_scene = own::enabled() && !own::start_problem();
         mouse_install(base);
         sysmenu_install(base);
         optmenu_install(base);
@@ -109,6 +112,7 @@ void install_all(uint64_t base, play::GameHost* host, const play::Settings& s) {
         modmenu_install(base);
         achieve_install(base);
     } else {
+        own_scene_install(base);   // refuse both requests and leave host rendering off
         const std::string& id = game::main_build_id();
         NXLOG_W("fefw", "main's build %s is not one this version knows (131072, 1.2.0): the game's hooks are off", id.empty() ? "(not read)" : id.c_str());
         NXLOG_W("fefw", "unknown build: play hooks off (frame rate, frame-rate fixes, resolution, wide screen, camera, crowd, file cache, settings file and message edits)");
@@ -131,6 +135,10 @@ void remove_all() {
 void frame_all(bool, double, play::GameFrame*) {
     prompts_frame();
     if (!g_build_known) return;
+    if (g_check_scene) {
+        g_check_scene = false;
+        own_scene_check();
+    }
     mouse_frame();
     sysmenu_frame();
     optmenu_frame();

@@ -5,10 +5,14 @@
 // The call path takes no lock. The site-list scheme the lifted callouts come from is ssbu-recomp's tools/lifter/relift_sites.py (via
 // recomp nxrecomp/program.py load_sites); nothing of ssbu's code is used here.
 #include "nxrt/hooks.h"
+#include "nxrt/atomic_read.h"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -16,6 +20,10 @@
 
 namespace nxrt {
 namespace {
+
+std::optional<std::string> g_emitted_build;
+std::vector<EmittedHook> g_emitted;
+std::string g_emitted_reason = "no record";
 
 // Per-thread cache-line-aligned counter shards so hot inline sites running in parallel across
 // worker threads (e.g. fefw's cloth hooks) do not bounce a single atomic cache line across cores.
@@ -151,6 +159,40 @@ uint32_t add(HookKind kind, uint64_t addr, InlineHookFn inl, SiteHookFn site, vo
 
 }  // namespace
 
+void set_emitted_hooks(std::string_view main_build_id, std::span<const EmittedHook> sites) {
+    set_emitted_hooks(main_build_id, sites, {});
+}
+
+std::string emitted_hooks_reason() {
+    std::lock_guard<std::mutex> lk(g_write);
+    return g_emitted_reason;
+}
+
+size_t emitted_hooks_count() {
+    std::lock_guard<std::mutex> lk(g_write);
+    return g_emitted.size();
+}
+
+void set_emitted_hooks(std::string_view main_build_id, std::span<const EmittedHook> sites, std::string_view reason) {
+    std::lock_guard<std::mutex> lk(g_write);
+    g_emitted_reason = sites.empty() ? (reason.empty() ? "empty record" : reason) : std::string_view{};
+    g_emitted_build = main_build_id;
+    g_emitted.assign(sites.begin(), sites.end());
+}
+
+bool emitted_hooks_supplied() {
+    std::lock_guard<std::mutex> lk(g_write);
+    return g_emitted_build.has_value();
+}
+
+bool hook_emitted(std::string_view main_build_id, uint64_t pc, HookKind kind) {
+    std::lock_guard<std::mutex> lk(g_write);
+    if (main_build_id.size() != 40 || !g_emitted_build || main_build_id != *g_emitted_build) return false;
+    return std::any_of(g_emitted.begin(), g_emitted.end(), [=](const EmittedHook& site) {
+        return site.pc == pc && site.kind == kind;
+    });
+}
+
 uint32_t hook_add_inline(uint64_t addr, InlineHookFn fn, void* user) { return add(HookKind::Inline, addr, fn, nullptr, user); }
 uint32_t hook_add_mid(uint64_t addr, SiteHookFn fn, void* user) { return add(HookKind::Mid, addr, nullptr, fn, user); }
 uint32_t hook_add_entry(uint64_t addr, SiteHookFn fn, void* user) { return add(HookKind::Entry, addr, nullptr, fn, user); }
@@ -175,7 +217,7 @@ size_t hook_count() {
     return g_all.size();
 }
 
-size_t hook_count_at(uint64_t addr, HookKind kind) {
+NXRT_ATOMIC_TARGET size_t hook_count_at(uint64_t addr, HookKind kind) {
     const Snapshot* s = g_snap.load(std::memory_order_acquire);
     if (!s) return 0;
     const FlatSlot* sl = s->table[static_cast<int>(kind)].find(addr);
@@ -209,7 +251,7 @@ void hooks_clear() {
 
 extern "C" {
 
-void nx_site_inline(Ctx* c, uint64_t addr) {
+NXRT_ATOMIC_TARGET void nx_site_inline(Ctx* c, uint64_t addr) {
     const size_t shard = nxrt::thread_shard();
     nxrt::g_site_shards[shard].calls[0].fetch_add(1, std::memory_order_relaxed);
     const nxrt::Snapshot* s = nxrt::g_snap.load(std::memory_order_acquire);
@@ -226,7 +268,7 @@ void nx_site_inline(Ctx* c, uint64_t addr) {
     }
 }
 
-static int run_chain(Ctx* c, uint64_t addr, nxrt::HookKind kind) {
+NXRT_ATOMIC_TARGET static int run_chain(Ctx* c, uint64_t addr, nxrt::HookKind kind) {
     const int k = static_cast<int>(kind);
     const size_t shard = nxrt::thread_shard();
     nxrt::g_site_shards[shard].calls[k].fetch_add(1, std::memory_order_relaxed);

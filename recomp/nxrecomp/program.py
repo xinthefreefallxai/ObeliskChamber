@@ -147,6 +147,7 @@ class Env:
         self.plt_syms = None
         self.patches = {}
         self.sites = {k: set() for k in SITE_KINDS}
+        self.mod_sites = set()        # (kind, addr) of the sites mods add (load_sites)
         self.module_index = 0         # NxModule.index: position in the program's module list (import ids)
         self.ends = {}
         self.starts = []
@@ -326,6 +327,15 @@ class Env:
             return False
         i = bisect.bisect_right(self.plain, (hi,))
         return i > 0 and any(a < hi and b > lo for a, b in self.plain[max(0, i - 2):i])
+
+    def mod_touches(self, entry):
+        """Whether a mod patches or hooks function `entry` (a GameConfig.inline_replace one), or one whose work its native routine does
+        itself (GameConfig.native_absorbs): the native routine would pass the mod by."""
+        for f in (entry,) + tuple(self.cfg.native_absorbs.get(entry, ())):
+            end = self.extent(f)
+            if self.holds_plain(f, end) or any(f <= a < end for _, a in self.mod_sites):
+                return True
+        return False
 
     def extent(self, entry):
         if entry in self.ends:
@@ -551,9 +561,9 @@ def lift_function(env, entry, scan=False):
     if rep is not None:
         body, words = rep
         have = tuple(env.word(entry + 4 * i) for i in range(len(words)))
-        # a mod's exefs patch anywhere in the function keeps the lifted original, so the patch takes effect (the native routine
-        # would ignore it); it is reported with the mismatches below
-        if have == tuple(words) and not env.holds_plain(entry, env.extent(entry)):
+        # a mod's exefs patch or hook site anywhere in the function, or in one the native routine does the work of, keeps the lifted
+        # original, so the mod takes effect (the native routine would ignore it); it is reported with the mismatches below
+        if have == tuple(words) and not env.mod_touches(entry):
             sec = env.section_attr(entry)
             orig = ''
             if 'NX_ORIG' in body:            # the body may hand the call to the lifted original: o_<entry>, in the same unit
@@ -930,6 +940,10 @@ def _write_if_changed(path, content):
     return True
 
 
+# Windows' Python cannot wait on more than about 60 pool workers (63 handles): a PC with more hardware threads lifts with 60.
+POOL_MAX = 60
+
+
 def analyse_module(spec, log=print):
     """What lift_module (and delta.py) works out before lifting: the function list, landing pads and jump tables.
     -> (env, spec for the workers, mod_entries, containers, seeds, late); see the comments below for the last four."""
@@ -1018,7 +1032,7 @@ def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print, facts=
     known = set(starts)
     pending = list(starts)
     all_funcs, total, bad = [], 0, 0
-    pool = multiprocessing.Pool(jobs, _worker_init, (spec,)) if jobs > 1 else None
+    pool = multiprocessing.Pool(min(jobs, POOL_MAX), _worker_init, (spec,)) if jobs > 1 else None
     if pool is None:
         _worker_init(spec)
     try:
@@ -1091,7 +1105,7 @@ def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print, facts=
             spec['ends'] = {a: env.ends.get(a, env.extent(a)) for a in all_funcs}
             if pool:
                 pool.close()
-                pool = multiprocessing.Pool(jobs, _worker_init, (spec,))
+                pool = multiprocessing.Pool(min(jobs, POOL_MAX), _worker_init, (spec,))
                 mapper = pool.imap_unordered
             else:
                 _worker_init(spec)
@@ -1146,7 +1160,7 @@ def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print, facts=
     replaced = sum(1 for a in all_funcs if a in env.cfg.inline_replace) - len(mism)
     if env.cfg.inline_replace and (replaced or mism):
         log('%s: inline_replace: %d functions replaced by native routines%s' % (img.name, replaced, (
-            '; NOT replaced (instruction words differ or a mod patches the function; lifted as usual): ' + ' '.join('%x' % a for a in sorted(mism))) if mism else ''))
+            '; NOT replaced (instruction words differ, or a mod patches or hooks the function; lifted as usual): ' + ' '.join('%x' % a for a in sorted(mism))) if mism else ''))
     return {'functions': len(all_funcs), 'files': files, 'instructions': insns, 'not_translated': bad, 'opt_flag_notes': sorted(notes),
             'replace_mismatch': sorted(mism)}
 

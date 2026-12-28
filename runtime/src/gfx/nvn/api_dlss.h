@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "nvn_core.h"
+#include "nxrt/render_status.h"
 
 namespace nxrt::nvn::be {
 
@@ -82,7 +83,7 @@ struct DlssNet : Obj {
 
 // One nvnCommandBufferEvaluateDlss, held by the command list it was recorded in.
 struct DlssEval : Obj {
-    DlssEval() : Obj(Kind::None) {}
+    DlssEval() : Obj(Kind::DlssEvaluation) {}
     Ref<DlssNet> net;
     Ref<Texture> color, output, motion, depth, mask;
     TextureViewInfo color_view, output_view, motion_view, depth_view, mask_view;
@@ -105,8 +106,16 @@ std::vector<std::string> dlss_proc_names();
 
 // Render thread (api_dlss_replay.cpp): runs one recorded evaluation; dlss_replay_shutdown frees every network's GPU state (device idle).
 void dlss_replay(gpu::Frame& f, Obj* eval);
+// ... and an evaluation that is left out ([gfx] own_renderer_only): the network misses a frame, so the next one that runs begins its history anew.
+void dlss_left_out(Obj* eval);
+bool dlss_goes_on(const DlssNet& net);   // it has the last frame (tests)
 void dlss_replay_shutdown();
-// The upscaler the last evaluation ran ("taau (built-in temporal)", "FSR 3", ...), nullptr before the first. Any thread (the F1 menu).
-const char* dlss_upscaler_in_use();
+// What an evaluation would run now: [dlss] upscaler or the menu's choice, with auto resolved, and its settings. Our own renderer uses the same.
+struct DlssChoice {
+    render_status::Backend upscaler = render_status::Backend::Taau;
+    float history_weight = 12.0f, sharpness = 0.0f;
+    render_status::Backend configured = render_status::Backend::Unknown;   // before resolving Auto
+};
+DlssChoice dlss_choice();
 
 }  // namespace nxrt::nvn::be

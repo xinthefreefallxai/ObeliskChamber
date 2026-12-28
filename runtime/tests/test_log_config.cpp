@@ -371,6 +371,15 @@ NXTEST(config_root_section_and_duplicates) {
     config_clear();
 }
 
+NXTEST(config_byte_order_mark_keeps_the_first_section) {
+    nxrt::config_load_string("\xEF\xBB\xBF[fs]\nsave_dir = mine\n");
+    CHECK_EQ(nxrt::config_get_str("fs", "save_dir", "save"), std::string("mine"));
+    // the writer finds that section too, and does not add a second one
+    const std::string out = nxrt::ini_merge("\xEF\xBB\xBF[fs]\nsave_dir = mine\n", "[fs]\nsave_dir = other\n");
+    CHECK_EQ(out, std::string("\xEF\xBB\xBF[fs]\nsave_dir = other\n"));
+    nxrt::config_clear();
+}
+
 NXTEST(config_comments_and_quotes) {
     clear_env();
     config_load_string(

@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# nxrt_os_tests: the nxrt::os layer (src/os/win, src/os/posix) alone, with its own main. Part of the runtime's tests on Windows
+# (runtime/CMakeLists.txt adds this folder); on Linux, where the rest of the runtime does not build yet, a project of its own:
+#   cmake -S runtime/tests/os -B build/os-tests && cmake --build build/os-tests && ctest --test-dir build/os-tests
+cmake_minimum_required(VERSION 3.25)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(nxrt_os_tests CXX)
+    set(CMAKE_CXX_STANDARD 20)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(CMAKE_CXX_EXTENSIONS OFF)
+    if(WIN32)
+        add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)   # as runtime/CMakeLists.txt sets them
+    else()
+        add_compile_options(-Wall -Wextra)
+    endif()
+endif()
+enable_testing()
+
+set(_runtime "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+if(WIN32)
+    set(_impl win)
+else()
+    set(_impl posix)
+endif()
+file(GLOB NXRT_OS_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
+file(GLOB NXRT_OS_IMPL CONFIGURE_DEPENDS "${_runtime}/src/os/${_impl}/*.cpp")
+find_package(Threads REQUIRED)
+add_executable(nxrt_os_tests ${NXRT_OS_TEST_SOURCES} ${NXRT_OS_IMPL})
+target_include_directories(nxrt_os_tests PRIVATE "${_runtime}/tests" "${_runtime}/include")
+target_link_libraries(nxrt_os_tests PRIVATE Threads::Threads)
+
+# one CTest entry per test group, read from the NXTEST_GROUP lines as for nxrt_tests
+set(_groups "")
+foreach(src ${NXRT_OS_TEST_SOURCES})
+    file(STRINGS "${src}" lines REGEX "^NXTEST_GROUP\\(")
+    foreach(l ${lines})
+        string(REGEX REPLACE "^NXTEST_GROUP\\(([a-z0-9_]+)\\).*$" "\\1" g "${l}")
+        list(APPEND _groups ${g})
+    endforeach()
+endforeach()
+list(REMOVE_DUPLICATES _groups)
+foreach(g ${_groups})
+    add_test(NAME ${g} COMMAND nxrt_os_tests ${g} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(${g} PROPERTIES TIMEOUT 60)
+endforeach()

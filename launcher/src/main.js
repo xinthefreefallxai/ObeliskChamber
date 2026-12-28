@@ -12,7 +12,7 @@ import * as about from './pages/about.js';
 import * as trinity from './pages/trinity.js';
 import * as mods from './pages/mods.js';
 import { upd, notify, checkNow, available } from './update.js';
-import { initMenu, setKeys, setHelp, confirmBox, focusStart, resetViewFocus } from './menu.js';
+import { initMenu, setNintendoButtons, setKeys, setHelp, confirmBox, focusStart, resetViewFocus } from './menu.js';
 import { applyGameArt } from './gameart.js';
 
 /*
@@ -156,6 +156,7 @@ async function boot() {
   } catch (e) {
     toast(errText(e), 'error');
   }
+  setNintendoButtons(cfg.nintendo_buttons);
   await initLang(() => redrawForLang(), cfg.lang);
   drawShell();
   // first run: no game files chosen yet

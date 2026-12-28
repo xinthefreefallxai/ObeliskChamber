@@ -213,6 +213,40 @@ void append_bad_call(std::string& out, ::Ctx* gctx) {
     if (read_u64(obj, &vt)) append_bytes(out, "vtable", vt, 256);
 }
 
+// The processor's registers at the fault. Lifted code keeps guest registers in them for a while, so the guest registers above can be old: the
+// value that a fault went through is often only here. With [diag] minidump, whose dump has no heap, also the words at each address, and the entry of a
+// list that a load took just before: the list's address in a register or in the first word that one points to, the number in another, the entry in a third.
+void append_host_registers(std::string& out, const CONTEXT* cx) {
+    struct Reg { const char* name; uint64_t v; };
+    const Reg regs[] = {{"rax", cx->Rax}, {"rbx", cx->Rbx}, {"rcx", cx->Rcx}, {"rdx", cx->Rdx}, {"rsi", cx->Rsi}, {"rdi", cx->Rdi}, {"rbp", cx->Rbp}, {"rsp", cx->Rsp},
+                        {"r8", cx->R8}, {"r9", cx->R9}, {"r10", cx->R10}, {"r11", cx->R11}, {"r12", cx->R12}, {"r13", cx->R13}, {"r14", cx->R14}, {"r15", cx->R15}};
+    out += "host registers:\n";
+    for (int n = 0; n < 16; ++n) appendf(out, "%s%-3s %016llx%s", n % 4 ? "   " : "  ", regs[n].name, static_cast<unsigned long long>(regs[n].v), n % 4 == 3 ? "\n" : "");
+    if (!g_dump_base[0]) return;
+    constexpr uint64_t kMostEntries = 1 << 16;
+    std::vector<uint64_t> shown;
+    const auto entries = [&](const std::string& what, uint64_t list) {
+        for (const Reg& i : regs) {
+            const uint64_t at = list + 8 * i.v;
+            uint64_t entry = 0, word = 0;
+            if (i.v >= kMostEntries || std::find(shown.begin(), shown.end(), at) != shown.end() || !read_u64(at, &entry) || !entry) continue;
+            if (std::none_of(std::begin(regs), std::end(regs), [&](const Reg& r) { return r.v == entry; })) continue;
+            shown.push_back(at);
+            uint64_t from = at - 32;
+            while (from != at && !read_u64(from, &word)) from += 8;
+            append_bytes(out, (what + " + 8 * " + i.name + " - " + std::to_string(at - from)).c_str(), from, at - from + 40);
+        }
+    };
+    for (const Reg& r : regs) {
+        uint64_t list = 0;
+        if (&r == &regs[7] || r.v % 8) continue;
+        const bool readable = read_u64(r.v, &list);
+        if (readable) append_bytes(out, r.name, r.v, 64);
+        entries(r.name, r.v);
+        if (readable && list % 8 == 0) entries(std::string("[") + r.name + "]", list);
+    }
+}
+
 // Builds the whole report text for an exception raised on thread `tid`.
 std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD tid) {
     g_reports.fetch_add(1, std::memory_order_relaxed);
@@ -269,6 +303,9 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
         out += mem::describe_page(addr);
         out += mem::ww::describe_page(addr);
     }
+
+    // What our own threads have the driver do at this moment: a fault in there does not say it.
+    if (const std::string at = diag_at_text(tid); !at.empty()) out += "at work in the driver:\n" + at;
 
     // A Vulkan call that failed before the exception (gpu_diag.cpp): an out-of-memory error or a lost device can be what led here.
     out += diag_vk_failure_text();
@@ -335,6 +372,7 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
     }
     if (!any) out += " (none)";
     out += "\n";
+    append_host_registers(out, cx);
 
     // Threads of the registry.
     out += "threads:\n";

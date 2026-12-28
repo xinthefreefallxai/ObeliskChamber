@@ -23,6 +23,8 @@ bool fg_hudless_on();      // [dlss] frame_gen and [dlss] frame_gen_hudless (def
 void fg_note_eval(VkExtent2D eval_size);   // replay: this frame's evaluation fed frame generation; eval_size is the picture it produced
 // replay, before a draw into colour target t (blended: blending on target 0): true = call fg_hudless_capture now, with no pass open
 bool fg_hudless_candidate(Texture* t, bool blended);
+// replay: our own renderer's picture took the place of the scene in t. An earlier capture shows the game's. fed: its depth and motion are the frame's
+void fg_own_picture(Texture* t, VkExtent2D size, bool fed);
 void fg_hudless_capture(Frame& f, Texture* t);
 // present, after the picture is recorded: draw(src, src_extent, crop, dst) records the picture from src (a view in
 // SHADER_READ_ONLY_OPTIMAL of an image of src_extent, of which crop is shown) into dst (COLOR_ATTACHMENT_OPTIMAL, the backbuffer's size
@@ -31,5 +33,7 @@ using FgPictureDraw = std::function<void(VkImageView, VkExtent2D, const int32_t*
 // crop: the window's crop as presented (in image texels; w == 0: all)
 void fg_hudless_present(Window* w, Texture* presented, Frame& f, VkExtent2D bb, VkFormat bb_format, bool again, const int32_t crop[4],
                         const FgPictureDraw& draw);
+
+void fg_hudless_skipped();   // instead of fg_hudless_present: the frame is not shown
 
 }  // namespace nxrt::nvn::be::gpu

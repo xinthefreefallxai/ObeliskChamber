@@ -16,8 +16,9 @@ This is one of three settings documents:
 
 - **`ObeliskChamber.ini`** (in the game folder) holds most keys, under sections such as `[fefw]`, `[gfx]` and `[nvn]`.
 - **`controls.ini`** (in the run folder) holds the keys the menus write for picture and input: `[hdr]`, `[upscale]`, `[latency]`,
-  `[picture]`, `[display]`, `[fps]`, `[pad]` and the key bindings. In play, the game reads these sections from `controls.ini`, not
-  from `ObeliskChamber.ini`.
+  `[picture]`, `[display]`, `[fps]`, `[pad]` and the key bindings. Explicit HDR, upscaling, latency and picture settings in
+  `ObeliskChamber.ini` take priority at startup. Setting a `[picture]` preset or even one colour adjustment there replaces
+  the whole set of colour adjustments. Dithering and the colour-blind filter have separate overrides.
 - **Environment variables** win over both: `NXRT_` + section + `_` + key in capitals, for example `NXRT_NVN_REPLAY_THREADS=1`.
 - A key you set by hand always wins over an `auto` default. If you copied lines from a guide or an old test build, remove them when
   you no longer need them, or they keep overriding newer defaults.
@@ -68,10 +69,25 @@ The defaults handle mods made for Eden, yuzu, fefw-recomp and EmblemWeave the wa
 Being tested (off by default, for mods that behave differently here than on Eden): `[fs] mod_name_case = exact`,
 `[mods] exefs_order = case_sensitive` and `[memory] unmapped_eden = true`. CONFIG.md explains each one.
 
+## 3D Renderer and glow
+
+Choose **3D Renderer** in the launcher's **Picture** tab, **F1 > Graphics** or **Recomp Options > Graphics**. Restart the game to switch.
+
+- **Game** is the default (`[gfx] own_renderer = 0` in `ObeliskChamber.ini`). It draws glow in pixels, so the glow looks narrower at higher resolutions.
+- **Tessera** (`own_renderer = 1`) is our experimental renderer for 3D scenes on updates 131072 and 1.2.0. Menus and movies stay the same. If the game detects a problem starting Tessera, a notice and F1 explain why Game is drawing the scene. Your choice stays saved.
+- **Glow** changes live in Tessera. **Wide (Console)** (`[gfx] own_glow_width = console`, the default) keeps the console look at high resolutions. **Narrow** (`picture`) follows the size of the drawn pixels. The difference is easiest to see around bright lights at 4K.
+
+Open **F1 > Graphics > Live render state** to see which renderer drew the scene. With Tessera enabled, **F7** cycles through Game, a split view and back to Tessera. The comparison does not change your saved choice. If the picture goes black or play becomes unstable, choose **Game** in the launcher and restart.
+
+The 3D renderer is separate from the game's own HDR mode (`[hdr] mode = native`) and the audio renderer.
+
+**Reflections** works with both renderers on 1.2.0. On update 131072, Tessera uses room reflections and ignores this row when matching presets. Applying a preset still saves its reflection setting for when you switch back to Game. **Scene shading rate** is available with Game. Presets never change the renderer or glow. Until you restart, the in-game controls follow the current renderer.
+
 ## Graphics presets
 
 A preset is not a key of its own. Picking one (launcher **Picture** tab, F1 **Graphics**, or Recomp Options **Graphics**) writes
-the seven keys below. If you change one of them yourself, the menus show **Custom**.
+the seven keys below. Render scale, shadows and quality change while playing. Restart for reflections, ambient occlusion,
+crowd detail and scenery detail. The menus show **Custom** when the settings do not match a preset.
 
 | Key (`[fefw]`) | Low | Handheld | Medium (the console's settings) | High | Ultra |
 |---|---|---|---|---|---|
@@ -89,10 +105,10 @@ the seven keys below. If you change one of them yourself, the menus show **Custo
 |---|---|---|---|
 | `output` | `screen` in a new install, else `console` | The game's output size: `screen` (the display the game starts on, ultrawide too), `console` (2560x1440 docked), `720p` to `2160p`, `window`, or a `WxH` | The game is too heavy at your screen's size (pick a smaller one), or your install is from before `screen` was the default. The size sets the picture's shape, not the window |
 | `render_ratio` | `0` | Render size as a share of the output per side (0.25 to 1.0). `0` is the game's own 0.5; `handheld` renders 540 lines, at least half per side | Lower it on a slow GPU. `1.0` on a fast one: the upscaler then only anti-aliases. `0.98` looks nearly the same; with DLSS it runs DLSS's scaling mode instead of DLAA and was slightly faster at 4K (desktop, 5 runs a side) |
-| `render` | empty | A fixed render size `WxH`; wins over `render_ratio` | You want an exact size |
+| `render` | empty | A fixed size `WxH` overrides Render scale. Tessera leaves the scene to Game if the effective aspect ratio differs from the output by more than 2% | F1 > Graphics shows the next size. Use Clear beside Fixed render size to restore Render scale |
 | `shadow_size` | `0` | Shadow map size, 512 to 8192. `0` is the game's (2048 docked) | Lower it on a slow GPU or with little video memory; 4096 or 8192 are a little sharper but very heavy, so no preset uses them |
 | `quality` | `console` | `docked` keeps docked shadows and detail everywhere; `handheld` uses the console's handheld cuts | `handheld` on a slow GPU |
-| `reflections` | `full` | Screen-space reflections: `full`, `reduced` (8 rays instead of 32, a little grainier) or `off`. Next start | Slow GPUs. `off` saved about 0.15 ms of GPU a frame on a 3090 Ti, more on slower cards |
+| `reflections` | `full` | Water reflections in Game and Tessera on 1.2.0. `full` uses the place’s settings, `reduced` limits each ray to eight steps and `off` keeps the environment lighting. Update 131072 shows only environment reflections. Next start | Lower this if water scenes are slow. With Game on update 131072, `off` saved about 0.15 ms per frame on a 3090 Ti with no visible change |
 | `ambient_occlusion` | `1` | `0` turns off the game's SSAO (flatter corners). Next start | Slow GPUs |
 | `crowd_detail` | `full` | `reduced`: crowds switch to simpler models twice as soon. Next start | Busy towns on a slow CPU or GPU |
 | `scenery_detail` | `full` | `reduced`: scenery detail steps down at 60 % of the distance. Next start | Slow GPUs |
@@ -103,6 +119,8 @@ the seven keys below. If you change one of them yourself, the menus show **Custo
 | `ultrawide_map_edge` | `soft` | The world map's art on a wide output: `soft` (its edge at the screen's side band fades out) or `hard` (a hard line, as before) | You prefer the hard edge: `hard` |
 | `ultrawide_hud` | `centre` | Where the HUD goes on an output wider than 16:9: `centre` (with the menus), `edges` (the unit and terrain windows, minimaps, button guides and the title menu at the screen's sides) or `21:9` (at the sides of a 21:9 area, for 32:9 screens) | You want the HUD at the sides of an ultrawide screen, as in most PC games |
 | `rt_pool_overflow_mb` | `3072` | Room past the game's render-target pool for large outputs | Leave it. Only lower it if memory is very tight and you play at 1080p |
+
+In **Display**, **Keep 16:9** (`[display] keep_aspect` in `controls.ini`, on by default) fits the picture inside the window with bars. Turn it off to stretch the picture. Restart after changing this setting. The mouse area changes immediately, but the picture changes at the next start.
 
 Texture filtering (anisotropic filtering) is `[display] anisotropy` in `controls.ini`: `0` (the game's own), `2`, `4`, `8` or `16`. Higher makes floors and walls seen at a slant sharper for a little GPU time. It changes live in F1 (Graphics > Picture), Recomp Options (Graphics) and the launcher's Picture tab.
 
@@ -123,7 +141,7 @@ Texture filtering (anisotropic filtering) is `[display] anisotropy` in `controls
 | Key | Default | What it does | Change it if... |
 |---|---|---|---|
 | `[fefw] fps60` / `fps120` | `0` / `0` | Gameplay at 60 or 120 fps at the right game speed (`fps120` wins) | Your PC and display can hold 60 or 120 |
-| `[fefw] fps240` | `0` | Testing only, in the ini (no menu shows it): a 240 fps target, so at low resolutions the frame rate is not stopped at 120 before the CPU is | Measuring how far your CPU goes; not for normal play |
+| `[fefw] fps240` | `0` | File-only 240 fps test target. F1 and Recomp Options show it when active. Choosing a normal rate or restoring defaults clears it | Measuring how far your CPU goes; not for normal play |
 | `[fefw] frame_fixes` | `1` | At 60 and 120 fps, systems made for 30 fps keep their real speed: capes and hair, physics, cutscene camera shake, animation eases, map markers, menu timers, dialogue typing. Live in F1 | Set `0` only to compare. Without it those systems run 2x fast at 60 and 4x at 120 |
 | `[fefw] frame_fixes_skip` | empty | Groups to leave alone: `dt`, `shader`, `physics`, `cloth`, `quake`, `anim`, `map`, `ui`, `text` | You're narrowing down a problem for a report |
 | `[fefw] cloth_gravity` | `match` | How gravity and wind on capes and hair are scaled at 60 and 120 fps. `match` keeps hair and capes hanging where they hang at 30 fps. `accel` is the rule up to 0.3.1, where a high ponytail or braid stood up (#160) | Set `accel` only to compare |
@@ -131,8 +149,10 @@ Texture filtering (anisotropic filtering) is `[display] anisotropy` in `controls
 | `[fefw] portrait_smooth` | `0` | Talk portraits move every frame at 60 and 120 fps instead of in 30 Hz steps (head and body; blinks and mouth shapes are image swaps and look the same). Needs Set up after updating; read at start | You play at 60 or 120 and want smoother talk portraits |
 | `[fefw] cursor_real_time` | `1` | The map cursor keeps its speed when the game runs below its target | Leave it |
 | `[fefw] real_step` | `move` | Units walking, the map camera and other map movement keep their speed when the game runs below its target (e.g. 80 fps with `fps120`), instead of slowing down. `ui` (fades, timers) and `demo` (cutscenes, combat effects) can be added as a comma list, or `all`. Needs Set up after updating | `off` only to compare; add `ui,demo` to try those too |
-| `[nvn] dynres`, `dynres_target`, `dynres_min` | `false`, `0`, `0.7` | Dynamic resolution: lowers the render size in 10 % steps when the frame rate drops below the target. Needs an output size other than Console. F1 > Display | Slower GPUs that hold the target most of the time but dip in busy areas |
+| `[nvn] dynres`, `dynres_target`, `dynres_min` | `false`, `0`, `0.7` | Dynamic resolution: lowers the render size in 10 % steps when the frame rate drops below the target. Needs an output size other than Console. Tessera can pause briefly at each step. F1 > Graphics | Slower GPUs that hold the target most of the time but dip in busy areas |
+| `[nvn] dynres_host` | `true` | Game can resize textures on the host. Tessera always rebuilds render targets because host scaling cannot resize its scene. Your Game preference is kept | Restart after changing the method. F1 > Graphics > Live render state shows the 3D renderer, actual sizes and upscaler |
 | `[latency] mode` (`controls.ini`) | `off` | NVIDIA Reflex or AMD Anti-Lag 2 | You want lower input delay. Needs a restart |
+| `[latency] frames_ahead` | `1` | With low latency enabled, wait until at most this many earlier frames are still waiting for presentation. Frame generation disables low latency and this wait. Set this in `controls.ini` and restart. The game ignores overrides in `ObeliskChamber.ini` and the environment | Choose 0 to 3, or −1 to disable this wait |
 
 ## Upscaling and HDR (`controls.ini` unless noted)
 
@@ -140,7 +160,7 @@ Texture filtering (anisotropic filtering) is `[display] anisotropy` in `controls
 |---|---|---|---|
 | `[dlss] upscaler` (`ObeliskChamber.ini`) | `taau` | The upscaler behind the game's own DLSS calls: `taau` (built in, no files), `dlss`, `fsr3`, `xess`, `bilinear`, or `auto` (the best one whose files are there). F1 > Upscaler | You have the DLSS, FSR 3 or XeSS files (see the README) |
 | `[upscale] fsr_version` (`ObeliskChamber.ini`) | `auto` | Which FSR the FSR 3 upscaler asks AMD's library for: `auto` (FSR 4 on RX 9000 cards whose driver has everything it needs, else 3.1), `3.1` or `4`. FSR 4 is AMD only and very slow on older AMD cards. Recomp Options > Graphics > FSR Version on RX 9000 cards (with the FSR 3 or Auto upscaler), applies at once | You have an RX 9000 card and want to compare the two |
-| `[dlss] preset` (`ObeliskChamber.ini`) | unset | DLSS model: `e`, `f` (lighter), `j`, `k`, `l`, `m` (newer, heavier) | You want a specific look or speed |
+| `[dlss] preset` (`ObeliskChamber.ini`) | unset | DLSS model override. When unset, the menus use `[upscale] dlss_preset` (`default`, `e`, `f`, `j`, `k`, `l`, `m`). F1 shows the requested model and its source | You want a specific look or speed |
 | `[dlss] dlss5` (`ObeliskChamber.ini`) | `0` | Experimental: NVIDIA's DLSS 5 adds detail and light to the 3D scene, HUD untouched, for about half the frame rate. Only with an RTX 50 card, DLSS as the upscaler and NVIDIA's file, which you supply ([how](PLAYING.md#dlss-5-experimental-rtx-50-only)). F1 > Graphics has it and its strength sliders | You have all three and want to try it |
 | `[upscale] dlss_preset_auto` | `true` | With no model chosen, RTX 20 / 30 cards use model E | You'd rather have the library's default model on an RTX 20 / 30 |
 | `[upscale] mode` | `off` | Spatial upscaling of the final picture to the window: `fsr1` or `nis`. Fortune's Weave upscales its own scene, so the temporal modes (`fsr3`, `dlss`, `dlaa`, `xess`) are ignored here | You render below your window size and want it sharper |
@@ -150,7 +170,7 @@ Texture filtering (anisotropic filtering) is `[display] anisotropy` in `controls
 | `[hdr] peak_nits` / `paper_white_nits` | `0` / `0` | `0` takes your display's peak and Windows' SDR brightness | Your display reports wrong levels. With `native` the game may need a restart to see a change |
 | `[hdr] gt_tonemap` | `0` | `1`: the game's own tone curve, its highlights rolled off up to your display's peak instead of stopping at paper white. Only with `mode = on` or `auto` | Highlights look flat or clipped in `on`/`auto` |
 | `[hdr] sdr_gamma` | `srgb` | `2.2`: the SDR range on a 2.2 power curve (deeper shadows, like a Switch on a TV) instead of sRGB. Only with `mode = on` or `auto` | Dark scenes look washed out in `on`/`auto` |
-| `[hdr] ui_nits` | `0` | Menu, text and HUD brightness in nits (40 to 500), apart from the 3D scene; `0` keeps them at paper white. Only with `mode = on` or `auto` | Menus are too bright or too dim in `on`/`auto` |
+| `[hdr] ui_nits` | `0` | Menu, text and HUD brightness in nits (40 to 500), including full-screen menus after a Tessera scene. `0` keeps them at paper white. Only with `mode = on` or `auto` | Menus are too bright or too dim in `on`/`auto` |
 | `[hdr] gamut_expand` | `0` | 0 to 1: strongly saturated colours reach past the game's own colour range on a wide-colour HDR display; greys and skin stay. Only with `mode = on` or `auto`. F1 > Graphics > HDR > Wider colour. By moistman7 in fefw-recomp | You want more vivid reds, greens and blues in HDR |
 | `[picture] exposure` | `0` | Brightness of the whole picture in camera stops (-2 to 2); bright parts roll off to white (SDR) or your peak (HDR) instead of clipping. SDR, `on`/`auto` and `native` alike, menus included. F1 > Graphics > Picture | The game looks too dark or too bright overall |
 | `[picture] shadows` / `highlights` | `0` / `0` | -1 to 1: up to a stop darker or brighter for the dark tones (black stays black) or the bright tones; mid-tones stay | Shadows are crushed or murky, or bright areas are too harsh or too dull |
@@ -165,7 +185,7 @@ are tuned; change them only if you know what you're testing.
 | Key | Default | What it does | Change it if... |
 |---|---|---|---|
 | `tex_async` | `standin` | A texture without its data yet is drawn with a quick stand-in while a background job makes the real one. The render thread never reads the disk cache | Leave it. `off` only to troubleshoot |
-| `pool_upload_ms` / `pool_upload_burst_ms` | `6` / `24` | Milliseconds a frame spent on an area's first texture uploads, more while a backlog streams in | A slow CPU and long load-in stutters: try lower values (smoother, slower pop-in) |
+| `pool_upload_ms` / `pool_upload_burst_ms` | `6` / `24` | Milliseconds per frame shared by Game and Tessera for first texture uploads, more while a backlog streams in. Rewrites go through immediately | A slow CPU and long load-in stutters: try lower values (smoother, slower pop-in) |
 | `bound_upload_defer` | `false` | `true` also spreads out the uploads a model on screen needs, which made models show black for a split second after loads | A weak PC with a long single frame after loads, if you don't mind the black flash |
 | `staging_ring_mb` | `256` | One persistent upload buffer instead of a new one per texture | Leave it. Lower it only if RAM is very tight |
 | `tex_prep_mb` | `1024` | Memory that finished background texture results may hold | Lower it on a 16 GB PC that runs short of RAM |
@@ -305,6 +325,7 @@ when `ObeliskChamber.ini` doesn't set the same key.
 
 | Key | Default | What it does | Change it if... |
 |---|---|---|---|
+| `nintendo_buttons` in `launcher.json` | `false` | **Settings > Launcher > Nintendo button layout** puts A on the right, B at the bottom, X at the top and Y on the left. Takes effect on Save and leaves in-game controls alone. | Your controller has Nintendo face buttons and the launcher prompts are reversed |
 | `[fefw] system_menu_entry` | `true` | **Recomp Options** under **+ > System** | `false` to hide it |
 | `[fefw] native_options` | `true` | Recomp Options is a screen in the game's own style. `false` opens the F1 menu instead | You prefer the F1 menu |
 | `[fefw] system_menu_quit` | `true` | **Quit Game** under **+ > System**, after the game's own yes / no prompt (cursor on No) | `false` to hide it |

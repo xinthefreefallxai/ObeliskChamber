@@ -5,6 +5,7 @@
 //   * an RGBA8 image ([gfx] astc_quality = uncompressed): the decode alone, compared byte for byte (mip levels, odd sizes, two footprints)
 //   * a BC7 image: the blocks read back, decoded with the reference decoder and held to a PSNR bound; opaque 4x4 blocks stay opaque
 //   * a texture over the budget: queued, shown as the CPU stand-in, then transcoded in bands by astc_gpu_pump over the next presents
+//   * one of two textures over an image finalized before its turn: the other one brings the content in
 //   * [nvn] gpu_standin_rows: a queued texture's compact stand-in puts the same blocks in the image as the whole-level one
 //   * [gfx] astc_gpu_cache = on: the blocks reach the cache folder, and a second texture with the same storage is served from that entry
 //     with the same blocks
@@ -16,8 +17,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -257,7 +260,9 @@ bool bring_up(Rig& r, bool cache, const char* budget_ms = "8", const char* slow 
     config_set("gfx", "astc_gpu", "on");
     config_set("gfx", "astc_gpu_cache", cache ? "on" : "off");
     config_set("gfx", "astc_gpu_ms", budget_ms);
+    config_set("gfx", "astc_gpu_play_max_ms", "0");   // the budget is the test's: "auto" caps it at 4 ms on a PC with scaled memory limits (20 GiB of RAM or less, or an 8 GB card)
     config_set("nvn", "astc_gpu_slow", slow);
+    config_set("gfx", "texture_detail", "full");   // the tests read every level back: "auto" leaves the largest out on a card under 9 GiB
     DeviceDesc dd;
     dd.validation = 1;
     dd.headless = 1;
@@ -597,6 +602,56 @@ NXTEST(queued_texture_is_transcoded_in_bands) {
     teardown(r);
 }
 
+// A transcode in a submission whose commands are dropped does not reach the cache; the one that is made for it later does.
+NXTEST(a_dropped_transcode_does_not_reach_the_cache) {
+    Rig r;
+    if (!bring_up(r, true, "1000")) {
+        CHECK(false);
+        return;
+    }
+    if (gpu_path(r)) {
+        Tex a;
+        std::vector<std::vector<uint8_t>> expect, got;
+        REQUIRE(make_tex(a, NVN_TEXTURE_TARGET_2D, 256, 256, 1, 9, NVN_FORMAT_RGBA_ASTC_8x8_SRGB) && fill_and_decode(a, valid_blocks(8, 8, true, 5, false), expect));
+        be::texture_registry_add(a.t.get());
+        const auto entries = [&](int most, size_t until) {      // after the GPU and the writer thread had their time
+            size_t n = 0;
+            for (int i = 0; i < most && n < until; ++i) {
+                gpu::run_frame_sync([](Frame&) {});
+                std::error_code ec;
+                n = 0;
+                for (const auto& e : std::filesystem::recursive_directory_iterator(r.cache_dir, ec)) n += e.is_regular_file(ec) && e.path().extension() == ".bc7";
+                if (n < until) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return n;
+        };
+        const uint64_t n0 = gpu_transcodes();
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_ensure_current(a.t.get(), f);
+            throw std::runtime_error("test");
+        });
+        CHECK_EQ(gpu_transcodes() - n0, 1ull);
+        CHECK_EQ(entries(50, 1), static_cast<size_t>(0));
+        CHECK_EQ(gpu::astc_gpu_readback_for_test(), 0ull);
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(a.t.get(), f); });
+        CHECK_EQ(gpu_transcodes() - n0, 2ull);
+        CHECK(read_image(*r.dev, a.t.get(), a.L, true, got));
+        CHECK_EQ(entries(200, 1), static_cast<size_t>(1));
+        for (int i = 0; i < 200 && gpu::astc_gpu_readback_for_test(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));   // the file is there a little before
+        CHECK_EQ(gpu::astc_gpu_readback_for_test(), 0ull);
+        be::TexCaps caps;
+        caps.cache_only = true;
+        be::PreparedTexture prep;
+        CHECK(be::prepare_texture(*a.t, caps, prep) && prep.from_cache);
+        std::vector<uint8_t> all;
+        for (const auto& l : got) all.insert(all.end(), l.begin(), l.end());
+        CHECK(prep.data == all);
+        CHECK(std::any_of(all.begin(), all.end(), [](uint8_t v) { return v != 0; }));
+        be::texture_registry_remove(a.t.get());
+    }
+    teardown(r);
+}
+
 // ---- 4: the cache: the blocks are stored, and a texture with the same storage is served from the entry -------------------------
 NXTEST(encoded_blocks_reach_the_cache) {
     Rig r;
@@ -643,6 +698,121 @@ NXTEST(encoded_blocks_reach_the_cache) {
             std::printf("    256x256, 9 levels: %zu cache file, second texture %s\n", files, got_a == got_b ? "identical from the entry" : "DIFFERS");
         } else {
             CHECK(false);
+        }
+    }
+    teardown(r);
+}
+
+// A band whose submission is dropped does not come again by itself, and the bands after it do not make the image whole. So what is still queued for it is
+// given up, and the next use starts anew.
+NXTEST(queued_texture_after_a_dropped_band) {
+    Rig r;
+    if (!bring_up(r, false, "0.5", "400")) {
+        CHECK(false);
+        return;
+    }
+    if (gpu_path(r)) {
+        Tex x, y;
+        std::vector<std::vector<uint8_t>> expect, want, got;
+        const std::vector<uint8_t> blocks = valid_blocks(8, 8, false, 37, false);
+        REQUIRE(make_tex(x, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8) && fill_and_decode(x, blocks, expect));
+        REQUIRE(make_tex(y, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8) && fill_and_decode(y, blocks, expect));
+        const auto present = [](const std::function<void(Frame&)>& after = {}) {
+            gpu::counters().presents.fetch_add(1);
+            gpu::run_frame_sync([&](Frame& f) {
+                gpu::astc_gpu_pump(f);
+                if (after) after(f);
+            });
+        };
+        const auto all_bands = [&] {
+            for (int i = 0; i < 5000 && gpu::astc_gpu_work(); ++i) present();
+            CHECK(!gpu::astc_gpu_work());
+        };
+        const auto use = [](Texture* t) {                // when a draw has it brought up to date
+            if (t->cpu_dirty.load() || gpu::tex_layout(t) != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
+        };
+        use(x.t.get());
+        all_bands();
+        CHECK(read_image(*r.dev, x.t.get(), x.L, true, want));
+        Texture* t = y.t.get();
+        be::texture_registry_add(t);
+        use(t);
+        CHECK(gpu::astc_gpu_work());
+        present();
+        present([](Frame&) { throw std::runtime_error("test"); });
+        CHECK(gpu::tex_wants_refill(t));
+        present();                                       // one that does not use it
+        CHECK(gpu::tex_wants_refill(t) && !gpu::tex_has_content(t));
+        use(t);
+        CHECK(gpu::tex_has_content(t) && gpu::astc_gpu_work());
+        all_bands();
+        CHECK(gpu::tex_has_content(t) && !gpu::tex_wants_refill(t));
+        CHECK(read_image(*r.dev, t, y.L, true, got));
+        CHECK(got == want);
+        gpu::finish();
+        be::texture_registry_remove(t);
+    }
+    teardown(r);
+}
+
+// A texture that is finalized before its turn takes its transcode with it. Another one over the same image, which has only the stand-in or a part of the
+// bands by then, brings the content in itself.
+NXTEST(queued_texture_finalized_before_its_turn) {
+    Rig r;
+    if (!bring_up(r, false, "0.5", "400")) {
+        CHECK(false);
+        return;
+    }
+    if (gpu_path(r)) {
+        const std::vector<uint8_t> blocks = valid_blocks(8, 8, false, 37, false);
+        const auto make = [&](Tex& x) {
+            std::vector<std::vector<uint8_t>> expect;
+            return make_tex(x, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8) && fill_and_decode(x, blocks, expect);
+        };
+        const auto present = [] {
+            gpu::counters().presents.fetch_add(1);
+            gpu::run_frame_sync([](Frame& f) { gpu::astc_gpu_pump(f); });
+        };
+        const auto use = [](Texture* t) {                // as a draw does
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
+        };
+        const auto all_bands = [&](Texture* t) {
+            for (int i = 0; i < 5000 && gpu::astc_gpu_work(); ++i) {
+                present();
+                use(t);
+            }
+            CHECK(!gpu::astc_gpu_work());
+        };
+        const auto gone = [](Texture* t) {
+            t->destroyed.store(true);
+            gpu::release_texture_gpu(t);
+            be::texture_registry_remove(t);
+        };
+        std::vector<std::vector<uint8_t>> want;
+        Tex alone;
+        REQUIRE(make(alone));
+        use(alone.t.get());
+        all_bands(alone.t.get());
+        CHECK(read_image(*r.dev, alone.t.get(), alone.L, true, want));
+        for (int bands : {0, 2}) {
+            std::vector<std::vector<uint8_t>> got;
+            Tex z, w;
+            REQUIRE(make(z) && make(w));
+            w.t->mem = z.mem.data();
+            be::texture_registry_add(z.t.get());
+            use(z.t.get());
+            for (int i = 0; i < bands; ++i) present();
+            CHECK(gpu::astc_gpu_work());
+            be::texture_registry_add(w.t.get());
+            use(w.t.get());
+            CHECK(w.t->gpu && w.t->gpu == z.t->gpu && !w.t->cpu_dirty.load());
+            gone(z.t.get());
+            all_bands(w.t.get());
+            CHECK(read_image(*r.dev, w.t.get(), w.L, true, got));
+            CHECK(got == want);
+            gone(w.t.get());
+            gpu::finish();
         }
     }
     teardown(r);

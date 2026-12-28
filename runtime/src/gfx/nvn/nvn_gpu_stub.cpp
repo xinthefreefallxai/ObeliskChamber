@@ -5,6 +5,11 @@
 #include <chrono>
 
 #include "nvn_gpu.h"
+#include "../submit_timeline.h"
+
+namespace nxrt::gfx::timeline {
+bool recording() { return false; }
+}
 
 namespace nxrt::nvn::be {
 // Destructors of host objects that own GPU resources (defined here so tests link without Vulkan).

@@ -36,7 +36,7 @@ file(GLOB NX_LIFTER_SOURCES CONFIGURE_DEPENDS
      "${NXRECOMP_ROOT}/include/nxrecomp/*.h")
 
 function(nxrecomp_add_module target)
-  cmake_parse_arguments(A "" "INPUT;NAME;BASE;INDEX;GAME;KIND;SHARDS;JOBS;JOB_POOL;OUTDIR;PATCHES;SITES" "" ${ARGN})
+  cmake_parse_arguments(A "" "INPUT;NAME;BASE;INDEX;GAME;KIND;SHARDS;JOBS;JOB_POOL;OUTDIR;PATCHES;SITES" "DEPENDS" ${ARGN})
   if(NOT A_NAME)
     set(A_NAME main)
   endif()
@@ -94,7 +94,7 @@ function(nxrecomp_add_module target)
     COMMAND "${NX_PYTHON}" -m nxrecomp lift "${A_INPUT}" "${A_OUTDIR}" --name ${A_NAME} --base ${A_BASE}
             --shards ${A_SHARDS} --jobs ${A_JOBS} ${extra}
     WORKING_DIRECTORY "${NXRECOMP_ROOT}"
-    DEPENDS "${A_INPUT}" ${A_SITES} ${NX_LIFTER_SOURCES} ${game_deps}
+    DEPENDS "${A_INPUT}" ${A_SITES} ${A_PATCHES} ${A_DEPENDS} ${NX_LIFTER_SOURCES} ${game_deps}
     COMMENT "nxrecomp: lifting ${A_NAME} (${A_INPUT})"
     ${pool}
     VERBATIM)

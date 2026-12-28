@@ -14,11 +14,16 @@ add_library(nxrt_game_ObeliskChamber_core STATIC "${_oc}/ObeliskChamber_core.cpp
 target_link_libraries(nxrt_game_ObeliskChamber_core PUBLIC nxrt_game_ObeliskChamber_data nxrt)
 
 if(TARGET nxrt_gfx)
-    add_library(nxrt_game_ObeliskChamber STATIC "${_oc}/ObeliskChamber_game.cpp" "${_oc}/ObeliskChamber_play.cpp" "${_oc}/ObeliskChamber_frame.cpp" "${_oc}/ObeliskChamber_realstep.cpp" "${_oc}/ObeliskChamber_detail.cpp" "${_oc}/ObeliskChamber_res.cpp" "${_oc}/ObeliskChamber_twprobe.cpp" "${_oc}/ObeliskChamber_atkprobe.cpp" "${_oc}/ObeliskChamber_prompts.cpp"
+    add_library(nxrt_game_ObeliskChamber STATIC "${_oc}/ObeliskChamber_game.cpp" "${_oc}/ObeliskChamber_play.cpp" "${_oc}/ObeliskChamber_frame.cpp" "${_oc}/ObeliskChamber_realstep.cpp" "${_oc}/ObeliskChamber_detail.cpp" "${_oc}/ObeliskChamber_res.cpp" "${_oc}/ObeliskChamber_twprobe.cpp" "${_oc}/ObeliskChamber_atkprobe.cpp" "${_oc}/ObeliskChamber_own_scene.cpp" "${_oc}/ObeliskChamber_own_passes.cpp" "${_oc}/ObeliskChamber_own_guard.cpp" "${_oc}/ObeliskChamber_own_reader.cpp" "${_oc}/ObeliskChamber_own_materials.cpp" "${_oc}/ObeliskChamber_own_characters.cpp" "${_oc}/ObeliskChamber_own_lighting.cpp" "${_oc}/ObeliskChamber_own_surroundings.cpp" "${_oc}/ObeliskChamber_own_cubes.cpp" "${_oc}/ObeliskChamber_own_effects.cpp" "${_oc}/ObeliskChamber_own_particles.cpp" "${_oc}/ObeliskChamber_own_moves.cpp" "${_oc}/ObeliskChamber_own_crowd.cpp" "${_oc}/ObeliskChamber_own_sheet.cpp" "${_oc}/ObeliskChamber_prompts.cpp" "${_oc}/ObeliskChamber_own_steps.cpp"
                 "${_oc}/ObeliskChamber_menu.cpp" "${_oc}/ObeliskChamber_wide.cpp" "${_oc}/ObeliskChamber_mouse.cpp" "${_oc}/ObeliskChamber_sysmenu.cpp" "${_oc}/ObeliskChamber_optmenu.cpp" "${_oc}/ObeliskChamber_saveslot.cpp" "${_oc}/ObeliskChamber_modmenu.cpp" "${_oc}/ObeliskChamber_msg.cpp" "${_oc}/ObeliskChamber_crowd.cpp" "${_oc}/ObeliskChamber_camera.cpp" "${_oc}/ObeliskChamber_shake.cpp" "${_oc}/ObeliskChamber_filecache.cpp" "${_oc}/ObeliskChamber_build.cpp"
                 "${_oc}/ObeliskChamber_achieve.cpp")
     target_include_directories(nxrt_game_ObeliskChamber PUBLIC "${_rt}/src/gfx" "${_rt}/src/gfx/play")
     target_link_libraries(nxrt_game_ObeliskChamber PUBLIC nxrt_game_ObeliskChamber_core nxrt_gfx recomp_achievements)
+    if(NXRT_BUILD_TESTS AND WIN32)   # our own renderer on a snapshot of the game's memory; the guest's addresses must be free
+        add_executable(own_offline "${_oc}/ObeliskChamber_own_offline.cpp")
+        target_link_libraries(own_offline PRIVATE nxrt_game_ObeliskChamber)
+        target_link_options(own_offline PRIVATE /MAP /STACK:67108864 /HIGHENTROPYVA:NO /DEBUG)
+    endif()
 endif()
 
 # Recomp Achievements (Ripalda, github.com/elripalda/RecompAchievements; third_party/recomp_achievements/README.md): the events side only

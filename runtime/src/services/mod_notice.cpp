@@ -39,6 +39,7 @@ struct State {
     uint64_t next_id = 1;
     bool has_active = false;
     Entry active;
+    View comparison;
     std::deque<Entry> queue;
     Stats stats;
 };
@@ -353,10 +354,25 @@ void post(const char* owner, int level, const char* text) {
     enqueue_or_drop_locked(s, std::move(e));
 }
 
+void show_comparison(const std::string& text) {
+    State& s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.accepting) s.comparison = {s.next_id++, kLevelInfo, 1, 0.0, 2.0, text, kHostOwner};
+}
+
 bool poll(double dt_seconds, View& view) {
     if (!std::isfinite(dt_seconds) || dt_seconds < 0.0) dt_seconds = 0.0;
     State& s = state();
     std::lock_guard<std::mutex> lk(s.mu);
+    if (s.comparison.id) {
+        s.comparison.elapsed += dt_seconds;
+        if (s.comparison.elapsed < s.comparison.duration) {
+            if (view.id != s.comparison.id) view = s.comparison;
+            view.elapsed = s.comparison.elapsed;
+            return true;
+        }
+        s.comparison = {};
+    }
     double left = dt_seconds;
     int guard = 0;
     while (guard++ < 256) {
@@ -413,6 +429,7 @@ void shutdown() {
     State& s = state();
     std::lock_guard<std::mutex> lk(s.mu);
     s.accepting = false;
+    s.comparison = {};
     s.queue.clear();
     s.queue.shrink_to_fit();
     s.has_active = false;
@@ -449,6 +466,7 @@ void reset_for_tests() {
     State& s = state();
     std::lock_guard<std::mutex> lk(s.mu);
     s.accepting = true;
+    s.comparison = {};
     s.next_id = 1;
     s.has_active = false;
     s.active = Entry{};

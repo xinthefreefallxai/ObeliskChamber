@@ -253,6 +253,13 @@ void take_tex(Ref<Texture>& out, TextureViewInfo& view, bool& has_view, uint64_t
     view = has_view ? decode(reinterpret_cast<const NVNtextureView*>(v)) : TextureViewInfo{};
 }
 
+void enqueue_evaluation(CommandBuffer* cb, DlssEval* e) {
+    std::lock_guard<CmdLock> lk(cb->lock);
+    if (!cb->recording || !cb->rec) return;
+    cb->rec->hold(e);
+    cb->rec->emit(Op::EvaluateDlss, P_EvaluateDlss{e});
+}
+
 void nvnCommandBufferEvaluateDlss(NVNcommandBuffer* cmd, const NVNdlssNetwork* n, const NVNdlssParameters* params) {
     static std::atomic<bool> told_net{false}, told_tex{false};
     CommandBuffer* cb = host_of<CommandBuffer>(cmd);
@@ -276,12 +283,7 @@ void nvnCommandBufferEvaluateDlss(NVNcommandBuffer* cmd, const NVNdlssNetwork* n
         if (!told_tex.exchange(true)) NXLOG_W(kTag, "nvnCommandBufferEvaluateDlss without an input or output texture: nothing recorded (first)");
         return;
     }
-    std::lock_guard<CmdLock> lk(cb->lock);
-    if (!cb->recording || !cb->rec) return;
-    cb->rec->hold(e.get());
-    P_EvaluateDlss pl;
-    pl.eval = e.get();
-    cb->rec->emit(Op::EvaluateDlss, pl);
+    enqueue_evaluation(cb, e.get());
 }
 
 #define DLSS_PROCS(X)                                                                                                                     \

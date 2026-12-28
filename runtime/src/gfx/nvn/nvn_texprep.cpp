@@ -739,12 +739,12 @@ bool wants_provisional(Texture* t) {
     return t->prep_prov.load(std::memory_order_acquire) != mark;
 }
 
-void provisional_uploaded(Texture* t) {
+void provisional_uploaded(Texture* t, uint32_t read_gen) {
     if (!t || !enabled()) return;
     State& s = S();
     std::lock_guard<std::mutex> lk(s.mu);
     const uint32_t gen = t->prep_gen.load(std::memory_order_acquire);
-    t->prep_prov.store(gen | 0x80000000u, std::memory_order_release);
+    t->prep_prov.store(read_gen | 0x80000000u, std::memory_order_release);
     s_provisional.fetch_add(1, std::memory_order_relaxed);
     auto it = s.map.find(t);
     if (it != s.map.end()) {

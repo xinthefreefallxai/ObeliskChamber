@@ -5,11 +5,115 @@
 #include <string>
 
 #include "nxrt/game.h"
+#include "nxrt/memory.h"
 
 namespace nxrt::games::ObeliskChamber {
 namespace {
 
+constexpr Own kOwn131072 = {
+    .pass = {
+#define OC_PASS(symbol, name, old_pc, new_pc) old_pc,
+#include "ObeliskChamber_graphpasses.inc"
+#undef OC_PASS
+    },
+    .kEmitter = 0x5cc7c0,
+    .kFocalLength = 0x7c60f0,
+    .kEnter = 0xb49340,
+    .kBefore = 0xb49408,
+    .kAfter = 0xb4940c,
+    .kLeave = 0xb49464,
+    .kDepthListReady = 0xb6fbac,
+    .kEffectFirst = 0xba8b80,
+    .kEffectSecond = 0xba94a0,
+    .kDepthReturn = 0xbaf200,
+    .kSightBody = 0xbbd980,
+    .kListReady = 0xc77eb0,
+    .kCurve = 0x1abca90,
+    .kTransparentOutline = 0x1b13e76,
+    .kMapMask = 0x1b27089,
+    .kMask = 0x1b328eb,
+    .kOutline = 0x1b3672e,
+    .kSpeeds = 0x1b53e1d,
+    .kPrimitiveModes = 0x1b6c59c,
+    .kColorBuffer = 0x1f8fa08,
+    .kSystemTable = 0x1fca4d0,
+    .kMeshTable = 0x1ffdda8,
+    .kViewTable = 0x1ffe5a8,
+    .kDecalObject = 0x1ffe858,
+    .kDecalCallback = 0x1ffe940,
+    .kAO = 0x1fff3b8,
+    .kWorldAO = 0x1fff3f8,
+    .kCharaSetting = 0x1fff4b8,
+    .kCharaSceneSetting = 0x1fff4f8,
+    .kSilhouette = 0x1fff6f8,
+    .kShadowColor = 0x1fff878,
+    .kContact = 0x1fffb38,
+    .kWaterReflection = 0x1fffa38,
+    .kProbeTask = 0x2002bd8,
+    .kDisplayUnits = 0x2003220,
+    .kShadowCamera = 0x20059e8,
+    .kOutlineClosure = 0x20060c0,
+    .kOutlineTable = 0x2006150,
+    .kCharaDepthClosure = 0x2006228,
+    .kCharaDepthTable = 0x20062b8,
+    .kColorClosure = 0x2006390,
+    .kColorTable = 0x2006420,
+    .kTransparentClosure = 0x20064f8,
+    .kTransparentTable = 0x2006588,
+    .kTransparentOutlineClosure = 0x2006650,
+    .kDepthClosure = 0x2007f10,
+    .kDepthTable = 0x2007fa0,
+    .kSkyNode = 0x2008370,
+    .kBufferHolder = 0x2008808,
+    .kForwardNode = 0x20088f8,
+    .kSpotNode = 0x2008d30,
+    .kExposureNode = 0x2009000,
+    .kFogNode = 0x2009168,
+    .kHeightFogNode = 0x20092d0,
+    .kSkyBlurNode = 0x20095a0,
+    .kSightClosure = 0x20097e0,
+    .kSightNode = 0x2009870,
+    .kBloomGenerateNode = 0x200a3b0,
+    .kBloomCompositeNode = 0x200a518,
+    .kLutNode = 0x200a7e8,
+    .kCapsuleClosure = 0x200b8d0,
+    .kCapsuleNode = 0x200b960,
+    .kDeferredClosure = 0x200ba38,
+    .kDeferredNode = 0x200bac8,
+    .kShadowClosure = 0x200bba0,
+    .kShadowNode = 0x200bc30,
+    .kShadowClearClosure = 0x200be70,
+    .kShadowClearNode = 0x200bf00,
+    .kLocalShadowClosure = 0x200bfd8,
+    .kLocalShadowNode = 0x200c068,
+    .kCharaShadowClosure = 0x200c140,
+    .kCharaShadowNode = 0x200c1d0,
+    .kSelfShadowClosure = 0x200c2a8,
+    .kSelfShadowNode = 0x200c338,
+    .kCrowdTable = 0x200edb8,
+    .kGrassNear = 0x20108b0,
+    .kGrassFar = 0x2010930,
+    .kScreenArea = 0x2156780,
+    .kScreenAreaType = 0x21567b8,
+    .kPropsTable = 0x215b4e8,
+    .kWorldSlot = 0x216a678,
+    .kBattleSlot = 0x216aed0,
+    .kDisplayBase = 0x21a75c0,
+    .kDisplayStandard = 0x21a75c4,
+    .kDisplayPeak = 0x21a75c8,
+    .kDisplayWhite = 0x21a75cc,
+    .kGraphics = 0x21e60d8,
+    .kTasks = 0x2206978,
+    .kViewKind = 0x2219380,
+    .kLayerNames = 0x223e138,
+    .kClock = 0x22a5000,
+    .kManager = 0x22a6128,
+    .kStepClock = 0x22a6130,
+    .kNameLookup = 0xaf2320,
+};
+
 constexpr BuildTable k131072 = {
+    .own = &kOwn131072,
     .version = "131072",
     .build_id = "DB93B0125F4850601D61C3EDDE012F8EB2ECFE77",
     .play =
@@ -309,7 +413,110 @@ constexpr BuildTable k131072 = {
         },
 };
 
+constexpr Own kOwn120 = {
+    .pass = {
+#define OC_PASS(symbol, name, old_pc, new_pc) new_pc,
+#include "ObeliskChamber_graphpasses.inc"
+#undef OC_PASS
+    },
+    .kEmitter = 0x5cc7c0,
+    .kFocalLength = 0x7c6610,
+    .kEnter = 0xb4f700,
+    .kBefore = 0xb4f7c8,
+    .kAfter = 0xb4f7cc,
+    .kLeave = 0xb4f824,
+    .kDepthListReady = 0xb75f6c,
+    .kEffectFirst = 0xbaef80,
+    .kEffectSecond = 0xbaf8a0,
+    .kDepthReturn = 0xbb5600,
+    .kSightBody = 0xbc3d80,
+    .kListReady = 0xc7e310,
+    .kCurve = 0x1aee150,
+    .kTransparentOutline = 0x1b45d0b,
+    .kMapMask = 0x1b590bb,
+    .kMask = 0x1b64a77,
+    .kOutline = 0x1b688dd,
+    .kSpeeds = 0x1b8604d,
+    .kPrimitiveModes = 0x1b9e7cc,
+    .kColorBuffer = 0x1fcea08,
+    .kSystemTable = 0x20094d0,
+    .kMeshTable = 0x203d148,
+    .kViewTable = 0x203d948,
+    .kDecalObject = 0x203dbf8,
+    .kDecalCallback = 0x203dce0,
+    .kAO = 0x203e758,
+    .kWorldAO = 0x203e798,
+    .kCharaSetting = 0x203e858,
+    .kCharaSceneSetting = 0x203e898,
+    .kSilhouette = 0x203ea98,
+    .kShadowColor = 0x203ec18,
+    .kContact = 0x203eed8,
+    .kWaterReflection = 0x203edd8,
+    .kProbeTask = 0x2041ff8,
+    .kDisplayUnits = 0x2042640,
+    .kShadowCamera = 0x2044e08,
+    .kOutlineClosure = 0x20454e0,
+    .kOutlineTable = 0x2045570,
+    .kCharaDepthClosure = 0x2045648,
+    .kCharaDepthTable = 0x20456d8,
+    .kColorClosure = 0x20457b0,
+    .kColorTable = 0x2045840,
+    .kTransparentClosure = 0x2045918,
+    .kTransparentTable = 0x20459a8,
+    .kTransparentOutlineClosure = 0x2045a70,
+    .kDepthClosure = 0x2047330,
+    .kDepthTable = 0x20473c0,
+    .kSkyNode = 0x2047790,
+    .kBufferHolder = 0x2047c28,
+    .kForwardNode = 0x2047d18,
+    .kSpotNode = 0x2048150,
+    .kExposureNode = 0x2048420,
+    .kFogNode = 0x2048588,
+    .kHeightFogNode = 0x20486f0,
+    .kSkyBlurNode = 0x20489c0,
+    .kSightClosure = 0x2048c00,
+    .kSightNode = 0x2048c90,
+    .kBloomGenerateNode = 0x20497d0,
+    .kBloomCompositeNode = 0x2049938,
+    .kLutNode = 0x2049c08,
+    .kCapsuleClosure = 0x204acf0,
+    .kCapsuleNode = 0x204ad80,
+    .kDeferredClosure = 0x204ae58,
+    .kDeferredNode = 0x204aee8,
+    .kShadowClosure = 0x204afc0,
+    .kShadowNode = 0x204b050,
+    .kShadowClearClosure = 0x204b290,
+    .kShadowClearNode = 0x204b320,
+    .kLocalShadowClosure = 0x204b3f8,
+    .kLocalShadowNode = 0x204b488,
+    .kCharaShadowClosure = 0x204b560,
+    .kCharaShadowNode = 0x204b5f0,
+    .kSelfShadowClosure = 0x204b6c8,
+    .kSelfShadowNode = 0x204b758,
+    .kCrowdTable = 0x204e1d8,
+    .kGrassNear = 0x204fcd0,
+    .kGrassFar = 0x204fd50,
+    .kScreenArea = 0x219b540,
+    .kScreenAreaType = 0x219b578,
+    .kPropsTable = 0x21a02b8,
+    .kWorldSlot = 0x21b03a0,
+    .kBattleSlot = 0x21b0c00,
+    .kDisplayBase = 0x21e75c0,
+    .kDisplayStandard = 0x21e75c4,
+    .kDisplayPeak = 0x21e75c8,
+    .kDisplayWhite = 0x21e75cc,
+    .kGraphics = 0x22260d8,
+    .kTasks = 0x2246978,
+    .kViewKind = 0x2259380,
+    .kLayerNames = 0x227e270,
+    .kClock = 0x22e5d90,
+    .kManager = 0x22e6eb8,
+    .kStepClock = 0x22e6ec0,
+    .kNameLookup = 0xaf8300,
+};
+
 constexpr BuildTable k120 = {
+    .own = &kOwn120,
     .version = "1.2.0",
     .build_id = "BDE67CF40E0FE77113188F3AA9D01DD545C6B536",
     .play =
@@ -615,11 +822,30 @@ static_assert(k131072.menu.kMenuSlots <= kMenuSlotsMax && k120.menu.kMenuSlots <
 
 BuildTable g_build{};
 
-bool build_select() {
+// Both builds set up the reflection pass. Only the newer one draws its water list.
+bool Own::draws_water_reflections() const { return this == &kOwn120; }
+
+const Own* own_table(std::string_view id, uint64_t base) {
+    if (base != mem::kMainBase) return nullptr;
+    // Boot reads all 32 bytes of the header. The last 12 bytes are padding in both builds.
+    if (id.size() == 64 && id.substr(40) == "000000000000000000000000") id = id.substr(0, 40);
+    for (const BuildTable* b : {&k131072, &k120})
+        if (id == b->build_id) return b->own;
+    return nullptr;
+}
+
+const Own* own_snapshot_table(uint64_t pc) {
+    for (const BuildTable* b : {&k131072, &k120})
+        if (pc == mem::kMainBase + b->own->kDepthListReady) return b->own;
+    return nullptr;
+}
+
+bool build_select(uint64_t base) {
     const std::string id = game::main_build_id().substr(0, 40);
     for (const BuildTable* b : {&k131072, &k120})
         if (id == b->build_id) {
             g_build = *b;
+            g_build.own = own_table(game::main_build_id(), base);
             return true;
         }
     g_build = BuildTable{};

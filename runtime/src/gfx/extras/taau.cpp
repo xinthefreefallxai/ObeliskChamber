@@ -2,7 +2,9 @@
 // The built-in temporal upscaler of the NVN2 DLSS API (taau.h).
 #include "extras/taau.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <mutex>
 #include <string>
 
@@ -22,15 +24,17 @@ struct TaauPush {
     float depth_base[2], depth_ratio[2], mv_base[2], mv_ratio[2], mask_base[2], mask_ratio[2];
     uint32_t flags;
     float max_weight;
+    float exposure, white, peak;          // of the exposed one alone
 };
-static_assert(sizeof(TaauPush) == 104, "push block of taau.comp");
+static_assert(sizeof(TaauPush) == 116, "push block of taau.comp");
+constexpr uint32_t kTaauPushBytes = offsetof(TaauPush, exposure);
 
 struct PrepPush {
     float in_size[2], in_base[2], mv_scale[2], mv_offset[2], depth_base[2], depth_ratio[2], mv_base[2], mv_ratio[2];
 };
 static_assert(sizeof(PrepPush) == 64, "push block of taau_prep.comp");
 
-constexpr uint32_t kReset = 1, kDepthInverted = 2, kMotionOut = 4, kMask = 8, kSpatial = 16;
+constexpr uint32_t kReset = 1, kDepthInverted = 2, kMotionOut = 4, kMask = 8, kSpatial = 16, kRunning = 32;
 
 std::mutex g_mu;
 Taau* g_inst = nullptr;
@@ -40,6 +44,42 @@ bool g_failed = false;
 void copy2(float* d, const float* s) {
     d[0] = s[0];
     d[1] = s[1];
+}
+
+bool make_layout(VkDevice d, uint32_t samplers, uint32_t images, uint32_t buffers, VkDescriptorSetLayout* out) {
+    VkDescriptorSetLayoutBinding b[8] = {};
+    const uint32_t n = samplers + images + buffers;
+    for (uint32_t i = 0; i < n; ++i) {
+        b[i].binding = i;
+        b[i].descriptorType = i < samplers ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : i < samplers + images ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.bindingCount = n;
+    li.pBindings = b;
+    return vkCreateDescriptorSetLayout(d, &li, nullptr, out) == VK_SUCCESS;
+}
+
+bool make_pipe(VkDevice d, VkDescriptorSetLayout sl, uint32_t push, const uint32_t* code, size_t code_size, VkPipelineLayout* pl, VkPipeline* pipe) {
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, push};
+    VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &sl;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pcr;
+    if (vkCreatePipelineLayout(d, &pli, nullptr, pl) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = code_size;
+    mi.pCode = code;
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(d, &mi, nullptr, &mod) != VK_SUCCESS) return false;
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
+    ci.layout = *pl;
+    const VkResult r = vkCreateComputePipelines(d, VK_NULL_HANDLE, 1, &ci, nullptr, pipe);
+    vkDestroyShaderModule(d, mod, nullptr);
+    return r == VK_SUCCESS;
 }
 
 }  // namespace
@@ -88,60 +128,63 @@ bool Taau::init() {
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
     if (vkCreateSampler(d, &sci, nullptr, &linear_) != VK_SUCCESS) return false;
 
-    auto make_layout = [&](uint32_t samplers, uint32_t images, VkDescriptorSetLayout* out) {
-        VkDescriptorSetLayoutBinding b[8] = {};
-        for (uint32_t i = 0; i < samplers + images; ++i) {
-            b[i].binding = i;
-            b[i].descriptorType = i < samplers ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            b[i].descriptorCount = 1;
-            b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        }
-        VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        li.bindingCount = samplers + images;
-        li.pBindings = b;
-        return vkCreateDescriptorSetLayout(d, &li, nullptr, out) == VK_SUCCESS;
-    };
-    if (!make_layout(5, 1, &set_layout_) || !make_layout(3, 3, &prep_set_layout_)) return false;
+    if (!make_layout(d, 5, 1, 0, &set_layout_) || !make_layout(d, 3, 3, 0, &prep_set_layout_)) return false;
 
-    auto make_pipe = [&](VkDescriptorSetLayout sl, uint32_t push, const uint32_t* code, size_t code_size, VkPipelineLayout* pl, VkPipeline* pipe) {
-        VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, push};
-        VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pli.setLayoutCount = 1;
-        pli.pSetLayouts = &sl;
-        pli.pushConstantRangeCount = 1;
-        pli.pPushConstantRanges = &pcr;
-        if (vkCreatePipelineLayout(d, &pli, nullptr, pl) != VK_SUCCESS) return false;
-        VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        mi.codeSize = code_size;
-        mi.pCode = code;
-        VkShaderModule mod = VK_NULL_HANDLE;
-        if (vkCreateShaderModule(d, &mi, nullptr, &mod) != VK_SUCCESS) return false;
-        VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
-        ci.layout = *pl;
-        const VkResult r = vkCreateComputePipelines(d, VK_NULL_HANDLE, 1, &ci, nullptr, pipe);
-        vkDestroyShaderModule(d, mod, nullptr);
-        return r == VK_SUCCESS;
-    };
-    if (!make_pipe(set_layout_, sizeof(TaauPush), kTaauComp, sizeof(kTaauComp), &layout_, &pipe_) ||
-        !make_pipe(prep_set_layout_, sizeof(PrepPush), kTaauPrepComp, sizeof(kTaauPrepComp), &prep_layout_, &prep_pipe_))
+    if (!make_pipe(d, set_layout_, kTaauPushBytes, kTaauComp, sizeof(kTaauComp), &layout_, &pipe_) ||
+        !make_pipe(d, prep_set_layout_, sizeof(PrepPush), kTaauPrepComp, sizeof(kTaauPrepComp), &prep_layout_, &prep_pipe_))
         return false;
     // [dlss] sdk_direct_inputs = on or all (built only then; `all` uses it when the colour cannot be tagged directly; without it that switch keeps the full prep pass)
     std::string direct = nxrt::config_get_str("dlss", "sdk_direct_inputs", "off");
     for (char& ch : direct) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     const bool want_color = direct == "1" || direct == "on" || direct == "true" || direct == "yes" || direct == "all";
-    if (want_color && !make_pipe(prep_set_layout_, sizeof(PrepPush), kTaauPrepColorComp, sizeof(kTaauPrepColorComp), &prep_color_layout_, &prep_color_pipe_)) {
-        if (prep_color_pipe_) vkDestroyPipeline(d, prep_color_pipe_, nullptr);
-        if (prep_color_layout_) vkDestroyPipelineLayout(d, prep_color_layout_, nullptr);
-        prep_color_pipe_ = VK_NULL_HANDLE;
-        prep_color_layout_ = VK_NULL_HANDLE;
-        NXLOG_W(kTag, "the colour-only input pass could not be made: [dlss] sdk_direct_inputs keeps the full pass");
-    }
+    if (want_color && !init_prep_color()) NXLOG_W(kTag, "the colour-only input pass could not be made: [dlss] sdk_direct_inputs keeps the full pass");
     return true;
+}
+
+bool Taau::init_prep_color() {
+    VkDevice d = dev_->device();
+    if (make_pipe(d, prep_set_layout_, sizeof(PrepPush), kTaauPrepColorComp, sizeof(kTaauPrepColorComp), &prep_color_layout_, &prep_color_pipe_)) return true;
+    if (prep_color_pipe_) vkDestroyPipeline(d, prep_color_pipe_, nullptr);
+    if (prep_color_layout_) vkDestroyPipelineLayout(d, prep_color_layout_, nullptr);
+    prep_color_pipe_ = VK_NULL_HANDLE;
+    prep_color_layout_ = VK_NULL_HANDLE;
+    prep_color_failed_ = true;
+    return false;
+}
+
+bool Taau::make_prep_color() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (prep_color_pipe_ || prep_color_failed_) return prep_color_pipe_ != VK_NULL_HANDLE;
+    if (init_prep_color()) return true;
+    NXLOG_W(kTag, "the colour-only input pass could not be made: the upscalers get copies of our own depth and motion");
+    return false;
+}
+
+bool Taau::exposed() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (exposed_pipe_ || exposed_failed_) return exposed_pipe_ != VK_NULL_HANDLE;
+    if (make_layout(dev_->device(), 5, 1, 1, &exposed_set_layout_) &&
+        make_pipe(dev_->device(), exposed_set_layout_, sizeof(TaauPush), kTaauExposedComp, sizeof(kTaauExposedComp), &exposed_layout_, &exposed_pipe_))
+        return true;
+    drop_exposed();
+    exposed_failed_ = true;
+    NXLOG_W(kTag, "the pass that knows the picture's white could not be made: the plain one takes its place, small lights and running drops lose some of their light");
+    return false;
+}
+
+void Taau::drop_exposed() {
+    VkDevice d = dev_->device();
+    if (exposed_pipe_) vkDestroyPipeline(d, exposed_pipe_, nullptr);
+    if (exposed_layout_) vkDestroyPipelineLayout(d, exposed_layout_, nullptr);
+    if (exposed_set_layout_) vkDestroyDescriptorSetLayout(d, exposed_set_layout_, nullptr);
+    exposed_pipe_ = VK_NULL_HANDLE;
+    exposed_layout_ = VK_NULL_HANDLE;
+    exposed_set_layout_ = VK_NULL_HANDLE;
 }
 
 void Taau::destroy() {
     VkDevice d = dev_->device();
+    drop_exposed();
     if (pipe_) vkDestroyPipeline(d, pipe_, nullptr);
     if (prep_pipe_) vkDestroyPipeline(d, prep_pipe_, nullptr);
     if (prep_color_pipe_) vkDestroyPipeline(d, prep_color_pipe_, nullptr);
@@ -170,7 +213,9 @@ void Taau::record(VkCommandBuffer cb, VkDescriptorSet set, const TaauFrame& f) {
                                          {nearest_, mask, mask_layout},
                                          {linear_, f.history_in, VK_IMAGE_LAYOUT_GENERAL},
                                          {VK_NULL_HANDLE, f.history_out, VK_IMAGE_LAYOUT_GENERAL}};
-    VkWriteDescriptorSet w[6];
+    const bool exposed = f.exposure_buffer != VK_NULL_HANDLE;
+    const VkDescriptorBufferInfo bi = {f.exposure_buffer, 0, sizeof(float)};
+    VkWriteDescriptorSet w[7];
     for (uint32_t i = 0; i < 6; ++i) {
         w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w[i].dstSet = set;
@@ -179,7 +224,8 @@ void Taau::record(VkCommandBuffer cb, VkDescriptorSet set, const TaauFrame& f) {
         w[i].descriptorType = i < 5 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         w[i].pImageInfo = &ii[i];
     }
-    vkUpdateDescriptorSets(dev_->device(), 6, w, 0, nullptr);
+    if (exposed) w[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi, nullptr};
+    vkUpdateDescriptorSets(dev_->device(), exposed ? 7 : 6, w, 0, nullptr);
     TaauPush p = {};
     copy2(p.in_size, f.in_size);
     copy2(p.in_base, f.in_base);
@@ -195,11 +241,15 @@ void Taau::record(VkCommandBuffer cb, VkDescriptorSet set, const TaauFrame& f) {
     copy2(p.mask_base, f.mask_base);
     copy2(p.mask_ratio, f.mask_ratio);
     p.flags = (f.reset ? kReset : 0) | (f.depth_inverted ? kDepthInverted : 0) | (f.mv_output_res ? kMotionOut : 0) | (f.mask ? kMask : 0) |
-              (f.spatial ? kSpatial : 0);
+              (f.spatial ? kSpatial : 0) | (f.running ? kRunning : 0);
     p.max_weight = f.max_weight > 1.0f ? f.max_weight : 1.0f;
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set, 0, nullptr);
-    vkCmdPushConstants(cb, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
+    p.exposure = f.exposure;
+    p.white = f.white;
+    p.peak = std::max(f.peak, f.white);
+    const VkPipelineLayout layout = exposed ? exposed_layout_ : layout_;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, exposed ? exposed_pipe_ : pipe_);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, exposed ? sizeof p : kTaauPushBytes, &p);
     vkCmdDispatch(cb, (f.out.width + 7) / 8, (f.out.height + 7) / 8, 1);
 }
 

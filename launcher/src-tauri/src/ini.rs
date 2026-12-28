@@ -13,7 +13,8 @@ pub struct Ini {
 }
 
 fn section_name(line: &str) -> Option<String> {
-    let t = line.trim();
+    // a UTF-8 byte order mark before the first line's "[" (some editors write one) does not hide the section
+    let t = line.trim_start_matches('\u{feff}').trim();
     if t.starts_with('[') {
         if let Some(end) = t.find(']') {
             return Some(t[1..end].trim().to_ascii_lowercase());
@@ -223,6 +224,14 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = "# header comment\r\n\r\n[display]\r\nwindow_mode = windowed ; keep\r\nvsync=1\r\nUnknownKey = 5\r\n\r\n[mouse]\r\nyaw = 0.5\r\n";
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_section() {
+        let mut i = Ini::parse("\u{feff}[fs]\nsave_dir = mine\n");
+        assert_eq!(i.get("fs", "save_dir").as_deref(), Some("mine"));
+        i.set("fs", "save_dir", "other");
+        assert_eq!(i.to_text(), "\u{feff}[fs]\nsave_dir = other\n");
+    }
 
     #[test]
     fn edits_keep_everything_else() {

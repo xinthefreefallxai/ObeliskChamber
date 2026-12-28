@@ -354,6 +354,31 @@ NXTEST(concurrent_entry_calls_with_registration_churn) {
     nxrt::hooks_clear();
 }
 
+NXTEST(emitted_hooks_belong_to_one_main_build) {
+    constexpr auto build = "0123456789ABCDEF0123456789ABCDEF01234567";
+    const nxrt::EmittedHook sites[] = {{kAddrA, HookKind::Inline}, {kAddrB, HookKind::Mid}};
+    nxrt::set_emitted_hooks({}, {});
+    const auto id = nxrt::hook_add_inline(kAddrA, noop_inline);
+    CHECK(!nxrt::hook_emitted(build, kAddrA, HookKind::Inline));
+    CHECK(nxrt::hook_remove(id));
+    nxrt::set_emitted_hooks(build, {}, "function changed");
+    CHECK(nxrt::emitted_hooks_reason() == "function changed");
+    CHECK(nxrt::emitted_hooks_count() == 0);
+    nxrt::set_emitted_hooks(build, sites);
+    CHECK(nxrt::emitted_hooks_reason().empty());
+    CHECK(nxrt::emitted_hooks_count() == 2);
+    CHECK(nxrt::hook_emitted(build, kAddrA, HookKind::Inline));
+    CHECK(nxrt::hook_emitted(build, kAddrB, HookKind::Mid));
+    CHECK(!nxrt::hook_emitted(build, kAddrB, HookKind::Inline));
+    CHECK(!nxrt::hook_emitted(build, kAddrC, HookKind::Mid));
+    CHECK(!nxrt::hook_emitted("0123456789ABCDEF0123456789ABCDEF01234568", kAddrA, HookKind::Inline));
+    nxrt::set_emitted_hooks("01234567", sites);
+    CHECK(!nxrt::hook_emitted("01234567", kAddrA, HookKind::Inline));
+    nxrt::set_emitted_hooks({}, {});
+    CHECK(nxrt::emitted_hooks_supplied());
+    CHECK(!nxrt::hook_emitted(build, kAddrA, HookKind::Inline));
+}
+
 NXTEST(hook_can_remove_itself) {
     nxrt::hooks_clear();
     ::Ctx c{};

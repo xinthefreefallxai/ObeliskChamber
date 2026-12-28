@@ -29,6 +29,7 @@
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_mirror_cap.h"
+#include "../native/buffer_policy.h"
 
 namespace nxrt::nvn::be {
 
@@ -72,6 +73,8 @@ struct PoolGpu {
     std::deque<PoolChunk> spans;      // imports of ranges longer than the overlap that cross a stride boundary (deque: stable addresses)
     gpu::Mirror* mirror = nullptr;  // device-local copy of the pages draws read (S38, [nvn] pool_mirror); render thread
     bool mirror_tried = false;
+    std::atomic<bool> direct{false};   // a viewed pool whose private view failed: some import is of its own address (pool_prepare_host_restrict)
+    bool referenced = false;           // under g_live_mu: finalized, but a wait for the GPU did not free it (pool_prepare_host_restrict)
 };
 
 MemoryPool::~MemoryPool() {
@@ -95,6 +98,7 @@ std::mutex g_log_mu;
 std::unordered_set<uint64_t> g_logged;
 std::mutex g_live_mu;
 std::unordered_set<PoolGpu*> g_live;
+std::vector<std::pair<uint64_t, uint64_t>> g_changing;   // under g_live_mu: base and size of unviewed pools being imported or destroyed now
 nxrt::GaugeCounter g_gauge_pools_live("nvn.pools_live");   // pools imported and not yet destroyed (g_live)
 
 // [nvn] pool_import_chunk_mb (default 64, rounded up to a multiple of 64; 0 = import every pool whole). A pool larger than one chunk is imported
@@ -305,6 +309,7 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
         return false;
     }
     freeze.reset();
+    if (!c.view) g->direct.store(true);
     if (r == VK_SUCCESS) r = vkBindBufferMemory(dev.device(), c.buffer, c.mem, 0);
     if (r != VK_SUCCESS) {
         NXLOG_E(kTag, "buffer over pool %p %s %zu of %zu failed (%d)", static_cast<void*>(g->base), what, index, count, static_cast<int>(r));
@@ -345,6 +350,11 @@ void destroy_chunk(PoolChunk& c) {
     }
     if (c.view) mem::heap_private_view_unmap(c.view);
     c = PoolChunk{};
+}
+
+void changing_done(uint64_t base, uint64_t size) {   // g_live_mu held
+    const auto it = std::find(g_changing.begin(), g_changing.end(), std::pair<uint64_t, uint64_t>(base, size));
+    if (it != g_changing.end()) g_changing.erase(it);
 }
 
 // The Vulkan side of a pool. A pool no larger than one chunk (every pool, with [nvn] pool_import_chunk_mb = 0) is imported here, whole; a
@@ -388,10 +398,15 @@ PoolGpu* import_pool(MemoryPool* p) {
         g->stride = size;
         g->clen = size;
         g->chunks.resize(1);
+        if (!viewed) { std::lock_guard<std::mutex> lk(g_live_mu); g_changing.emplace_back(start, size); }
         // Failed imports become copy buffers on the render thread's first use.
         import_range(g, g->chunks[0], 0, size, "whole", 0, 1);
     }
-    { std::lock_guard<std::mutex> lk(g_live_mu); g_live.insert(g); }
+    {
+        std::lock_guard<std::mutex> lk(g_live_mu);
+        g_live.insert(g);
+        if (!viewed) changing_done(start, size);
+    }
     g_gauge_pools_live.add(1);
     return g;
 }
@@ -495,6 +510,7 @@ std::condition_variable g_pf_cv;
 std::deque<Ref<MemoryPool>> g_pf_queue;
 std::thread g_pf_thread;
 bool g_pf_stop = false;
+uint64_t g_pf_base = 0, g_pf_size = 0;   // under g_pf_mu: the pool the worker has taken off the queue and still references (size 0: none)
 
 void prefetch_loop() {
     log_set_thread_name("nvn-pool-import");
@@ -506,15 +522,24 @@ void prefetch_loop() {
             if (g_pf_stop) return;
             p = std::move(g_pf_queue.front());
             g_pf_queue.pop_front();
+            g_pf_base = reinterpret_cast<uint64_t>(p->base);
+            g_pf_size = p->size;
         }
         int expect = 1;
-        if (!p->prefetch.compare_exchange_strong(expect, 3)) continue;   // the render thread needed it first and imports it itself
-        PoolGpu* g = nullptr;
-        if (!p->dead.load()) g = import_pool(p.get());
+        if (p->prefetch.compare_exchange_strong(expect, 3)) {   // else the render thread needed it first and imports it itself
+            PoolGpu* g = nullptr;
+            if (!p->dead.load()) g = import_pool(p.get());
+            {
+                std::lock_guard<std::mutex> lk(g_pf_mu);
+                p->prefetched.store(g);
+                p->prefetch.store(2);
+            }
+            g_pf_cv.notify_all();
+        }
+        p = Ref<MemoryPool>();   // before the range is cleared: a finished pool's import is on the destruction queue when a waiter looks
         {
             std::lock_guard<std::mutex> lk(g_pf_mu);
-            p->prefetched.store(g);
-            p->prefetch.store(2);
+            g_pf_base = g_pf_size = 0;
         }
         g_pf_cv.notify_all();
     }
@@ -654,7 +679,9 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
 }  // namespace
 
 void pool_copy_retire(PoolGpu* p) {
-    if (!p || !g_have_copies.load()) return;
+    if (!p) return;
+    { std::lock_guard<std::mutex> lk(g_live_mu); p->referenced = false; }   // its last reference is gone: waiting for the GPU frees it
+    if (!g_have_copies.load()) return;
     std::lock_guard<std::mutex> lock(g_copies_mu);
     for (PoolChunk& c : p->chunks) if (c.copy.buffer) c.host = nullptr;
     for (PoolChunk& c : p->spans) if (c.copy.buffer) c.host = nullptr;
@@ -766,12 +793,72 @@ void pool_gpu_destroy(PoolGpu* p) {
         std::lock_guard<std::mutex> lk(g_live_mu);
         was_live = g_live.erase(p) != 0;
         if (!was_live && !p->failed) return;   // already destroyed by pool_shutdown
+        if (!p->viewed && p->size) g_changing.emplace_back(reinterpret_cast<uint64_t>(p->base), p->size);
     }
     if (was_live) g_gauge_pools_live.sub(1);
     if (p->mirror) mirror_destroy(p);
     for (PoolChunk& c : p->chunks) destroy_chunk(c);
     for (PoolChunk& c : p->spans) destroy_chunk(c);
+    if (!p->viewed && p->size) {
+        std::lock_guard<std::mutex> lk(g_live_mu);
+        changing_done(reinterpret_cast<uint64_t>(p->base), p->size);
+    }
     delete p;
+}
+
+// ---- pages the game takes away under a pool -----------------------------------------------------------------------------
+// Without a heap section (Wine) a pool is imported at its own address. A finalized pool's import lives on until the submissions that use it
+// are done, and the game may by then have the pages mapped as a thread's stack (MapMemory makes them no-access). amdgpu looks imported
+// pages up again at a submission, finds them no longer writable and refuses it: VK_ERROR_DEVICE_LOST. So the pages' imports go first.
+// From fefw-recomp #288 (metrist38, b95169c and 9f9886a, GPL-3.0-or-later). Theirs hooks every mem::protect and decommit; ours is asked by
+// the guest's memory calls, before they take their lock, and only under Wine on GPUs other than NVIDIA's (bring_up).
+namespace {
+bool ranges_overlap(uint64_t a, uint64_t an, uint64_t b, uint64_t bn) { return an && bn && (a <= b ? b - a < an : a - b < bn); }
+
+// An unviewed pool counts whether its import worked or not: with a copy buffer the render thread reads and writes the pages itself.
+// Referenced: a wait already failed to free one of them (a texture pool or command list holds it), so another would only cost time.
+enum class Overlap { None, Finished, Referenced };
+Overlap direct_import_overlap(uint64_t addr, uint64_t size, bool waited = false) {
+    std::lock_guard<std::mutex> lk(g_live_mu);
+    Overlap o = Overlap::None;
+    for (const auto& [b, n] : g_changing)
+        if (ranges_overlap(b, n, addr, size)) o = Overlap::Finished;
+    for (PoolGpu* p : g_live)
+        if ((!p->viewed || p->direct.load()) && ranges_overlap(reinterpret_cast<uint64_t>(p->base), p->size, addr, size)) {
+            if (waited) p->referenced = true;
+            if (p->referenced) return Overlap::Referenced;
+            o = Overlap::Finished;
+        }
+    return o;
+}
+
+// Waits until the background importer neither holds nor has queued a pool in the range.
+void wait_prefetch(uint64_t addr, uint64_t size) {
+    std::unique_lock<std::mutex> lk(g_pf_mu);
+    g_pf_cv.wait(lk, [&] {
+        if (g_pf_stop) return true;
+        if (ranges_overlap(g_pf_base, g_pf_size, addr, size)) return false;
+        for (const Ref<MemoryPool>& p : g_pf_queue)
+            if (ranges_overlap(reinterpret_cast<uint64_t>(p->base), p->size, addr, size)) return false;
+        return true;
+    });
+}
+}  // namespace
+
+bool pool_prepare_host_restrict(uint64_t addr, uint64_t size) {
+    if (!size || !active()) return true;
+    if (pool_registered_in(addr, size)) return false;   // in use: no wait would change that. Also before its first import, which needs the pages
+    if (on_render_thread()) return direct_import_overlap(addr, size) == Overlap::None;   // it cannot wait for itself
+    // Twice: destroying a finished texture can drop the last reference to its pool, whose import then goes on the queue after it.
+    for (int i = 0; i < 2; ++i) {
+        wait_prefetch(addr, size);
+        const Overlap o = direct_import_overlap(addr, size);
+        if (o != Overlap::Finished) return o == Overlap::None;
+        NXLOG_D(kTag, "pages [0x%llx, +0x%llx) are taken away under a pool import: waiting for the GPU to finish with it",
+                static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size));
+        finish();
+    }
+    return direct_import_overlap(addr, size, true) == Overlap::None;
 }
 
 
@@ -1490,11 +1577,11 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
         out.buffer = cb;
         out.offset = poff - (first / chunk_pages) * kChunkBytes;
         out.avail = std::min<uint64_t>(kChunkBytes, m->pool_bytes - (first / chunk_pages) * kChunkBytes) - out.offset;
-        for (uint64_t p = first; p <= last; ++p) bit_put(m->used, p, true);
+        native_buffer::mark_read<true>({first, last}, m->used);   // by words: a shape's buffer has up to thousands of pages
         if (hot_copy_on()) {
             const uint8_t sb = static_cast<uint8_t>(1u << std::min<uint32_t>(g_sub_idx, 7));
             if (resolve_read_lean()) {   // B1: the page_valid check per page only fed the hot-copy bind count of the stats line
-                for (uint64_t p = first; p <= last; ++p) if (m->sig[static_cast<size_t>(p)]) m->sig[static_cast<size_t>(p)] |= sb;
+                native_buffer::sig_mark_listed(m->sig.data(), first, last, sb);
             } else {
                 bool via_tv = false;
                 for (uint64_t p = first; p <= last; ++p) { if (m->sig[static_cast<size_t>(p)]) m->sig[static_cast<size_t>(p)] |= sb; via_tv |= !page_valid(*m, p); }
@@ -1528,7 +1615,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
             sg |= sb;
         }
     }
-    for (uint64_t p = first; p <= last; ++p) bit_put(m->want, p, true);
+    native_buffer::mark_read<true>({first, last}, m->want);
     m->any_want = true;
     g_st_host_binds.fetch_add(1, std::memory_order_relaxed);
     return out;
@@ -1877,6 +1964,11 @@ struct OutEntry {
     bool guarded = false;               // its pages are guarded
     uint64_t serial = 0;                // the submission whose result the copy holds (0: only the one being recorded)
     uint64_t flushed = 0;               // a copy-back is recorded in this submission: the guard goes when it completes
+    // What pool_settle needs when commands are dropped: the stretches of commands (g_part) that wrote the result last and that copy it back, and
+    // for the one that wrote it whether an earlier result was in the copy then, and whose copy-back the guard waited for.
+    uint32_t wrote_in = 0, flushed_in = 0;
+    bool had = false;
+    uint64_t was_flushed = 0;
 };
 
 std::mutex g_out_mu;                    // g_out, g_out_mirrors; never held while touching guest memory
@@ -1884,6 +1976,9 @@ std::vector<OutEntry> g_out;
 std::vector<Mirror*> g_out_mirrors;
 std::atomic<size_t> g_out_n{0};
 std::atomic<uint64_t> g_out_lo{UINT64_MAX}, g_out_hi{0};   // address bounds of the entries (render thread; a quick filter)
+// Unguarded results of earlier parts of the submission, or those before ones that this part made anew, which this part copies back.
+std::vector<OutEntry> g_sent_back;
+uint32_t g_part = 1;                    // the commands being recorded, as far as they are kept or dropped as one (pool_settle). Render thread
 
 // An entry copies into b (a pool import, or a copy buffer standing in for one: retry_imports keeps that one while this holds).
 bool out_uses_mirror_chunk(VkBuffer b) {
@@ -1989,6 +2084,12 @@ void settle(Mirror* m, uint64_t first, uint64_t last) {
     }
 }
 
+void mark_flushed(OutEntry& e, uint64_t serial) {
+    e.pending = false;
+    e.flushed = serial;
+    e.flushed_in = g_part;
+}
+
 void recompute_bounds() {
     uint64_t lo = UINT64_MAX, hi = 0;
     for (const OutEntry& e : g_out) { lo = std::min(lo, e.addr); hi = std::max(hi, e.addr + e.size); }
@@ -2080,6 +2181,11 @@ bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff,
     size_t& memo = recent[((addr >> 8) ^ (size * 0x9e3779b97f4a7c15ull >> 40)) % 64];
     auto again = [&](OutEntry& e) {
         if (e.flushed && !e.pending) { ++g_out_gen; out_grew(e.addr, e.size); }   // live again (out_overlaps); a result written again changes nothing there
+        if (e.wrote_in != g_part) {
+            e.had = !e.flushed || e.pending || e.flushed_in == g_part;
+            e.was_flushed = e.flushed;
+            e.wrote_in = g_part;
+        }
         e.pending = true;
         e.mbuf = mbuf; e.moff = moff; e.hbuf = host.buffer; e.hoff = host.offset;
         if (m) bits_set(m->gpu_new.get(), e.first, e.last, true);        // a copy-back recorded earlier in this submission cleared them
@@ -2097,6 +2203,7 @@ bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff,
     e.addr = addr; e.size = size; e.m = m;
     e.mbuf = mbuf; e.moff = moff; e.hbuf = host.buffer; e.hoff = host.offset;
     e.pending = true;
+    e.wrote_in = g_part;
     if (m) {
         const uint64_t base = reinterpret_cast<uint64_t>(m->pg->base);
         e.first = (addr - base) / kPageBytes;
@@ -2123,6 +2230,35 @@ bool out_exact(uint64_t addr, VkDeviceSize size, VkBuffer* buf, VkDeviceSize* of
             *off = e.moff;
             return true;
         }
+    return false;
+}
+
+// Scene inputs cluster in the gaps between the pages of held results. Keep a sorted union of the pages
+// so a lookup can rule out the entire gap for the following meshes, including gaps between distant results.
+bool OutGap::overlaps(uint64_t addr, uint64_t bytes) {
+    if (!bytes) return false;
+    static uint64_t generation = ~0ull;
+    static std::vector<std::pair<uint64_t, uint64_t>> pages;
+    if (generation != out_gen()) {
+        {
+            std::lock_guard<std::mutex> lk(g_out_mu);
+            pages.clear();
+            for (const OutEntry& e : g_out)
+                if (!e.flushed || e.pending) pages.emplace_back(e.addr & ~(kPageBytes - 1), (e.addr + e.size + kPageBytes - 1) & ~(kPageBytes - 1));
+            generation = out_gen();
+        }
+        std::sort(pages.begin(), pages.end());
+        size_t n = 0;
+        for (const auto& p : pages) {
+            if (n && p.first <= pages[n - 1].second) pages[n - 1].second = std::max(pages[n - 1].second, p.second);
+            else pages[n++] = p;
+        }
+        pages.resize(n);
+    }
+    const auto next = std::upper_bound(pages.begin(), pages.end(), addr, [](uint64_t a, const auto& p) { return a < p.second; });
+    if (next != pages.end() && addr + bytes > next->first) return true;
+    lo = next == pages.begin() ? 0 : (next - 1)->second;
+    hi = next == pages.end() ? UINT64_MAX : next->first;
     return false;
 }
 
@@ -2182,6 +2318,12 @@ bool out_overlaps(uint64_t addr, uint64_t size) {
     return k > 0 && a1max[k - 1] > lo;
 }
 
+bool out_holds(uint64_t addr, uint64_t size) {
+    if (!out_any() || !size) return false;
+    std::lock_guard<std::mutex> lk(g_out_mu);
+    return std::any_of(g_out.begin(), g_out.end(), [&](const OutEntry& e) { return (!e.flushed || e.pending) && e.addr < addr + size && addr < e.addr + e.size; });
+}
+
 uint64_t out_gen() { return g_out_gen.load(std::memory_order_acquire); }
 
 bool out_clear_since(uint64_t addr, uint64_t size, uint64_t gen) {
@@ -2212,6 +2354,12 @@ bool out_servable(uint64_t addr, uint64_t size) {
     return range_valid(m, first, last - first + 1) || new_servable(m, first, last);
 }
 
+// An unguarded result leaves the list with its copy-back. If that is dropped, one that commands made which ran is still needed (take_back). Without
+// parts there is none. Under g_out_mu.
+static void note_sent_back(const OutEntry& e) {
+    if (e.wrote_in != g_part || e.had) g_sent_back.push_back(e);
+}
+
 uint64_t out_flush(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why) {
     if (!out_any()) return 0;
     const uint64_t lo = size == UINT64_MAX ? 0 : addr & ~(kPageBytes - 1);
@@ -2233,9 +2381,9 @@ uint64_t out_flush(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why) {
         for (size_t i : idx) {
             OutEntry& e = g_out[i];
             if (e.guarded) {                                // the CPU may still read old bytes until the copy has run: guarded until then;
-                e.pending = false;                          // the copy stays as current as the pool for it (gpu_new kept until retired)
-                e.flushed = cur;
+                mark_flushed(e, cur);                       // the copy stays as current as the pool for it (gpu_new kept until retired)
             } else {
+                note_sent_back(e);
                 rearm.emplace_back(e.addr, e.size);
                 gone.push_back(i);
             }
@@ -2282,13 +2430,67 @@ void out_end_submit(VkCommandBuffer cb, uint64_t serial) {
         g_ob_end.fetch_add(bytes, std::memory_order_relaxed);
         for (size_t i : eager) {
             OutEntry& e = g_out[i];
-            e.pending = false;
-            if (e.guarded) { e.flushed = serial; e.serial = serial; }   // guarded from before: the guard goes when this submission is done
-            else { rearm.emplace_back(e.addr, e.size); gone.push_back(i); }
+            if (e.guarded) { mark_flushed(e, serial); e.serial = serial; }   // guarded from before: the guard goes when this submission is done
+            else { note_sent_back(e); rearm.emplace_back(e.addr, e.size); gone.push_back(i); }
         }
         remove_entries(gone);
     }
     for (const auto& r : rearm) mirror_span_written(r.first, r.second);
+}
+
+// The commands since the last call were dropped. The pages they copied are read from the pool until they are copied again (all of this present are
+// taken: a page too many is only copied once more). A result they were to make is given up, one that they were to copy back or to make anew is still
+// in the copy, also if it had left the list (g_sent_back).
+static void take_back() noexcept try {
+    const uint32_t since = std::max(g_sub_last_present, 1u);
+    for (Mirror* m : g_mirrors)
+        for (uint64_t p = 0; p < m->npages;) {
+            uint64_t q = p;
+            while (q < m->npages && m->copied_at[static_cast<size_t>(q)] >= since) m->copied_at[static_cast<size_t>(q++)] = 0;
+            if (q > p) mem::ww::invalidate(m->ww, p, q - p);
+            p = q + 1;
+        }
+    std::lock_guard<std::mutex> lk(g_out_mu);
+    const OutChanged changed;
+    std::vector<size_t> gone;
+    gone.reserve(g_out.size());                              // nothing below needs memory, except for the ones that were sent back
+    for (size_t i = 0; i < g_out.size(); ++i) {
+        OutEntry& e = g_out[i];
+        const bool made = e.wrote_in == g_part;
+        if (made ? e.had : e.flushed && !e.pending && e.flushed_in == g_part) {
+            if (e.flushed && !e.pending) { ++g_out_gen; out_grew(e.addr, e.size); }
+            e.flushed = 0;
+            e.pending = !e.guarded;                          // from a part that ran: held at the next submission's end
+            if (e.m) bits_set(e.m->gpu_new.get(), e.first, e.last, true);
+        } else if (made) {
+            e.pending = false;
+            e.flushed = e.was_flushed;                       // an earlier one is on its way to the pool: the guard stays for it
+            if (!e.flushed) gone.push_back(i);
+        }
+        e.wrote_in = e.flushed_in = 0;
+    }
+    remove_entries(gone);
+    for (OutEntry& e : g_sent_back) {
+        const size_t chunk = static_cast<size_t>(e.first / (kChunkBytes / kPageBytes));
+        if (!e.m || std::find(g_mirrors.begin(), g_mirrors.end(), e.m) == g_mirrors.end()) continue;
+        if (chunk >= e.m->chunks.size() || e.m->chunks[chunk].buffer != e.mbuf) continue;      // that copy is gone
+        e.pending = true;
+        e.had = false;
+        e.wrote_in = e.flushed_in = 0;
+        bits_set(e.m->gpu_new.get(), e.first, e.last, true);
+        g_out.push_back(e);
+        ++g_out_gen;
+        out_grew(e.addr, e.size);
+    }
+    recompute_bounds();
+} catch (const std::exception& e) {
+    NXLOG_E(kTag, "buffers of a dropped submission may stay without their content: %s", e.what());
+}
+
+void pool_settle(bool dropped) noexcept {
+    if (dropped) take_back();
+    g_sent_back.clear();
+    ++g_part;
 }
 
 void out_retire() {
@@ -2381,6 +2583,8 @@ void out_fetch(uint64_t addr, uint64_t size, bool by_fault) {
                 e.guarded = false;
                 e.flushed = 0;
                 e.serial = 0;
+                e.had = false;                             // the pool has the earlier one now
+                e.was_flushed = 0;
                 if (e.m) spans.push_back({e.m, e.first, e.last});
             } else {
                 gone.push_back(i);

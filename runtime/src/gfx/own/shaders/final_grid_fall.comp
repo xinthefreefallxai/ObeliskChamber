@@ -1,0 +1,28 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The softened grid once more, and for each height the lowest place that the curve of final_contrast.glsl has above it: contrast_factor makes nothing
+// brighter than that. It does not depend on the exposure. The third part holds it as a distance from scale x the height, small enough for half numbers,
+// times the weight of the light it belongs to, and the fourth that weight, so that a mix of cells goes by those that have such light.
+#include "final_contrast.glsl"
+layout(local_size_x = 32) in;                              // the heights of one place
+layout(set = 0, binding = 0) uniform sampler3D u_from;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image3D u_to;
+layout(push_constant) uniform Push { float scale; } pc;    // Effects::exposure.bright_contrast
+shared vec2 s_sums[32];
+shared vec2 s_low[32];                                     // the lowest from this height to the next, and the weight there
+void main() {
+    uint me = gl_LocalInvocationIndex;
+    float k = max(1.0 - pc.scale, 0.0), from = (float(me) + 0.5) / 32.0;
+    vec2 low = texelFetch(u_from, ivec3(gl_WorkGroupID.xy, me), 0).rg;
+    s_sums[me] = low;
+    barrier();
+    vec2 least = vec2(1e9, 0.0);
+    if (me < 31u) {
+        vec2 high = s_sums[me + 1u];
+        least = vec2(lowest_between(low, high, from, from + 1.0 / 32.0, k), max(low.g, high.g));
+    }
+    s_low[me] = least;
+    barrier();
+    for (uint i = me + 1u; i < 31u; ++i) if (s_low[i].x < least.x) least = s_low[i];
+    imageStore(u_to, ivec3(gl_WorkGroupID.xy, me), vec4(low, least.x < 1e8 ? vec2((least.x - pc.scale * (from * kGridStops + kGridFirst)) * least.y, least.y) : vec2(0.0)));
+}

@@ -1,0 +1,54 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The focus blur's third step (own_focus.h). The points are one in the middle, 7 on a ring and 14 on a second one: the pattern of Keijiro
+// Takahashi's KinoBokeh (MIT). The far side's blur takes as many pixels as its own softness says; the near side's
+// goes over the edges of things, so there the softness is the mean of what is around.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D u_half;
+layout(set = 0, binding = 1) uniform sampler2D u_small;    // from half of that size down
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D o_blurred;
+#define OWN_LIST 3
+#include "focus_list.glsl"
+layout(push_constant) uniform Push { vec2 texel, limit, radius; float front, levels; } pc;   // levels: how far down u_small the largest blur reads. Negative: there is none
+const float kSeen = 0.02;                                  // below it focus_show.frag shows the sharp picture
+const float kTurn = 6.28318531, kInner = 8.0 / 15.0;
+// The near side's places lie as far up as to the side in shares of a 16:9 picture. radius comes from the height, so on another shape they reach as far as
+// on that one and only the picture is wider: its own shape here would make them flatter, not nearer to the game.
+const vec2 kNear = vec2(1.0, 9.0 / 16.0);
+vec2 ring(int i, int count) { float a = kTurn * float(i) / float(count); return vec2(cos(a), sin(a)); }
+vec2 place(vec2 uv) { return min(uv, pc.limit); }
+vec3 color(vec2 uv, float level) {
+    uv = place(uv);
+    if (level <= 0.0) return textureLod(u_half, uv, 0.0).rgb;
+    if (level >= 1.0) return textureLod(u_small, uv, level - 1.0).rgb;
+    return mix(textureLod(u_half, uv, 0.0).rgb, textureLod(u_small, uv, 0.0).rgb, level);
+}
+void main() {
+    ivec2 at;
+    if (!square(at)) return;
+    at = at * 8 + ivec2(gl_LocalInvocationID.xy);
+    vec2 uv = (vec2(at) + 0.5) * pc.texel;
+    vec4 middle = textureLod(u_half, uv, 0.0);
+    float soft = max(middle.a, 0.0);
+    if (pc.front != 0.0) {
+        float sum = max(-middle.a, 0.0);
+        for (int i = 0; i < 7; ++i) sum += max(-textureLod(u_half, place(uv + ring(i, 7) * kInner * kNear * pc.radius), 0.0).a, 0.0);
+        for (int i = 0; i < 14; ++i) sum += max(-textureLod(u_half, place(uv + ring(i, 14) * kNear * pc.radius), 0.0).a, 0.0);
+        soft = max(soft, sum / 22.0);
+    }
+    vec3 sum = middle.rgb;
+    if (soft > kSeen) {
+        vec2 radius = soft * pc.radius;
+        if (pc.levels < 0.0) {
+            // A blur of a few pixels: one ring that spreads the light as far as the two do (the same mean of the squared distances).
+            for (int i = 0; i < 7; ++i) sum += textureLod(u_half, place(uv + ring(i, 7) * 0.9115 * radius), 0.0).rgb;
+            sum /= 8.0;
+        } else {
+            float level = pc.levels * smoothstep(0.0, 1.0, soft);   // the middle one stays sharp, as in the game
+            for (int i = 0; i < 7; ++i) sum += color(uv + ring(i, 7) * kInner * radius, level);
+            for (int i = 0; i < 14; ++i) sum += color(uv + ring(i, 14) * radius, level);
+            sum /= 22.0;
+        }
+    }
+    imageStore(o_blurred, at, vec4(sum, soft));
+}

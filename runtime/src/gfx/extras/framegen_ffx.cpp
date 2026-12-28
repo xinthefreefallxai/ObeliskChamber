@@ -572,9 +572,10 @@ bool ffx_fg_frame(VkCommandBuffer cb, const FfxFgFrame& fr) {
     if (gen) {
         ffxDispatchDescFrameGenerationPrepareCameraInfo cam = {};
         cam.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
-        cam.cameraUp[1] = 1.0f;
-        cam.cameraRight[0] = 1.0f;
-        cam.cameraForward[2] = 1.0f;
+        std::copy_n(fr.camera.cam_pos, 3, cam.cameraPosition);
+        std::copy_n(fr.camera.cam_up, 3, cam.cameraUp);
+        std::copy_n(fr.camera.cam_right, 3, cam.cameraRight);
+        std::copy_n(fr.camera.cam_fwd, 3, cam.cameraForward);
         ffxDispatchDescFrameGenerationPrepare p = {};
         p.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE;
         p.header.pNext = &cam.header;
@@ -587,9 +588,9 @@ bool ffx_fg_frame(VkCommandBuffer cb, const FfxFgFrame& fr) {
         p.frameTimeDelta = fr.frame_ms;
         p.unused_reset = fr.reset;
         if (fr.reset) f.reset_pending.store(true);
-        p.cameraNear = 0.1f;
-        p.cameraFar = 1000.0f;
-        p.cameraFovAngleVertical = 1.0f;
+        p.cameraNear = fr.camera.near_z;
+        p.cameraFar = fr.camera.far_z;   // so large for a depth without an end that the context needs no flag for it, which only a new one could take
+        p.cameraFovAngleVertical = fr.camera.fov_y;
         p.viewSpaceToMetersFactor = 1.0f;
         p.depth = res(fr.depth, FFX_API_SURFACE_FORMAT_R32_FLOAT, fr.render, FFX_API_RESOURCE_USAGE_READ_ONLY | FFX_API_RESOURCE_USAGE_UAV);
         p.motionVectors = res(fr.motion, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, fr.render, FFX_API_RESOURCE_USAGE_READ_ONLY | FFX_API_RESOURCE_USAGE_UAV);

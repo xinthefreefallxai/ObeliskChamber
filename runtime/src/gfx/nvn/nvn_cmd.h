@@ -44,6 +44,7 @@ enum class Op : uint16_t {
     PushDebugGroup, PopDebugGroup,                    // debug labels, recorded only when the back end has VK_EXT_debug_utils: P_DebugGroup (+ blob: the name, NUL ended)
     EvaluateDlss,                                     // nvnCommandBufferEvaluateDlss: P_EvaluateDlss (api_dlss.h; replayed by api_dlss_replay.cpp)
     PushConstants,                                    // NVN2 nvnCommandBufferPush{Graphics,Compute}Constants[Deferred]: P_PushConstants (+ blob: the data)
+    OwnMark,                                          // [gfx] own_renderer: P_OwnMark (nvn_own.h). Not a command of the game's
     Count
 };
 const char* op_name(Op op);
@@ -189,7 +190,7 @@ public:
         append(op, &payload, sizeof(P), blob, blob_size);
     }
     void emit_empty(Op op) { append(op, nullptr, 0, nullptr, 0); }
-    void hold(Obj* o) { if (o) { o->ref(); held.emplace_back(o); } }
+    void hold(Obj* o) { if (o) held.push_back(Ref<Obj>((o->ref(), o))); }   // the reference goes with it where there is no room for one more
     void reset() { bytes.clear(); held.clear(); fenced.clear(); record_count = draw_count = 0; handle = 0; }
 
 private:
@@ -222,6 +223,10 @@ public:
     template <class P>
     const uint8_t* blob() const { return cur_ + sizeof(RecHeader) + ((sizeof(P) + 7u) & ~7u); }
     uint32_t size() const { return hdr().size; }
+    // The scene reader keeps record positions and can return to the start of a pass.
+    const uint8_t* at() const { return cur_; }
+    const uint8_t* after() const { return cur_ + hdr().size < end_ ? cur_ + hdr().size : nullptr; }
+    void rewind_to(const uint8_t* p) { data_ = p; cur_ = nullptr; }
 private:
     RecHeader hdr() const { RecHeader h; std::memcpy(&h, cur_, sizeof h); return h; }
     const uint8_t* data_;
@@ -278,6 +283,8 @@ inline bool is_overflow_addr(uint64_t a) { return a >= kOverflowAddrBase; }
 // the command buffer is finalized (nvn_cmd_handles.cpp).
 uint64_t handle_register(Ref<CmdList> list);
 Ref<CmdList> handle_lookup(uint64_t handle);
+
+inline constexpr int kMaxCallDepth = 8;
 void handle_release(uint64_t handle);            // the game finalized the handle (nvnDeviceFinalizeCommandHandle)
 void handle_release_unbacked(uint64_t handle);   // drops the handle only when its list has no region in the game's command memory
 void handles_release_pool(const MemoryPool* pool);

@@ -5,9 +5,20 @@
 
 #include "gfx_test_util.h"
 #include "nxrt/overlay.h"
+#include "nxrt/mod_notice.h"
+#include "nxrt/own_scene.h"
+#include "nxrt/menu_i18n.h"
 NXTEST_GROUP(gfx_overlay)
 
 using namespace gfxtest;
+
+NXTEST(renderer_view_key_respects_active_capture_and_menu_keys) {
+    using nxrt::gfx::renderer_key_available;
+    CHECK(renderer_key_available(SDL_SCANCODE_F7, SDL_SCANCODE_F1, SDL_SCANCODE_F8, SDL_SCANCODE_UNKNOWN));
+    for (int key : {SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_F1, SDL_SCANCODE_F8, SDL_SCANCODE_F7})
+        CHECK(!renderer_key_available(key, SDL_SCANCODE_F1, SDL_SCANCODE_F8, SDL_SCANCODE_F7));
+    CHECK(renderer_key_available(SDL_SCANCODE_F9, SDL_SCANCODE_F1, SDL_SCANCODE_F8, SDL_SCANCODE_F7));
+}
 
 namespace {
 
@@ -200,6 +211,41 @@ NXTEST(extra_panels_run_only_while_the_overlay_is_visible) {
     CHECK_EQ(runs, 2);
     CHECK_EQ(rig.dev->validation_stats().errors, 0ull);
     CHECK_EQ(rig.dev->validation_stats().warnings, 0ull);
+}
+
+NXTEST(comparison_note_follows_the_view_then_expires) {
+    _putenv_s("NXRT_GFX_OWN_RENDERER", "1");
+    _putenv_s("NXRT_GFX_OWN_RENDERER_KEY", "F9");
+    own::configure();
+    Rig rig;
+    const bool ok = rig.make(false);
+    _putenv_s("NXRT_GFX_OWN_RENDERER_KEY", "");
+    _putenv_s("NXRT_GFX_OWN_RENDERER", "");
+    REQUIRE(ok);
+    modnotice::reset_for_tests();
+    modnotice::View note;
+    const std::string prefix = std::string(tr("3D Renderer")) + ": ";
+    for (auto view : {own::View::Game, own::View::Split, own::View::Own}) {
+        CHECK(rig.overlay->handle_event(key(SDL_SCANCODE_F9, true)));
+        CHECK(rig.overlay->handle_event(key(SDL_SCANCODE_F9, true, true)));
+        CHECK(rig.overlay->handle_event(key(SDL_SCANCODE_F9, false)));
+        CHECK(own::view() == view);
+        CHECK(modnotice::poll(0.1, note));
+        CHECK(note.owner == modnotice::kHostOwner && note.text.starts_with(prefix));
+        CHECK((note.text.find("F9") != std::string::npos) == (view == own::View::Game));
+        if (view == own::View::Game) CHECK(note.text.starts_with(prefix + "Game"));
+        if (view == own::View::Split) CHECK_EQ(note.text, prefix + tr("{renderer} (left) | Game (right)"));
+        if (view == own::View::Own) CHECK_EQ(note.text, prefix + tr("{renderer}"));
+        CHECK(note.text.find("{renderer}") == std::string::npos);
+    }
+    CHECK(modnotice::poll(1.8, note));
+    CHECK(!modnotice::poll(0.2, note));
+    own::cannot_start(true, own::StartProblem::Device);
+    CHECK(rig.overlay->handle_event(key(SDL_SCANCODE_F9, true)));
+    CHECK(modnotice::poll(0.1, note));
+    CHECK_EQ(note.text, prefix + tr("Game stays on. {renderer} could not start."));
+    own::disable();
+    modnotice::reset_for_tests();
 }
 
 NXTEST(configured_toggle_key) {

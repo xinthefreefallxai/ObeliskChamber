@@ -351,17 +351,26 @@ void lock_report_loop(int64_t seconds) {
 
 }  // namespace
 
-// One sleep on t's condition variable (g_k held, released while sleeping). On the thread set_blocked_hook names it sleeps 10 ms at most and,
-// when that runs out, calls the hook with g_k released. Every caller loops and re-checks its condition, so a wake that comes while the hook
-// runs is not lost.
+// One sleep on t's condition variable (g_k held, released while sleeping). On the thread set_blocked_hook names it sleeps 10 ms at most, and
+// when the hook last ran 10 ms or more ago it calls the hook, with g_k released, instead of sleeping. Calling it only when 10 ms ran out was
+// not enough: notify_waitable_changed wakes every WaitSynchronization waiter, and other threads' events (the audio renderer signals one every
+// 5 ms) can keep a sleep from ever lasting that long, so the keyboard applet's question would never be shown and the game would stand still.
+// Found and fixed by Kefu Chai in EmblemWeave b37b5024 (GPL-3.0-or-later), which calls the hook after every wake-up; calling it before the
+// sleep and spacing it are ours, so a wait that was just satisfied returns without running it. Every caller loops and re-checks its condition
+// and deadline after this returns, so a wake that comes while the hook runs is not lost.
 void sleep_locked(KThread& t, DWORD ms) {
     void (*fn)() = g_blocked_fn.load(std::memory_order_acquire);
     if (fn && GetCurrentThreadId() == g_blocked_tid.load(std::memory_order_relaxed)) {
-        if (!SleepConditionVariableSRW(thread_cv(t), &g_k, std::min<DWORD>(ms, 10), 0)) {
-            ReleaseSRWLockExclusive(&g_k);
-            fn();
-            AcquireSRWLockExclusive(&g_k);
+        static const int64_t slice = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f.QuadPart / 100; }();
+        static thread_local int64_t next_hook = 0;
+        if (qpc_now() < next_hook) {
+            if (!SleepConditionVariableSRW(thread_cv(t), &g_k, std::min<DWORD>(ms, 10), 0)) next_hook = 0;   // may end a little early: due now
+            return;
         }
+        ReleaseSRWLockExclusive(&g_k);
+        fn();
+        next_hook = qpc_now() + slice;
+        AcquireSRWLockExclusive(&g_k);
         return;
     }
     SleepConditionVariableSRW(thread_cv(t), &g_k, ms, 0);

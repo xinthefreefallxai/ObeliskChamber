@@ -29,6 +29,9 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
 
 #include "nxrt/abi.h"
 
@@ -38,6 +41,20 @@ using InlineHookFn = void (*)(::Ctx* c, uint64_t addr, void* user);
 using SiteHookFn = int (*)(::Ctx* c, uint64_t addr, void* user);     // midhook and entry hooks: nonzero = handled
 
 enum class HookKind : uint8_t { Inline = 0, Mid = 1, Entry = 2 };
+
+// Callouts verified in the lifted main module. Empty until supplied by the executable at startup.
+// Registering a callback or reading a .sites file cannot establish that a callout exists.
+struct EmittedHook {
+    uint64_t pc;
+    HookKind kind;
+};
+std::string emitted_hooks_reason();
+size_t emitted_hooks_count();
+void set_emitted_hooks(std::string_view main_build_id, std::span<const EmittedHook> sites, std::string_view reason);
+void set_emitted_hooks(std::string_view main_build_id, std::span<const EmittedHook> sites);
+// Older programs never call set_emitted_hooks. A program that explicitly supplies no sites still has a record.
+bool emitted_hooks_supplied();
+bool hook_emitted(std::string_view main_build_id, uint64_t pc, HookKind kind);
 
 // Each returns a hook id (nonzero), or 0 for a null function. Ids are never reused within a process.
 uint32_t hook_add_inline(uint64_t addr, InlineHookFn fn, void* user = nullptr);

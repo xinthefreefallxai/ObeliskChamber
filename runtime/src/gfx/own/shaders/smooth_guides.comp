@@ -1,0 +1,14 @@
+#version 460
+// The scene's depth and motion once more, for frame generation, which reads them after the scene's own are written again. The set is that of extras/taau.h's record_prep
+// without its colours.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D u_depth;
+layout(set = 0, binding = 2) uniform sampler2D u_motion;
+layout(set = 0, binding = 4, r32f) uniform writeonly image2D o_depth;
+layout(set = 0, binding = 5, rg16f) uniform writeonly image2D o_motion;
+void main() {
+    ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(t, imageSize(o_depth)))) return;
+    imageStore(o_depth, t, vec4(texelFetch(u_depth, t, 0).r, 0.0, 0.0, 0.0));
+    imageStore(o_motion, t, vec4(texelFetch(u_motion, t, 0).rg, 0.0, 0.0));
+}

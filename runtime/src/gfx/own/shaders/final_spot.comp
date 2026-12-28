@@ -1,0 +1,99 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// One group covers the game's one-metre square about the exposure target.
+#define OWN_SPOT
+#include "lighting.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+#include "final_exposure.glsl"
+
+layout(std430, set = 0, binding = 2) readonly buffer Settings {
+    vec4 target;        // centre, sun share (minimum for a moving target)
+    float count, count_people, indoors, first, span;    // samples of the place's curve and of the people's, share of indoor light in the rooms, the curves' range
+    uint fixed_sun;     // 1: a fixed target has the given share of the sun. Only the other kind asks the sun's maps
+    float lift[];       // the place's curve, and from kPeople on the one for people
+} spot;
+const int kPeople = 1024;
+
+shared uint s_steps[256], s_suns;   // how many of the 256 points have each step of brightness, and their sun in 1/1000
+
+// The mean step as the game takes it: a tenth of the points is left out at each end, a point can count in part, and the mean is cut down to a
+// whole step as every point is. In hundredths of a point.
+float mean_step() {
+    uint at = 0u, sum = 0u, all = 0u;
+    for (uint i = 1u; i < 256u; ++i) {
+        uint end = at + s_steps[i] * 100u, from = max(at, 2560u), to = min(end, 23040u);
+        if (to > from) sum += i * (to - from), all += to - from;
+        at = end;
+    }
+    return float(sum / max(all, 1u));
+}
+
+float measure(vec3 probe, float visibility) {
+    const float pi = 3.14159265;
+    float direct = clamp(lighting.sun_direction.y, 0.0, 1.0) * visibility / pi;
+    vec3 grey = 0.18 * (lighting.sun_color.rgb * direct + own_dome(vec3(0, 1, 0)) / pi + probe);
+    float brightness = dot(grey, vec3(0.2627, 0.6780, 0.0593));
+    // 254 intervals of 0.1 EV. Black counts as the lowest, as in the game: the eye opens as far as the place lets it.
+    if (!(brightness > 0.0)) return 1.0;
+    return 1.0 + floor(clamp((log2(brightness) + 3.0 - spot.first) * (254.0 / spot.span), 0.0, 254.0));
+}
+
+// Stops that a curve of n samples from `from` on takes off, t of the way along it.
+float lift_at(float t, int from, int n) {
+    if (n <= 0) return 0.0;
+    float x = clamp(t * float(n) - 0.5, 0.0, float(n - 1));
+    return mix(spot.lift[from + int(x)], spot.lift[from + min(int(x) + 1, n - 1)], fract(x));
+}
+
+// The spot pass uses the same fades and logarithmic blend as surface lighting.
+// A spot straddling a doorway needs one sample per lane even with the sun fully open.
+vec3 spot_probe(vec3 p) {
+    const vec3 up = vec3(0, 1, 0);
+    if (lighting.sun_color.w <= 0.0) return vec3(0);
+    float sum = 0.0;
+    vec3 a = vec3(0);
+    for (uint i = 0u; i < uint(lighting.mirror.w); ++i) {
+        float share = room_share(i, p + 0.05 * up, spot.indoors);
+        if (share <= 0.0) continue;
+        sum += share;
+        a += share * around_log(rooms[i], up, 0.0);
+    }
+    if (sum == 0.0) return around_floor(irradiance, up, 0.0);    // outside every room the game keeps the floor too
+    float rest = max(1.0 - sum, 0.0);
+    if (rest > 0.0) a += rest * around_log(irradiance, up, 0.0);
+    return exp2(a / (sum + rest));
+}
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    bool test_shadow = spot.fixed_sun == 0u && spot.target.w < 1.0 && lighting.scale.y != 0.0;
+    bool uniform_light = !test_shadow && lighting.mirror.w == 0.0;
+    s_steps[i] = 0u;
+    if (i == 0u) s_suns = 0u;
+    barrier();
+    float level = 1.0, sun = 0.0;
+    if (!uniform_light || i == 0u) {
+        vec2 offset = (vec2(gl_LocalInvocationID.xy) + 0.5) / 16.0 - 0.5;
+        vec3 p = spot.target.xyz + vec3(offset.x, 0, -offset.y);
+        float visibility = spot.fixed_sun != 0u ? spot.target.w : 1.0;
+        if (test_shadow) visibility = max(spot.target.w, sun_visibility(p, vec3(0, 1, 0)));
+        vec3 probe = spot_probe(p);
+        level = measure(probe, visibility);
+        sun = visibility;
+        if (i == 0u) state.around = dot(own_dome(vec3(0, 1, 0)) / 3.14159265 + probe, vec3(0.2627, 0.6780, 0.0593));
+    }
+    if (!uniform_light) {
+        atomicAdd(s_steps[uint(level)], 1u);
+        atomicAdd(s_suns, uint(sun * 1000.0 + 0.5));
+        barrier();
+    }
+    if (i != 0u) return;
+    float bin = uniform_light ? level : mean_step();
+    begin();
+    float t = clamp((bin - 1.0) / 254.0, 0.0, 1.0);
+    float ev = spot.first + t * spot.span;
+    state.seen = uniform_light ? sun : float(s_suns) / 256e3;
+    state.measured = ev;
+    settle(ev - lift_at(t, 0, int(spot.count)), ev - lift_at(t, kPeople, int(spot.count_people)));
+}

@@ -9,6 +9,7 @@ tt_test_out/
 bc7_cache/
 shader_cache/
 pipeline_cache.bin
+own_pipeline_cache.bin
 pipeline_keys.bin
 __pycache__/
 

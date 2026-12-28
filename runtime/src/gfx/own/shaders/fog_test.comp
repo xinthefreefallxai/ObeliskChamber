@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Only for the tests (test_own_effects.cpp): fogged_at at each point of a picture, against what the last step made of the same one.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "fog.glsl"
+layout(set = 0, binding = 0) uniform sampler2D u_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_depth;
+layout(set = 0, binding = 2) uniform sampler2D u_fogged;
+layout(set = 0, binding = 3) uniform Fog { FogNumbers fog; };
+layout(set = 0, binding = 4) uniform samplerCube u_place;
+layout(std430, set = 0, binding = 5) buffer Result { uint compared, changed, largest; } result;   // points, those the fog changes by over a tenth, difference in millionths
+#define OWN_FOG fog
+#define OWN_FOG_PLACE u_place
+#include "fog.glsl"
+layout(push_constant) uniform Push { vec4 middle, right, up; } pc;   // the picture's rays (own_sky.h), the first row is the top; middle.w: depth_scale
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), size = textureSize(u_scene, 0);
+    if (any(greaterThanEqual(at, size))) return;
+    float depth = texelFetch(u_depth, at, 0).r;
+    if (depth <= 0.0) return;
+    vec2 p = (vec2(at) + 0.5) / vec2(size) * 2.0 - 1.0;
+    vec3 before = texelFetch(u_scene, at, 0).rgb, want = texelFetch(u_fogged, at, 0).rgb;
+    vec3 way = (pc.middle.xyz + pc.right.xyz * p.x - pc.up.xyz * p.y) * (pc.middle.w / depth);
+    vec3 got = fog.box_middle.w == 0.0 ? fogged_lit_at(before, way) : fogged_at(before, way);
+    float scale = max(max(abs(want.r), max(abs(want.g), abs(want.b))), 1e-3);
+    vec3 off = abs(got - want) / scale, turned = abs(want - before) / scale;
+    atomicAdd(result.compared, 1u);
+    if (max(turned.r, max(turned.g, turned.b)) > 0.1) atomicAdd(result.changed, 1u);
+    atomicMax(result.largest, uint(min(max(off.r, max(off.g, off.b)), 4.0) * 1e6));
+}

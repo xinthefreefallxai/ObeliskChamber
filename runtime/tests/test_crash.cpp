@@ -13,13 +13,17 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 NXTEST_GROUP(crash)
 
@@ -116,6 +120,38 @@ static std::string run_guest_fault(int mode) {
     nxrt::diag_unregister_thread();
     nxrt::fn_clear();
     return g_report;
+}
+
+// The report names the call into the driver that each thread is in, first that of the thread that crashed, and none that has ended.
+NXTEST(names_what_threads_are_at) {
+    CHECK(!has(run_guest_fault(0), "at work in the driver"));
+    std::atomic<int> step{0};
+    std::thread other([&] {
+        const nxrt::DiagAt at("the made-up roof");
+        step = 1;
+        while (step != 2) std::this_thread::yield();
+    });
+    while (step != 1) std::this_thread::yield();
+    std::string rep;
+    {
+        const nxrt::DiagAt at("the made-up wall");
+        { const nxrt::DiagAt ended("the made-up door"); }
+        rep = run_guest_fault(0);
+    }
+    const size_t head = rep.find("at work in the driver:\n"), mine = rep.find("the made-up wall (this thread)\n"), roof = rep.find("the made-up roof\n");
+    CHECK(head < mine && mine < roof && roof != std::string::npos);
+    CHECK(!has(rep, "the made-up door"));
+    step = 2;
+    other.join();
+    CHECK(!has(run_guest_fault(0), "at work in the driver"));
+    // More than there is room for: they are not named, and what is named is right again afterwards.
+    {
+        std::vector<std::unique_ptr<nxrt::DiagAt>> many;
+        for (int i = 0; i < 80; ++i) many.push_back(std::make_unique<nxrt::DiagAt>("one of many"));
+        const std::string all = nxrt::diag_at_text(0);
+        CHECK_EQ(std::count(all.begin(), all.end(), '\n'), 64);
+    }
+    CHECK(nxrt::diag_at_text(0).empty());
 }
 
 NXTEST(write_fault_report_fields) {
@@ -304,6 +340,21 @@ NXTEST_CHILD(crash_av) {
     return 3;
 }
 
+// A look into a list of pointers whose third one is bad, as lifted code does it: the list's owner in rsi, the number in rbx, the entry in rax. And
+// into one whose own address is still in a register.
+NXTEST_CHILD(crash_bad_entry) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    nxrt::crash_install(o);
+    static uint64_t entries[8] = {0x1111, 0x2222, 0xbad0000000000003ull, 0x4444, 0x5555, 0x6666, 0x7777, 0x8888};
+    static uint64_t* owner[8] = {entries};
+    static uint64_t many[600];
+    for (uint64_t i = 0; i < 600; ++i) many[i] = 0x90000 + i;
+    __asm__ volatile("movq $500, %%rcx\n movq (%%rdi,%%rcx,8), %%rdx\n movq $2, %%rbx\n movq (%%rsi), %%rax\n"
+                     " movq (%%rax,%%rbx,8), %%rax\n movq (%%rax), %%r13\n" : : "S"(owner), "D"(many) : "rax", "rbx", "rcx", "rdx", "r13", "memory");
+    return 3;
+}
+
 NXTEST_CHILD(crash_trap) {
     nxrt::CrashOptions o;
     child_options(argc, argv, o);
@@ -461,6 +512,29 @@ void check_child_minidump(const char* mode, const char* header) {
 }  // namespace
 
 NXTEST(child_access_violation_writes_minidump_when_on) { check_child_minidump("crash_av", "HOST EXCEPTION 0xC0000005"); }
+
+// The registers are always in the report. The memory they point to only comes with the switch.
+NXTEST(child_bad_entry_of_a_list_is_in_the_report) {
+    for (const bool on : {false, true}) {
+        const std::string report = temp_file("nxr"), log = temp_file("nxl"), dump = dump_path_of(report);
+        SetEnvironmentVariableA("NXRT_DIAG_MINIDUMP", on ? "small" : nullptr);
+        DWORD code = 0;
+        const bool finished = run_child("crash_bad_entry", report, log, code);
+        SetEnvironmentVariableA("NXRT_DIAG_MINIDUMP", nullptr);
+        CHECK_MSG(finished, "child did not finish within 30 s");
+        CHECK_EQ(code, static_cast<DWORD>(kChildExitCode));
+        const std::string text = read_file(report);
+        CHECK_MSG(has(text, "host registers:") && has(text, "rax bad0000000000003"), "the bad address is not among the registers");
+        CHECK_EQ(has(text, "  rsi 0x"), on);
+        CHECK_EQ(has(text, "[rsi] + 8 * rbx - 32"), on);
+        CHECK_EQ(has(text, "  rdi + 8 * rcx - 32"), on);
+        CHECK_EQ(has(text, "+0x020 bad0000000000003 0000000000004444"), on);
+        CHECK_EQ(has(text, "+0x020 00000000000901f4 00000000000901f5"), on);
+        DeleteFileA(dump.c_str());
+        remove_temp(report);
+        remove_temp(log);
+    }
+}
 
 NXTEST(child_stack_overflow_writes_minidump_when_on) { check_child_minidump("crash_stackoverflow", "EXCEPTION 0xC00000FD"); }
 

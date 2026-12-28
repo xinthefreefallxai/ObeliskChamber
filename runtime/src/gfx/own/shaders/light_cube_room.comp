@@ -1,0 +1,53 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "light_cube.glsl"
+// A room as it looks from its middle in the light of this moment: the sky through its openings, else its surfaces in the sun, the sky's soft light, the light
+// from above and below and that of its lamps. It is what the largest level of the mirrored cube shows, and what both cubes are filtered from.
+layout(local_size_x = 8, local_size_y = 8) in;
+const int kEdge = 64, kTexels = 6 * kEdge * kEdge;
+layout(std140, set = 0, binding = 0) uniform Room {
+    vec4 working[3];      // rows, to the scene's primaries
+    vec4 sun_way;         // towards it, and the share of the later stored hour
+    vec4 sun;             // its light, and the factor of the sky's
+    vec4 above, below;    // light from there. above.w: how colourful the sky's is
+    vec4 open_high, open_low;   // how much of the sky's comes from +x, +y and +z, and from -x, -y and -z
+    vec4 lamps[9];
+    uvec4 hours;          // where in a word the two stored ones begin. z: it has pictures, else the sky is all around
+} room;
+layout(std430, set = 0, binding = 1) readonly buffer Pictures { uint texel[]; } pictures;
+layout(set = 0, binding = 2) uniform samplerCube u_sky;
+layout(set = 0, binding = 3) uniform samplerCube u_soft;
+layout(set = 0, binding = 4) uniform samplerCube u_dome;    // the shares of the light from above and from below
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2DArray u_out;
+const float kPi = 3.14159265;
+vec3 working(vec3 c) { return vec3(dot(room.working[0].rgb, c), dot(room.working[1].rgb, c), dot(room.working[2].rgb, c)); }
+vec3 of_sky(vec3 c) { return min(colourful(c, room.above.w), vec3(65504.0)) * room.sun.w; }
+vec3 of_lamps(vec3 d) {
+    float bands[9] = float[](0.282095, 0.488603 * d.y, 0.488603 * d.z, 0.488603 * d.x, 1.092548 * d.x * d.y, 1.092548 * d.y * d.z,
+                             0.315392 * (3.0 * d.z * d.z - 1.0), 1.092548 * d.x * d.z, 0.546274 * (d.x * d.x - d.y * d.y));
+    vec3 light = vec3(0.0);
+    for (int i = 0; i < 9; ++i) light += room.lamps[i].rgb * bands[i];
+    return working(max(light, vec3(0.0)));
+}
+void main() {
+    ivec3 at = ivec3(gl_GlobalInvocationID);
+    vec3 way = normalize(cube_way(at, float(kEdge)));
+    vec3 light = of_sky(textureLod(u_sky, cube_read(way), 0.0).rgb);
+    if (room.hours.z != 0u) {
+        int texel = (at.z * kEdge + at.y) * kEdge + at.x;
+        vec4 color = unpackUnorm4x8(pictures.texel[texel]);
+        if (color.a > 0.0) {
+            vec3 albedo = working(mix(color.rgb / 12.92, pow((color.rgb + 0.055) / 1.055, vec3(2.4)), greaterThan(color.rgb, vec3(0.04045))));
+            uint packed_normal = pictures.texel[kTexels + texel], sunlit = pictures.texel[2 * kTexels + texel];
+            vec3 n = vec3(uvec3(packed_normal, packed_normal >> 10, packed_normal >> 20) & 1023u) / 511.5 - 1.0;   // not of unit length
+            float reach = mix(float(sunlit >> room.hours.x & 15u), float(sunlit >> room.hours.y & 15u), room.sun_way.w) / 15.0;
+            vec3 arrives = room.sun.rgb * (reach * max(dot(n, room.sun_way.xyz), 0.0) / kPi);
+            vec2 dome = textureLod(u_dome, cube_read(n), 0.0).rg;
+            arrives += room.above.rgb * dome.x + room.below.rgb * dome.y;
+            arrives += of_sky(textureLod(u_soft, cube_read(n), 0.0).rgb) * dot(n * n, mix(room.open_low.xyz, room.open_high.xyz, greaterThan(n, vec3(0.0))));
+            arrives += of_lamps(way);
+            light = mix(light, albedo * arrives, color.a);
+        }
+    }
+    imageStore(u_out, at, vec4(small_floats(light), 1.0));
+}

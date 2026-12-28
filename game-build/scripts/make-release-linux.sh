@@ -8,7 +8,7 @@
 # Input: the zip game-build/scripts/make-release.ps1 made. Kept from it as they are: fefw_rt.dll and tools/build/sdk (fefw_rt.lib
 # and what links against it), the lifter, dump_hashes.json, fonts, locales, licences. Replaced: the launcher (built here as an
 # AppImage), the bundled Python (a relocatable CPython from python-build-standalone with the lifter's packages), Zig (the Linux
-# build of the same version) and the shader translator (dotnet publish -r linux-x64). fefw_build.py and extract_corpus.py are
+# build of the same version) and the shader translator (dotnet publish -r linux-x64). fefw_build.py, check_renderer_hooks.py and extract_corpus.py are
 # taken from this checkout.
 #
 # Run it on x86_64 Linux (WSL2 works) with: node 20+ and npm, Rust (rustup), the .NET 10 SDK, git, curl, unzip, rsync, python3 and
@@ -90,6 +90,13 @@ cp -a "$OUT/harness-linux" "$PKG/tools/spirv_harness"
 "$PKG/tools/spirv_harness/spirv_harness" --help >/dev/null 2>&1 || [ $? -le 2 ] || { echo "the shader translator does not start" >&2; exit 1; }
 
 echo "--- from this checkout"
+for file in fefw_rt_api.h fefw_stub.cpp; do
+    diff -q --strip-trailing-cr "$ROOT/game-build/fefw/src/$file" "$PKG/tools/build/sdk/$file" || {
+        echo "The Windows zip has a different $file. Build it from this checkout first." >&2
+        exit 1
+    }
+done
+cp "$ROOT/game-build/scripts/check_renderer_hooks.py" "$PKG/tools/build/check_renderer_hooks.py"
 cp "$ROOT/game-build/release/fefw_build.py" "$PKG/tools/build/fefw_build.py"
 cp "$ROOT/tools/shaders/ampere/extract_corpus.py" "$PKG/tools/shaders/extract_corpus.py"
 sed "s/@VERSION@/$VERSION/" "$ROOT/game-build/release/README-linux.txt" > "$PKG/README.txt"
@@ -130,6 +137,7 @@ done
 links=$(find "$PKG" -type l)
 [ -z "$links" ] || { echo "symbolic links in the package:"; echo "$links"; exit 1; } >&2
 "$PKG/tools/python/bin/python3" -I -B -c "import zbic, lz4, capstone, zstandard"   # -B: no __pycache__ (it would carry this machine's paths)
+"$PKG/tools/python/bin/python3" -I -B -c 'import runpy, sys; runpy.run_path(sys.argv[1])' "$PKG/tools/build/check_renderer_hooks.py"
 cp "$PKG/tools/python/lib/python$PYTHON_MINOR/LICENSE.txt" "$PKG/licenses/LICENSE.Python.PSF.txt"
 
 echo "--- checks"

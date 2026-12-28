@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -41,6 +42,7 @@
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
+#include "nxrt/ftrace.h"
 
 #include <vk_mem_alloc.h>
 
@@ -223,7 +225,54 @@ size_t pick_gpu(const std::vector<GpuCandidate>& gpus, const char* want, bool* m
 }
 
 // ---- private state ----------------------------------------------------------------------------------------------------
+// Test aid, [diag] refuse_own_picture: one picture of our renderer, by its name, gets no memory for some seconds, once in a run: from the first time it is asked
+// for, or from the first time it is asked for when `after` seconds have passed since then. The two lines have a tag of their own, so a test route can wait for them ([diag] log_events = vk.refused).
+struct RefusedPicture {
+    std::string name;                                // empty: off
+    double seconds = 0, after = 0;
+    std::mutex mu;                                   // of what follows
+    uint64_t asked_ns = 0, first_ns = 0;             // it was first asked for, first refused
+    uint32_t times = 0;
+    bool over = false;
+
+    void init() {
+        name = config_get_str("diag", "refuse_own_picture", "");
+        seconds = std::clamp(config_get_double("diag", "refuse_own_picture_seconds", 20), 0.0, 3600.0);
+        after = std::clamp(config_get_double("diag", "refuse_own_picture_after", 0), 0.0, 36000.0);
+        if (name.empty() || name.starts_with("own ")) return;
+        NXLOG_W("vk.refused", "[diag] refuse_own_picture: \"%s\" is no picture of our renderer (their names begin with \"own \"), nothing is refused", name.c_str());
+        name.clear();
+    }
+    bool is(const char* asked) const { return !name.empty() && asked && name == asked; }
+    bool refuses() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (over) return false;
+        const uint64_t now = ft::now_ns();
+        if (!asked_ns) asked_ns = now;
+        if (!times) {
+            if (since(asked_ns, now) < after) return false;
+            first_ns = now;
+            NXLOG_I("vk.refused", "%s: refused on purpose for %g s from now ([diag] refuse_own_picture)", name.c_str(), seconds);
+        } else if (since(first_ns, now) >= seconds) {
+            return false;
+        }
+        ++times;
+        return true;
+    }
+    void made() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!times || std::exchange(over, true)) return;
+        NXLOG_I("vk.refused", "%s: back after %.1f s, it was refused %u times", name.c_str(), since(first_ns, ft::now_ns()), times);
+    }
+    bool withdrawn() {
+        std::lock_guard<std::mutex> lk(mu);
+        return after > 0 && asked_ns && !times && since(asked_ns, ft::now_ns()) >= after;
+    }
+    static double since(uint64_t then, uint64_t now) { return static_cast<double>(now - then) * 1e-9; }
+};
+
 struct Device::Impl {
+    RefusedPicture refused;
     std::atomic<uint64_t> rt_images{0}, rt_prefer{0}, rt_dedicated{0}, other_images{0}, other_prefer{0}, other_dedicated{0};   // alloc_stats
     std::mutex small_pools_mu;                       // ImageDesc::small_pool: one VMA pool of 16 MiB blocks per memory type
     std::map<uint32_t, VmaPool> small_pools;
@@ -613,6 +662,7 @@ int video_sysram_usage_percent() {
 std::unique_ptr<Device> Device::create(const DeviceDesc& desc, std::string* error) {
     std::unique_ptr<Device> d(new Device());
     d->impl_ = new Impl();
+    d->impl_->refused.init();
     std::string err;
     if (!d->init(desc, &err)) {
         NXLOG_E(kTag, "device creation failed: %s", err.c_str());
@@ -621,6 +671,72 @@ std::unique_ptr<Device> Device::create(const DeviceDesc& desc, std::string* erro
     }
     return d;
 }
+
+std::atomic<uint32_t> first_pipelines_for_test{0};
+
+namespace {
+// The first pipeline of a device, made before any thread can make another. NVIDIA's driver (seen with 621.14) sometimes ends the program when several threads
+// compile a device's very first shaders at the same time. It must really compile: one that it knows from its file does not help. So the shader
+// holds a number that no start had before. It is never used. Takes 7 to 31 ms, 8 as a rule (35 starts).
+//     #version 450
+//     layout(constant_id = 0) const uint once = 0u;
+//     layout(push_constant) uniform P { uint a; } p;
+//     shared uint x;
+//     void main() { x = p.a * once; if (x == 7u) barrier(); }
+constexpr uint32_t kFirstShader[] = {
+    0x07230203, 0x00010600, 0x0008000b, 0x0000001b, 0x00000000, 0x00020011, 0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+    0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x00000008, 0x0000000b, 0x00060010,
+    0x00000004, 0x00000011, 0x00000001, 0x00000001, 0x00000001, 0x00030047, 0x00000009, 0x00000002, 0x00050048, 0x00000009, 0x00000000, 0x00000023,
+    0x00000000, 0x00040047, 0x00000011, 0x00000001, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006,
+    0x00000020, 0x00000000, 0x00040020, 0x00000007, 0x00000004, 0x00000006, 0x0004003b, 0x00000007, 0x00000008, 0x00000004, 0x0003001e, 0x00000009,
+    0x00000006, 0x00040020, 0x0000000a, 0x00000009, 0x00000009, 0x0004003b, 0x0000000a, 0x0000000b, 0x00000009, 0x00040015, 0x0000000c, 0x00000020,
+    0x00000001, 0x0004002b, 0x0000000c, 0x0000000d, 0x00000000, 0x00040020, 0x0000000e, 0x00000009, 0x00000006, 0x00040032, 0x00000006, 0x00000011,
+    0x00000000, 0x0004002b, 0x00000006, 0x00000014, 0x00000007, 0x00020014, 0x00000015, 0x0004002b, 0x00000006, 0x00000019, 0x00000002, 0x0004002b,
+    0x00000006, 0x0000001a, 0x00000108, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x00050041, 0x0000000e,
+    0x0000000f, 0x0000000b, 0x0000000d, 0x0004003d, 0x00000006, 0x00000010, 0x0000000f, 0x00050084, 0x00000006, 0x00000012, 0x00000010, 0x00000011,
+    0x0003003e, 0x00000008, 0x00000012, 0x0004003d, 0x00000006, 0x00000013, 0x00000008, 0x000500aa, 0x00000015, 0x00000016, 0x00000013, 0x00000014,
+    0x000300f7, 0x00000018, 0x00000000, 0x000400fa, 0x00000016, 0x00000017, 0x00000018, 0x000200f8, 0x00000017, 0x000400e0, 0x00000019, 0x00000019,
+    0x0000001a, 0x000200f9, 0x00000018, 0x000200f8, 0x00000018, 0x000100fd, 0x00010038,
+};
+
+void first_pipeline(VkDevice d) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    FILETIME date;
+    GetSystemTimePreciseAsFileTime(&date);
+    const uint32_t once = static_cast<uint32_t>(now.QuadPart) ^ date.dwLowDateTime ^ (GetCurrentProcessId() << 16);
+    const VkSpecializationMapEntry entry = {0, 0, sizeof once};
+    const VkSpecializationInfo number = {1, &entry, sizeof once, &once};
+    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = sizeof kFirstShader;
+    mi.pCode = kFirstShader;
+    const VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 4};
+    VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    li.pushConstantRangeCount = 1;
+    li.pPushConstantRanges = &range;
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkResult r = vkCreateShaderModule(d, &mi, nullptr, &module);
+    if (r == VK_SUCCESS) r = vkCreatePipelineLayout(d, &li, nullptr, &layout);
+    if (r == VK_SUCCESS) {
+        VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", &number};
+        ci.layout = layout;
+        r = vkCreateComputePipelines(d, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
+    }
+    vkDestroyPipeline(d, pipeline, nullptr);
+    vkDestroyPipelineLayout(d, layout, nullptr);
+    vkDestroyShaderModule(d, module, nullptr);
+    LARGE_INTEGER end, second;
+    QueryPerformanceCounter(&end);
+    QueryPerformanceFrequency(&second);
+    if (r == VK_SUCCESS) {
+        first_pipelines_for_test.fetch_add(1, std::memory_order_relaxed);
+        NXLOG_I(kTag, "the driver's first pipeline was made alone, in %.1f ms", 1000.0 * static_cast<double>(end.QuadPart - now.QuadPart) / static_cast<double>(second.QuadPart));
+    } else NXLOG_W(kTag, "the driver's first pipeline could not be made (VkResult %d)", static_cast<int>(r));
+}
+}  // namespace
 
 bool Device::init(const DeviceDesc& desc, std::string* error) {
     auto fail = [&](const std::string& m) {
@@ -1048,6 +1164,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.timeline_semaphore = a12.timelineSemaphore;
     features_.subgroup_size_control = a13.subgroupSizeControl;
     features_.compute_full_subgroups = a13.computeFullSubgroups;
+    features_.pipeline_cache_control = a13.pipelineCreationCacheControl;
     features_.dynamic_rendering = true;
     features_.synchronization2 = true;
     features_.geometry_shader = af.geometryShader;
@@ -1061,6 +1178,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.wide_lines = af.wideLines;
     features_.large_points = af.largePoints;
     features_.image_cube_array = af.imageCubeArray;
+    features_.fragment_stores = af.fragmentStoresAndAtomics;
     features_.occlusion_query = true;   // occlusion queries are core
     features_.occlusion_query_precise = af.occlusionQueryPrecise;
     features_.pipeline_statistics_query = af.pipelineStatisticsQuery;
@@ -1258,6 +1376,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     }
     volkLoadDevice(device_);
     timeline::set_qpc_domain(x_cal);
+    if (props_.vendorID == 0x10DE) first_pipeline(device_);
     driver_allocate_memory = vkAllocateMemory;
     driver_free_memory = vkFreeMemory;
     vkAllocateMemory = counted_allocate_memory;
@@ -1424,7 +1543,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     return true;
 }
 
+std::atomic<uint64_t> errors_at_the_end{0};
+
 Device::~Device() {
+    const uint64_t errors = impl_ ? impl_->errors.load() : 0;
     if (device_) vkDeviceWaitIdle(device_);
     if (impl_) {
         if (impl_->once_fence) { vkDestroyFence(device_, impl_->once_fence, nullptr); vk_gauge_fences().sub(1); }
@@ -1454,6 +1576,7 @@ Device::~Device() {
     }
     if (messenger_) vkDestroyDebugUtilsMessengerEXT(instance_, messenger_, nullptr);
     if (instance_) vkDestroyInstance(instance_, nullptr);
+    if (impl_) errors_at_the_end += impl_->errors.load() - errors;
     delete impl_;
 }
 
@@ -1638,7 +1761,41 @@ bool kind_pool_fits(Device::Impl* impl, VmaAllocator vma, const VkMemoryRequirem
 }
 }  // namespace
 
+VkResult (*allocation_result_for_test)(const char* name) = nullptr;
+static thread_local uint64_t t_memory_refusals = 0;
+static thread_local struct { char name[96] = {}; VkResult why = VK_SUCCESS; } t_memory_refused;   // no string: there is no memory
+uint64_t Device::memory_refusals() const { return t_memory_refusals; }
+const char* Device::memory_refused(VkResult* why) const {
+    *why = t_memory_refused.why;
+    return t_memory_refused.name;
+}
+static VkResult planted(const char* name) { return allocation_result_for_test ? allocation_result_for_test(name ? name : "") : VK_SUCCESS; }
+static VkResult counted(VkResult r, const char* name) {
+    if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY && r != VK_ERROR_OUT_OF_HOST_MEMORY) return r;
+    ++t_memory_refusals;
+    std::snprintf(t_memory_refused.name, sizeof t_memory_refused.name, "%s", name && *name ? name : "a picture or a buffer");
+    t_memory_refused.why = r;
+    return r;
+}
+
+bool Device::picture_withdrawn(const char* name) const { return impl_->refused.is(name) && impl_->refused.withdrawn(); }
+
 VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) {
+    if (const VkResult r = planted(d.name); r != VK_SUCCESS) {
+        if (why) *why = "refused by a test";
+        return counted(r, d.name);
+    }
+    if (!impl_->refused.is(d.name)) return counted(create_image_impl(d, out, why), d.name);
+    if (impl_->refused.refuses()) {
+        if (why) *why = "refused by [diag] refuse_own_picture";
+        return counted(VK_ERROR_OUT_OF_DEVICE_MEMORY, d.name);
+    }
+    const VkResult r = counted(create_image_impl(d, out, why), d.name);
+    if (r == VK_SUCCESS) impl_->refused.made();
+    return r;
+}
+
+VkResult Device::create_image_impl(const ImageDesc& d, Image* out, std::string* why) {
     std::string reason;
     if (!image_supported(d, &reason)) {
         impl_->fmt_rejected++;
@@ -1974,6 +2131,15 @@ VkResult Device::create_image_at(const ImageDesc& d, VmaAllocation at, VkImage* 
 
 // ---- buffers ----------------------------------------------------------------------------------------------------------
 VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, MemoryUse use, Buffer* out, const char* name) {
+    if (const VkResult r = planted(name); r != VK_SUCCESS) return counted(r, name);
+    return counted(create_buffer_impl(size, usage, use, out, name, false), name);
+}
+
+VkResult Device::create_dedicated_upload(VkDeviceSize size, Buffer* out, const char* name) {
+    return create_buffer_impl(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUse::Upload, out, name, true);
+}
+
+VkResult Device::create_buffer_impl(VkDeviceSize size, VkBufferUsageFlags usage, MemoryUse use, Buffer* out, const char* name, bool dedicated_upload) {
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = size;
     bi.usage = usage;
@@ -1988,6 +2154,10 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
     ai.usage = VMA_MEMORY_USAGE_AUTO;
     ai.priority = 1.0f;   // VK_EXT_memory_priority, a dedicated allocation: buffers are what draws read (pool copies among them), and small next to the images
     if (use == MemoryUse::Upload) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    if (dedicated_upload) {
+        ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        ai.requiredFlags |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    }
     if (use == MemoryUse::Staging) {   // system memory whatever the usage: a load holds gigabytes of these at once, and video memory is for what stays
         ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
         ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
@@ -2014,11 +2184,18 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
         impl_->kind_pooled.fetch_add(1, std::memory_order_relaxed);
     }
     if (r != VK_SUCCESS) return r;
-    vk_gauge_buffers().add(1);
-    {
+    // An allocation is still private until it has a live registration.
+    try {
         std::lock_guard<std::mutex> lk(impl_->live_mu);
         impl_->live[b.allocation] = static_cast<uint8_t>(VideoAllocKind::Buffer);
+    } catch (const std::bad_alloc&) {
+        vmaDestroyBuffer(vma_, b.buffer, b.allocation);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    } catch (...) {
+        vmaDestroyBuffer(vma_, b.buffer, b.allocation);
+        throw;
     }
+    vk_gauge_buffers().add(1);
     {
         VkMemoryPropertyFlags mp = 0;
         vmaGetAllocationMemoryProperties(vma_, b.allocation, &mp);

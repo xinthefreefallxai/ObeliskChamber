@@ -35,7 +35,7 @@ export async function render(el, ctx) {
   let previewFrom = ''; // the mod a downloaded preview came from (its source is a temporary folder)
   // the Browse tab: one list of results, and the details of one mod over it
   const br = { source: registry ? 'all' : 'gamebanana', sort: 'likes', query: '', items: [], page: 0, more: false, loading: false, loaded: false, regErr: '', gbErr: '' };
-  let detail = null; // { item, data, loading, error }
+  let detail = null; // { item, data, loading, error, replace? }
   let op = null; // a long step under way ('inspect', 'install', 'download'): shown with a progress bar (mods_progress)
   let opTimer = null;
   let lastView = '';
@@ -80,12 +80,24 @@ export async function render(el, ctx) {
     return t('mods.errOther', { code });
   }
 
+  const modLine = (warn, ic, text) => `<p class="mod-run ${warn ? 'warn' : 'dim'}">${icon(ic)}<span>${esc(text)}</span></p>`;
+
+  // Why Setup left the mod's code out: its patches by the last Setup's record (which may be about an older copy of the mod while a
+  // build is needed, so it is worded that way then), its hooks as the next one will judge them. The rest of the mod is used.
+  function leftOutLines(m) {
+    if (m.off_by_name || !m.exefs_on) return '';
+    const out = [];
+    if (m.left_out) out.push(modLine(true, 'circle-x', t(buildCurrent() ? 'mods.leftOut' : 'mods.leftOutLast', { why: m.left_out })));
+    if (m.hooks_left_out) out.push(modLine(true, 'circle-x', t('mods.leftOutHooks', { why: m.hooks_left_out })));
+    return out.join('');
+  }
+
   // What this mod's code did the last time the game ran: one line per DLL, plus hook sites this build lacks. Results for a DLL changed
   // since are left out (they may no longer hold), as are those of a mod that is off now.
   function runLines(m) {
     const run = snap.last_run;
     if (!run || m.off_by_name || !m.exefs_on) return '';
-    const line = (warn, ic, text) => `<p class="mod-run ${warn ? 'warn' : 'dim'}">${icon(ic)}<span>${esc(text)}</span></p>`;
+    const line = modLine;
     const out = [];
     for (const d of run.dlls.filter((x) => x.mod === m.folder && !x.changed)) {
       const p = (key, vars = {}) => t(key, { dll: d.dll, ...vars });
@@ -94,10 +106,10 @@ export async function render(el, ctx) {
       else if (d.state === 'load_error') out.push(line(true, 'circle-x', p('mods.runLoadError', { reason: loadReason(d.error) })));
       else if (d.state === 'not_code_mod') out.push(line(false, 'info', p('mods.runNotCodeMod')));
       else if (d.state === 'declined_early' || d.state === 'declined_init') out.push(line(true, 'circle-alert', p('mods.runDeclined', { code: d.code })));
-      if (d.bad_hooks && !run.rebuilt) out.push(line(true, 'hammer', p('mods.runBadHooks', { count: d.bad_hooks })));
+      if (d.bad_hooks && !run.rebuilt && !m.hooks_left_out) out.push(line(true, 'hammer', p('mods.runBadHooks', { count: d.bad_hooks })));
     }
     const miss = run.missing_sites.find((x) => x.mod === m.folder);
-    if (miss && !run.rebuilt && !needsBuild(m)) out.push(line(true, 'hammer', t('mods.runMissingSites', { count: miss.count })));
+    if (miss && !run.rebuilt && !needsBuild(m) && !m.hooks_left_out) out.push(line(true, 'hammer', t('mods.runMissingSites', { count: miss.count })));
     return out.join('');
   }
 
@@ -106,6 +118,17 @@ export async function render(el, ctx) {
   // on or off, and its name keeps its place in the order). A page with several files goes to its Browse details, to pick one there.
   const canUpdate = (m) => browseOn && m.top_level && !!m.gamebanana_id;
   const knownNewer = (m) => br.items.some((i) => gbId(i) === m.gamebanana_id && newer(i, m));
+
+  // A single mod replaces the installed folder even if the page or the archive was renamed.
+  function updatePreview(pv, replace) {
+    if (!replace) return pv;
+    const outer = pv.candidates.filter((c) => c.inside == null);
+    if (outer.length === 1) {
+      outer[0].name = replace;
+      outer[0].exists = true;
+    }
+    return pv;
+  }
 
   async function updateMod(m) {
     busy = true;
@@ -131,26 +154,20 @@ export async function render(el, ctx) {
     const newest = newerFiles[0];
     const isNewer = !!newest;
     if (d && !isNewer) toast(t('mods.upToDate', { name: m.name }), 'ok');
-    if (d && isNewer && newerFiles.length > 1) {
-      // several files (versions, variants, optional parts): the player picks on the details page
+    if (d && isNewer && files.length > 1) {
+      // Even the only newer file can be another variant. Show all the choices before downloading.
       busy = false;
       endOp();
       tab = 1;
       toast(t('mods.updatePick', { name: m.name }), 'ok');
-      detail = { item: d.item, data: d, loading: false, error: '' };
+      detail = { item: d.item, data: d, loading: false, error: '', replace: m.folder };
       return draw();
     }
     if (d && isNewer && newest) {
       try {
         dl = { file_id: newest.id };
         const pv = await api('mods_download', { item: d.item, file: newest });
-        // a single mod in it replaces this folder, whatever the download names it
-        const outer = pv.candidates.filter((c) => c.inside == null);
-        if (outer.length === 1) {
-          outer[0].name = m.folder;
-          outer[0].exists = true;
-        }
-        preview = pv;
+        preview = updatePreview(pv, m.folder);
         previewFrom = d.item.name;
       } catch (e) {
         toast(errText(e), 'error');
@@ -182,6 +199,7 @@ export async function render(el, ctx) {
             <div class="chips">${partsChips(m)}</div>
             <div class="faint mod-meta">${meta}</div>
             ${m.description ? `<p class="dim mod-desc">${esc(m.description)}</p>` : ''}
+            ${leftOutLines(m)}
             ${runLines(m)}
           </div>
         </div>
@@ -225,7 +243,7 @@ export async function render(el, ctx) {
               ${c.patches ? `<span class="chip">${icon('file-code')}${esc(t(c.patches === 1 ? 'mods.partPatch' : 'mods.partPatches', { count: c.patches }))}</span>` : ''}
               ${c.dlls ? `<span class="chip">${icon('plug')}${esc(t('mods.partDll'))}</span>` : ''}
               <span class="chip">${esc(size(c.bytes))}</span>
-              ${c.exists ? `<span class="chip warn">${esc(t('mods.installReplaces'))}</span>` : ''}
+              <span class="chip warn" data-replaces="${i}" ${c.exists ? '' : 'hidden'}>${esc(t('mods.installReplaces'))}</span>
               ${c.inside != null ? `<span class="chip">${esc(t('mods.installInside', { mod: preview.candidates[c.inside]?.name || '' }))}</span>` : ''}
             </div>
             ${c.rel ? `<div class="faint mod-meta">${esc(c.rel)}</div>` : ''}
@@ -264,20 +282,46 @@ export async function render(el, ctx) {
     draw();
   }
 
+  const typedName = (c, i) => (el.querySelector(`[data-name="${i}"]`)?.value || c.name).trim();
+
+  // As a folder name is typed: whether an installed mod has it (its "Replaces" chip)
+  let nameTimer = null;
+  function nameTyped(i) {
+    clearTimeout(nameTimer);
+    nameTimer = setTimeout(async () => {
+      const pv = preview;
+      const c = pv?.candidates[i];
+      if (!c) return;
+      const name = typedName(c, i);
+      const taken = await api('mods_install_replaces', { picks: [{ rel: c.rel, name }] }).catch(() => null);
+      const chip = el.querySelector(`[data-replaces="${i}"]`);
+      if (taken && chip && preview === pv && typedName(c, i) === name) chip.hidden = !taken[0];
+    }, 250);
+  }
+
   async function installNow() {
-    const picks = preview.candidates
-      .map((c, i) => ({ c, i }))
-      .filter(({ i }) => el.querySelector(`[data-pick="${i}"]`)?.checked)
-      .map(({ c, i }) => ({ rel: c.rel, name: (el.querySelector(`[data-name="${i}"]`)?.value || c.name).trim() }));
+    const pv = preview;
+    const chosen = pv.candidates.map((c, i) => ({ c, i })).filter(({ i }) => el.querySelector(`[data-pick="${i}"]`)?.checked);
+    const picks = chosen.map(({ c, i }) => ({ rel: c.rel, name: typedName(c, i), replace: false }));
     if (!picks.length) return toast(t('mods.installNone'), 'error');
     const win = !!el.querySelector('#install-win')?.checked;
-    const session = preview.session;
+    const session = pv.session;
+    // An installed mod is replaced only when the player knows: the name suggested for it says so from the start; a name typed since is
+    // asked about here (mod_install.rs refuses it otherwise).
+    const taken = await api('mods_install_replaces', { picks }).catch(() => null);
+    if (preview !== pv || busy) return;
+    if (taken) {
+      const asked = taken.filter((old, k) => old && !(chosen[k].c.exists && chosen[k].c.name === picks[k].name));
+      if (asked.length && !(await ctx.confirm(t('mods.installReplaceAsk', { list: asked.join(', ') }), t('mods.installReplaceYes'), t('common.no')))) return;
+      if (preview !== pv || busy) return;
+      picks.forEach((p, k) => (p.replace = !!taken[k]));
+    }
     busy = true;
     startOp('install');
     draw();
     try {
       const r = await api('mods_install', { session, picks, win });
-      toast(t('mods.installed', { list: r.names.join(', ') }), 'ok');
+      toast(t(r.replaced ? 'mods.installedReplaced' : 'mods.installed', { list: r.names.join(', ') }), 'ok');
       if (r.note) toast(r.note, 'error');
       if (r.needs_setup) setupNeeded = true;
       preview = null;
@@ -597,14 +641,25 @@ export async function render(el, ctx) {
     if (detail === shown) draw(); // not if the player went back (or opened another mod) meanwhile
   }
 
+  // Reordering can renumber folders while the chooser is open. Only follow an unambiguous move.
+  function updateFolder(item, folder) {
+    const id = gbId(item);
+    if (!folder || !id) return;
+    const matches = snap.mods.filter((m) => m.gamebanana_id === id);
+    if (matches.some((m) => m.folder === folder)) return folder;
+    const tops = matches.filter((m) => m.top_level);
+    if (tops.length === 1) return tops[0].folder;
+  }
+
   async function download(f) {
-    const item = detail.item;
+    const { item, replace } = detail;
     dl = { file_id: f.id };
     busy = true;
     startOp('download');
     draw();
     try {
-      preview = await api('mods_download', { item, file: f });
+      const pv = await api('mods_download', { item, file: f });
+      preview = updatePreview(pv, updateFolder(item, replace));
       previewFrom = item.name;
       tab = 0; // the install panel is on the Installed tab
       ctx.help(t('mods.help'));
@@ -689,6 +744,7 @@ export async function render(el, ctx) {
       draw();
     });
     el.querySelector('#install-go')?.addEventListener('click', installNow);
+    el.querySelectorAll('[data-name]').forEach((n) => n.addEventListener('input', () => nameTyped(Number(n.dataset.name))));
     el.querySelectorAll('[data-pick]').forEach((c) => c.addEventListener('change', () => c.closest('.install-pick')?.classList.toggle('mod-off', !c.checked)));
     el.querySelector('#install-win')?.addEventListener('change', (e) => {
       e.target.parentElement.lastChild.textContent = t(e.target.checked ? 'common.on' : 'common.off');

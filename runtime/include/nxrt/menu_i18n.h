@@ -6,7 +6,10 @@
 
 namespace nxrt::gfx {
 
-// Translate a UI string. Returns the input unchanged when no table is loaded or the key is missing.
+// Fill in the renderer name in an English label without loading or consulting a language pack.
+const char* renderer_text(const char* s);
+
+// Translate a UI string, falling back to English with the renderer name filled in.
 const char* tr(const char* s);
 
 // Load the table for [gfx] ui_language. Called once from the overlay's font setup; safe to call again (reloads).

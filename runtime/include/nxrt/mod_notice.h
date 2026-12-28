@@ -32,6 +32,9 @@ double level_duration_seconds(int level);
 // a caller pointer. Calls after shutdown() are ignored safely.
 void post(const char* owner, int level, const char* text);
 
+// A view change replaces the previous comparison immediately, leaving other notices queued.
+void show_comparison(const std::string& text);
+
 // The render thread's view. Poll advances the active notice by dt_seconds
 // (clamped below zero/NaN), expires finished notices and activates the highest
 // priority queued one. `view.text` is filled when the active id changes, so a

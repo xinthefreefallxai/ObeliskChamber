@@ -5,8 +5,11 @@ recomp/tests/delta_test.py. Run: python game-build/release/tests/mod_swap_test.p
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fefw_build as f  # noqa: E402
@@ -35,6 +38,7 @@ class SetUp:
         self.game, self.mods, self.other, self.refuse, self.fail, self.links = game, {}, False, None, None, 0
         self.ran, self.said, self.exefs, self.gone, self.held = [], None, os.path.join(game, 'dump'), False, False
         os.makedirs(self.exefs)
+        self.sites = []
         self.options(options)
         for n in ('verify', 'pick_variant', 'tool_stamp', 'collect_exefs_patches', 'collect_module_patches', 'collect_mod_sites', 'apply_mod_patches',
                   'write_exefs', 'write_sites', 'compile_inputs', 'modules_to_keep', 'lift_keys', 'lift', 'lift_swap', 'compile_all', 'prune_objects',
@@ -56,6 +60,8 @@ class SetUp:
 
     def tool_stamp(self, variant, patches=None, sites=None):
         s = {'lifter': '1', 'tune': json.dumps(f.TUNE, sort_keys=True)}
+        if sites:
+            s['mod_sites'] = sites
         return dict(s, exefs_patches=patches) if patches else s
 
     def collect_exefs_patches(self, game, bid, notes=None, rules=None):
@@ -64,8 +70,8 @@ class SetUp:
     def collect_module_patches(self, game, exefs, notes=None):
         return {}
 
-    def collect_mod_sites(self, game, bid):
-        return []
+    def collect_mod_sites(self, game, bid, code=None, left_out=None):
+        return self.sites
 
     def layered_exefs(self, game):
         return False
@@ -88,7 +94,8 @@ class SetUp:
     def write_sites(self, main, sites, build):
         path = os.path.join(build, 'main.sites')
         with open(path, 'w', encoding='utf-8') as o:
-            o.write('# none\n')
+            for _, kind, pc in sites:
+                o.write(f'{kind} 0x{pc:x}\n')
         return path
 
     def compile_inputs(self, runner, env, variant):
@@ -185,14 +192,58 @@ class SetUp:
         return self.text(os.path.join(self.game, 'exefs'))
 
 
+def renderer_flows(game):
+    # A relink with all modules cached gets its record from units.json without lifting main.
+    s = SetUp(game, {})
+    s.sites = [('extra', 'inline', 0x100)]
+    cache, _ = f.build_paths(game, BID)
+    os.makedirs(cache)
+    f.write_json(os.path.join(cache, 'units.json'), {'modules': {'main': {'renderer': 'verified'}}})
+    kept = {name: [name + '.o'] for name, *_ in f.MODULES}
+    with patch.object(f, 'modules_to_keep', return_value=kept), patch.object(f, 'renderer_unit') as unit:
+        assert s.run() == (['link'], None)
+        unit.assert_not_called()
+    path = os.path.join(game, 'build', 'done.json')
+    done = f.read_json(path)
+    assert done.get('renderer') == 'verified' and s.current()[0]
+    s.sites.clear()
+    assert s.current()[0]  # unused extra sites are safe after verification
+    # A verified renderer does not make a previously blocked patch current.
+    f.write_json(path, dict(done, patch_blockers=[0x100]))
+    assert not s.current()[0]
+    del done['renderer']
+    f.write_json(path, done)
+    assert not s.current()[0]  # without the outcome we cannot take that shortcut
+
+    # A conflicting site instead needs a fresh lift when the player removes the mod.
+    s.sites = [('conflict', 'midhook', 0x200)]
+    with patch.object(f, 'renderer_unit', side_effect=['mod hook', 'verified']) as unit:
+        for outcome in ('mod hook', 'verified'):
+            assert not s.current()[0]
+            assert s.run() == (['lift game', 'link'], None)
+            assert f.read_json(path)['renderer'] == outcome and s.current()[0]
+            s.sites.clear()
+        assert unit.call_count == 2
+
+
 def flows(game):
     s = SetUp(game, {'mod_swap': True})
     assert s.run() == (['lift game', 'link'], None)
+    path = os.path.join(game, 'build', 'done.json')
+    done = f.read_json(path)
+    assert done['renderer'] == 'verified'
+    original = done['exe_sha256']
+    done['exe_sha256'] = 'different'
+    f.write_json(path, done)
+    assert s.current() == (False, 'ObeliskChamber.exe does not match the last completed build')
+    done['exe_sha256'] = original
+    f.write_json(path, done)
     s.mods = {'a': '1'}
     assert not s.current()[0]
     one = "game[('a', '1')]"
     assert s.run() == (['delta ' + one, 'dll'], s.dll())           # a mod: the DLL only
     assert s.live() == one and s.current()[0]
+    assert f.read_json(path)['renderer'] == 'verified'
     assert s.run() == ([], s.dll())                                # nothing changed
     first = s.loaded()
     s.mods = {'a': '2'}
@@ -281,7 +332,7 @@ def flows(game):
     assert s.run()[1] == s.dll() and s.current()[0]
     # and from one DLL to another's exe
     first, s.held = s.loaded(), True
-    os.remove(os.path.join(game, 'build', 'objcache.facts'))
+    os.remove(f.build_paths(game, BID)[0] + '.facts')
     s.mods = {'a': '4'}
     s.run(1)
     assert s.loaded() == first and not s.current()[0]
@@ -309,7 +360,7 @@ def flows(game):
     exe_file(os.path.join(game, 'ObeliskChamber.exe'), 99)
     s.mods = {'a': '3'}
     assert s.current() == bad and s.run() == (["delta game[('a', '3')]", 'lift game', 'link', 'dll'], s.dll())
-    with open(os.path.join(game, 'build', 'objcache.facts'), 'a', encoding='utf-8') as o:
+    with open(f.build_paths(game, BID)[0] + '.facts', 'a', encoding='utf-8') as o:
         o.write('x')                                               # damaged facts
     s.mods = {'a': '5'}
     assert s.run()[0] == ['lift game', "delta game[('a', '5')]", 'link', 'dll']
@@ -370,12 +421,179 @@ def parts(d):
     assert f.swap_blocked({'main': 'p'}, {}, {'main': 1})
 
 
+def release_path(root, checker, sdk):
+    """Lift synthetic functions, then record the real builder's compile, archive, link and delta commands."""
+    from nxrecomp.program import lift_function
+    from nxrecomp.delta import table
+
+    build = f.MAIN_BUILD
+    gen, main, sites = root / 'lift', root / 'input', root / 'main.sites'
+    folder = gen / 'main'
+    folder.mkdir(parents=True)
+    data = bytearray(struct.pack('<I', 0xd503201f) * 1024)
+    layout = [(0x100, 0x128), (0x300, 0x1a4), (0x500, 0x3d8), (0x900, 8), (0xa00, 8), (0xb00, 8)]
+    for start, size in layout:
+        struct.pack_into('<I', data, start + size - 4, 0xd65f03c0)
+    functions = [(a, n, f.hashlib.sha256(data[a:a+n]).hexdigest()) for a, n in layout]
+    calls = checker.required(functions)
+    sites.write_text(''.join(f'{k} 0x{pc:x}\n' for k, pc in calls))
+    main.write_bytes(b'NSO0' + bytes(60) + bytes.fromhex(build))
+    image = checker.Image('main', checker.BASE, bytes(data), (0, len(data)))
+    env = checker.Env(image, full=False)
+    checker.load_sites(sites, env)
+    env.ends = {checker.BASE + a: checker.BASE + a + n for a, n in layout}
+    env.starts = sorted(env.ends)
+    for pc in env.sites['midhook']:
+        env.ends[pc] = env.extent(pc)
+    env.starts = sorted(env.ends)
+    body = '\n'.join(lift_function(env, pc)[0] for pc in env.starts)
+    (folder / 'module_main.cpp').write_text('\n'.join(f'{{ 0x{pc:x}ULL, f_{pc:x} }}' for pc in env.starts))
+    with patch.dict(checker.BUILDS, {build: functions}), patch.dict(f.TUNE, main_shards=1), \
+            patch.object(checker.Image, 'from_nso', return_value=image):
+        unit = folder / 'renderer_hooks.cpp'
+        (folder / 'c_000.cpp').write_text(body.replace('nx_site_inline', 'omitted', 1))
+        assert f.renderer_unit(main, sites, folder) == 'missing hook'
+        assert 'missing hook' in unit.read_text() and 'ULL' not in unit.read_text()
+        (folder / 'c_000.cpp').write_text(body)
+        assert f.renderer_unit(main, sites, folder) == 'verified'
+        assert checker.release_record(build, calls, '') in unit.read_text()
+
+    commands, archived = [], []
+    swap = root / 'swap'
+    address = checker.BASE + 4
+
+    class Runner:
+        def run(self, cmd, **kw):
+            commands.append(cmd)
+            if '--lift-one' in cmd:
+                (swap / 'swap_table.cpp').write_text(table(0, [address], [], []))
+            elif cmd[1] == 'ar':
+                for path in Path(cmd[-1][1:]).read_text(encoding='utf-8').splitlines():
+                    if 'renderer_hooks.' in path:
+                        archived.append((cmd[3], path))
+            elif '-c' in cmd:
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b'object')
+            elif '-o' in cmd:
+                exe_file(cmd[cmd.index('-o') + 1], 1)
+            return 0, 'zig'
+
+    runner = Runner()
+    kept = {name: [] for name, *_ in f.MODULES if name != 'main'}
+    objects = f.compile_all(runner, str(gen), str(root / 'cache'), 1, {}, 'fma', kept)
+    f.link(runner, objects, str(root / 'obj'), str(root), {}, 'fma')
+    compile_record, = [cmd for cmd in commands if str(unit) in cmd]
+    assert any(arg == '-I' and compile_record[i+1] == f.SDK for i, arg in enumerate(compile_record))
+    link, = [cmd for cmd in commands if str(sdk / 'fefw_stub.cpp') in cmd]
+    assert link.count('-DFEFW_RENDERER_RECORD=fefw_renderer_' + build) == 1
+    assert link.count(str(root / 'obj/fefw_main.a')) == 1
+    record, = [obj for obj in objects['main'] if Path(obj).name.startswith('renderer_hooks.')]
+    assert archived == [(str(root / 'obj/fefw_main.a'), '"' + Path(record).as_posix() + '"')]
+
+    def delta():
+        return f.lift_swap(runner, str(root), str(swap), 'facts', str(sites), {}, None, {})
+    assert delta() is None
+    address = checker.BASE + checker.BUILDS[build][0][0] + 4
+    assert 'verified renderer function' in delta()
+
+
+def renderer(d, build):
+    """A cached main has to keep the same hook object. Swaps may reuse only unaffected functions."""
+    f.select_build(build)
+    checker = f.renderer_checker()
+    from nxrecomp.delta import table
+    functions = checker.BUILDS[f.MAIN_BUILD]
+    calls = checker.required(functions)
+    folder = Path(d) / 'main'
+    folder.mkdir(parents=True)
+    sdk = Path(__file__).resolve().parents[2] / 'fefw/src'
+    fake_sdk = Path(d) / 'sdk'
+    for name in ('common', 'decompress'):
+        (fake_sdk / 'zstd' / name).mkdir(parents=True)
+    (fake_sdk / 'fefw_rt_api.h').write_bytes((sdk / 'fefw_rt_api.h').read_bytes())
+    (fake_sdk / 'fefw_rt.lib').touch()
+    with patch.object(f, 'SDK', str(fake_sdk)):
+        stamp = f.tool_stamp('fma')
+        assert stamp['renderer'] == [f.sha256(f.HOOK_CHECK), f.RENDERER_RECORD_VERSION]
+        keys = f.lift_keys(d, 'sites')
+        with patch.object(f, '__file__', __file__):
+            assert f.tool_stamp('fma') == stamp
+            assert f.lift_keys(d, 'sites')['main'] != keys['main']
+        release_path(Path(d), checker, fake_sdk)
+
+    def swap(addr):
+        (folder / 'swap_table.cpp').write_text(table(0, [addr], [], []))
+        return checker.swap_changes_renderer(f.MAIN_BUILD, folder)
+    assert not swap(checker.BASE + 4)
+    for offset, length, _ in functions:
+        assert swap(checker.BASE + offset)
+        assert swap(checker.BASE + offset + length - 4)
+    assert not swap(checker.BASE + 4)
+    (folder / 'swap_000.cpp').write_text('static void fi_%x(Ctx *c) {}' % calls[0][1])
+    assert checker.swap_changes_renderer(f.MAIN_BUILD, folder)
+    for source in folder.glob('*.cpp'):
+        source.unlink()
+
+    def obj(name, data):
+        path = folder / ('%s.key.%s.o' % (name, f.hashlib.sha256(data).hexdigest()[:12]))
+        path.write_bytes(data)
+        return str(path)
+    keys, shared = {'main': 'lift'}, ['compiler']
+    objects = {'main': [obj('c_000', b'code'), obj('renderer_hooks', b'proof')]}
+    f.write_units(d, keys, shared, objects, 'verified')
+    assert f.kept_objects(d, keys, shared) == objects
+    assert not f.kept_objects(d, {'main': 'changed'}, shared)
+    manifest = os.path.join(d, 'units.json')
+    rec = f.read_json(manifest)
+    rec['modules']['main']['renderer'] = 'mod hook'
+    f.write_json(manifest, rec)
+    assert not f.kept_objects(d, keys, shared)
+    rec['modules']['main']['renderer'] = 'verified'
+    rec['modules']['main']['objects'][1] = os.path.basename(obj('renderer_hooks', b'old'))
+    f.write_json(manifest, rec)
+    assert not f.kept_objects(d, keys, shared)
+    f.write_units(d, keys, shared, objects, 'verified')
+    Path(objects['main'][1]).write_bytes(b'damaged')
+    assert not f.kept_objects(d, keys, shared)
+    f.select_build(f.FIRST_BUILD)
+
+
+def stub(d, compiler):
+    sdk = Path(__file__).resolve().parents[2] / 'fefw/src'
+    checker = f.renderer_checker()
+    for build in checker.BUILDS:
+        exe = Path(d) / 'stub.exe'
+        cmd = [compiler, '-std=c++17', '-I', sdk, '-DFEFW_BUILD_' + build, sdk / 'fefw_stub.cpp',
+               Path(__file__).with_name('renderer_stub_test.cpp'), '-o', exe]
+        if os.name == 'nt':
+            cmd.append('-static')
+        unit = Path(d) / 'record.cpp'
+        unit.write_text(checker.release_record(build, checker.required(checker.BUILDS[build]), ''))
+        obj, lib = unit.with_suffix('.o'), Path(d) / 'fefw_main.a'
+        ar = Path(compiler).with_name('llvm-ar.exe') if os.name == 'nt' else 'ar'
+        subprocess.run([compiler, '-std=c++17', '-I', sdk, '-c', unit, '-o', obj], check=True)
+        subprocess.run([ar, 'rcs', lib, obj], check=True)
+        cmd += ['-DFEFW_RENDERER_RECORD=fefw_renderer_' + build, lib]
+        subprocess.run(cmd, check=True)
+        subprocess.run([exe], check=True)
+
+
 def main():
     with tempfile.TemporaryDirectory() as d:
+        if len(sys.argv) == 2:
+            stub(d, sys.argv[1])
+        else:
+            print('SKIP release stub link test (pass a C++ compiler to run it)')
+        for build in f.renderer_checker().BUILDS:
+            renderer(os.path.join(d, build), build)
         parts(d)
-        game = os.path.join(d, 'game')
-        os.makedirs(game)
-        flows(game)
+        global BID
+        for BID in f.renderer_checker().BUILDS:
+            renderer_flows(os.path.join(d, 'records-' + BID))
+            with patch.object(f, 'renderer_unit', return_value='verified') as unit:
+                game = os.path.join(d, 'game-' + BID)
+                os.makedirs(game)
+                flows(game)
+                assert unit.called
     print('mod_swap_test: ok')
 
 

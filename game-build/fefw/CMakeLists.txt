@@ -174,6 +174,22 @@ else()
 endif()
 # on the whole target: fefw_main.cpp reads kMainBuild from the same header, to refuse another build's main at start-up
 target_compile_definitions(fefw PRIVATE "FEFW_BUILD_${FEFW_MAIN_BUILD}")
+# The symbol names the build, so a library and a stale HLE selector cannot link.
+# Older source builds have no inventory. Leave it empty for them.
+set(hooks_ready "${FEFW_LIB_DIR}/main.hooks.ready")
+if(EXISTS "${hooks_ready}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${hooks_ready}")
+    file(STRINGS "${hooks_ready}" hooks_build LIMIT_COUNT 1)
+    if(NOT hooks_build STREQUAL FEFW_MAIN_BUILD OR NOT EXISTS "${FEFW_LIB_DIR}/main.build" OR
+       NOT EXISTS "${FEFW_LIB_DIR}/fefw_main.lib" OR NOT EXISTS "${FEFW_LIB_DIR}/main.hooks.cpp" OR
+       NOT "${hooks_ready}" IS_NEWER_THAN "${FEFW_LIB_DIR}/fefw_main.lib" OR
+       NOT "${hooks_ready}" IS_NEWER_THAN "${FEFW_LIB_DIR}/main.hooks.cpp")
+        message(FATAL_ERROR "Stale renderer hook record. Finish building fefw_main in ${FEFW_LIB_DIR} before linking the game.")
+    endif()
+    target_compile_definitions(fefw PRIVATE "FEFW_MAIN_HOOKS=fefw_main_hooks_${FEFW_MAIN_BUILD}")
+elseif(EXISTS "${FEFW_LIB_DIR}/main.hooks.cpp")
+    message(FATAL_ERROR "Incomplete renderer hook build. Rebuild fefw_main in ${FEFW_LIB_DIR} before linking the game.")
+endif()
 # The target and this folder keep the name fefw (build scripts and build folders point at them); the program is ObeliskChamber.exe.
 set_target_properties(fefw PROPERTIES OUTPUT_NAME "ObeliskChamber")
 set_source_files_properties(res/fefw.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/fefw.manifest;${CMAKE_CURRENT_SOURCE_DIR}/res/fefw.ico")

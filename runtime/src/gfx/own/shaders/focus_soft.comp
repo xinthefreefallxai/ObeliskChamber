@@ -1,0 +1,88 @@
+#version 450
+// The focus blur's first step (own_focus.h): how soft each point of the scene is: 0 is sharp, 1 the largest blur, negative before the focus.
+// A thin lens: the blur of a point is size * (1 - distance / its distance along the view). Steadied over the frames, before the next step takes the
+// larger of neighbours: the other way round the soft side's edge would go to and fro with the scene's shake.
+// It is negative before the focus also when nothing gets soft there, as in the game: at the edge of such a thing the next step then takes the near one's,
+// if that is the larger, so that less of the soft background gets over the edge and a dark line along it.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D u_depth;
+layout(set = 0, binding = 1) uniform sampler2D u_motion;   // to the last frame's place, as a share of the picture
+layout(set = 0, binding = 2) uniform sampler2D u_last;     // the last frame's softness
+layout(set = 0, binding = 3, r16f) writeonly uniform image2D o_soft;
+layout(std430, set = 0, binding = 4) writeonly buffer Marks { uint marks[]; };   // one for each group: 1 something soft behind the focus, 2 before it
+layout(push_constant) uniform Push {
+    float size, distance, depth_scale, depth_offset;       // 1 / distance along the view = (depth - offset) * scale
+    vec2 shake, part;                                      // where the scene is moved in this frame, the softness is not; what is drawn, as shares of the picture
+    float keep, apart;                                     // apart: neighbours that differ by no more need no steadying
+    uint across;                                           // marks of a row
+} pc;
+// The group's points share nearly all of the depths around them, so they are read once: its 8 x 8 texels, one before them and two after, in pairs.
+const int kWide = 12;
+shared float s_depth[kWide * kWide], s_soft[kWide * kWide];
+shared uint s_mark;
+const float kSeen = 0.0199;                                // focus_blur.comp's, a little less for the 16 bits of the image
+const ivec2 kGathered[4] = {ivec2(0, 1), ivec2(1, 1), ivec2(1, 0), ivec2(0, 0)};   // textureGather's order
+// Four depths, first is the texel with the lowest numbers. Beyond the drawn ones the last of them goes on.
+vec4 gathered(vec2 first, vec2 drawn, vec2 step_) {
+    vec4 d = textureGather(u_depth, (min(first, drawn - 2.0) + 1.0) * step_, 0);
+    if (first.x > drawn.x - 1.5) d = d.yyzz;
+    if (first.y > drawn.y - 1.5) d = d.xyyx;
+    return d;
+}
+vec4 softness(vec4 depth) {
+    vec4 near = max((depth - pc.depth_offset) * pc.depth_scale, vec4(0.0));
+    return clamp(pc.size * (1.0 - pc.distance * near), vec4(-1.0), vec4(1.0));
+}
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), size = textureSize(u_depth, 0);
+    vec2 step_ = 1.0 / vec2(size), uv = (vec2(at) + 0.5) * step_, moved = pc.shake * vec2(size), between = fract(moved);
+    vec2 drawn = max(floor(vec2(size) * pc.part), vec2(1.0));   // the texels that are ours
+    ivec2 corner = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(floor(moved)) - 1;   // the first texel of the group's memory
+    if (gl_LocalInvocationIndex < uint(kWide * kWide / 4)) {
+        ivec2 pair = 2 * ivec2(gl_LocalInvocationIndex % uint(kWide / 2), gl_LocalInvocationIndex / uint(kWide / 2));
+        vec4 depth = gathered(vec2(corner + pair), drawn, step_), soft = softness(depth);
+        for (int k = 0; k < 4; ++k) {
+            ivec2 to = pair + kGathered[k];
+            s_depth[to.y * kWide + to.x] = depth[k];
+            s_soft[to.y * kWide + to.x] = soft[k];
+        }
+    }
+    if (gl_LocalInvocationIndex == 0u) s_mark = 0u;
+    barrier();
+    int first = int(gl_LocalInvocationID.y) * kWide + int(gl_LocalInvocationID.x);
+    // Four rows of four points, and between them what is at this place and one point to each side of it.
+    vec4 rows[4];
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) rows[y][x] = s_soft[first + y * kWide + x];
+    vec4 above = mix(rows[0], rows[1], between.y), here = mix(rows[1], rows[2], between.y), below = mix(rows[2], rows[3], between.y);
+    vec3 line = mix(here.xyz, here.yzw, between.x);
+    float up = mix(above.y, above.z, between.x), down = mix(below.y, below.z, between.x), one = line.y;
+    float low = min(min(line.x, line.z), min(min(up, down), one)), high = max(max(line.x, line.z), max(max(up, down), one));
+    if (pc.keep > 0.0 && high - low > pc.apart) {            // the last frame's could only be as near to this one as its neighbours are
+        // The game's rule: nine tenths of the last frame's where nothing moves, two tenths where it moved by a thousandth of the picture or more,
+        // and less than nine tenths too the more the two differ.
+        // The nearest of the points tells the way, so that the edge of what moves goes along with it.
+        float nearest = -1.0;
+        ivec2 best = ivec2(0);
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x) {
+                float depth = s_depth[first + y * kWide + x];
+                if (depth > nearest) {
+                    nearest = depth;
+                    best = ivec2(x, y);
+                }
+            }
+        best = min(corner + ivec2(gl_LocalInvocationID.xy) + best, ivec2(drawn) - 1);
+        vec2 way = texelFetch(u_motion, clamp(best, ivec2(0), size - 1), 0).xy, back = uv + way, limit = (drawn - 0.5) * step_;
+        if (all(greaterThanEqual(back, vec2(0.0))) && all(lessThanEqual(back, drawn * step_))) {
+            float last = textureLod(u_last, min(back, limit), 0.0).r;
+            last = clamp(last, low, high);
+            float far = min(abs(last - one), 1.0), fast = min(length(way) / 0.001, 1.0);
+            one = mix(one, last, min(mix(0.9, 0.3, far * far), mix(0.9, 0.2, fast * fast)));
+        }
+    }
+    imageStore(o_soft, at, vec4(one));
+    if (abs(one) > kSeen) atomicOr(s_mark, one > 0.0 ? 1u : 2u);
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) marks[gl_WorkGroupID.y * pc.across + gl_WorkGroupID.x] = s_mark;
+}

@@ -4,6 +4,8 @@
 // memory pools, shared memory, MapMemory aliases) can alias the same physical pages.
 // Pattern from smo-recomp (runtime/core/hostrt.c, runtime/os/smo_nn.c) and SuperMarioWonderRecomp (runtime/src/memory.cpp).
 #pragma once
+#include "nxrt/atomic_read.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -52,14 +54,110 @@ bool commit(uint64_t addr, uint64_t size, Prot p = Prot::RW);   // MEM_COMMIT (i
 bool decommit(uint64_t addr, uint64_t size);
 bool protect(uint64_t addr, uint64_t size, Prot p);
 uint64_t alloc_kernel(uint64_t size, uint64_t align = kPage);   // committed RW memory from the kernel region (bump allocator)
+// Before guest pages lose access or go away (MapMemory's source, SetMemoryPermission, a shrinking heap, UnmapPhysicalMemory): the hook gives
+// back what the GPU still holds of finalized memory pools there. False: a pool still needs the pages, and they must stay readable and
+// writable. True without a hook. It may wait for the GPU and the render thread: call it with no lock held that they take.
+// Set by the NVN back end only where it matters (AMD and Intel under Wine / Proton, nvn_gpu_pool.cpp pool_prepare_host_restrict).
+using RestrictHook = bool (*)(uint64_t addr, uint64_t size);
+void set_restrict_hook(RestrictHook fn);
+bool prepare_host_restrict(uint64_t addr, uint64_t size);
 bool is_mapped(uint64_t addr, uint64_t size);                // every byte of the range is committed and accessible (VirtualQuery)
+// Read-only view of the permanent permission tables. Only the pointers
+// are stable. Every probe reloads the bits, including the guard index.
+// A miss is inconclusive and must go through the ordinary range check.
+class RecordingPages {
+    // Region boundaries are whole pages. Compare full-width page or
+    // granule numbers before narrowing any bitmap index. A slot below
+    // the base wraps past the region in unsigned arithmetic.
+    static_assert(kPage && !(kPage & (kPage - 1)));
+    static_assert(kHeapBase % kPage == 0 && kHeapMax % kPage == 0 &&
+                  kMainBase % kPage == 0 && kRemoteBase % kPage == 0);
+    static_assert(kKernelBase % kAllocGranularity == 0 && kKernelSize % kAllocGranularity == 0 &&
+                  kAllocGranularity % kPage == 0);
+    using Word = std::atomic<uint64_t>;
+    const Word *heap, *image, *guards, *epoch, *pins;
+    static const Word* guard_candidates();
+    RecordingPages();
+    static __forceinline uint64_t acquire(const Word* at) { return atomic_read<std::memory_order_acquire>(*at); }
+    __forceinline uint64_t generation() const { return atomic_read<std::memory_order_seq_cst>(*epoch); }
+    static __forceinline bool set(const Word* map, uint64_t index) {
+        return (acquire(map + index / 64) >> (index % 64)) & 1;
+    }
+    static bool single(uint64_t at, uint64_t size) {
+        return size && size <= kPage - (at & (kPage - 1));
+    }
+    static bool check_range(uint64_t addr, uint64_t size);
+public:
+    static const RecordingPages& current() {
+        static const RecordingPages view;
+        return view;
+    }
+private:
+    __forceinline bool clear_page(uint64_t page) const {
+        const auto initial = generation();
+        return set(heap, page) && !set(guards, page / (kAllocGranularity / kPage)) &&
+               initial == generation();
+    }
+public:
+    bool pinned(uint64_t at, uint64_t size) const {
+        const auto slot = at / kAllocGranularity - kKernelBase / kAllocGranularity;
+        return slot < kKernelSize / kAllocGranularity && size && size <= kAllocGranularity - at % kAllocGranularity &&
+               set(pins, slot);
+    }
+    bool committed(uint64_t at, uint64_t size) const {
+        const auto page = at / kPage - kHeapBase / kPage;
+        return page < kHeapMax / kPage && heap && single(at, size) && clear_page(page);
+    }
+    // A row or pointer vector spanning several pages can still fit in
+    // one permission word. Require every covered page, and no possible
+    // guard in any covered granule, in the same heap generation. A word
+    // boundary or any doubt goes back to the caller's range check.
+    bool committed_span(uint64_t at, uint64_t size) const {
+        constexpr uint64_t span = kPage * 64;
+        static_assert(kHeapMax % span == 0 && kAllocGranularity % kPage == 0);
+        const uint64_t offset = at - kHeapBase;
+        if (!heap || offset >= kHeapMax || !size || size > span - offset % span) return false;
+        const uint64_t last = offset + size - 1;
+        const auto mask = [](uint64_t begin, uint64_t end) {
+            return (UINT64_MAX << (begin % 64)) & (UINT64_MAX >> (63 - end % 64));
+        };
+        const auto pages = mask(offset / kPage, last / kPage);
+        const auto candidates = mask(offset / kAllocGranularity, last / kAllocGranularity);
+        const auto initial = generation();
+        return (acquire(heap + offset / span) & pages) == pages &&
+               !(acquire(guards + offset / kAllocGranularity / 64) & candidates) &&
+               initial == generation();
+    }
+    bool confirmed(uint64_t at, uint64_t size) const {
+        const auto page = at / kPage - kMainBase / kPage;
+        return committed(at, size) || (page < (kRemoteBase - kMainBase) / kPage &&
+               single(at, size) && set(image, page));
+    }
+    bool readable(uint64_t at, uint64_t size) const {
+        return confirmed(at, size) || pinned(at, size) || check_range(at, size);
+    }
+};
+// Additionally reject any current read guard. This checks a single
+// access and does not pin the mapping or the contents.
+inline bool recording_readable(uint64_t addr, uint64_t size) {
+    return RecordingPages::current().readable(addr, size);
+}
 // Marks a kernel-region block that stays committed read-write until exit (64 KiB granularity): is_mapped answers it without VirtualQuery.
 void kernel_mark_pinned(uint64_t addr, uint64_t size);
+// Kept separate from the small-allocation slots. Stack pages must never
+// qualify as pinned descriptor or vector storage solely through this check.
+void mark_main_stack(uint64_t addr, uint64_t size);
+bool main_stack_rw(uint64_t addr, uint64_t size);
+// Single-page, confirmed RW spans in the distinct MapMemory stack view.
+// Unknown and cross-page spans require the original OS check.
+bool mapped_stack_rw(uint64_t addr, uint64_t size);
 // [memory] unmapped_access = zero (default): guest reads of unmapped addresses below 4 GiB return 0 (and writes there land in zeroed
 // memory) instead of crashing, as on the yuzu-family emulators (src/mem/unmapped.cpp). unmapped_release gives back the zeroed granules
 // that overlap a range about to be reserved.
 void unmapped_install();
 void unmapped_release(uint64_t addr, uint64_t size);
+// The base register (0..15, as the processor numbers them) of the instruction's memory operand and the address it goes to; false when that is not known.
+bool instruction_reads_through(const uint8_t* code, const uint64_t regs[16], int* base, uint64_t* address);
 int unmapped_base_register_for_test(const uint8_t* code);
 bool unmapped_keeps_base_for_test(const uint8_t* code);   // the redirect keeps what the instruction wrote to the base register   // the memory operand's base register (0..15), -1 if it can't be moved
 bool unmapped_effective_address_for_test(const uint8_t* code, const uint64_t regs[16], uint64_t* ea);   // base + index*scale + disp of the memory operand

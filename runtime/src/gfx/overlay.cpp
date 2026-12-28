@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Dear ImGui overlay (declarations in include/nxrt/overlay.h). ImGui and its Vulkan backend are pinned in cmake/gfx_deps.cmake.
 #include "nxrt/overlay.h"
+#include "nxrt/own_scene.h"
 
 #include <windows.h>
 
@@ -26,6 +27,7 @@
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
 
+#include "own/own_mark.h"
 #include "nxrt/audio_post.h"
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
@@ -291,6 +293,9 @@ struct Overlay::Impl {
     std::mutex mu;                    // guards the ImGui context: events arrive on the game's main thread, drawing happens on the presenting thread
     int toggle_sc = SDL_SCANCODE_F1;
     int capture_sc = SDL_SCANCODE_UNKNOWN; // [gfx] renderdoc_key: a RenderDoc capture of the next frame, only while [gfx] renderdoc is active
+    bool comparison_hint_shown = false;
+    int own_sc = SDL_SCANCODE_UNKNOWN;    // [gfx] own_renderer_key: game picture, split, ours. Unknown while our renderer is off
+    int mark_sc = SDL_SCANCODE_UNKNOWN;   // [gfx] own_mark_key: keeps our picture and the game's of this moment. Unknown unless it is set and our renderer is on
     int mods_sc = SDL_SCANCODE_F8;        // [gfx] mods_key: shows the Mods window (the code mods' panels) instead of the menu
     std::atomic<bool> mods_mode{false};   // the overlay shows the Mods window, not the menu
     bool restore_relative = false;
@@ -484,6 +489,11 @@ void Overlay::Impl::build_ui_inner() {
             }
         }
 
+        if (own::enabled()) {
+            bool narrow = own::glow_as_drawn();   // [gfx] own_glow_width
+            if (ImGui::Checkbox("Glow as wide as this picture has points for, not as on the console", &narrow)) own::set_glow_as_drawn(narrow);
+        }
+
         if (ctx.has_window && platform::has_window()) {
             ImGui::SeparatorText("Window");
             const auto fm = platform::fullscreen_mode();
@@ -565,6 +575,10 @@ void Overlay::Impl::update_scale(const VkExtent2D& extent) {
     style.FontScaleDpi = want;
 }
 
+bool renderer_key_available(int key, int menu, int mods, int capture) {
+    return key != SDL_SCANCODE_UNKNOWN && key != menu && key != mods && key != capture;
+}
+
 std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error) {
     if (!ctx.device || !ctx.renderer) {
         if (error) *error = "overlay needs a device and a renderer";
@@ -602,6 +616,14 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
             NXLOG_W(kTag, "[gfx] renderdoc_key '%s' is the menu or Mods key: no capture hotkey", ck.c_str());
             s.capture_sc = SDL_SCANCODE_UNKNOWN;
         }
+    }
+    if (config_get_bool("gfx", "own_renderer", false)) {   // [gfx] own_renderer_key: read only when the renderer is on, so the game keeps the key otherwise
+        const std::string ok = config_get_str("gfx", "own_renderer_key", "F7");
+        if (const SDL_Scancode sc = SDL_GetScancodeFromName(ok.c_str()); renderer_key_available(sc, s.toggle_sc, s.mods_sc, s.capture_sc)) s.own_sc = sc;
+        else NXLOG_W(kTag, "[gfx] own_renderer_key '%s' is unknown or taken: no key for it", ok.c_str());
+        const std::string mk = config_get_str("gfx", "own_mark_key", "");
+        if (const SDL_Scancode sc = SDL_GetScancodeFromName(mk.c_str()); renderer_key_available(sc, s.toggle_sc, s.mods_sc, s.capture_sc) && sc != s.own_sc) s.mark_sc = sc;
+        else if (!mk.empty()) NXLOG_W(kTag, "[gfx] own_mark_key '%s' is unknown or taken: no key for it", mk.c_str());
     }
     {   // [gfx] overlay_pad: Switch buttons joined by '+' (after the player's mapping), "none" = no chord
         std::string chord = config_get_str("gfx", "overlay_pad", "minus+plus");
@@ -1161,6 +1183,32 @@ bool Overlay::handle_event(const input::Event& e) {
         }
         return true;   // like the menu's key, the capture key never reaches the game
     }
+    if (s.own_sc != SDL_SCANCODE_UNKNOWN && (e.type == EventType::KeyDown || e.type == EventType::KeyUp) &&
+        e.u.key.scancode == s.own_sc && (own::enabled() || own::start_problem())) {
+        if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) {
+            own::cycle_view();
+            std::string note = std::string(tr("3D Renderer")) + ": ";
+            if (own::start_problem()) note += tr("Game stays on. {renderer} could not start.");
+            else {
+                const auto view = own::view();
+                note += view == own::View::Own ? tr("{renderer}") : view == own::View::Split ? tr("{renderer} (left) | Game (right)") : "Game";
+                if (!s.comparison_hint_shown && view != own::View::Own) {
+                    char hint[192];
+                    std::snprintf(hint, sizeof hint, view == own::View::Game ? tr("Press %s twice to return to {renderer}.") : tr("Press %s again for {renderer}."),
+                                  SDL_GetScancodeName(static_cast<SDL_Scancode>(s.own_sc)));
+                    note += "  ";
+                    note += hint;
+                }
+                s.comparison_hint_shown = true;
+            }
+            modnotice::show_comparison(note);
+        }
+        return true;
+    }
+    if (s.mark_sc != SDL_SCANCODE_UNKNOWN && own::enabled() && (e.type == EventType::KeyDown || e.type == EventType::KeyUp) && e.u.key.scancode == s.mark_sc) {
+        if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) own::mark_pressed();
+        return true;
+    }
     if ((e.type == EventType::KeyDown || e.type == EventType::KeyUp) && e.u.key.scancode == s.toggle_sc) {
         if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) {
             const bool to_menu = s.visible && s.mods_mode.load();   // the Mods window is up: switch to the menu
@@ -1367,7 +1415,8 @@ void Overlay::Impl::layout_notice_text(float max_width, float size) {
     notice_lines.clear();
     ImFont* font = ImGui::GetFont();
     if (!font) return;
-    const std::string& text = notice_view.text;
+    // Startup notices can arrive before the language table is loaded. Translate host text here on the UI thread.
+    const std::string text = notice_view.owner == modnotice::kHostOwner ? tr(notice_view.text.c_str()) : notice_view.text;
     const auto width_of = [&](const std::string& t) { return font->CalcTextSizeA(size, FLT_MAX, 0.0f, t.c_str()).x; };
     const auto append_paragraph = [&](size_t from, size_t to) {
         if (from >= to) return;
@@ -1535,7 +1584,7 @@ void Overlay::draw(const FrameInfo& f) {
     s.notice_clock_valid = true;
     s.notice_active = modnotice::poll(notice_paused ? 0.0 : notice_dt, s.notice_view);
     const bool notice_on = s.notice_active && !notice_paused &&
-                           !(s.notice_view.owner == modnotice::kHostOwner && s.ctx.renderer->capture_pending());
+                           !(s.notice_view.owner == modnotice::kHostOwner && (s.ctx.renderer->capture_pending() || own::marking()));
     if (!s.visible && !counter_on && !note_on && !mods_on && !ptr_on && !kb_on && !notice_on) {
         s.last_frame = now;
         s.counter_was_on = false;

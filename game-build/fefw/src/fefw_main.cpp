@@ -47,6 +47,7 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/game.h"
 #include "nxrt/gfx.h"
+#include "nxrt/hooks.h"
 #include "nxrt/input_source.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
@@ -83,6 +84,9 @@
 extern "C" {
 extern const NxModule nxmod_main, nxmod_sdk, nxmod_subsdk0, nxmod_subsdk1, nxmod_subsdk2, nxmod_rtld;
 extern const uint32_t nxmod_main_abi, nxmod_sdk_abi, nxmod_subsdk0_abi, nxmod_subsdk1_abi, nxmod_subsdk2_abi, nxmod_rtld_abi;
+#ifdef FEFW_MAIN_HOOKS
+void FEFW_MAIN_HOOKS();
+#endif
 }
 #endif
 
@@ -283,12 +287,13 @@ struct MainBuild {
     const char* id;            // 40 upper-case hex digits
     const char* version;
     const char* romfs_files;
+    const char* romfs_bytes;   // the complete RomFS's size ([fs] romfs_bytes), "0" where it is not known
     const char* save_suffix;   // appended to [fs] save_dir ("" for the newest update)
     bool romfs_patch;          // an update a patch dump exists of: [fs] romfs_patch (its own files over the base RomFS) is used with it
 };
 constexpr MainBuild kMainBuilds[] = {
-    {"DB93B0125F4850601D61C3EDDE012F8EB2ECFE77", "131072", "252686", "-131072", false},
-    {"BDE67CF40E0FE77113188F3AA9D01DD545C6B536", "1.2.0", "253086", "", true},
+    {"DB93B0125F4850601D61C3EDDE012F8EB2ECFE77", "131072", "252686", "29038319811", "-131072", false},
+    {"BDE67CF40E0FE77113188F3AA9D01DD545C6B536", "1.2.0", "253086", "0", "", true},
 };
 const MainBuild* main_build_of(const std::string& id) {
     for (const MainBuild& b : kMainBuilds)
@@ -299,6 +304,24 @@ const MainBuild* main_build_of(const std::string& id) {
 // main's build ID the game code was lifted from (fefw_rt_api.h main_build; the developer build: fefw_hle_build.h), "" when the stub is
 // older than the field.
 std::string g_lifted_build;
+#ifdef FEFW_RT_DLL
+const FefwRendererHooks* g_renderer_hooks = nullptr;
+
+void publish_renderer_hooks(const std::string& main_bid) {
+    if (!g_renderer_hooks) return;   // legacy stub
+    const auto& r = *g_renderer_hooks;
+    const char* problem = fefw_hooks_problem(r, g_lifted_build.c_str());
+    if (main_bid.substr(0, 40) != g_lifted_build) problem = "wrong build ID";
+    if (problem) {
+        nxrt::set_emitted_hooks(g_lifted_build, {}, problem);
+        return;
+    }
+    nxrt::EmittedHook sites[7];
+    for (size_t i = 0; i < 7; ++i)
+        sites[i] = {r.pc[i], r.kind[i] ? nxrt::HookKind::Mid : nxrt::HookKind::Inline};
+    nxrt::set_emitted_hooks(g_lifted_build, sites);
+}
+#endif
 
 // The build ID in an NSO's header (32 bytes at +0x40) as upper-case hex; "" when the file cannot be read or is not an NSO.
 std::string nso_build_id(const std::string& path) {
@@ -435,13 +458,14 @@ void check_cpu_or_exit(uint32_t needs) {
 
 #ifdef FEFW_RT_DLL
 extern "C" int fefw_rt_main(int argc, char** argv, const FefwRtModules* m) {
-    // the build's processor features; a stub from before cpu_needs (0.1.6 and older) was always the FMA3 build
-    const bool has_needs = m && m->size >= offsetof(FefwRtModules, cpu_needs) + sizeof(uint32_t);
-    check_cpu_or_exit(has_needs ? m->cpu_needs : FEFW_CPU_NEEDS_FMA_BUILD);
-    if (!m || m->size < offsetof(FefwRtModules, cpu_needs) || m->api != FEFW_RT_API) {
+    if (!fefw_rt_compatible(m)) {
         MessageBoxA(nullptr, "ObeliskChamber.exe and fefw_rt.dll are from different releases: run Set up again in the launcher.", "fefw", MB_OK | MB_ICONERROR);
         return 3;
     }
+    // A stub from before cpu_needs (0.1.6 and older) was always the FMA3 build.
+    const bool has_needs = m->size >= offsetof(FefwRtModules, cpu_needs) + sizeof(uint32_t);
+    check_cpu_or_exit(has_needs ? m->cpu_needs : FEFW_CPU_NEEDS_FMA_BUILD);
+    g_renderer_hooks = fefw_rt_hooks(m);
     const NxModule* nx[6] = {m->rtld, m->main, m->subsdk0, m->subsdk1, m->subsdk2, m->sdk};
     const uint32_t* abi[6] = {m->rtld_abi, m->main_abi, m->subsdk0_abi, m->subsdk1_abi, m->subsdk2_abi, m->sdk_abi};
     for (int i = 0; i < 6; i++) {
@@ -846,9 +870,15 @@ int fefw_run(int argc, char** argv) {
                                 main_bid + ").\n\nRun Set up again in the launcher: it builds ObeliskChamber.exe for the game files you picked.";
         die("%s", msg.c_str());
     }
+#ifdef FEFW_RT_DLL
+    publish_renderer_hooks(main_bid);
+#elif defined(FEFW_MAIN_HOOKS)
+    if (main_bid.substr(0, 40) == g_lifted_build) FEFW_MAIN_HOOKS();
+#endif
     // the complete RomFS (base and update merged): 252,686 files in update 131072. Dumps well short of it crash at boot (#64: 157,847 is
     // the base game's RomFS, 221,339 a partial copy); services/fs.cpp names the cause in the crash report. 0 turns the check off.
     if (!nxrt::config_has("fs", "romfs_files")) nxrt::config_set("fs", "romfs_files", mb ? mb->romfs_files : "252686");
+    if (mb && !nxrt::config_has("fs", "romfs_bytes")) nxrt::config_set("fs", "romfs_bytes", mb->romfs_bytes);
     if (mb) version_saves(*mb);
     // GetDisplayVersion: the title profile's default version is the default build's (game::info().version, 131072). Another update's main
     // gets its own (an ini or environment [title] display_version still wins); profile_reload() loads the profile with it, before any game
@@ -884,6 +914,14 @@ int fefw_run(int argc, char** argv) {
             main_nso.c_str(), romfs.c_str());
     NXLOG_I("boot", "main build ID: %s (%s)%s%s", main_bid.empty() ? "(cannot be read)" : main_bid.c_str(), mb ? mb->version : "not a supported update",
             g_lifted_build.empty() ? "" : "; the game code is built for ", g_lifted_build.empty() ? "" : g_lifted_build.c_str());
+    if (nxrt::config_get_bool("gfx", "own_renderer", false) || nxrt::config_get_bool("gfx", "own_step_log", false)) {
+        if (!nxrt::emitted_hooks_supplied())
+            NXLOG_I("boot", "No Native hook record in this build");
+        else if (const auto count = nxrt::emitted_hooks_count())
+            NXLOG_I("boot", "Native renderer hooks verified: %zu", count);
+        else
+            NXLOG_I("boot", "Native renderer hooks unavailable: %s", nxrt::emitted_hooks_reason().c_str());
+    }
     // a folder, or a .nup package served as the RomFS image; without either the game aborts in its first fs call (issue 142)
     if (!dir_exists(romfs) && !file_exists(romfs)) die_romfs(romfs);
     nxrt::services::start_romfs_prescan();   // [fs] prescan: the folder trees are read while the window and the Vulkan device are made

@@ -1,15 +1,16 @@
 # The launcher (launcher/): its front end must bundle, its Rust side must compile, and its unit tests must pass, on Windows (the
 # released ObeliskChamber-launcher.exe) and on Linux (the AppImage). build-runtime.yml builds fefw_rt.dll only and never touches
 # the launcher, so without this a launcher change that breaks the build or a test shows up only at release time.
-# Runs only when the launcher, the experimental.json it bundles, or this file changes: on pull requests, and on master once merged.
+# Pull requests and merges to master run these checks when the launcher, its bundled JSON files or this workflow changes.
+# Changes to locales/zh.ini also run them because the settings tests check the Chinese F1 labels and startup notices.
 name: Launcher
 
 on:
   push:
     branches: ['master']
-    paths: ['launcher/**', 'runtime/docs/experimental.json', '.github/workflows/launcher.yml']
+    paths: ['launcher/**', 'locales/zh.ini', 'runtime/docs/experimental.json', 'runtime/docs/renderer.json', '.github/workflows/launcher.yml']
   pull_request:
-    paths: ['launcher/**', 'runtime/docs/experimental.json', '.github/workflows/launcher.yml']
+    paths: ['launcher/**', 'locales/zh.ini', 'runtime/docs/experimental.json', 'runtime/docs/renderer.json', '.github/workflows/launcher.yml']
   workflow_dispatch:
 
 jobs:
@@ -49,6 +50,12 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
+
+      - name: Settings page tests
+        run: npm test
+
+      - name: Controller buttons
+        run: node --test tests/buttons.mjs
 
       - name: Unit tests (cargo test)
         working-directory: launcher/src-tauri

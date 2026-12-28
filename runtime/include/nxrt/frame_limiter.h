@@ -83,6 +83,27 @@ double suggest_vrr_cap(double refresh_hz);
 void frame_limiter_set_unpaced(bool on);
 bool frame_limiter_unpaced();
 
+// The rule for it, asked once per presented frame. Loading = 3 or more frames in a row with fewer than 16 draws AND a present gap over
+// 100 ms in the last 1.5 s. Never while a movie plays (media::movie_playing()): a movie opens with a stall and draws as little as a loading
+// screen, and a game that counts a whole step for every frame (30 fps) then ran its clock some 40 s ahead and left the movie that much early.
+class LoadingRule {
+public:
+    static constexpr uint64_t kLowDraws = 16;
+    static constexpr uint64_t kStallNs = 100'000'000, kStallKeepNs = 1'500'000'000;
+    bool on_present(uint64_t now_ns, uint64_t draws, bool movie) {
+        stalled_ = last_present_ == 0 || now_ns - last_present_ > kStallNs;
+        if (stalled_) last_stall_ = now_ns;
+        last_present_ = now_ns;
+        low_ = draws < kLowDraws ? low_ + 1 : 0;
+        return low_ >= 3 && now_ns - last_stall_ < kStallKeepNs && !movie;
+    }
+    bool stalled() const { return stalled_; }   // the last frame came after such a gap (the first one counts too)
+
+private:
+    uint64_t last_present_ = 0, last_stall_ = 0, low_ = 0;
+    bool stalled_ = false;
+};
+
 // The display rate the game's present interval counts in (nvn_present.cpp: its frame rate is hz / interval). 0 (default): [nvn]
 // present_interval_hz. A game module that raises the game's own display rate sets it (fefw's fps120: 120). Safe from any thread.
 void set_present_interval_hz(double hz);

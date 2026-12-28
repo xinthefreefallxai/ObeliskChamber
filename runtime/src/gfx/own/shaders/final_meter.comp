@@ -1,0 +1,46 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Measures how bright the scene is, once a frame, in one dispatch of a single group: a grid of 128 x 64 points goes into a histogram of log2
+// luminance, the darkest and brightest shares are left out, and the exposure moves towards the rest's mean.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform sampler2D u_scene;
+#include "final_exposure.glsl"
+const float kFirst = -16.0, kPerStop = 4.0;   // 128 steps of a quarter stop
+const float kDark = -14.64386;                // what the game takes everything darker for, black too: EV100 -11.64
+shared uint s_count[128];
+void main() {
+    uint me = gl_LocalInvocationIndex;
+    s_count[me * 2u] = s_count[me * 2u + 1u] = 0u;
+    barrier();
+    for (uint i = 0u; i < 128u; ++i) {
+        vec2 uv = min((vec2(float(i), float(me)) + 0.5) / vec2(128.0, 64.0) * pc.area, pc.limit);
+        float y = dot(textureLod(u_scene, uv, 0.0).rgb, vec3(0.2627, 0.6780, 0.0593));
+        if (isnan(y) || isinf(y)) continue;
+        atomicAdd(s_count[uint(clamp((max(log2(max(y, 1e-30)), kDark + pc.unit) - kFirst) * kPerStop, 0.0, 127.0))], 1u);
+    }
+    barrier();
+    if (me != 0u) return;
+    float all = 0.0;
+    for (int i = 0; i < 128; ++i) all += float(s_count[i]);
+    float skip = all * pc.low, take = max(all * (pc.high - pc.low), 1e-3), sum = 0.0, taken = 0.0;
+    for (int i = 0; i < 128; ++i) {
+        float n = float(s_count[i]), s = min(n, skip);
+        skip -= s;
+        n = min(n - s, take - taken);
+        taken += n;
+        sum += n * ((float(i) + 0.5) / kPerStop + kFirst);
+    }
+    begin();
+    if (taken <= 0.0) {                  // nothing to measure: keep what there is
+        if (!(state.exposure > 0.0)) state.exposure = 1.0;
+        if (!(state.relative > 0.0)) state.relative = 100.0;
+        return;
+    }
+    bool fresh = state.valid == 0.0;
+    float dark = clamp((kDark + pc.unit - kFirst) * kPerStop, 0.0, 127.0), nothing = 0.0;
+    for (int i = 0; i <= int(dark); ++i) nothing += float(s_count[i]);
+    float ev = sum / taken + 3.0 - pc.unit - pc.above;   // EV100: a mean of 1/8 is 0
+    settle(ev, ev);
+    // A picture that is black all over is most likely not drawn yet. The eye opens, but what comes after it still counts at once when this one would have.
+    if (fresh && nothing >= all) state.valid = 0.0;
+}

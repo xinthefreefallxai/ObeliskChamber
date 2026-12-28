@@ -127,6 +127,7 @@ bool all_armed(const Region* r, uint64_t first, uint64_t count);
 // own bitmap). A word of 64 pages at a time: the NVN back end asks this for every buffer a draw binds.
 bool all_valid_or_armed(const Region* r, uint64_t first, uint64_t count, const std::atomic<uint64_t>* alt);
 uint64_t guard_faults();   // accesses that hit a guarded page (statistics)
+uint64_t guard_epoch();    // any thread: grows with every guard(), before its pages become no-access
 
 uint64_t faults();     // write faults handled so far (statistics)
 uint64_t coalesced_pages();   // pages released ahead of their write by [memory] write_watch_coalesce (statistics)

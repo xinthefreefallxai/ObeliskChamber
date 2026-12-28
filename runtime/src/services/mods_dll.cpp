@@ -789,10 +789,11 @@ void load_dll_mods(uint64_t base, uint64_t frame_update) {
         if (mod.exefs.empty()) continue;
         const int missing = sites_missing(u8(std::filesystem::u8path(mod.exefs).parent_path()));
         if (missing <= 0) continue;
-        NXLOG_W(kTag, "%s: %d of its hook sites (exefs/*.sites) are not in this build: its hooks will not run. Run Set up.",
+        NXLOG_W(kTag, "%s: %d of its hook sites (exefs/*.sites) are not in this build: its hooks will not run. Run Set up (if this "
+                      "stays after it, Set up left them out: the launcher's Mods page says why).",
                 mod.name.c_str(), missing);
         std::lock_guard<std::mutex> lk(st().mu);
-        st().notices.push_back(mod.name + ": run Set up (its hook sites are not in this build)");
+        st().notices.push_back(mod.name + ": its hooks are not in this build. Run Set up, or see the launcher's Mods page");
         st().missing_sites.emplace_back(mod.name, missing);
     }
     if (!config_get_bool("fs", "dll_mods", true)) {

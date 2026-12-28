@@ -32,6 +32,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "nxrt/atomic_read.h"
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
@@ -112,6 +113,7 @@ std::atomic<uint64_t> g_generation{0};
 std::atomic<uint64_t> g_faults{0};
 std::atomic<uint64_t> g_waits{0};      // rounds a fault waited for another releaser (statistics, tests)
 std::atomic<uint64_t> g_guard_faults{0};   // accesses that hit a guarded page
+std::atomic<uint64_t> g_guard_epoch{0};    // how often pages were guarded
 std::atomic<GuardHandler> g_guard_fn{nullptr};
 std::mutex g_mu;                       // create / destroy
 PVOID g_veh = nullptr;
@@ -209,6 +211,15 @@ DWORD page_protect(uint64_t addr) {
 // Region pointers. Retry only if the *current* protection permits the access;
 // foreign read-only/no-access/decommitted pages still pass to the crash handler.
 std::atomic<uint64_t> g_retired[kHeapMax / kPage / 64]{};
+
+// Native command recording checks many small spans before reading them.
+// Keep a conservative index of the 64 KiB blocks ever passed to guard().
+// A clear bit rules out every region, including overlaps, without entering
+// the reader count or walking the region table. Never clear the bits, even
+// on failure or teardown. A stale positive just takes the ordinary walk.
+static_assert(kHeapMax % (64 * kAllocGranularity) == 0);
+std::atomic<uint64_t> g_guard_candidates[kHeapMax / kAllocGranularity / 64]{};
+
 bool retired_retry(uint64_t addr, ULONG_PTR kind) {
     if (addr < kHeapBase || addr - kHeapBase >= kHeapMax || !test(g_retired, (addr - kHeapBase) / kPage)) return false;
     const DWORD pr = page_protect(addr);
@@ -565,7 +576,8 @@ Gauges g_gauges;
 }  // namespace
 
 Region* region_create(uint64_t addr, uint64_t size, const char* owner) {
-    if (!size || !heap_exists()) return nullptr;
+    if (!size || addr < kHeapBase || addr - kHeapBase >= kHeapMax ||
+        size > kHeapMax - (addr - kHeapBase) || !heap_exists()) return nullptr;
     const uint64_t start = addr & ~(kPage - 1), end = (addr + size + kPage - 1) & ~(kPage - 1);
     if (start < kHeapBase || end > kHeapBase + heap_reserved()) return nullptr;
     g_coalesce.store(config_get_bool("memory", "write_watch_coalesce", true), std::memory_order_relaxed);
@@ -631,10 +643,12 @@ void region_destroy(Region* r) {
         uint64_t q = p;
         while (q < r->npages && held(q)) ++q;
         set_bits(g_retired, (r->base - kHeapBase) / kPage + p, q - p, true);
-        set_bits(r->prot.get(), p, q - p, false);
-        set_bits(r->guard.get(), p, q - p, false);
+        // Match unguard_locked: readers may check guard bits without
+        // taking this lock. Restore access before publishing a clear bit.
         DWORD was = 0;
         VirtualProtect(reinterpret_cast<void*>(r->base + p * kPage), static_cast<SIZE_T>((q - p) * kPage), PAGE_READWRITE, &was);
+        set_bits(r->prot.get(), p, q - p, false);
+        set_bits(r->guard.get(), p, q - p, false);
         p = q;
     }
     }
@@ -763,7 +777,13 @@ bool guard(Region* r, uint64_t first, uint64_t count) {
     if (!all_set(r->prot.get(), first, count) || any_set(r->ban.get(), first, count)) return false;
     const uint64_t a = r->base + first * kPage, n = count * kPage;
     if (os_write_overlaps(a, a + n) || freeze_overlaps(a, a + n)) return false;
+    // region_create confines every region to the primary heap. Publish
+    // all candidates before setting any live bit or changing protection.
+    const uint64_t block = (a - kHeapBase) / kAllocGranularity;
+    const uint64_t last = (a - kHeapBase + n - 1) / kAllocGranularity;
+    set_bits(g_guard_candidates, block, last - block + 1, true);
     set_bits(r->guard.get(), first, count, true);
+    g_guard_epoch.fetch_add(1, std::memory_order_seq_cst);
     DWORD was = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_NOACCESS, &was)) {
         VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_READONLY, &was);
@@ -803,6 +823,7 @@ bool all_valid_or_armed(const Region* r, uint64_t first, uint64_t count, const s
     return true;
 }
 
+uint64_t guard_epoch() { return g_guard_epoch.load(std::memory_order_seq_cst); }
 uint64_t guard_faults() { return g_guard_faults.load(std::memory_order_relaxed); }
 
 void take_written_if_any(Region* r, std::vector<uint64_t>& out) {
@@ -962,13 +983,21 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
 
 uint64_t freeze_table_hits() { return g_freeze_table_hits.load(std::memory_order_relaxed); }
 
-bool any_guarded(uint64_t lo, uint64_t hi) {
+NXRT_ATOMIC_TARGET bool any_guarded(uint64_t lo, uint64_t hi) {
+    if (hi <= lo || hi <= kHeapBase || lo >= kHeapBase + kHeapMax) return false;
+    const uint64_t first = (std::max(lo, kHeapBase) - kHeapBase) / kAllocGranularity;
+    const uint64_t last = (std::min(hi, kHeapBase + kHeapMax) - 1 - kHeapBase) / kAllocGranularity;
+    if (first == last ? !test(g_guard_candidates, first)
+                      : !any_set(g_guard_candidates, first, last - first + 1)) return false;
     bool any = false;
     g_busy.fetch_add(1, std::memory_order_seq_cst);
     for (RegionCursor cursor; Region* r = cursor.next();) {
         if (any) break;
         const uint64_t a = std::max(lo, r->base), e = std::min(hi, r->base + r->npages * kPage);
-        if (a < e) any = any_set(r->guard.get(), (a - r->base) / kPage, (e - a + kPage - 1) / kPage);
+        if (a < e) {
+            const uint64_t p = (a - r->base) / kPage, q = (e - 1 - r->base) / kPage;
+            any = any_set(r->guard.get(), p, q - p + 1);
+        }
     }
     g_busy.fetch_sub(1, std::memory_order_seq_cst);
     return any;
@@ -1050,3 +1079,7 @@ uint64_t coalesced_pages() { return g_coalesced.load(std::memory_order_relaxed);
 uint64_t fault_waits() { return g_waits.load(std::memory_order_relaxed); }
 
 }  // namespace nxrt::mem::ww
+
+const std::atomic<uint64_t>* nxrt::mem::RecordingPages::guard_candidates() {
+    return ww::g_guard_candidates;
+}

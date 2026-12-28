@@ -16,3 +16,10 @@
 # hidden, and only as the run's first and only failure ("1 in all"): the line stands for every failure of its second, and 8 MiB is
 # also one of VMA's block sizes, so a second failure of any size (real video memory pressure) still counts. Worth a later look.
 ^vk\.memory: allocation failed \(-2\), bytes 8388608, live \d+ \(1 failures since the last line, 1 in all\)
+
+# Streamline's own error line, once a run, when DLSS smooths the picture and FSR 3 makes the frames between ([dlss] frame_gen = fsr3):
+# the picture is then shown through FSR 3's swapchain, so Streamline sees 60 DLSS calls without a present of its own and says so. The
+# same with either renderer. What it warns of, that memory is not given back, no longer happens: Streamline would keep each DLSS instance
+# that a new size, mode or preset replaces, so we free it ourselves (dlss_instances.h), and the log says "the last DLSS instance's memory
+# released" each time. In a run without FSR 3's frames this line would be a real fault, which this entry hides too.
+^dlss: streamline: .*\[slEvaluateFeatureInternal\] Streamline presentCommon\(\) was not observed

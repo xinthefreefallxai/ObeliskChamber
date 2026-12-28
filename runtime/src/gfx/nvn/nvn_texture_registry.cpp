@@ -268,6 +268,15 @@ Ref<Texture> texture_registry_find_alias(const Texture* t) {
     return Ref<Texture>();
 }
 
+std::vector<Ref<Texture>> texture_registry_image_users(const void* storage, const TexGpu* image) {
+    std::vector<Ref<Texture>> users;
+    std::lock_guard<std::mutex> lk(g_mu);
+    const auto [first, last] = g_by_start.equal_range(reinterpret_cast<uint64_t>(storage));
+    for (auto it = first; it != last; ++it)
+        if (it->second->gpu == image) users.push_back(Ref<Texture>::share(it->second));
+    return users;
+}
+
 size_t texture_registry_overflow_size() {
     std::lock_guard<std::mutex> lk(g_mu);
     return g_overflow.size();

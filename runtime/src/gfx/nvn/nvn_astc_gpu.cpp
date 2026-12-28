@@ -20,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 
@@ -106,6 +107,7 @@ struct Work {
     bool store = false;               // the encoded blocks go to the cache ...
     gfx::Buffer rb;                   // ... through this buffer, filled pass by pass
     VkDeviceSize rb_off = 0;
+    uint32_t lost_at = 0;             // g_lost when it was made
     uint32_t queued_present = 0;      // the present it was queued in (its stand-in is first shown at the end of that one)
     uint64_t async_value = 0;         // [gfx] async_compute: the last async pass that reads `staged` or writes `rb` (async timeline value)
 };
@@ -135,6 +137,7 @@ struct AsyncCtx {
     int slot = -1;
     uint64_t texels = 0;
     gfx::Buffer store_rb;
+    uint32_t lost_at = 0;             // the Work's
     PreparedTexture meta;
     gfx::Buffer staged;               // the Work's upload buffer after its last pass: freed after the landing
 };
@@ -1017,12 +1020,17 @@ void writer_main() {
     }
 }
 
-void store_async(gfx::Buffer rb, PreparedTexture&& meta) {
+// How often commands were dropped. Once more since a buffer for the cache was made: a pass that fills it may be among them.
+std::atomic<uint32_t> g_lost{0};
+
+void store_async(gfx::Buffer rb, uint32_t lost_at, PreparedTexture&& meta) {
     State& s = S();
+    const bool lost = g_lost.load(std::memory_order_acquire) != lost_at;
+    if (lost) NXLOG_W(kTag, "commands were dropped while a texture was transcoded: it is not kept in the cache");
     std::lock_guard<std::mutex> lk(s.wmu);
-    if (s.wstop) {
+    if (s.wstop || lost) {
+        s.readback_bytes.fetch_sub(rb.size);             // first: destroy_buffer clears it
         device().destroy_buffer(rb);
-        s.readback_bytes.fetch_sub(rb.size);
         return;
     }
     s.wq.push_back(StoreItem{rb, std::move(meta)});
@@ -1321,6 +1329,7 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
             w.store = false;
         } else {
             s.readback_bytes.fetch_add(w.rb.size);
+            w.lost_at = g_lost.load(std::memory_order_acquire);
         }
     }
     // the blocks of this pass: in the job's upload buffer (kept until the last pass), or copied from the result into staging
@@ -1404,11 +1413,13 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
     }
     if (slot >= 0 || store_rb) {
         const uint32_t tid = t->id;
-        f.defer([slot, store_rb, texels, tid, meta = std::move(meta)]() mutable {
+        f.defer([slot, store_rb, lost_at = w.lost_at, timed_at = g_lost.load(std::memory_order_acquire), texels, tid, meta = std::move(meta)]() mutable {
             State& s2 = S();
             if (slot >= 0) {
                 uint64_t r[4] = {};
-                if (s2.qpool && vkGetQueryPoolResults(vkdev(), s2.qpool, static_cast<uint32_t>(slot) * 2, 2, sizeof r, r, 2 * sizeof(uint64_t),
+                // a dropped pass took no time: its queries were never reset, or hold those of an earlier pass
+                if (s2.qpool && g_lost.load(std::memory_order_acquire) == timed_at &&
+                    vkGetQueryPoolResults(vkdev(), s2.qpool, static_cast<uint32_t>(slot) * 2, 2, sizeof r, r, 2 * sizeof(uint64_t),
                                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_SUCCESS && r[1] && r[3] && r[2] >= r[0]) {
                     const double ms = static_cast<double>(r[2] - r[0]) * s2.ts_period_ns * 1e-6;
                     if (ms < 60000.0) {
@@ -1440,7 +1451,7 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
                 }
                 s2.slot_busy[slot] = false;
             }
-            if (store_rb) store_async(store_rb, std::move(meta));
+            if (store_rb) store_async(store_rb, lost_at, std::move(meta));
         });
     }
     log_stats(false);
@@ -1496,11 +1507,22 @@ bool ctx_make(AsyncCtx& c) {
     return true;
 }
 
-void ctx_destroy(AsyncCtx& c) {
+// Only the idle sweep has proved both queues finished. Keep the callback
+// independent of the context and its pools, which are gone before it can run.
+void retire_idle_source(gfx::Buffer source) {
+    auto release = [src = source]() mutable { device().destroy_buffer(src); };
+    std::function<void()> task;
+    try { task = release; }
+    catch (const std::bad_alloc&) { release(); return; }
+    reap_vk(std::move(task));
+}
+
+void ctx_destroy(AsyncCtx& c, bool idle = false) {
     const VkDevice d = vkdev();
     if (c.sc.buf) device().destroy_buffer(c.sc.buf);
     if (c.out) device().destroy_buffer(c.out);
-    if (c.src) device().destroy_buffer(c.src);
+    const bool pending = idle && c.src;
+    if (c.src && !pending) device().destroy_buffer(c.src);
     if (c.staged) device().destroy_buffer(c.staged);
     if (c.store_rb) {
         S().readback_bytes.fetch_sub(c.store_rb.size);
@@ -1508,7 +1530,9 @@ void ctx_destroy(AsyncCtx& c) {
     }
     if (c.dpool) vkDestroyDescriptorPool(d, c.dpool, nullptr);
     if (c.pool) vkDestroyCommandPool(d, c.pool, nullptr);
+    const gfx::Buffer source = c.src;
     c = AsyncCtx();
+    if (pending) retire_idle_source(source);
 }
 
 // A context whose last pass has landed and whose copy out of `out` the frame queue has run; made when there are fewer than kAsyncCtx.
@@ -1531,9 +1555,26 @@ AsyncCtx* ctx_free() {
 
 // run_work on the async queue: the same regions and budget, recorded into a context's command buffer and submitted there at once. The
 // copies into the image wait for async_land in a later present.
+// A tiny suballocation can be the last occupant of a large upload block.
+// Give the three async contexts independent allocations when the device permits.
+bool make_async_source(gfx::Buffer& source, VkDeviceSize bytes) {
+    const VkDeviceSize size = std::max<VkDeviceSize>(bytes, 1ull << 20);
+    constexpr const char* name = "nvn astc async blocks";
+    const VkResult dedicated = device().create_dedicated_upload(size, &source, name);
+    if (dedicated == VK_SUCCESS && source.mapped) {
+        return true;
+    }
+    if (dedicated == VK_SUCCESS) device().destroy_buffer(source);
+    else if (dedicated != VK_ERROR_OUT_OF_DEVICE_MEMORY && dedicated != VK_ERROR_OUT_OF_HOST_MEMORY &&
+             dedicated != VK_ERROR_TOO_MANY_OBJECTS && dedicated != VK_ERROR_FEATURE_NOT_PRESENT &&
+             dedicated != VK_ERROR_MEMORY_MAP_FAILED) return false;
+    source = gfx::Buffer{};
+    const VkResult regular = device().create_buffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &source, name);
+    return regular == VK_SUCCESS && source.mapped;
+}
+
 Pass run_work_async(Work& w, Frame& f) {
     State& s = S();
-    Texture* t = w.t.get();
     AsyncCtx* cp = ctx_free();
     if (!cp) return Pass::More;           // all contexts in flight: the next present
     AsyncCtx& c = *cp;
@@ -1585,6 +1626,7 @@ Pass run_work_async(Work& w, Frame& f) {
             w.store = false;
         } else {
             s.readback_bytes.fetch_add(w.rb.size);
+            w.lost_at = g_lost.load(std::memory_order_acquire);
         }
     }
     // the blocks: the job's upload buffer, or a buffer of the context's own (the frame's staging is freed with the frame, not the pass)
@@ -1595,9 +1637,7 @@ Pass run_work_async(Work& w, Frame& f) {
         if (!c.src || c.src.size < src_bytes) {
             if (c.src) device().destroy_buffer(c.src);
             c.src = gfx::Buffer{};
-            if (device().create_buffer(std::max<VkDeviceSize>(src_bytes, 1ull << 20), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &c.src,
-                                       "nvn astc async blocks") != VK_SUCCESS || !c.src.mapped)
-                return Pass::Failed;
+            if (!make_async_source(c.src, src_bytes)) return Pass::Failed;
         }
         uint64_t off = 0;
         for (Region& r : j.rg) {
@@ -1687,6 +1727,7 @@ Pass run_work_async(Work& w, Frame& f) {
     if (last) {
         if (w.rb) {
             c.store_rb = w.rb;
+            c.lost_at = w.lost_at;
             w.rb = gfx::Buffer{};
             c.meta.format = w.prep.format;
             c.meta.levels = w.prep.levels;
@@ -1744,6 +1785,7 @@ void async_land(Frame& f) {
             }
         } else {
             ++s.n_stale;
+            if (c.last) tex_transcode_given_up(t, c.image);   // else the rest of it is in the queue, or lands later
         }
         if (copied && c.last) {
             ++s.n_tex;
@@ -1770,7 +1812,7 @@ void async_land(Frame& f) {
         c.st = AsyncCtx::Landed;
         c.free_at = f.serial;
         if (slot >= 0 || store_rb) {
-            f.defer([slot, store_rb, texels, tid, meta = std::move(meta)]() mutable {
+            f.defer([slot, store_rb, lost_at = c.lost_at, texels, tid, meta = std::move(meta)]() mutable {
                 State& s2 = S();
                 if (slot >= 0) {
                     uint64_t r[4] = {};
@@ -1791,7 +1833,7 @@ void async_land(Frame& f) {
                     }
                     s2.slot_busy[slot] = false;
                 }
-                if (store_rb) store_async(store_rb, std::move(meta));
+                if (store_rb) store_async(store_rb, lost_at, std::move(meta));
             });
         }
     }
@@ -1803,6 +1845,10 @@ void async_land(Frame& f) {
     }
 }
 }  // namespace
+
+uint64_t astc_gpu_readback_for_test() { return S().readback_bytes.load(); }
+
+void astc_gpu_lost() noexcept { g_lost.fetch_add(1, std::memory_order_acq_rel); }
 
 bool astc_gpu_enabled(bool wait) {
     State& s = S();
@@ -1896,6 +1942,7 @@ void astc_gpu_pump(Frame& f) {
         Texture* t = w.t.get();
         const bool live = !t->destroyed.load() && t->prep_gen.load(std::memory_order_acquire) == w.gen && w.image && tex_gpu_image_id(t) == w.image && tex_vk_format(t) == w.prep.format;
         if (!live) {                       // finalized, written again (the new content comes the usual way) or its image was made again
+            tex_transcode_given_up(t, w.image);
             drop_work(w);
             s.q.pop_front();
             ++s.n_stale;
@@ -1929,7 +1976,7 @@ void astc_gpu_pump(Frame& f) {
         bool idle = true;
         for (const AsyncCtx& c : s.actx) idle = idle && (c.st == AsyncCtx::Free || (c.st == AsyncCtx::Landed && c.free_at <= done));
         if (idle) {
-            for (AsyncCtx& c : s.actx) ctx_destroy(c);
+            for (AsyncCtx& c : s.actx) ctx_destroy(c, true);
             s.actx.clear();
         }
     }
