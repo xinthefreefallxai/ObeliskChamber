@@ -945,7 +945,7 @@ void dlss5_group(Menu& m) {
     if (begin_rows("dlss5")) {
         ini_combo_row(m, on, "DLSS 5",
                       "NVIDIA's neural rendering: after DLSS, a model adds detail and light to the 3D scene; the HUD and menus are not touched. It changes how the "
-                      "game looks and costs about half the frame rate. Only with the game's own 3D Renderer, not Tessera. NVIDIA has not released it for other games yet, so expect problems.",
+                      "game looks and costs about half the frame rate. Only with 3D Renderer set to Game. NVIDIA has not released it for other games yet, so expect problems.",
                       std::array<const char*, 2>{"Off", "On"}.data(), std::array<const char*, 2>{"0", "1"}.data(), 2);
         if (normalized(on, ini_now(on)) == "1") {
             ini_slider_row(m, *ini_key("dlss", "dlss5_scale"), "DLSS 5 resolution",
