@@ -1911,6 +1911,8 @@ AstcGpu astc_gpu_upload(Texture* t, Frame& f, PreparedTexture& prep, gfx::Buffer
     // it, and a decode alone is short), and not a texture the GPU is done with sooner than the render thread would be with its stand-in: queueing
     // that one costs the frame more than transcoding it (an area's textures all arrive in one frame: 2,200 stand-ins were 3.3 s of it).
     const bool cheap = cost_ms(w.texels) <= kStandinMs && !over_cap(w.texels);
+    NXLOG_W(kTag, "diag texture %u: %llu texels cost %.2f ms, spent %.2f, budget %.2f, frame %.2f ms, rate %.0f (%u samples), queue %zu", t->id,
+            static_cast<unsigned long long>(w.texels), cost_ms(w.texels), s.spent_ms, budget_now(), s.frame_ms, s.rate, s.rate_samples, s.q.size());
     if (w.j.kind != Kind::Rgba && !cheap && (!s.q.empty() || !affordable(w.texels))) {
         w.queued_present = presents_now();
         s.q.push_back(std::move(w));

@@ -3871,6 +3871,8 @@ void tex_ensure_current(Texture* t, Frame& f) {
     // [gfx] astc_gpu (nvn_astc_gpu.h): the texture came as its ASTC blocks. The GPU decodes and encodes them in this submission, or, when the
     // present's budget is used up, in a later one: the image then shows the CPU's quick stand-in until its turn, or what it showed before.
     bool gpu_queued = false;
+    NXLOG_W(kTag, "diag texture %u: ok %d, background %d, from cache %d, provisional %d, gpu %d, transcoded %d, format %d of %d, skip entries %d, wants stand-in %d", t->id, int(ok), int(from_job),
+            int(prep.from_cache), int(prep.provisional), int(prep.gpu_astc), int(prep.transcoded), int(prep.format), int(g->format), int(caps.skip_entries), int(caps.provisional));
     if (ok && prep.gpu_astc) {
         const uint64_t block_bytes = staged ? staged.size : prep.data.size();
         AstcGpu r = AstcGpu::Failed;

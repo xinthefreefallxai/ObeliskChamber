@@ -685,6 +685,33 @@ NXTEST(encoded_blocks_reach_the_cache) {
             gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(b.t.get(), f); });
             CHECK(read_image(*r.dev, b.t.get(), b.L, true, got_b));
             CHECK_EQ(gpu_transcodes() - n0, 2ull);   // (the counter counts every upload of transcoded data, from the cache too)
+            {   // CI diagnosis: where the second texture came from
+                const auto show = [&](const char* what, const std::vector<std::vector<uint8_t>>& x) {
+                    std::printf("    diag %s: work %d, stand-in %d, levels differing:", what, int(gpu::astc_gpu_work()), int(be::texprep::standin_on_screen(b.t.get())));
+                    for (size_t i = 0; i < x.size() && i < got_a.size(); ++i) {
+                        size_t n = 0, first = 0;
+                        for (size_t k = 0; k + 16 <= x[i].size(); k += 16)
+                            if (std::memcmp(&x[i][k], &got_a[i][k], 16) != 0 && n++ == 0) first = k / 16;
+                        if (n) std::printf(" L%zu %zu of %zu blocks (first %zu)", i, n, x[i].size() / 16, first);
+                    }
+                    std::printf("\n");
+                };
+                show("b at once", got_b);
+                std::vector<std::vector<uint8_t>> again;
+                read_image(*r.dev, b.t.get(), b.L, true, again);
+                show("b read again", again);
+                again.clear();
+                read_image(*r.dev, a.t.get(), a.L, true, again);
+                show("a read again", again);
+                again.clear();
+                for (int i = 0; i < 50; ++i) {
+                    gpu::counters().presents.fetch_add(1);
+                    gpu::run_frame_sync([&](Frame& f) { gpu::astc_gpu_pump(f); gpu::tex_ensure_current(b.t.get(), f); });
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                read_image(*r.dev, b.t.get(), b.L, true, again);
+                show("b after 50 presents", again);
+            }
             CHECK(got_a == got_b);
             be::TexCaps caps;
             caps.cache_only = true;                  // an entry or nothing
