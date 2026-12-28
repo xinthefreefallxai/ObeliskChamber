@@ -109,9 +109,6 @@ jobs:
         run: |
           call runtime\scripts\env.cmd
           cd runtime\build\release
-          nxrt_gfx_tests.exe gfx_nvn_astc_gpu
-          echo ==== alone
+          for /l %%i in (1,1,4) do nxrt_gfx_tests.exe gfx_nvn_astc_gpu
           nxrt_gfx_tests.exe gfx_nvn_astc_gpu.encoded_blocks_reach_the_cache
-          echo ==== after the dropped one
-          nxrt_gfx_tests.exe gfx_nvn_astc_gpu
           exit /b 0

@@ -260,6 +260,7 @@ bool bring_up(Rig& r, bool cache, const char* budget_ms = "8", const char* slow 
     config_set("gfx", "astc_gpu", "on");
     config_set("gfx", "astc_gpu_cache", cache ? "on" : "off");
     config_set("gfx", "astc_gpu_ms", budget_ms);
+    config_set("gfx", "astc_gpu_play_max_ms", "0");   // the budget is the test's: "auto" caps it at 4 ms on a PC with scaled memory limits (16 GB of RAM)
     config_set("nvn", "astc_gpu_slow", slow);
     config_set("gfx", "texture_detail", "full");   // the tests read every level back: "auto" leaves the largest out on a card under 9 GiB
     DeviceDesc dd;
