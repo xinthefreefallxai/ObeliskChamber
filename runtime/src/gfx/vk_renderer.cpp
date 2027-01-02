@@ -368,6 +368,8 @@ struct Renderer::Impl {
     extras::OutputKind wanted = extras::OutputKind::Sdr8;
     uint32_t display_serial = 0;
     bool waiting_for_sdr = false;
+    bool hdr_switching_enabled = true;
+    bool retried_hdr = false;
     std::optional<extras::HdrState> pending_hdr;   // publish with the swapchain, even if the format did not change
     extras::OutputKind kind = extras::OutputKind::Sdr8;       // what the swapchain in use carries
     VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
@@ -699,7 +701,12 @@ struct Renderer::Impl {
             ext.width = std::clamp(want_w, caps.minImageExtent.width, caps.maxImageExtent.width);
             ext.height = std::clamp(want_h, caps.minImageExtent.height, caps.maxImageExtent.height);
         }
-        if (ext.width == 0 || ext.height == 0) { extent = {0, 0}; return false; }
+        // The surface can minimise before SDL reports the new pixel size. Keep the pending signal until it returns.
+        if (ext.width == 0 || ext.height == 0) {
+            extent = {0, 0};
+            dirty = true;
+            return true;
+        }
 
         uint32_t images = std::max(caps.minImageCount + (active == PresentMode::Mailbox ? 1u : 0u), desc.frames_in_flight + 1);
         if (caps.maxImageCount) images = std::min(images, caps.maxImageCount);
@@ -745,6 +752,11 @@ struct Renderer::Impl {
             vk_gauge_swapchains().sub(1);
         }
         swapchain = VK_NULL_HANDLE;
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+            extent = {0, 0};
+            dirty = true;
+            return true;
+        }
         if (r != VK_SUCCESS) {
             NXLOG_E(kTag, "vkCreateSwapchainKHR failed (%d)", static_cast<int>(r));
             if (r == VK_ERROR_DEVICE_LOST) device_lost("vkCreateSwapchainKHR (swapchain rebuild)", r, st.frames);
@@ -960,8 +972,8 @@ Renderer::~Renderer() {
 bool Renderer::begin_frame(FrameInfo* out) {
     Impl& s = *impl_;
     if (s.in_frame) end_frame();   // a forgotten end_frame must not wedge the slot
-    if ((!s.headless && s.display_serial != platform::display_hdr_serial()) ||
-        (s.waiting_for_sdr && !extras::hdr_state().native_frame))
+    if (s.hdr_switching_enabled && ((!s.headless && s.display_serial != platform::display_hdr_serial()) ||
+        (s.waiting_for_sdr && !extras::hdr_state().native_frame)))
         refresh_hdr_output();
     int pw = static_cast<int>(s.headless_w), ph = static_cast<int>(s.headless_h);
     if (!s.headless) platform::pixel_size(&pw, &ph);
@@ -976,8 +988,13 @@ bool Renderer::begin_frame(FrameInfo* out) {
     }
     if (s.dirty && !s.recreate(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph))) {
         if (s.pending_hdr && s.wanted != extras::OutputKind::Sdr8) {
-            NXLOG_W(kTag, "HDR output change failed, retrying in SDR");
-            s.wanted = extras::OutputKind::Sdr8;
+            if (!s.retried_hdr) {
+                NXLOG_W(kTag, "HDR output change failed, retrying on the next frame");
+                s.retried_hdr = true;
+            } else {
+                NXLOG_W(kTag, "HDR output change failed again, retrying in SDR");
+                s.wanted = extras::OutputKind::Sdr8;
+            }
         }
         s.st.skipped++;
         return false;
@@ -1356,8 +1373,14 @@ bool Renderer::set_present_mode(PresentMode m) {
 }
 
 PresentMode Renderer::requested_present_mode() const { return impl_->requested; }
+void Renderer::set_hdr_switching_enabled(bool enabled) {
+    impl_->hdr_switching_enabled = enabled;
+    if (!enabled) impl_->wanted = impl_->kind;
+}
 void Renderer::refresh_hdr_output() {
     Impl& s = *impl_;
+    if (!s.hdr_switching_enabled) return;
+    s.retried_hdr = false;
     s.decide_output(true);
     // Off and Auto on an SDR display must first let the game replace its PQ window.
     // Do not send queued ten-bit frames to an SDR swapchain in the meantime.

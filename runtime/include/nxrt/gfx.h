@@ -424,6 +424,8 @@ public:
     bool set_present_mode(PresentMode m);
     // Presenting thread only, between frames. Re-evaluate the display and apply at the next acquisition.
     void refresh_hdr_output();
+    // A fixed-format present pass cannot follow display changes if the output pass failed to initialise.
+    void set_hdr_switching_enabled(bool enabled);
     PresentMode requested_present_mode() const;
     PresentMode present_mode() const;                 // in use
     bool present_mode_supported(PresentMode m) const;

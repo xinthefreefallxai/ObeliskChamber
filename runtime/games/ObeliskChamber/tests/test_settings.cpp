@@ -122,6 +122,8 @@ NXTEST(hdr_switch_uses_the_game_window_and_drains_pq_frames) {
     extras::hdr_note_native_frame(true);  // ten-bit startup window while SDR is active
     CHECK(!extras::hdr_state().native_frame);
     s.hdr.mode = extras::HdrMode::On;
+    s.hdr.peak_nits = 800;
+    s.hdr.paper_white_nits = 180;
     play::apply_live_extras(s);
     CHECK(extras::hdr_mode_native());
     CHECK(!extras::hdr_game_pq());  // wait for the HDR10 swapchain
@@ -130,6 +132,18 @@ NXTEST(hdr_switch_uses_the_game_window_and_drains_pq_frames) {
     extras::hdr_set_output(hs);
     CHECK(extras::hdr_game_pq() && !extras::hdr_state().native_frame);
     extras::hdr_note_native_frame(true);
+    for (auto mode : {extras::HdrMode::On, extras::HdrMode::Auto}) {
+        const auto serial = extras::hdr_state().metadata_serial;
+        s.hdr.mode = mode;
+        s.hdr.peak_nits = mode == extras::HdrMode::On ? 1000 : 1200;
+        s.hdr.paper_white_nits = mode == extras::HdrMode::On ? 200 : 240;
+        play::apply_live_extras(s);
+        const auto active = extras::hdr_state();
+        CHECK(active.game_pq && active.native_frame && active.output == extras::OutputKind::Hdr10);
+        CHECK_EQ(active.peak_nits, s.hdr.peak_nits);
+        CHECK_EQ(active.paper_white_nits, s.hdr.paper_white_nits);
+        CHECK(active.metadata_serial != serial);
+    }
     s.hdr.mode = extras::HdrMode::Off;
     play::apply_live_extras(s);
     CHECK(!extras::hdr_mode_native() && extras::hdr_state().native_frame);  // still draining PQ frames

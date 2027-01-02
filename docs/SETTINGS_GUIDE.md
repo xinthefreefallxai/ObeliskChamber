@@ -178,7 +178,7 @@ For the original HDR picture, start with **Highlights to peak** on, **Highlight 
 
 **UI brightness** in Recomp Options and F1 shares the 0–10 slider in the game's **Brightness** menu. The game saves this value with its own settings. If the slider hasn't loaded yet, the panel directs you to the Brightness menu.
 
-Existing `native` and `game` settings load as **On**. The old `gt_tonemap` and `ui_nits` settings have no effect on the game's HDR picture.
+Existing `native` and `game` settings load as **On**. Those modes used to ignore saved values for Signal, Highlight boost, Shadow depth and Wider colour. They now apply, even if you saved them while trying another mode. For the previous picture, select **HDR10** and use the original settings above. The old `gt_tonemap` and `ui_nits` settings have no effect on the game's HDR picture.
 
 | Key | Default | What it does | Change it if... |
 |---|---|---|---|

@@ -2151,7 +2151,10 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     if (rend) {
         run_on_render_thread([&] { gp->present_ok = gp->present.init(dev, rend->format()); });
         if (!gp->present_ok) NXLOG_E(kTag, "present pass failed to initialise: frames will not be shown");
-        run_on_render_thread([&] { gp->output_ok = gp->output.init(dev); });
+        run_on_render_thread([&] {
+            gp->output_ok = gp->output.init(dev);
+            rend->set_hdr_switching_enabled(gp->output_ok);
+        });
         if (!gp->output_ok) NXLOG_W(kTag, "output pass (HDR, FSR 1) failed to initialise: those extras are off");
     }
     NXLOG_I(kTag, "NVN back end up on %s (%u submission slots, timeline semaphore, host-memory import %s)", dev.properties().deviceName, kSlots,

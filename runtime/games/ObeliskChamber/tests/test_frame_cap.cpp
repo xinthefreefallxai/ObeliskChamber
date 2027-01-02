@@ -45,8 +45,12 @@ std::string text_of(const stdfs::path& p) {
 }  // namespace
 
 NXTEST(dynamic_resolution_respects_the_actual_pace) {
+    using nvn::be::gpu::dynres_hold_scale;
     using nvn::be::gpu::dynres_paced_target;
+    const double saved_floor = frame_cap_floor();
+    set_frame_cap_floor(120);
     FrameLimiter lim;
+    CHECK(!dynres_hold_scale(120, nullptr));
     CHECK_EQ(dynres_paced_target(144, nullptr), 144);
     CHECK_EQ(dynres_paced_target(144, &lim), 144);
     lim.set_game_fps(120);
@@ -54,12 +58,22 @@ NXTEST(dynamic_resolution_respects_the_actual_pace) {
     CHECK_EQ(dynres_paced_target(90, &lim), 90);
     lim.set_target_fps(59.94);
     CHECK_EQ(dynres_paced_target(120, &lim), 59.94);
+    CHECK(!dynres_hold_scale(120, &lim));
+    lim.set_game_fps(114);
+    CHECK(!dynres_hold_scale(120, &lim));
+    lim.set_game_fps(60);
+    CHECK(dynres_hold_scale(120, &lim));
+    set_frame_cap_floor(60);
+    CHECK(!dynres_hold_scale(120, &lim));
     lim.set_game_fps(30);
+    CHECK(dynres_hold_scale(60, &lim));
+    CHECK(!dynres_hold_scale(0, &lim));
     CHECK_EQ(dynres_paced_target(120, &lim), 30);
     CHECK_EQ(dynres_paced_target(0, &lim), 0);
     lim.set_target_fps(0);
     lim.set_game_fps(240);
     CHECK_EQ(dynres_paced_target(144, &lim), 144);
+    set_frame_cap_floor(saved_floor);
 }
 
 NXTEST(the_frame_limit_follows_the_gameplay_rate) {

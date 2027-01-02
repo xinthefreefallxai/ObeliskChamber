@@ -351,6 +351,7 @@ void dynres_host_frame(Frame& f);
 bool tex_dyn_scene(Texture* t);   // a [nvn] dynres_host scene target: brought to 1 by a pass, it is not blocked for good
 // [nvn] dynres (nvn_gpu_texture.cpp): a frame-rate controller for a render scale the game module applies.
 double dynres_paced_target(double requested, const FrameLimiter* lim);
+bool dynres_hold_scale(double requested, const FrameLimiter* lim);
 void dynres_enable(void (*apply)(float scale), bool host);                           // turns it on; apply runs on the render thread
 void dynres_on(bool on);                                                 // from a menu, after dynres_enable: off puts the scale back to 1
 void dynres_set(double target_fps, double min_scale, double min_gain_pct);   // from a menu; a negative (or zero scale) value keeps the ini's

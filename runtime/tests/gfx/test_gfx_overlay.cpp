@@ -250,6 +250,26 @@ NXTEST(overlay_survives_live_hdr_signal_and_mode_changes) {
     CHECK_EQ(rig.dev->validation_stats().errors, 0ull);
 }
 
+namespace {
+// Simulate a minimised surface followed by one transient failure while the SDL window remains drawable.
+struct UnstableSurface {
+    static inline PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR real;
+    static inline int calls;
+    static VKAPI_ATTR VkResult VKAPI_CALL query(VkPhysicalDevice pd, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* caps) {
+        if (++calls == 2) return VK_ERROR_INITIALIZATION_FAILED;
+        const auto result = real(pd, surface, caps);
+        if (result == VK_SUCCESS && calls == 1) caps->currentExtent = {0, 0};
+        return result;
+    }
+    UnstableSurface() {
+        calls = 0;
+        real = vkGetPhysicalDeviceSurfaceCapabilitiesKHR;
+        vkGetPhysicalDeviceSurfaceCapabilitiesKHR = query;
+    }
+    ~UnstableSurface() { vkGetPhysicalDeviceSurfaceCapabilitiesKHR = real; }
+};
+}  // namespace
+
 NXTEST(live_hdr_window_swapchain_round_trip) {
     REQUIRE_DISPLAY();
     namespace ex = nxrt::extras;
@@ -303,6 +323,28 @@ NXTEST(live_hdr_window_swapchain_round_trip) {
         CHECK(ex::hdr_state().output == automatic);
     }
     show(ex::HdrMode::Off);
+    if (forced != ex::OutputKind::Sdr8) {
+        {
+            UnstableSurface surface;
+            show(ex::HdrMode::On);
+            CHECK(surface.calls >= 3);
+            CHECK_EQ(rig.rend->output_kind(), forced);
+        }
+        show(ex::HdrMode::Off);
+    }
+    // Without the output pass the original present pipeline can only draw to its startup format.
+    rig.rend->set_hdr_switching_enabled(false);
+    const auto serial = ex::hdr_state().metadata_serial;
+    edit.hdr.mode = ex::HdrMode::On;
+    ex::set_settings(edit);
+    rig.rend->refresh_hdr_output();
+    SDL_Event event{};
+    event.type = SDL_EVENT_WINDOW_HDR_STATE_CHANGED;
+    REQUIRE(SDL_PushEvent(&event));
+    platform::pump_events(false);
+    rig.frame();
+    CHECK_EQ(ex::hdr_state().metadata_serial, serial);
+    CHECK_EQ(rig.rend->output_kind(), ex::OutputKind::Sdr8);
     CHECK_EQ(rig.dev->validation_stats().errors, 0ull);
 }
 

@@ -1200,11 +1200,20 @@ void set_scale(float to, const char* why, double fps, double tgt) {
 // One 0.5 s window's frame rate (a window with a long frame in it, loading or a hitch, is not judged).
 void window(double fps, bool noisy) {
     Ctl& c = g_ctl;
-    const double tgt = dynres_paced_target(target(), limiter());
+    const double requested = target();
+    const auto* lim = limiter();
+    const double tgt = dynres_paced_target(requested, lim);
     const auto now = Ctl::Clock::now();
     if (tgt <= 0.0) {                       // paused from the menu: back to full size
         if (g_cur != 1.0f) set_scale(1.0f, "target off", fps, tgt);
         c.state = Ctl::Steady;
+        return;
+    }
+    if (dynres_hold_scale(requested, lim)) {
+        // A slower menu or movie says nothing about the cost of gameplay. Start measuring afresh on return.
+        c.hist_n = c.low_windows = 0;
+        c.state = Ctl::Steady;
+        c.last_change = now;
         return;
     }
     if (noisy) { c.hist_n = 0; c.low_windows = 0; if (c.state != Ctl::Steady) c.settle = 4; return; }
@@ -2358,6 +2367,12 @@ void dynres_host_prepare() {
 double dynres_paced_target(double requested, const FrameLimiter* lim) {
     const double pace = lim ? lim->effective_fps() : 0.0;
     return pace > 0.0 ? std::min(requested, pace) : requested;
+}
+
+bool dynres_hold_scale(double requested, const FrameLimiter* lim) {
+    // Use the game's own interval here. A slower display is a lasting cap, and framegen_pace can trim up to 5%.
+    const double game = lim ? lim->game_fps() : 0.0;
+    return game > 0.0 && game < requested && game < frame_cap_floor() * 0.95;
 }
 
 static void dynres_host_start() {
