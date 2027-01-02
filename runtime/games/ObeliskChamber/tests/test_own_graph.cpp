@@ -52,7 +52,7 @@ NXTEST(scene_options_follow_the_running_renderer_during_comparison_and_retry) {
     config_set("gfx", "own_renderer", "false");    // Game is pending
     CHECK(!scene_setting_reason("own_glow_width"));
     CHECK(scene_setting_reason("reflections"));
-    CHECK(scene_setting_reason("shading_rate"));
+    CHECK(!scene_setting_reason("shading_rate"));
     CHECK(!scene_setting_reason("ambient_occlusion"));
     CHECK(graphics_preset_current() == 2);   // Medium, with the inactive key ignored
     const auto* old = g_build.own;
@@ -73,7 +73,7 @@ NXTEST(scene_options_follow_the_running_renderer_during_comparison_and_retry) {
     own::cycle_view();
     CHECK(!scene_setting_reason("own_glow_width"));
     CHECK(scene_setting_reason("reflections"));
-    CHECK(scene_setting_reason("shading_rate"));
+    CHECK(!scene_setting_reason("shading_rate"));
     CHECK(scene_view_note() && std::strstr(scene_view_note(), "comparison"));
     CHECK(graphics_preset_current() == 2);
     own::set_view(own::View::Own);
@@ -100,7 +100,7 @@ NXTEST(restore_defaults_saves_inactive_rows_without_applying_them) {
     own::configure();
     CHECK(option_reset("gfx", "own_glow_width") == OptionReset::Apply);
     CHECK(option_reset("fefw", "reflections") == OptionReset::SaveOnly);
-    CHECK(option_reset("nvn", "shading_rate") == OptionReset::SaveOnly);
+    CHECK(option_reset("nvn", "shading_rate") == OptionReset::Apply);
     const char* key = "NXRT_FEFW_REFLECTIONS";
     const std::string previous = std::getenv(key) ? std::getenv(key) : "";
     nxtest::set_env(key, "off");

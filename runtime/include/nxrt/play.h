@@ -68,6 +68,6 @@ struct Stats {
 };
 Stats stats();
 // Shows the F1 settings menu (the game thread that feeds input; nothing when there is no overlay). The pad drives it while it is up.
-void open_settings_menu();
+bool open_settings_menu(int selection = -1);
 
 }  // namespace nxrt::play

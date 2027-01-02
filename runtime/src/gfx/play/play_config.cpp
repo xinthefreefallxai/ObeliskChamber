@@ -106,7 +106,7 @@ bool pick_word(const std::string& k, const std::string& v, const std::vector<con
 }
 
 // The words the file uses for the display extras enums, indexed by the enum value (the first word of each list is the default's).
-const std::vector<const char*> kHdrModeWords = {"off", "auto", "on", "native"};
+const std::vector<const char*> kHdrModeWords = {"off", "on", "auto"};
 const std::vector<const char*> kHdrFormatWords = {"auto", "hdr10", "scrgb"};
 const std::vector<const char*> kUpscaleWords = {"off", "fsr1", "fsr3", "dlss", "xess", "nis", "dlaa"};
 const std::vector<const char*> kUpscaleQualityWords = {"native", "quality", "balanced", "performance", "ultra_performance", "custom"};
@@ -528,8 +528,9 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
             extras::HdrSettings& h = s->extras.hdr;
             if (k == "mode") {
                 int i = 0;
-                // "game" (a 0.3.0 test build's word for the game's own HDR picture) is Native now
-                if (!pick_word(k, lower(v) == "game" ? std::string("native") : v, kHdrModeWords, &i, msg)) return false;
+                // Both earlier names for the game's own HDR now select On.
+                const auto mode = lower(v);
+                if (!pick_word(k, mode == "game" || mode == "native" ? "on" : mode, kHdrModeWords, &i, msg)) return false;
                 h.mode = static_cast<extras::HdrMode>(i);
                 return true;
             }
@@ -543,6 +544,7 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
             if (k == "paper_white_nits") return set_zero_or_real(80.0, 500.0, &h.paper_white_nits);
             if (k == "highlight_boost") return set_real(0.0, 2.0, &h.highlight_boost);
             if (k == "gt_tonemap") return set_bool(&h.gt_tonemap);
+            if (k == "native_highlights") return set_bool(&h.native_highlights);
             if (k == "ui_nits") return set_zero_or_real(40.0, 500.0, &h.ui_nits);
             if (k == "sdr_gamma") {   // srgb (or 0, off) = the sRGB curve, else a power 1.8 .. 2.6
                 const std::string w = lower(v);
@@ -1172,6 +1174,7 @@ std::string format_settings(const Settings& s) {
     kv("sdr_gamma", s.extras.hdr.sdr_gamma > 0 ? num_exact(s.extras.hdr.sdr_gamma) : std::string("srgb"));
     kv("ui_nits", num_exact(s.extras.hdr.ui_nits));
     kv("gamut_expand", num_exact(s.extras.hdr.gamut_expand));
+    kv("native_highlights", flag(s.extras.hdr.native_highlights));
 
     o += "\n[upscale]\n";
     kv("mode", kUpscaleWords[static_cast<int>(s.extras.upscale.mode)]);

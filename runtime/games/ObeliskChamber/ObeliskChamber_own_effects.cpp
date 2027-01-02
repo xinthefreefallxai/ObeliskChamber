@@ -115,6 +115,7 @@ bool read_tone(const Frame& f, own::ToneCurve& out) {
     t.nits = base;
     t.wide = mode >= 3 && mode <= 6;
     t.p3 = mode == 5 || mode == 6;
+    t.native_hdr = mode == 2 || mode == 4 || mode == 6;
     t.cut_before = 2;                     // by the exposure and by the upscaler, which always run
     t.cut_after = 1;
     out = t;

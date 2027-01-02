@@ -92,6 +92,7 @@ struct PipelineDesc {
     bool dynamic_faces = false;           // vkCmdSetFrontFace and vkCmdSetCullMode
     bool dynamic_depth = false;           // vkCmdSetDepthTestEnable, vkCmdSetDepthWriteEnable and vkCmdSetDepthCompareOp
     bool dynamic_stride = false;          // the strides come from vkCmdBindVertexBuffers2
+    bool dynamic_rate = false;            // vkCmdSetFragmentShadingRateKHR, requires Device::features().fragment_shading_rate
     bool robust_vertices = false;         // reads beyond the bound size give zero or something else of the same buffer, no crash. Needs Device::features().ubo_robustness
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkCullModeFlags cull = VK_CULL_MODE_NONE;

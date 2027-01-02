@@ -350,6 +350,8 @@ void dynres_host_present();
 void dynres_host_frame(Frame& f);
 bool tex_dyn_scene(Texture* t);   // a [nvn] dynres_host scene target: brought to 1 by a pass, it is not blocked for good
 // [nvn] dynres (nvn_gpu_texture.cpp): a frame-rate controller for a render scale the game module applies.
+double dynres_paced_target(double requested, const FrameLimiter* lim);
+bool dynres_hold_scale(double requested, const FrameLimiter* lim);
 void dynres_enable(void (*apply)(float scale), bool host);                           // turns it on; apply runs on the render thread
 void dynres_on(bool on);                                                 // from a menu, after dynres_enable: off puts the scale back to 1
 void dynres_set(double target_fps, double min_scale, double min_gain_pct);   // from a menu; a negative (or zero scale) value keeps the ini's
@@ -528,6 +530,7 @@ void replay_request_trace();      // trace the next whole presented frame (any t
 // reads the settings for the next frame. again: the last frame shown once more (nothing changes).
 void replay_frame_presented(bool again, uint32_t frame);
 void replay_set_shading_rate(const char* spec);   // [nvn] shading_rate rules from a menu (any thread); "off" or empty: none
+VkExtent2D replay_scene_shading_rate();           // scene or all rule for our solid scenery, on the render thread
 void replay_shutdown();           // destroys pipelines and layouts (render thread, device idle)
 #ifndef _WIN32
 // For an R11G11B10F output that can be drawn to but cannot be a blit destination.
@@ -541,7 +544,6 @@ gfx::Renderer* renderer();
 FrameLimiter* limiter();
 PresentPass* present_pass();
 extras::OutputPass* output_pass();
-bool keep_aspect();
 
 // After a traced frame ([nvn] trace_frame): dumps the targets it drew to (PNG next to the log: trace_<texture id>_<format>.png) and logs their statistics.
 void trace_dump_targets();

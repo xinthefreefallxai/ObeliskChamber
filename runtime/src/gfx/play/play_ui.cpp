@@ -607,7 +607,7 @@ void screenshot_group(UiHost& host, Page& p) {
 // ---- Display page groups (HDR, upscaling, low latency) ----------------------------------------------------------------------------------
 
 // HDR output, upscaling and low latency (nxrt/extras.h). Items that apply at the next start say so in their labels, as the Display tab does.
-constexpr const char* kHdrModeNames[] = {"Off", "Auto", "On", "Native"};
+constexpr const char* kHdrModeNames[] = {"Off", "On", "Auto"};
 constexpr const char* kHdrFormatNames[] = {"Auto", "HDR10", "scRGB"};
 constexpr const char* kLatencyModeNames[] = {"Off", "Auto", "On", "Boost"};
 constexpr const char* kUpscaleNames[] = {"Off", "FSR 1 (spatial)", "FSR 3", "DLSS", "XeSS", "NIS (spatial)", "DLAA"};   // indexed by extras::UpscaleMode
@@ -663,10 +663,9 @@ void hdr_group(Page& p) {
 
     const int mode = static_cast<int>(h.mode);
     const bool mode_open = ImGui::BeginCombo("Mode##hdr_mode", kHdrModeNames[mode]);
-    tip("Off keeps the SDR picture. Auto and On turn the game's SDR picture into HDR (Auto when the display and Windows offer HDR, On always). "
-        "Native is the game's own HDR picture, as on a Switch 2 with an HDR TV (its Brightness options apply); it needs an HDR10 signal, else it works as On.");
+    tip("On requests the game's HDR picture. Auto uses it when the operating system has HDR enabled for this display.");
     if (mode_open) {
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < static_cast<int>(std::size(kHdrModeNames)); ++i) {
             if (ImGui::Selectable(kHdrModeNames[i], i == mode) && i != mode) {
                 h.mode = static_cast<extras::HdrMode>(i);
                 mark(p);
@@ -674,11 +673,10 @@ void hdr_group(Page& p) {
         }
         ImGui::EndCombo();
     }
-    restart_badge();
 
     const int format = static_cast<int>(h.format);
     const bool format_open = ImGui::BeginCombo("Format##hdr_format", kHdrFormatNames[format]);
-    tip("The signal sent to the display: HDR10, or scRGB; Auto picks HDR10 when the display offers it and scRGB otherwise.");
+    tip("HDR10 and scRGB carry the same picture. Auto prefers HDR10 when available.");
     if (format_open) {
         for (int i = 0; i < 3; ++i) {
             if (ImGui::Selectable(kHdrFormatNames[i], i == format) && i != format) {
@@ -688,21 +686,21 @@ void hdr_group(Page& p) {
         }
         ImGui::EndCombo();
     }
-    restart_badge();
-
     if (auto_nits_slider("Peak brightness##hdr_peak", &h.peak_nits, 200, 10000)) mark(p);
     tip("How bright the brightest highlights get, in nits; auto reads the peak brightness the display reports.");
     if (auto_nits_slider("Paper white##hdr_paper", &h.paper_white_nits, 80, 500)) mark(p);
     tip("The brightness of ordinary white in the game, in nits; auto follows Windows' SDR content brightness when HDR is on there, else 203.");
+    if (ImGui::Checkbox("Highlights to peak", &h.native_highlights)) mark(p);
+    ImGui::BeginDisabled(!h.native_highlights);
     if (slider("Highlight boost", &h.highlight_boost, 0.0, 2.0, "%.2f")) mark(p);
-    tip("0 keeps the game's SDR look up to its own white, 1 lets highlights reach the display's peak, 2 pushes them further.");
+    tip("1 keeps the original highlights. 2 brightens them.");
+    ImGui::EndDisabled();
     if (slider("Wider colour##hdr_gamut", &h.gamut_expand, 0.0, 1.0, "%.2f")) mark(p);
     tip("0 keeps the game's colours; up to 1 lets strongly saturated colours reach past them on a wide-colour HDR display. Greys and skin stay.");
 
     const extras::HdrState hs = extras::hdr_state();
-    ImGui::Text("HDR scene: %s, swapchain: %s, paper white %.0f nits, peak %.0f nits, peak ratio %.2f, display reports HDR: %s",
-                hs.scene_hdr ? "on" : "off", extras::output_kind_name(hs.output), static_cast<double>(hs.paper_white_nits),
-                static_cast<double>(hs.peak_nits), static_cast<double>(hs.peak_ratio), yes_no(hs.display_hdr));
+    ImGui::Text("Output %s, paper white %.0f nits, peak %.0f nits, display HDR %s", extras::output_kind_name(hs.output),
+                static_cast<double>(hs.paper_white_nits), static_cast<double>(hs.peak_nits), yes_no(hs.display_hdr));
 }
 
 void upscale_group(Page& p) {
@@ -901,7 +899,7 @@ void window_group(const LiveStatus& live, Page& p) {
         ImGui::SameLine();
         ImGui::TextDisabled("now %d x %d", live.width, live.height);
     }
-    if (ImGui::Checkbox("Keep the 16:9 picture, letterbox the rest", &d.keep_aspect)) mark(p);
+    if (ImGui::Checkbox("Keep aspect ratio, adding black bars where needed", &d.keep_aspect)) mark(p);
 }
 
 void framerate_group(UiHost& host, const LiveStatus& live, Page& p) {

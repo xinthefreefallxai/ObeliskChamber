@@ -371,6 +371,7 @@ struct FrameInfo {
     uint32_t image_index = 0;
     uint64_t frame_number = 0;            // counts successful begin_frame calls from 0
     bool hdr_output = false;              // the target is an HDR swapchain image (HDR10 / scRGB): colours are encoded, not sRGB
+    bool transfer_src = false;            // the colour image can be copied for captures and linear-light HDR10 overlay blending
 };
 
 struct RendererStats {
@@ -421,14 +422,18 @@ public:
     // Present mode. The request is remembered; the mode in use is the closest the surface supports (Mailbox -> Immediate ->
     // Fifo, Immediate -> Mailbox -> Fifo, FifoRelaxed -> Fifo). Recreates the swapchain; false if recreation failed.
     bool set_present_mode(PresentMode m);
+    // Presenting thread only, between frames. Re-evaluate the display and apply at the next acquisition.
+    void refresh_hdr_output();
+    // A fixed-format present pass cannot follow display changes if the output pass failed to initialise.
+    void set_hdr_switching_enabled(bool enabled);
     PresentMode requested_present_mode() const;
     PresentMode present_mode() const;                 // in use
     bool present_mode_supported(PresentMode m) const;
     // Headless mode only: change the size of the offscreen images (the resize path without a window). 0 x 0: nothing is presented, as with a minimised window.
     bool resize_headless(uint32_t w, uint32_t h);
 
-    // Display extras (S14). The swapchain flavour in use: SDR 8 bit, HDR10 (ST 2084 on A2B10G10R10) or scRGB (linear float16). It is decided when the
-    // renderer is created from [hdr] and what the surface offers; it can fall back to Sdr8 when the display leaves HDR mode. format_serial() changes
+    // Display extras (S14). The swapchain flavour in use: SDR 8 bit, HDR10 (ST 2084 on A2B10G10R10) or scRGB (linear float16). [hdr] and
+    // the surface formats determine this at creation and on a live refresh. It can fall back to Sdr8. format_serial() changes
     // whenever the swapchain format changed, so passes that built pipelines for the format know to rebuild them.
     extras::OutputKind output_kind() const;
     VkColorSpaceKHR color_space() const;

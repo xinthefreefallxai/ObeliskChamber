@@ -318,6 +318,7 @@ function menuStrings() {
     if (what === 'ini_combo_row' && args.includes('std::array')) strings(params.split('}.data()')[0]).forEach(add);
   }
   for (const [, value] of menu.matchAll(/std::vector<const char\*> names = \{"([^"]+)"/g)) add(value);
+  for (const [, value] of menu.matchAll(/constexpr const char\* k(?:HdrHelp|AutoHdr|ShadowHelp|Native\w+|SharedUiBrightness) = "([^"]+)"/g)) add(value);
   for (const [, name, body] of (menu + presets).matchAll(/const char\* (k\w+)\[[^\]]*\] = \{([\s\S]*?)\};/g))
     if (name !== 'kPresetDefaults' && !name.endsWith('Keys') && !name.endsWith('Vals')) strings(body).forEach(add);
   for (const [, label, description] of menu.matchAll(/\{"([^"]+)", "##\w+", &c\.[^}]*?, "([^"]+)"\}/g)) row(label, description);
@@ -364,28 +365,26 @@ function menuStrings() {
   return { keys, zh };
 }
 
-test('F1 distinguishes when the two highlight curves follow live HDR levels', () => {
+test('F1 offers one live HDR path and explains when Auto enables it', () => {
   const { keys, zh } = menuStrings();
-  for (const start of ['Nits of the brightest', 'Nits of ordinary white', '0 keeps the SDR look']) {
-    const help = [...keys].find(key => key.startsWith(start));
-    assert.match(help, /Highlights to peak on.*Game.*restart.*\{renderer\} at once/);
-    assert.match(zh.get(help), /Game.*重启.*\{renderer\}.*立即/);
-  }
+  const menu = readFileSync(new URL('../../runtime/games/ObeliskChamber/ObeliskChamber_menu.cpp', import.meta.url), 'utf8');
+  assert.match(menu, /kHdrModeNames\[\] = \{"Off", "On", "Auto"\}/);
+  const help = [...keys].find(key => key.startsWith("On requests the game's HDR picture."));
+  assert.match(help, /Auto.*operating system.*HDR enabled/);
+  assert.match(zh.get(help), /自动.*系统.*HDR/);
+  assert.ok(keys.has("1 keeps the original highlights. 2 brightens them."));
+  assert.ok(keys.has("Off limits highlights to paper white"));
+  assert.doesNotMatch(menu, /gt_tonemap|Restart for brighter highlights/);
 });
 
-test('F1 explains separate UI brightness with either renderer in extended HDR', () => {
+test('HDR UI brightness uses the game slider across both menus', () => {
   const { keys, zh } = menuStrings();
-  const help = [...keys].find(key => key.includes('Highlights to peak') && key.includes('HUD'));
-  assert.match(help, /in its scenes and in menus after them/);
-  assert.match(zh.get(help), /场景及之后的菜单/);
+  const help = "Shared with the game's Brightness menu";
+  assert.ok(keys.has(help));
+  assert.match(zh.get(help), /亮度菜单同步/);
   const guide = readFileSync(new URL('../../docs/SETTINGS_GUIDE.md', import.meta.url), 'utf8');
-  assert.match(guide, /\[hdr\] ui_nits.*Game needs `gt_tonemap = 1`/);
-  assert.match(guide, /\[hdr\] gt_tonemap.*next start/);
-  for (const text of [help, zh.get(help)]) {
-    assert.match(text, /\{renderer\}/);
-    assert.match(text, /Game/);
-    assert.match(text, /HDR/);
-  }
+  assert.match(guide, /UI brightness.*Recomp Options and F1.*0–10.*Brightness/);
+  assert.match(guide, /gt_tonemap.*ui_nits.*no effect/);
 });
 
 test('F1 preset help leaves the version restriction to the reflections row in both languages', () => {

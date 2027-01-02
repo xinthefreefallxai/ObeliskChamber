@@ -2,6 +2,7 @@
 // NVN scene oracle 1: clears through the NVN API (device, queue, pools, window texture, command buffer), presents and reads the
 // frame back. The first end-to-end test of the back end: the pixels must be exactly what the game asked for.
 #include "nvn_app.h"
+#include "play/play_display.h"
 NXTEST_GROUP(gfx_nvn_scene_clear)
 
 using namespace nvnapp;
@@ -39,6 +40,48 @@ NXTEST(clear_color_reaches_the_screen) {
                 static_cast<unsigned long long>(st.clears), static_cast<unsigned long long>(st.presents), static_cast<unsigned long long>(st.pools_imported));
     CHECK(st.clears >= 1);
     app.shutdown();
+}
+
+// One running backend, both the ordinary present pass and the picture-controls pass.
+// A 64x24 crop in a 64x48 window should have 12 black rows on either side when fitted.
+NXTEST(keep_aspect_changes_on_the_next_present) {
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    REQUIRE(app.init(o));
+    auto cb = app.make_cmdbuf();
+    REQUIRE(cb != nullptr);
+    app.api.nvnWindowSetCrop(app.window.get(), 0, 0, 64, 24);
+    nxrt::play::DisplaySettings display;
+    for (double gamma : {1.0, 1.25}) {
+        nxrt::extras::PictureSettings picture;
+        picture.gamma = gamma;
+        nxrt::extras::set_picture_live(picture);
+        for (bool fit : {true, false}) {
+            display.keep_aspect = fit;
+            nxrt::play::display_tuning(display);
+            const int idx = app.acquire();
+            REQUIRE(idx >= 0);
+            NVNtexture* targets[] = {app.window_textures[idx]->obj.get()};
+            auto* cmd = cb->obj.get();
+            app.api.nvnCommandBufferBeginRecording(cmd);
+            app.api.nvnCommandBufferSetRenderTargets(cmd, 1, targets, nullptr, nullptr, nullptr);
+            app.api.nvnCommandBufferSetViewport(cmd, 0, 0, 64, 48);
+            app.api.nvnCommandBufferSetScissor(cmd, 0, 0, 64, 48);
+            const float white[4] = {1, 1, 1, 1};
+            app.api.nvnCommandBufferClearColor(cmd, 0, white, NVN_CLEAR_COLOR_MASK_RGBA);
+            app.end_and_submit(*cb);
+            std::vector<uint8_t> px;
+            REQUIRE(app.present_and_capture(idx, &px));
+            REQUIRE(px.size() == 64 * 48 * 4);
+            for (int y = 0; y < 48; ++y) {
+                const bool bar = fit && (y < 12 || y >= 36);
+                CHECK_EQ(px[(y * 64 + 32) * 4], bar ? 0 : 255);
+            }
+        }
+    }
+    CHECK_EQ(app.validation().errors, 0ull);
 }
 
 // A clear opening a new pass may replace the load only when the entire area is covered.

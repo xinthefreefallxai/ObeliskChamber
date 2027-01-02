@@ -29,6 +29,7 @@ public:
     // Destroys the pipeline, samplers and descriptor pool. Call before the device is destroyed (the destructor calls it too).
     void shutdown();
     bool initialised() const { return dev_ != nullptr; }
+    VkFormat format() const { return format_; }
     // Presents the picture upside down (the lower-left window origin mode of NVN). Applies to the next record() calls.
     void set_flip_y(bool flip) { flip_y_ = flip; }
 

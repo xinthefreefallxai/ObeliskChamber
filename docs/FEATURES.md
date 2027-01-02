@@ -36,8 +36,7 @@ still here: see [what Goldoire's fefw-recomp gives players](CREDITS.md#the-origi
   If the picture goes black or play becomes unstable, choose **Game** in the launcher and restart.
 - **Graphics presets** (Low / Handheld / Medium / High / Ultra) in the launcher, the F1 menu and Recomp Options, including the game's own
   reflections, ambient occlusion, crowd and scenery detail.
-- **The game's own HDR picture** (`[hdr] mode = native`): its 10-bit frames go to an HDR display unchanged. In the runtime's own
-  HDR mode (`on` / `auto`), the game's tone curve can be extended to your display's peak instead (`[hdr] gt_tonemap`).
+- **The game's own HDR** for both On and Auto, with live calibration and a choice of HDR10 or scRGB. Auto follows the display's HDR setting.
 - **More of ultrawide**: talk portraits widened to show much more of their art, full-screen pictures and framed panels that keep their
   shape, and the world map's dots and routes staying on the map.
 - **DLSS writes straight into the game's output**, a DLSS model choice that applies live, and dynamic resolution that lowers the
@@ -98,8 +97,7 @@ Release by release: [docs/releases](releases) (0.3.0 onwards; earlier notes are 
   `scenery_detail`), which edit the game's graphics settings files as they load
 - **Frame-rate fixes** (`[fefw] frame_fixes`): at 60 and 120 fps, capes, hair, physics, cutscene camera shake, animation eases, map
   markers, menu timers and dialogue typing keep their real speed instead of running 2x or 4x fast
-- **The game's own HDR picture** (`[hdr] mode = native`): the game is told the display is HDR, as on a Switch 2 with an HDR TV, and its
-  10-bit PQ frames go to the screen unchanged
+- **The game's own HDR picture** with live switching from SDR. Neutral HDR10 output preserves the game's 10-bit PQ frames exactly.
 - Settings that the running game can take apply at once from the F1 menu and Recomp Options (presets, render scale, shadows,
   quality, frame rate, dynamic resolution, upscaler)
 - **Intel GPUs** (Arc and integrated): the paths that lost the GPU at the title screen are turned off by themselves

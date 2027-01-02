@@ -3647,6 +3647,7 @@ struct Rule { int kind; std::string sel; int ncol; uint8_t w, h; };     // kind 
 std::vector<Rule> g_rules;
 std::string g_spec_cfg, g_spec_live, g_spec_file, g_spec_used;
 bool g_live_set = false, g_init = false;
+std::atomic<bool> g_live_changed{false};
 std::mutex g_mu;
 uint8_t g_cur = 0xff;      // the rate set in this command buffer (w << 4 | h); 0xff: none yet
 uint64_t g_coarse = 0, g_total = 0, g_log_at = 0;
@@ -3679,9 +3680,10 @@ void refresh() {
     static const std::string file = nxrt::config_get_str("nvn", "shading_rate_file", "");
     static std::chrono::steady_clock::time_point last{};
     const auto now = std::chrono::steady_clock::now();
-    if (last.time_since_epoch().count() != 0 && now - last < std::chrono::milliseconds(500)) return;
-    last = now;
-    if (!file.empty()) {
+    const bool poll_file = last.time_since_epoch().count() == 0 || now - last >= std::chrono::milliseconds(500);
+    if (!poll_file && !g_live_changed.load(std::memory_order_relaxed)) return;
+    if (poll_file) last = now;
+    if (poll_file && !file.empty()) {
         std::ifstream f(file);
         std::string all, w;
         while (f >> w) all += w + " ";
@@ -3691,11 +3693,17 @@ void refresh() {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         spec = g_live_set ? g_spec_live : g_spec_cfg;
+        g_live_changed.store(false, std::memory_order_relaxed);
     }
     if (!g_spec_file.empty()) spec = g_spec_file;
     if (spec == g_spec_used) return;
     g_spec_used = spec;
     g_rules = parse(spec);
+    for (Rule& r : g_rules) {
+        if (backend_shading_rate_supported(r.w, r.h)) continue;
+        NXLOG_W("nvn.replay", "shading rate: %ux%u unavailable for %s, using 1x1", unsigned(r.w), unsigned(r.h), r.sel.c_str());
+        r.w = r.h = 1;
+    }
     std::string l;
     for (const Rule& r : g_rules) l += (l.empty() ? "" : ", ") + r.sel + " " + std::to_string(r.w) + "x" + std::to_string(r.h);
     NXLOG_I("nvn.replay", "shading rate: %s", l.empty() ? "off (every draw 1x1)" : l.c_str());
@@ -3711,7 +3719,7 @@ void apply() {
         for (const Rule& r : g_rules) {
             const bool hit = r.kind == 0 ? (fs && fs->hash.compare(0, r.sel.size(), r.sel) == 0)
                            : r.kind == 1 ? static_cast<int>(P.ncolor) == r.ncol
-                           : r.kind == 2 ? (P.ncolor > 0 && P.depth_fmt != VK_FORMAT_UNDEFINED)
+                           : r.kind == 2 ? (!g_canvas && P.ncolor > 0 && P.depth_fmt != VK_FORMAT_UNDEFINED)   // markers over our scene stay sharp
                            : true;
             if (hit) { w = r.w; h = r.h; break; }
         }
@@ -8182,9 +8190,20 @@ void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists) {
 
 void replay_set_shading_rate(const char* spec) {
     std::lock_guard<std::mutex> lk(vrs::g_mu);
+    if (!spec || !std::strcmp(spec, "off")) spec = "";
+    if (vrs::g_live_set && vrs::g_spec_live == spec) return;
     vrs::g_live_set = true;
-    vrs::g_spec_live = spec ? spec : "";
-    if (vrs::g_spec_live == "off") vrs::g_spec_live.clear();
+    vrs::g_spec_live = spec;
+    vrs::g_live_changed.store(true, std::memory_order_relaxed);
+}
+
+VkExtent2D replay_scene_shading_rate() {
+    if (!backend_shading_rate_supported()) return {1, 1};
+    vrs::refresh();
+    // Shader hashes and colour attachment counts describe the game's passes only.
+    for (const auto& r : vrs::g_rules)
+        if (r.kind == 2 || r.kind == 3) return {r.w, r.h};
+    return {1, 1};
 }
 
 void replay_request_trace() { g_trace_req.store(true); }

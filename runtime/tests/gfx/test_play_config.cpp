@@ -117,7 +117,7 @@ bool same_settings(const Settings& a, const Settings& b) {
     const nxrt::extras::Settings &ea = a.extras, &eb = b.extras;
     if (!(ea.hdr.mode == eb.hdr.mode && ea.hdr.format == eb.hdr.format && ea.hdr.peak_nits == eb.hdr.peak_nits &&
           ea.hdr.paper_white_nits == eb.hdr.paper_white_nits && ea.hdr.highlight_boost == eb.hdr.highlight_boost &&
-          ea.hdr.gt_tonemap == eb.hdr.gt_tonemap && ea.hdr.sdr_gamma == eb.hdr.sdr_gamma &&
+          ea.hdr.gt_tonemap == eb.hdr.gt_tonemap && ea.hdr.native_highlights == eb.hdr.native_highlights && ea.hdr.sdr_gamma == eb.hdr.sdr_gamma &&
           ea.hdr.ui_nits == eb.hdr.ui_nits))
         return false;
     if (!(ea.upscale.mode == eb.upscale.mode && ea.upscale.sharpness == eb.upscale.sharpness && ea.upscale.fsr_dll == eb.upscale.fsr_dll &&
@@ -1264,10 +1264,13 @@ NXTEST(extras_numbers_range_and_auto) {
 NXTEST(extras_hdr_gt_keys) {
     Settings d;
     CHECK(!d.extras.hdr.gt_tonemap);
+    CHECK(d.extras.hdr.native_highlights);
     CHECK(d.extras.hdr.sdr_gamma == 0.0);
     Settings s;
     std::string err;
-    REQUIRE_MSG(parse_settings("[hdr]\ngt_tonemap = 1\nsdr_gamma = 2.2\n", &s, &err), err);
+    REQUIRE_MSG(parse_settings("[hdr]\ngt_tonemap = 1\nsdr_gamma = 2.2\nnative_highlights = 0\n", &s, &err), err);
+    CHECK(!s.extras.hdr.native_highlights);
+    CHECK(format_settings(s).find("native_highlights = 0\n") != std::string::npos);
     CHECK(s.extras.hdr.gt_tonemap);
     CHECK(s.extras.hdr.sdr_gamma == 2.2);
     CHECK(format_settings(s).find("gt_tonemap = 1\nsdr_gamma = 2.2\n") != std::string::npos);
@@ -1331,7 +1334,7 @@ NXTEST(extras_bad_enum_words_name_the_allowed_ones) {
         const char* expect;
     };
     const Case bad[] = {
-        {"[hdr]\nmode = maybe\n", "line 2: mode must be off, auto, on or native, got 'maybe'"},
+        {"[hdr]\nmode = maybe\n", "line 2: mode must be off, on or auto, got 'maybe'"},
         {"[hdr]\nformat = hdr12\n", "line 2: format must be auto, hdr10 or scrgb, got 'hdr12'"},
         {"[upscale]\nmode = taa\n", "line 2: mode must be off, fsr1, spatial, fsr3, dlss, xess, nis or dlaa, got 'taa'"},
         {"[latency]\nmode = fast\n", "line 2: mode must be off, auto, on or boost, got 'fast'"},
@@ -1347,14 +1350,14 @@ NXTEST(extras_bad_enum_words_name_the_allowed_ones) {
 }
 
 NXTEST(extras_hdr_native_round_trip) {
-    // native: the game's own HDR picture. "game" (a 0.3.0 test build's word) reads as native and is written as native.
-    for (const char* word : {"native", "game", "NATIVE"}) {
+    // Old installations used "native" or "game" for what is now On.
+    for (const char* word : {"native", "game", "NATIVE", "on"}) {
         Settings s;
         std::string err;
         REQUIRE_MSG(parse_settings(std::string("[hdr]\nmode = ") + word + "\n", &s, &err), err);
-        CHECK(s.extras.hdr.mode == HdrMode::Native);
+        CHECK(s.extras.hdr.mode == HdrMode::On);
         const std::string text = format_settings(s);
-        CHECK_MSG(text.find("[hdr]\nmode = native\n") != std::string::npos, word);
+        CHECK_MSG(text.find("[hdr]\nmode = on\n") != std::string::npos, word);
         Settings r;
         REQUIRE_MSG(parse_settings(text, &r, &err), err);
         CHECK(same_settings(s, r));

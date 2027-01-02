@@ -1527,6 +1527,8 @@ NXTEST(the_form_our_picture_is_asked_for) {
     h.scene_hdr = false;
     h.game_pq = true;                        // the game's: 1.0 is less than paper white
     extras::hdr_set_state(h);
+    CHECK(nvn::be::gpu::own_output(kFloat, &s).encoding == Encoding::Srgb);  // queued before the format change
+    e->tone.native_hdr = true;
     out = nvn::be::gpu::own_output(kFloat, &s);
     CHECK(out.encoding == Encoding::Linear && out.peak == 6.0f && out.gain == 1.5f && out.wide);
     CHECK(nvn::be::gpu::own_output(kFloat, nullptr).encoding == Encoding::Linear);

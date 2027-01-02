@@ -43,7 +43,10 @@ public:
     bool handle_event(const input::Event& e);
 
     void set_visible(bool v);
+    void show_settings(int selection = -1);  // always the settings menu, even if Mods was the last window open
+    int settings_selection() const;          // optional game-specific selection for this opening only
     bool visible() const;
+    uint64_t opening() const;               // changes on each show, even if ImGui drew no hidden frames
     void toggle();
     int toggle_scancode() const;             // SDL scancode of the toggle key
     int mods_scancode() const;               // SDL scancode of the Mods window's key ([gfx] mods_key), SDL_SCANCODE_UNKNOWN = none

@@ -9,6 +9,7 @@
 #include "nxrt/own_scene.h"
 #include "extras/temporal.h"
 #include "nvn_own.h"
+#include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -272,7 +273,19 @@ NXTEST(chinese_live_state) {
                             "Each step rebuilds the render targets, which can cause a short pause.", "Dynamic resolution is running. Requested scale",
                             "These aspect ratios differ by over 2%. Game will draw this scene instead of {renderer}.",
                             "Choose Clear beside Fixed render size ([fefw] render) to use Render scale.",
-                            "Remove NXRT_FEFW_RENDER and restart to use Render scale.", "(render-target pool limit)", ", ultrawide"})
+                            "Remove NXRT_FEFW_RENDER and restart to use Render scale.", "(render-target pool limit)", ", ultrawide",
+                            "Adjust over gameplay", "Up / down select    Left / right adjust", "Set by configuration", "Applies on restart",
+                            "Needs active HDR output", "Original", "Use the game's Brightness menu",
+                            "Shared with the game's Brightness menu", "Needs Highlights to peak",
+                            "Active: SDR", "Active: HDR10", "Active: scRGB", "Starting HDR",
+                            "Same HDR picture, different encoding", "Left deepens dark tones. Right lifts them.",
+                            "HDR10 and scRGB carry the same picture. Auto prefers HDR10 when available.",
+                            "Off limits highlights to paper white", "1 keeps the original highlights. 2 brightens them.",
+                            "Paper white %.0f nits, peak %.0f nits", "Waiting for the game's HDR10 picture",
+                            "On requests the game's HDR picture. Auto uses it when the operating system has HDR enabled for this display.",
+                            "2.2 (TV) darkens near-black tones", "Auto follows the display's HDR setting", "No HDR signal available",
+                            "FSR 1 and NIS only apply when enlarging the output",
+                            "Colour Blind Filter is off", "Colour Blind Filter", "Filter Strength", "Protanopia", "Deuteranopia", "Tritanopia"})
         check(key);
     for (int i = 0; i < static_cast<int>(own::Shown::Count); ++i)
         check(nvn::be::gpu::scene_status(static_cast<own::Shown>(i), own::View::Own, nullptr, true).why);
@@ -293,6 +306,11 @@ NXTEST(chinese_live_state) {
         if (!live) continue;
         for (const char* prefix : {"tr(\"", "return \""}) {
             for (auto i = line.find(prefix); i != std::string::npos; i = line.find(prefix, i)) {
+                // Match tr() as a whole name, including in lines that also call config_get_str().
+                if (i && (line[i - 1] == '_' || std::isalnum(static_cast<unsigned char>(line[i - 1])))) {
+                    ++i;
+                    continue;
+                }
                 i = line.find('"', i) + 1;
                 check(line.substr(i, line.find('"', i) - i));
             }

@@ -333,6 +333,10 @@ struct BuildTable {
         uint64_t kMenuHandle;
         uint64_t kVtPromptChoice;
         uint64_t kVtExitTitle;
+        uint64_t kOptionKey;
+        uint64_t kFindOption;
+        uint64_t kGetUiBrightness;
+        uint64_t kSetUiBrightness;
     } optmenu;
     struct Saveslot {   // ObeliskChamber_saveslot.cpp (main offsets)
         uint64_t kVtContinue;

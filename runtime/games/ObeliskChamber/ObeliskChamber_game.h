@@ -85,6 +85,10 @@ void shake_remove();
 // ObeliskChamber_menu.cpp: the F1 menu (GamePlay::settings_menu)
 void settings_menu(play::UiHost& host, gfx::Overlay& overlay);
 void menu_remember_start(play::UiHost& host);
+enum class PicturePage { None, Hdr, Picture, Filter, ColourBlind, Strength };
+int picture_count(PicturePage page);
+const char* picture_label(PicturePage page, int offset);
+bool menu_open_picture(PicturePage page, int offset);
 
 // ObeliskChamber_res.cpp: [fefw] output / render_ratio / render / shadow_size / quality (the render configs, notes/resolution.md)
 // The render thread only requests steps. The main thread applies the latest one between game frames.
@@ -203,6 +207,13 @@ bool msg_ready();
 // ObeliskChamber_optmenu.cpp: the recomp's settings as a screen of the game's own Options class, opened by that entry ([fefw] native_options)
 void optmenu_install(uint64_t base);
 void optmenu_frame();                  // main thread, once per frame
+// Native HDR uses the game's own 0..10 UI slider. Only the game thread calls its callbacks.
+struct UiBrightness {
+    int level = -1;   // unavailable until the game has loaded the option
+    uint64_t revision = 0;
+};
+UiBrightness native_ui_brightness();
+void set_native_ui_brightness(UiBrightness from, int level);
 bool optmenu_open(::Ctx* c, uint64_t item);   // from the entry's ACall; false: not available (the F1 menu is used)
 // The game's own yes / no dialog asking kQuitMid over the menu of `item` (No chosen at first); Yes ends the game as the F1 menu's Quit game
 // does. From the Quit Game entry's ACall, which then answers 12 (a dialog is up). False: not available (the overlay's prompt is used).

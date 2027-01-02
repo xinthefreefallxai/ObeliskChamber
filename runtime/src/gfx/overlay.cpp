@@ -296,6 +296,8 @@ struct Overlay::Impl {
     float ui_scale = 0.f;             // 0: not applied yet
     bool backend_ready = false;
     std::atomic<bool> visible{false};
+    std::atomic<uint64_t> opening{0};
+    std::atomic<int> settings_selection{-1};
     std::mutex mu;                    // guards the ImGui context: events arrive on the game's main thread, drawing happens on the presenting thread
     int toggle_sc = SDL_SCANCODE_F1;
     int capture_sc = SDL_SCANCODE_UNKNOWN; // [gfx] renderdoc_key: a RenderDoc capture of the next frame, only while [gfx] renderdoc is active
@@ -343,6 +345,7 @@ struct Overlay::Impl {
     VkFormat color_format = VK_FORMAT_UNDEFINED;
     bool hdr = false;                 // HDR swapchain: the overlay is drawn into an RGBA8 target and composited (draw)
     extras::OverlayComposite composite;
+    std::vector<VkRect2D> composite_regions;
 
     // Corner frame-rate counter. set_counter() stores the settings from any thread; the rest is used by the presenting thread only.
     std::atomic<bool> ptr_show{false}, ptr_in_shots{true};
@@ -784,6 +787,9 @@ Overlay::~Overlay() {
 void Overlay::set_visible(bool v) {
     Impl& s = *impl_;
     if (s.visible == v) return;
+    static std::atomic<uint64_t> next_opening{0};
+    if (v) s.opening = ++next_opening;
+    else s.settings_selection = -1;
     s.visible = v;
     if (v) {
         s.restore_relative = platform::has_window() && platform::relative_mouse();
@@ -806,6 +812,13 @@ void Overlay::set_visible(bool v) {
 }
 
 bool Overlay::visible() const { return impl_->visible; }
+void Overlay::show_settings(int selection) {
+    impl_->settings_selection = selection;
+    impl_->mods_mode = false;
+    set_visible(true);
+}
+int Overlay::settings_selection() const { return impl_->settings_selection; }
+uint64_t Overlay::opening() const { return impl_->opening; }
 void Overlay::toggle() { set_visible(!impl_->visible); }
 int Overlay::toggle_scancode() const { return impl_->toggle_sc; }
 int Overlay::mods_scancode() const { return impl_->mods_sc; }
@@ -1407,7 +1420,8 @@ void Overlay::Impl::draw_counter(const FrameInfo& f, double now_s) {
 
     if (right && !bottom) counter_top_right_bottom = y0 + box_h;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
-    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + box_w, y0 + box_h), IM_COL32(0, 0, 0, 140), size * 0.3f);
+    // Linear blending leaves bright scenery visible through black. Keep the text legible over HDR highlights.
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + box_w, y0 + box_h), IM_COL32(0, 0, 0, f.hdr_output ? 235 : 140), size * 0.3f);
     for (int i = 0; i < n; ++i) {
         const float x = right ? x0 + box_w - pad - lines_w[i] : x0 + pad;
         const float y = y0 + pad + static_cast<float>(i) * (line_h + gap);
@@ -1611,6 +1625,43 @@ void Overlay::Impl::draw_note(const FrameInfo& f) {
     dl->AddText(font, size, ImVec2(x0 + pad, y0 + pad), IM_COL32(255, 255, 255, 220), text);
 }
 
+// Foreground draw lists (e.g. FPS) have a full-screen clip rect. Bound the actual vertices
+// so a counter and the bottom strip can be composited without touching the scene between them.
+static void overlay_regions(const ImDrawData& data, VkExtent2D extent, std::vector<VkRect2D>& regions) {
+    regions.clear();
+    for (const auto* list : data.CmdLists) {
+        if (list->VtxBuffer.empty()) continue;
+        ImVec2 lo(FLT_MAX, FLT_MAX), hi(-FLT_MAX, -FLT_MAX);
+        for (const auto& v : list->VtxBuffer) {
+            lo.x = std::min(lo.x, v.pos.x);
+            lo.y = std::min(lo.y, v.pos.y);
+            hi.x = std::max(hi.x, v.pos.x);
+            hi.y = std::max(hi.y, v.pos.y);
+        }
+        const auto x = [&](float v) { return std::clamp((v - data.DisplayPos.x) * data.FramebufferScale.x, 0.f, float(extent.width)); };
+        const auto y = [&](float v) { return std::clamp((v - data.DisplayPos.y) * data.FramebufferScale.y, 0.f, float(extent.height)); };
+        int l = int(x(lo.x)), t = int(y(lo.y)), r = int(std::ceil(x(hi.x))), b = int(std::ceil(y(hi.y)));
+        if (l >= r || t >= b) continue;
+        // Merge overlaps transitively. A translucent pixel must only be blended once.
+        for (size_t i = 0; i < regions.size();) {
+            const auto& a = regions[i];
+            const int right = a.offset.x + int(a.extent.width), bottom = a.offset.y + int(a.extent.height);
+            if (a.offset.x >= r || a.offset.y >= b || right <= l || bottom <= t) {
+                ++i;
+                continue;
+            }
+            l = std::min(l, a.offset.x);
+            t = std::min(t, a.offset.y);
+            r = std::max(r, right);
+            b = std::max(b, bottom);
+            regions[i] = regions.back();
+            regions.pop_back();
+            i = 0;
+        }
+        regions.push_back({{l, t}, {uint32_t(r - l), uint32_t(b - t)}});
+    }
+}
+
 void Overlay::draw(const FrameInfo& f) {
     Impl& s = *impl_;
     if (s.want_hide.exchange(false)) set_visible(false);   // the menu asked to close during the last frame (mu is not held here)
@@ -1658,12 +1709,23 @@ void Overlay::draw(const FrameInfo& f) {
         s.last_frame = now;
         return;
     }
+    if (f.hdr_output && !s.hdr) s.hdr = s.composite.init(*s.ctx.device);
     const bool hdr_frame = s.hdr && f.hdr_output;
-    if (s.hdr && !f.hdr_output) return;      // the display left HDR mode: the RGBA8 overlay pipeline does not match the SDR swapchain, so no overlay until the next start
     if (hdr_frame && !s.composite.ensure_target(f.extent)) return;
     std::lock_guard<std::mutex> lk(s.mu);
     ImGuiContext* prev = ImGui::GetCurrentContext();
     ImGui::SetCurrentContext(s.imgui);
+    // The swapchain rebuild waited for the previous pipeline's last use. Keep the ImGui
+    // context and fonts, replacing only the pipeline that depends on the attachment format.
+    const VkFormat target = hdr_frame ? VK_FORMAT_R8G8B8A8_UNORM : f.format;
+    if (target != s.color_format) {
+        s.color_format = target;
+        ImGui_ImplVulkan_PipelineInfo info{};
+        info.PipelineRenderingCreateInfo = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
+        info.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+        info.PipelineRenderingCreateInfo.pColorAttachmentFormats = &s.color_format;
+        ImGui_ImplVulkan_CreateMainPipeline(&info);
+    }
     ImGuiIO& io = ImGui::GetIO();
     io.DeltaTime = std::clamp(std::chrono::duration<float>(now - s.last_frame).count(), 1.0f / 1000.f, 0.25f);
     s.last_frame = now;
@@ -1714,7 +1776,8 @@ void Overlay::draw(const FrameInfo& f) {
         s.composite.begin_overlay(f.cmd);
         render_into(s.composite.target_view(), VK_ATTACHMENT_LOAD_OP_CLEAR);
         // UI white: [hdr] ui_nits when set and this frame's scene got the gain, else paper white
-        s.composite.composite(f.cmd, f.view, f.format, f.extent, s.ctx.renderer->output_kind(), extras::hdr_output_white_nits(hs), hs.peak_nits);
+        overlay_regions(*ImGui::GetDrawData(), f.extent, s.composite_regions);
+        s.composite.composite(f, s.composite_regions, s.ctx.renderer->output_kind(), extras::hdr_output_white_nits(hs), hs.peak_nits);
     } else {
         render_into(f.view, VK_ATTACHMENT_LOAD_OP_LOAD);
     }

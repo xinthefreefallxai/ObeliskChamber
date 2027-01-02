@@ -144,6 +144,7 @@ struct Shared {
     const LightCubeMaker* cubes = nullptr;   // null: none of ours
     VkImageView (*flat)(uint64_t) = nullptr;   // tagged 2D image without a sampler, in SHADER_READ_ONLY_OPTIMAL
     bool surfaces = false;                // make the solid pipelines that also write surface data
+    VkExtent2D scene_shading_rate = {1, 1};   // for the colour of opaque scenery only
     VkImageView cube(uint64_t handle) const;   // a light cube, ours where there is one (own_light_cubes.h), in SHADER_READ_ONLY_OPTIMAL. Null: there is none
 };
 

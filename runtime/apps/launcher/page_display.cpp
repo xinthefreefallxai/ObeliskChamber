@@ -175,9 +175,9 @@ public:
     void build(Form& f) override {
         f.heading(L"Output");
         f.combo(
-            L"HDR", {L"Off", L"Auto (when the display offers it)", L"On", L"Native (the game's own HDR TV levels)"},
+            L"HDR", {L"Off", L"On", L"Auto (follow Windows HDR)"},
             [](const Settings& s) { return static_cast<int>(s.extras.hdr.mode); },
-            [](Settings& s, int i) { s.extras.hdr.mode = static_cast<extras::HdrMode>(std::clamp(i, 0, 3)); });
+            [](Settings& s, int i) { s.extras.hdr.mode = static_cast<extras::HdrMode>(std::clamp(i, 0, 2)); });
         f.combo(
             L"Low latency", {L"Off", L"Auto (NVIDIA Reflex or AMD Anti-Lag 2)", L"On", L"Boost (Reflex)"},
             [](const Settings& s) { return static_cast<int>(s.extras.latency.mode); },

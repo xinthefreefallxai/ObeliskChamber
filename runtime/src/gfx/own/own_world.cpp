@@ -164,6 +164,7 @@ private:
         VkPipeline depth, color;          // depth: null for what is drawn in one step
         VkCullModeFlags cull;
         bool clockwise;                   // front faces are, as seen on the target
+        bool dynamic_rate;                // only for color
         Streams streams;
         Range indices;
         VkIndexType type;
@@ -171,6 +172,8 @@ private:
         int32_t base;
     };
     void batches(Context& c);
+    // Alpha tests, LOD transitions and fading near the camera need an independent coverage decision per pixel.
+    bool dynamic_rate(bool cut_out) const { return !cut_out && shared_->dev->features().fragment_shading_rate; }
     void record(Context& c, std::span<const Batch> list, bool depth_only);
     struct Push {                         // as in shaders/world_push.glsl
         uint32_t first_material = 0;      // of the scene's materials in the frame's list
@@ -495,6 +498,7 @@ VkPipeline WorldPart::make(const PipelineKey& key, bool& later, Refused& refused
         pd.common = key.common;
         pd.lamp_shadows = key.lamp_shadows;
         pd.no_color = key.step == Step::Depth;
+        pd.dynamic_rate = !pd.no_color && dynamic_rate(key.cut_out);
         pd.vertex.vertexBindingDescriptionCount = pd.vertex.vertexAttributeDescriptionCount = count;
         pd.vertex.pVertexBindingDescriptions = bind;
         pd.vertex.pVertexAttributeDescriptions = attr;
@@ -680,6 +684,7 @@ void WorldPart::batches(Context& c) {
         if (look.baked && !attrs[5]->address) key.formats[5] = kNoPivot;
         key.strip = g.strip;
         key.cut_out = look.cut_out;
+        b.dynamic_rate = dynamic_rate(key.cut_out);
         key.baked = look.baked;
         b.cull = look.two_sided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
         b.clockwise = (c.viewport.height > 0) != look.mirrored;   // above 0: the picture's first row is its bottom
@@ -828,12 +833,22 @@ void WorldPart::batches(Context& c) {
 void WorldPart::record(Context& c, std::span<const Batch> list, bool depth_only) {
     const VkCommandBuffer cb = c.cb;
     VkPipeline bound = VK_NULL_HANDLE;
+    bool rate_set = false;
     Faces faces;
     const Batch* last = nullptr;
     for (const Batch& b : list) {
         const VkPipeline p = depth_only ? b.depth : b.color;
         if (!p) continue;
-        if (p != bound) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bound = p);
+        if (p != bound) {
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bound = p);
+            if (depth_only || !b.dynamic_rate) {
+                rate_set = false;          // binding a static pipeline invalidates the dynamic state
+            } else if (!rate_set) {
+                constexpr VkFragmentShadingRateCombinerOpKHR keep[] = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+                vkCmdSetFragmentShadingRateKHR(cb, &shared_->scene_shading_rate, keep);
+                rate_set = true;
+            }
+        }
         faces.set(cb, b.cull, b.clockwise);
         if (!last || b.attributes > last->attributes || b.streams != last->streams) {
             const Streams& s = b.streams;

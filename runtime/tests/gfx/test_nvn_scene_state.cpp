@@ -11,9 +11,35 @@
 #include <iterator>
 
 #include "nvn_app.h"
+#include "nvn_gpu_internal.h"
 NXTEST_GROUP(gfx_nvn_scene_state)
 
 using namespace nvnapp;
+
+NXTEST(scene_shading_rate_uses_live_scene_rules_on_supported_cards) {
+    using namespace nxrt::nvn;
+    App app;
+    REQUIRE(app.init());
+    const bool supported = app.dev->features().fragment_shading_rate;
+    CHECK(backend_shading_rate_supported() == supported);
+    CHECK(backend_shading_rate_supported(2, 1) == supported);
+    CHECK(!backend_shading_rate_supported(4, 4));
+    const auto check = [](const char* spec, uint32_t w, uint32_t h) {
+        backend_set_shading_rate(spec);
+        VkExtent2D rate{};
+        be::gpu::run_on_render_thread([&] { rate = be::gpu::replay_scene_shading_rate(); });
+        CHECK_EQ(rate.width, w);
+        CHECK_EQ(rate.height, h);
+    };
+    check("all:2x2 c3:1x1 abcd:1x1 SCENE:2X1", supported ? 2u : 1u, 1);
+    check("all:2x2", supported ? 2u : 1u, supported ? 2u : 1u);
+    check("scene:1x2", 1, backend_shading_rate_supported(1, 2) ? 2u : 1u);
+    check("c3:2x2 abcd:2x2", 1, 1);
+    check("off", 1, 1);
+    app.shutdown();
+    CHECK(!backend_shading_rate_supported());
+    CHECK(!backend_shading_rate_ready());
+}
 
 namespace {
 

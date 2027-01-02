@@ -135,6 +135,7 @@ struct ToneCurve {
     // How often the game stores the exposed picture with 6 bits for red and green and 5 for blue, the rest cut off, not rounded: on the way to
     // the curve and after it. Ours stores more, so what the game loses is taken away in one step.
     int cut_before = 0, cut_after = 0;
+    bool native_hdr = false;             // captured graphics mode for this scene, independent of queued display changes
     bool operator==(const ToneCurve&) const = default;
 };
 

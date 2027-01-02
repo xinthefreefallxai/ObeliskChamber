@@ -19,6 +19,7 @@
 #include "extras/hdr_capture.h"
 #include "extras/hdr_math.h"
 #include "extras/output_pass.h"
+#include "extras/overlay_composite.h"
 #include "nxrt/gfx.h"
 
 NXTEST_GROUP(extras_output)
@@ -286,12 +287,13 @@ hdr::OutputParams base_params(const Rig& r, uint32_t sw, uint32_t sh) {
 // Records OutputPass::record into the destination, copies it out and reads it back. Returns the encode mode the pass reported, or -2 when
 // the submit failed. The destination starts undefined each time (the pass draws over all of it when keep_aspect is off, and the letterbox
 // clears otherwise).
-int run_pass(Rig& r, const hdr::OutputParams& p, std::vector<uint8_t>* out) {
+int run_pass(Rig& r, const hdr::OutputParams& p, std::vector<uint8_t>* out, const std::function<void(VkCommandBuffer)>& overlay = {}) {
     int mode = -2;
     const bool ok = r.dev->submit_once([&](VkCommandBuffer cmd) {
         barrier(cmd, r.dst.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         mode = r.pass.record(cmd, r.dst.view, r.dst_fmt, VkExtent2D{r.w, r.h}, p);
+        if (overlay) overlay(cmd);
         barrier(cmd, r.dst.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                 VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -314,6 +316,28 @@ bool close_to(double got, double want, double rel, double abs_tol) { return std:
 }  // namespace
 
 // ---- 1: HDR10 encode against the CPU reference --------------------------------------------------------------------------------------
+
+NXTEST(live_hdr_decodes_existing_sdr_window) {
+    for (bool pq : {false, true}) {
+        Rig r;
+        Teardown td{r};
+        if (!make_device(r)) return nxtest::skip("no headless Vulkan device");
+        const auto dst = pq ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (!formats_supported(*r.dev, VK_FORMAT_R8G8B8A8_UNORM, dst)) return nxtest::skip("needed format not supported");
+        const std::vector<uint8_t> grey(8 * 8 * 4, 128);
+        REQUIRE(upload_source(r, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, grey));
+        REQUIRE(make_dst(r, dst, 8, 8, pq ? 4 : 8));
+        hdr::OutputParams p = base_params(r, 8, 8);
+        p.out = pq ? hdr::OutputKind::Hdr10 : hdr::OutputKind::ScRgb;
+        p.src_linear = false;
+        std::vector<uint8_t> got;
+        CHECK_EQ(run_pass(r, p, &got), pq ? 2 : 3);
+        std::vector<float> lin;
+        const auto format = pq ? hdr::CaptureFormat::A2B10G10R10 : hdr::CaptureFormat::Rgba16F;
+        REQUIRE(hdr::decode_hdr_capture(format, got.data(), 8, 8, kPaper, &lin, nullptr, nullptr, nullptr));
+        for (float channel : lin) CHECK(close_to(channel, 0.21586, 0.02, 0.002));  // sRGB mid-grey, not 0.502
+    }
+}
 
 NXTEST(hdr10_encode_matches_cpu) {
     Rig r;
@@ -501,7 +525,7 @@ static void tone_ref(float* c, const float t[4]) {
     float y = 0.2126f * std::max(c[0], 0.0f) + 0.7152f * std::max(c[1], 0.0f) + 0.0722f * std::max(c[2], 0.0f);
     if (y > 1e-7f) {
         const float s = std::log2(y / 0.18f);
-        const float k = t[1] * (1.0f - ss(-5.0f, 0.0f, s)) + t[2] * ss(0.0f, 2.5f, s);
+        const float k = t[1] * (1.0f - ss(-2.0f, 0.0f, s)) + t[2] * ss(0.0f, 2.5f, s);
         for (int i = 0; i < 3; ++i) c[i] *= std::exp2(k);
         y *= std::exp2(k);
         const float hs = 1.0f + (t[3] - 1.0f) * ss(0.25f, 1.0f, y);
@@ -594,7 +618,7 @@ NXTEST(dither_leaves_a_plain_copy_alone) {
     CHECK_EQ(mismatch, 0ull);
 }
 
-// The game's own PQ picture ([hdr] mode = native) with the picture step on but every control neutral, and dither asked for: copied exactly.
+// The game's own PQ picture with the picture step on but every control neutral, and dither asked for: copied exactly.
 NXTEST(pq_copy_with_neutral_controls_is_exact) {
     Rig r;
     Teardown td{r};
@@ -627,6 +651,137 @@ NXTEST(pq_copy_with_neutral_controls_is_exact) {
         if (got[i] != src[i]) ++mismatch;
     std::printf("    pq copy: %zu of %zu bytes differ from the input\n", mismatch, src.size());
     CHECK_EQ(mismatch, 0ull);
+}
+
+NXTEST(native_calibration_preserves_white_and_wide_colour_on_both_signals) {
+    constexpr auto pq = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    const float patches[][3] = {{0, 0, 0}, {1, 1, 1}, {100, 100, 100}, {203, 203, 203}, {500, 500, 500},
+                                {1000, 1000, 1000}, {100, 45, 20}, {120, 0, 0}, {9, 9, 9}, {20, 20, 20}, {37, 37, 37}};
+    std::vector<uint8_t> src(8 * 8 * 4);
+    for (size_t i = 0; i < 64; ++i) {
+        uint32_t word = 0xc0000000u;
+        for (int c = 0; c < 3; ++c)
+            word |= static_cast<uint32_t>(std::lround(hdr::pq_oetf(patches[i % std::size(patches)][c]) * 1023)) << (10 * c);
+        std::memcpy(src.data() + i * 4, &word, 4);
+    }
+    for (bool sc : {false, true}) {
+        Rig r;
+        Teardown td{r};
+        if (!make_device(r)) return nxtest::skip("no headless Vulkan device");
+        const auto dst = sc ? VK_FORMAT_R16G16B16A16_SFLOAT : pq;
+        if (!formats_supported(*r.dev, pq, dst)) return nxtest::skip("needed format not supported");
+        REQUIRE(upload_source(r, pq, 8, 8, src));
+        REQUIRE(make_dst(r, dst, 8, 8, sc ? 8 : 4));
+        auto p = base_params(r, 8, 8);
+        p.out = sc ? hdr::OutputKind::ScRgb : hdr::OutputKind::Hdr10;
+        p.src_pq = true;
+        const auto render = [&] {
+            std::vector<uint8_t> got;
+            std::vector<float> lin;
+            CHECK_EQ(run_pass(r, p, &got), sc ? 3 : 0);
+            const auto fmt = sc ? hdr::CaptureFormat::Rgba16F : hdr::CaptureFormat::A2B10G10R10;
+            if (got.size() != 64u * (sc ? 8 : 4) || !hdr::decode_hdr_capture(fmt, got.data(), 8, 8, kPaper, &lin, nullptr, nullptr, nullptr)) {
+                CHECK_MSG(false, "Native output readback failed");
+                return std::vector<float>(64 * 3);
+            }
+            for (auto& v : lin) v *= kPaper;
+            return lin;
+        };
+        const auto neutral = render();
+        REQUIRE(neutral.size() == 64u * 3);
+        for (int i = 0; i < 6; ++i) CHECK(close_to(neutral[3 * i], patches[i][0], 0.015, 0.02));
+        CHECK(neutral[22] < -10); // pure BT.2020 red needs negative green in scRGB
+        // Shadows alone must reach the game's own PQ frame on both signals.
+        p.picture = true;
+        p.tone[1] = 1;
+        const auto brighter = render();
+        p.tone[1] = -1;
+        const auto darker = render();
+        CHECK(close_to(brighter[24], 18, 0.025, 0.02));
+        CHECK(close_to(darker[24], 4.5, 0.025, 0.02));
+        CHECK(brighter[27] > 1.28f * neutral[27] && darker[27] < 0.79f * neutral[27]);
+        for (int i : {0, 2, 3, 4, 5, 10}) {
+            CHECK(close_to(brighter[3 * i], neutral[3 * i], 0.015, 0.02));
+            CHECK(close_to(darker[3 * i], neutral[3 * i], 0.015, 0.02));
+        }
+        std::printf("    Native %s shadows -1/0/+1 at 20 nits: %.2f / %.2f / %.2f nits\n",
+                    sc ? "scRGB" : "HDR10", darker[27], neutral[27], brighter[27]);
+        p.tone[1] = 0;
+        p.picture = false;
+        p.native_boost = 0;
+        const auto limited = render();
+        CHECK(close_to(limited[12], kPaper, 0.01, 0.1));
+        CHECK(close_to(limited[15], kPaper, 0.01, 0.1));
+        p.native_boost = 2;
+        const auto lifted = render();
+        CHECK(lifted[12] > 600 && lifted[12] < lifted[15]);
+        CHECK(close_to(lifted[15], kPeak, 0.015, 0.1));
+        for (int i = 0; i < 4; ++i) CHECK(close_to(lifted[3 * i], neutral[3 * i], 0.015, 0.02));
+        p.native_boost = 1;
+        p.sdr_gamma = 2.2f;
+        const auto dark = render();
+        CHECK(dark[3] > 0 && dark[3] < neutral[3] * 0.75f);
+        CHECK(close_to(dark[12], neutral[12], 0.01, 0.1));
+        p.sdr_gamma = 0;
+        p.gamut_expand = 1;
+        const auto wide = render();
+        for (int i = 0; i < 18; ++i) CHECK(close_to(wide[i], neutral[i], 0.01, 0.02));
+        CHECK(wide[18] > neutral[18] && wide[20] < neutral[20]);
+        const auto y = [](const float* v) { return 0.2126f * v[0] + 0.7152f * v[1] + 0.0722f * v[2]; };
+        CHECK(close_to(y(&wide[18]), y(&neutral[18]), 0.015, 0.02));
+        p.picture = true;
+        p.tone[0] = -1;
+        CHECK(close_to(render()[6], 50, 0.02, 0.1));
+    }
+}
+
+NXTEST(overlay_transparency_blends_in_linear_light_on_both_signals) {
+    for (bool sc : {false, true}) {
+        Rig r;
+        Teardown td{r};
+        if (!make_device(r)) return nxtest::skip("no headless Vulkan device");
+        const auto dst = sc ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        if (!formats_supported(*r.dev, VK_FORMAT_R16G16B16A16_SFLOAT, dst)) return nxtest::skip("needed format not supported");
+        const auto white = pack_half_rgba(8, 8, [](uint32_t, uint32_t, float* v) { v[0] = v[1] = v[2] = 1; });
+        REQUIRE(upload_source(r, VK_FORMAT_R16G16B16A16_SFLOAT, 8, 8, white));
+        REQUIRE(make_dst(r, dst, 8, 8, sc ? 8 : 4));
+        auto p = base_params(r, 8, 8);
+        p.out = sc ? hdr::OutputKind::ScRgb : hdr::OutputKind::Hdr10;
+        p.src_linear = true;
+        hdr::OverlayComposite ui;
+        REQUIRE(ui.init(*r.dev));
+        REQUIRE(ui.ensure_target({8, 8}));
+        const auto overlay = [&](VkCommandBuffer cmd) {
+            ui.begin_overlay(cmd);
+            VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            att.imageView = ui.target_view();
+            att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.clearValue.color = {{0, 0, 0, 0.5f}};
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, {8, 8}};
+            ri.layerCount = ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &att;
+            vkCmdBeginRendering(cmd, &ri);
+            vkCmdEndRendering(cmd);
+            gfx::FrameInfo f{cmd, r.dst.image, r.dst.view, dst, {8, 8}};
+            f.hdr_output = f.transfer_src = true;
+            ui.composite(f, {{{0, 0}, {2, 2}}, {{6, 6}, {2, 2}}}, p.out, kPaper, kPeak);
+        };
+        std::vector<uint8_t> got;
+        std::vector<float> lin;
+        for (int frame = 0; frame < 2; ++frame) {
+            REQUIRE(run_pass(r, p, &got, overlay) == (sc ? 3 : 2));
+            const auto fmt = sc ? hdr::CaptureFormat::Rgba16F : hdr::CaptureFormat::A2B10G10R10;
+            REQUIRE(hdr::decode_hdr_capture(fmt, got.data(), 8, 8, kPaper, &lin, nullptr, nullptr, nullptr));
+            for (int i = 0; i < 64; ++i) {
+                const bool covered = (i % 8 < 2 && i / 8 < 2) || (i % 8 >= 6 && i / 8 >= 6);
+                for (int c = 0; c < 3; ++c) CHECK(close_to(lin[3 * i + c], covered ? 0.5 : 1.0, 0.02, 0.005));
+            }
+        }
+        std::printf("    %s 50%% black over %.0f nits: %.2f nits\n", sc ? "scRGB" : "HDR10", kPaper, lin[0] * kPaper);
+    }
 }
 
 // ---- 5: FSR 1 upscales a gradient ---------------------------------------------------------------------------------------------------

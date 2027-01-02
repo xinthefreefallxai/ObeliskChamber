@@ -360,6 +360,10 @@ constexpr BuildTable k131072 = {
             .kMenuHandle = 0x17141e0,
             .kVtPromptChoice = 0x20b0530,
             .kVtExitTitle = 0x2129828,
+            .kOptionKey = 0x827ac0,
+            .kFindOption = 0x65cd00,
+            .kGetUiBrightness = 0x184fad0,
+            .kSetUiBrightness = 0x184fb70,
         },
     .saveslot =
         {
@@ -771,6 +775,10 @@ constexpr BuildTable k120 = {
             .kMenuHandle = 0x1732c00,
             .kVtPromptChoice = 0x20f1970,
             .kVtExitTitle = 0x216e310,
+            .kOptionKey = 0x827aa0,
+            .kFindOption = 0x65cd00,
+            .kGetUiBrightness = 0x18797b0,
+            .kSetUiBrightness = 0x1879850,
         },
     .saveslot =
         {
