@@ -1,6 +1,8 @@
 Tools bundled for the first-run build. None of them contains game code or data.
 - Zig (tools/build/zig): MIT (LICENSE.zig.MIT.txt). The clang, lld, libc++, libunwind and compiler-rt inside it are LLVM projects,
   Apache-2.0 WITH LLVM-exception. mingw-w64 headers and CRT sources carry their own notices in tools/build/zig/lib/libc.
+  tools/build/proton contains the same Zig toolchain's Windows startup objects and libraries for Wine/Proton, plus the
+  Obelisk Chamber icon and manifest compiled as a Windows resource.
 - Python embeddable package (tools/python): PSF License (LICENSE.Python.PSF.txt).
 - Python packages in tools/python/Lib/site-packages: capstone (BSD-3-Clause), lz4 (BSD-3-Clause), zstandard (BSD-3-Clause),
   zbic (GPLv2, https://github.com/kinnay/zbic); their licences are in the *.dist-info folders.

@@ -11,6 +11,11 @@
           "title": "Split long GPU submissions",
           "help": "Long batches of GPU work are sent in parts while recent frames waited on the GPU (auto), so the GPU starts sooner. A PC whose CPU sets the pace does not split. Other values (1, 2: split every N ms) can be set in ObeliskChamber.ini.",
           "tested": "RTX 3090 Ti at 4K DLAA: mean fps +6.2% (5 runs a side); at render scale 0.5 with a 120 fps cap, 1% lows +8 to +10% but GPU time +1.0 to 1.4 ms. RTX 3070 Laptop at 1440p: no change. Not tested on AMD or Intel."
+        },
+        "zh": {
+          "title": "拆分较长的 GPU 提交",
+          "help": "如果最近几帧在等待 GPU，自动分批提交较长的任务，让 GPU 更早开始工作。CPU 为瓶颈时不拆分。也可在 ObeliskChamber.ini 中设为 1 或 2，每隔相应的毫秒数拆分一次。",
+          "tested": "RTX 3090 Ti 在 4K DLAA 下平均帧率提高 6.2%（各测 5 次）。渲染比例为 0.5 且限帧 120 时，1% 低帧提高 8% 至 10%，但 GPU 耗时增加 1.0 至 1.4 毫秒。移动版 RTX 3070 在 1440p 下无变化。尚未在 AMD 或 Intel 上测试。"
         }
       }
     },
@@ -23,6 +28,11 @@
           "title": "Game threads on performance cores only",
           "help": "On a hybrid CPU (Intel 12th gen and later), game threads stay off the efficiency cores. Acts only with at least 7 performance cores besides the first; on other CPUs it changes nothing.",
           "tested": "i7-13700K: one batch had smoother 1% lows (+2.7%), a second batch was noise. Only tested on that CPU."
+        },
+        "zh": {
+          "title": "游戏线程仅用性能核",
+          "help": "在混合架构 CPU（Intel 第 12 代及以后）上，游戏线程不使用能效核。只有除首个性能核外至少还有 7 个性能核时才生效。",
+          "tested": "仅在 i7-13700K 上测试。一组测试中 1% 低帧提高 2.7%，另一组的变化在误差范围内。"
         }
       }
     },
@@ -35,6 +45,11 @@
           "title": "Narrow compute copy barriers",
           "help": "GPU waits around compute copies wait only for copy work. Exact by the Vulkan spec.",
           "tested": "NVIDIA RTX 3090 Ti: fewer barriers, no GPU time change. Not tested on AMD or Intel: please report."
+        },
+        "zh": {
+          "title": "缩小计算复制的屏障范围",
+          "help": "计算复制前后的 GPU 同步只等待复制操作，符合 Vulkan 规范。",
+          "tested": "NVIDIA RTX 3090 Ti 上的屏障减少，GPU 耗时未变。尚未在 AMD 或 Intel 上测试，欢迎反馈。"
         }
       }
     },
@@ -47,6 +62,11 @@
           "title": "Narrow barriers at copies and clears",
           "help": "A texture copy or clear that ends a render pass waits only for copy work. Exact by the Vulkan spec.",
           "tested": "NVIDIA RTX 3090 Ti: fewer barriers, no GPU time change. Not tested on AMD or Intel: please report."
+        },
+        "zh": {
+          "title": "缩小复制和清除时的屏障范围",
+          "help": "结束渲染通道的纹理复制或清除操作只等待复制任务，符合 Vulkan 规范。",
+          "tested": "NVIDIA RTX 3090 Ti 上的屏障减少，GPU 耗时未变。尚未在 AMD 或 Intel 上测试，欢迎反馈。"
         }
       }
     },
@@ -59,6 +79,11 @@
           "title": "Narrow barriers after buffer updates",
           "help": "The wait after uniform updates and query copies covers only copy work. Exact by the Vulkan spec.",
           "tested": "NVIDIA RTX 3090 Ti: fewer barriers, no GPU time change. Not tested on AMD or Intel: please report."
+        },
+        "zh": {
+          "title": "缩小缓冲区更新后的屏障范围",
+          "help": "更新统一缓冲区和复制查询结果后只等待复制操作，符合 Vulkan 规范。",
+          "tested": "NVIDIA RTX 3090 Ti 上的屏障减少，GPU 耗时未变。尚未在 AMD 或 Intel 上测试，欢迎反馈。"
         }
       }
     },
@@ -71,6 +96,11 @@
           "title": "Leaner compute shadow copies",
           "help": "Skips a barrier and a copy that compute work never needs.",
           "tested": "NVIDIA RTX 3090 Ti: less copying, fps and GPU time within noise, screenshots unchanged. Not tested on AMD or Intel."
+        },
+        "zh": {
+          "title": "精简计算用影子缓冲区复制",
+          "help": "跳过计算任务不需要的一次屏障和一次复制。",
+          "tested": "NVIDIA RTX 3090 Ti 上的复制量减少，帧率和 GPU 耗时的变化在误差范围内，截图无差异。尚未在 AMD 或 Intel 上测试。"
         }
       }
     },
@@ -83,6 +113,11 @@
           "title": "Read-only compute buffers",
           "help": "Buffers a compute shader only reads are bound read-only, so nothing is copied back.",
           "tested": "NVIDIA RTX 3090 Ti: less copying, fps and GPU time within noise, screenshots unchanged. Not tested on AMD or Intel."
+        },
+        "zh": {
+          "title": "使用只读计算缓冲区",
+          "help": "将计算着色器只读取的缓冲区绑定为只读，避免回写复制。",
+          "tested": "NVIDIA RTX 3090 Ti 上的复制量减少，帧率和 GPU 耗时的变化在误差范围内，截图无差异。尚未在 AMD 或 Intel 上测试。"
         }
       }
     },
@@ -95,6 +130,11 @@
           "title": "Small compute buffers in place",
           "help": "Compute buffers under 4 KiB are read where they are instead of being copied in and out.",
           "tested": "NVIDIA RTX 3090 Ti: less copying, fps and GPU time within noise, screenshots unchanged. Not tested on AMD or Intel."
+        },
+        "zh": {
+          "title": "直接读取小型计算缓冲区",
+          "help": "直接读取小于 4 KiB 的计算缓冲区，避免来回复制。",
+          "tested": "NVIDIA RTX 3090 Ti 上的复制量减少，帧率和 GPU 耗时的变化在误差范围内，截图无差异。尚未在 AMD 或 Intel 上测试。"
         }
       }
     },
@@ -107,6 +147,11 @@
           "title": "Keep colour compression on render targets",
           "help": "Render targets the game marked compressible are made without storage use, so AMD's colour compression can stay on. A missing effect or black area means it should stay off: report it with the log.",
           "tested": "Not tested on AMD yet."
+        },
+        "zh": {
+          "title": "保留渲染目标的颜色压缩",
+          "help": "对于游戏标记为可压缩的渲染目标，创建时不启用存储用途，以保留 AMD 的颜色压缩。如果特效缺失或出现黑块，请关闭此项并附上日志反馈。",
+          "tested": "尚未在 AMD 上测试。"
         }
       }
     },
@@ -119,6 +164,11 @@
           "title": "Name image view formats",
           "help": "Images viewed in a second format list those formats when they are made, which lets the driver keep compression.",
           "tested": "Not tested on AMD yet."
+        },
+        "zh": {
+          "title": "指定图像视图格式",
+          "help": "若图像使用第二种格式查看，创建时列出这些格式，让驱动程序可以保留压缩。",
+          "tested": "尚未在 AMD 上测试。"
         }
       }
     },
@@ -131,6 +181,11 @@
           "title": "Intel shader translation",
           "help": "Set up translates the shaders the way Ryujinx does for Intel GPUs: 64-bit float math done in 32-bit, no barriers inside branches. Press Set up after changing it: every shader is translated again.",
           "tested": "Not tested on Intel Arc or Intel integrated GPUs yet."
+        },
+        "zh": {
+          "title": "Intel 着色器转换",
+          "help": "安装时采用 Ryujinx 针对 Intel GPU 的处理方式。用 32 位浮点运算代替 64 位运算，去除分支内的屏障。更改后请重新执行安装，以重新转换全部着色器。",
+          "tested": "尚未在 Intel Arc 或 Intel 核显上测试。"
         }
       }
     },
@@ -143,6 +198,11 @@
           "title": "Faster GPU texture transcodes",
           "help": "The GPU transcodes game textures with a shorter search, so the burst of work after a load is shorter. While on, GPU-transcoded textures are not saved to the texture cache, so a slower or integrated GPU transcodes them again on every load.",
           "tested": "RTX 3090 Ti at 4K DLAA: GPU transcode time -40%, first seconds after a load: 1% low +22.9% (5 runs a side). RTX 3070 Laptop at 1440p: no change (5 runs a side). Not tested on AMD or Intel."
+        },
+        "zh": {
+          "title": "加快 GPU 纹理转码",
+          "help": "GPU 对纹理转码时缩短搜索过程，减少加载后的集中工作量。启用后，GPU 转码的纹理不会写入缓存，较慢的 GPU 或核显每次加载都要重新转码。",
+          "tested": "RTX 3090 Ti 在 4K DLAA 下 GPU 转码耗时减少 40%，加载后前几秒的 1% 低帧提高 22.9%（各测 5 次）。移动版 RTX 3070 在 1440p 下无变化（各测 5 次）。尚未在 AMD 或 Intel 上测试。"
         }
       }
     }

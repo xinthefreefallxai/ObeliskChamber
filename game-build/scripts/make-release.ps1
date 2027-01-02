@@ -218,11 +218,15 @@ if (-not (Test-Path $zx)) { [IO.Compression.ZipFile]::ExtractToDirectory($zipZig
 $ztop = Get-ChildItem $zx -Directory | Select-Object -First 1
 Mirror $ztop.FullName 'tools\build\zig' @('doc\*')
 Put (Join-Path $ztop.FullName 'LICENSE') 'licenses\LICENSE.zig.MIT.txt'
+python "$root\game-build\scripts\prepare_proton.py" (Join-Path $pkg 'tools\build')
+if ($LASTEXITCODE -ne 0) { throw 'Failed to stage the Zig runtime for Proton' }
 
 # --- Python embeddable package + the lifter's and tools' packages
 $zipPy = Fetch "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip" "python-$PythonVersion-embed-amd64.zip"
 $py = Join-Path $pkg 'tools\python'
 [IO.Compression.ZipFile]::ExtractToDirectory($zipPy, $py)
+Put "$root\game-build\release\provision_webview2.py" 'tools\python\provision_webview2.py'
+Put "$root\game-build\release\proton_http.py" 'tools\python\proton_http.py'
 $pth = Get-ChildItem $py -Filter 'python*._pth' | Select-Object -First 1
 Add-Content $pth.FullName "Lib\site-packages"
 $whl = Join-Path $cache "wheels-$PythonVersion"

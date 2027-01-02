@@ -7,6 +7,13 @@ import { countOn } from '../experimental.js';
 
 const hex = (c) => '0x' + (c >>> 0).toString(16).toUpperCase().padStart(8, '0');
 
+export function gameFilesLabel(chosen) {
+  const version = chosen.game_version || chosen.version;
+  if (version) return t('common.update', { version });
+  if (chosen.kind === 'base') return t('common.baseGame');
+  return t(chosen.kind === 'patch' || chosen.patch ? 'setup.patchDump' : 'common.folder');
+}
+
 function statusChip(s) {
   if (s.state === 'building') return `<span class="chip warn">${icon('loader-circle', 'spin')}${esc(t('play.building'))}</span>`;
   if (s.state === 'running') return `<span class="chip warn">${icon('loader-circle', 'spin')}${esc(t('play.running'))}</span>`;
@@ -61,8 +68,8 @@ function savesHtml(sv, running, busy) {
     .map((b) => `<option value="${esc(b.name)}">${esc(when(b.made_at))} · ${esc(t(`play.saves.reason.${b.reason}`))} · ${esc(t('play.saves.files', { count: b.files, size: mb(b.bytes) }))}</option>`)
     .join('');
   return `
-    <div class="card">
-      <h2>${icon('archive')}${esc(t('play.saves.title'))}</h2>
+    <details id="save-tools"><summary id="show-saves">${esc(t('play.manage'))}</summary>
+      <div class="stack">
       <dl class="kv">
         <dt>${esc(t('play.saves.folder'))}</dt>
         <dd>${sv.root ? `<div class="path">${esc(sv.root)}</div>${sv.root_exists ? '' : `<span class="faint">${esc(t('play.saves.none'))}</span>`}` : `<span class="faint">${esc(t('play.saves.unknown'))}</span>`}</dd>
@@ -76,13 +83,14 @@ function savesHtml(sv, running, busy) {
       </div>
       ${sv.backups.length ? `<div class="row wrap">
         <select id="saves-pick" aria-label="${esc(t('play.saves.pick'))}" ${dis}>${opts}</select>
+      </div><div class="row">
         <button class="btn" id="saves-restore" data-help="${esc(t('play.saves.restoreHint'))}" ${dis}>${icon('history')}${esc(t('play.saves.restore'))}</button>
       </div>` : ''}
       ${!sv.prepared ? `<p class="dim">${esc(t('play.saves.setupFirst'))}</p>` : ''}
-      ${sv.auto_error ? `<div class="banner warn">${icon('triangle-alert')}<div>${esc(t('play.saves.autoFailed', { error: sv.auto_error }))}</div></div>` : ''}
       ${sv.elsewhere ? `<div class="banner info">${icon('info')}<div>${esc(t('play.saves.elsewhere', { path: sv.elsewhere }))}</div></div>` : ''}
       <p class="faint">${esc(t('play.saves.note'))}</p>
-    </div>`;
+      </div>
+    </details>`;
 }
 
 export function showRecovery(status, run) {
@@ -103,6 +111,7 @@ export async function render(el, ctx) {
   let addingSteam = false;
   let saves = ov.repo_ok ? await api('saves_info').catch(() => null) : null;
   let savesBusy = false;
+  let launchError = '';
   let lastRun = null;
   let poll, closed = false, changingMods = false, checking = false;
   let failedMods = status.crashed && status.mods_dir ? await api('mods_list').catch(() => null) : null;
@@ -157,12 +166,13 @@ export async function render(el, ctx) {
 
   async function start(command, args) {
     if (checking) return;
+    launchError = '';
     checking = true;
     draw();
     try {
       await api(command, args);
     } catch (e) {
-      toast(errText(e), 'error');
+      launchError = errText(e);
       setup = await api('setup_status').catch(() => setup);
     } finally {
       checking = false;
@@ -183,6 +193,9 @@ export async function render(el, ctx) {
     const left = setup ? setup.steps.filter((x) => x.state !== 'done').map((x) => stepTitle(x)) : [];
 
     // The title list's Play entry starts the game (main.js clicks #play below); this page is the state of the install beside it.
+    const open = [...el.querySelectorAll('details[open]')].map(d => d.id);
+    const selectedBackup = el.querySelector('#saves-pick')?.value;
+    const last = saves?.backups[0];
     ctx.title({ ready, running });
     el.innerHTML = `
       <div class="page">
@@ -191,17 +204,24 @@ export async function render(el, ctx) {
 
         <button id="play" tabindex="-1" hidden ${ready && !running ? '' : 'disabled'}></button>
         ${checking ? `<div class="banner info">${esc(t('play.checking'))}</div>` : ''}
+        ${launchError ? `<div class="banner danger" role="alert">${esc(launchError)}</div>` : ''}
+        ${saves?.auto_error ? `<div class="banner warn">${esc(t('play.saves.autoFailed', { error: saves.auto_error }))}</div>` : ''}
         ${buildHtml(status)}
         ${reportHtml(status)}
         ${recovery()}
         ${(setup?.mod_results || []).filter(r => r.status !== 'applied' || r.notes.length)
           .map(r => `<div class="banner warn"><div><strong>${esc(r.mod)}</strong> ${esc(resultText(r))}</div></div>`).join('')}
 
-        <div class="card">
-          <h2>${icon('hard-drive')}${esc(t('play.install'))}${ready || running || status.state === 'exited' ? statusChip(status) : ''}${expOn ? `<button class="chip warn" id="exp-chip" data-help="${esc(t('play.expOnHint'))}">${icon('flask-conical')}${esc(expOn === 1 ? t('play.expOnOne') : t('play.expOn', { count: expOn }))}</button>` : ''}<span class="grow"></span>${problems.length && ov.repo_ok ? `<button class="btn primary" id="to-setup">${icon(chosen ? 'hammer' : 'folder-open')}${esc(t(chosen ? 'play.openSetup' : 'play.chooseFiles'))}</button>` : ''}</h2>
+        <div class="card launch-summary">
+          <h2>${icon(ready ? 'circle-check' : 'hammer')}${esc(t(ready && !running ? 'play.readyToPlay' : 'play.install'))}${running || status.state === 'exited' ? statusChip(status) : ''}${expOn ? `<button class="chip warn" id="exp-chip" data-help="${esc(t('play.expOnHint'))}">${icon('flask-conical')}${esc(expOn === 1 ? t('play.expOnOne') : t('play.expOn', { count: expOn }))}</button>` : ''}<span class="grow"></span>${problems.length && ov.repo_ok ? `<button class="btn primary" id="to-setup">${icon(chosen ? 'hammer' : 'folder-open')}${esc(t(chosen ? 'play.openSetup' : 'play.chooseFiles'))}</button>` : ''}</h2>
+          ${chosen ? `<p class="dim">${esc(gameFilesLabel(chosen))}</p>` : ''}
+          ${saves ? `<p>${esc(t('play.saves.last'))} · ${esc(last ? when(last.made_at) : t('play.saves.noBackups'))}</p>` : ''}
+          ${savesHtml(saves, running, savesBusy)}
+          <details id="install-tools"><summary id="show-install">${esc(t('play.details'))}</summary>
+          <div class="stack">
           <dl class="kv">
             <dt>${esc(t('play.gameFiles'))}</dt>
-            <dd>${chosen ? `${esc(chosen.kind === 'update' ? t('common.update', { version: chosen.version }) : chosen.kind === 'base' ? t('common.baseGame') : t('common.folder'))}<div class="path">${esc(chosen.path)}</div>` : `<span class="faint">${esc(t('common.notSet'))}</span>`}</dd>
+            <dd>${chosen ? `${esc(gameFilesLabel(chosen))}<div class="path">${esc(chosen.path)}</div>` : `<span class="faint">${esc(t('common.notSet'))}</span>`}</dd>
             <dt>${esc(t('play.dlc'))}</dt>
             <dd>${report && report.dlc && report.dlc.length ? `${esc(t(report.dlc.length === 1 ? 'play.dlcFound' : 'play.dlcFoundMany', { count: report.dlc.length }))}<div class="path">${esc(report.dlc_dir)}</div>` : `<span class="faint">${esc(t('play.dlcNone'))}</span>`}</dd>
             <dt>${esc(t('play.setup'))}</dt>
@@ -217,10 +237,12 @@ export async function render(el, ctx) {
             <button class="btn" id="build-pipelines" data-help="${esc(t('play.buildPipelinesHint'))}" ${ready && !running ? '' : 'disabled'}>${icon('gauge')}${esc(t('play.buildPipelines'))}</button>
             ${steam.available ? `<button class="btn" id="add-steam" title="${esc(t('play.addToSteamHint'))}" ${ov.exe_exists && !addingSteam ? '' : 'disabled'}>${icon(addingSteam ? 'loader-circle' : 'gamepad-2', addingSteam ? 'spin' : '')}${esc(t(steam.added ? 'play.updateSteam' : 'play.addToSteam'))}</button>` : ''}
           </div>
+          <p class="faint">${esc(t('play.footer'))}</p>
+          </div></details>
         </div>
-        ${savesHtml(saves, running, savesBusy)}
-        <p class="faint">${esc(t('play.footer'))}</p>
       </div>`;
+    for (const id of open) el.querySelector('#' + id)?.setAttribute('open', '');
+    if (selectedBackup && saves?.backups.some(b => b.name === selectedBackup)) el.querySelector('#saves-pick').value = selectedBackup;
     refreshIcons();
     showLead();
     el.querySelectorAll('[data-restore]').forEach(b => b.addEventListener('click', async () => {

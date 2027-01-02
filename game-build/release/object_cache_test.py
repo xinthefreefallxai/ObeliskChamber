@@ -117,7 +117,7 @@ def main():
         lifted = []
 
         class FakeLifter:
-            def run(self, cmd, cwd=None, idle=None, priority=None):
+            def run(self, cmd, cwd=None, idle=None, priority=None, on_line=None):
                 assert priority == f.NORMAL                      # below normal, a busy PC starves the lift
                 args = json.loads(cmd[-1])
                 name = args[args.index('--name') + 1]

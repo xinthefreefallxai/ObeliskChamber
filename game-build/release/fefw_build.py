@@ -43,6 +43,7 @@ import argparse
 import bisect
 import hashlib
 import json
+import ctypes
 import os
 import re
 from functools import lru_cache
@@ -68,6 +69,11 @@ ZIG_TARGET = 'x86_64-linux-gnu.2.31' if LINUX_TARGET else 'x86_64-windows-gnu'
 EXE = 'ObeliskChamber' if LINUX_TARGET else 'ObeliskChamber.exe'    # the file name of the game's executable
 # FEFW_ZIG: a zig other than the bundled one (development on a machine with a system Zig)
 ZIG = os.environ.get('FEFW_ZIG') or os.path.join(HERE, 'zig', 'zig.exe' if WINDOWS else 'zig')
+# Detect the Windows process under Wine itself. A native Linux launcher can
+# also target Windows, and RecompLauncher can run on native Windows.
+WINE = WINDOWS and not LINUX_TARGET and hasattr(ctypes.windll.ntdll, 'wine_get_version')
+PROTON = Path(HERE) / 'proton'
+PROTON_FORMAT = 1  # bump for changes to the Clang/LLD flags below
 FORMAT = 3          # bump when the build layout or the stamp changes: older builds (partial or done) are then started over
 # the lifter as game-build/scripts/make-release.ps1 ships it: paths under RECOMP, the same in the zip (tools/build/recomp/...)
 # and in the repo (recomp/...)
@@ -340,6 +346,40 @@ def cxxflags(variant):
     if variant == 'compat' and TUNE['fast_fma'] and not TUNE['cpu']:
         extra += ['-DNX_FAST_FMA']   # recomp fpexact.h / cxx.h / neon.h: fused multiply-adds as a multiply and an add (no FMA3 here)
     return ['-target', ZIG_TARGET, '-mcpu=' + mcpu(variant)] + common + extra
+
+
+def compiler(lang, flags):
+    """Under Wine use Zig's Clang directly, avoiding the Zig driver cache locks."""
+    if not WINE:
+        return [ZIG, lang] + flags
+    lib = Path(ZIG).parent / 'lib'
+    cmd = [ZIG, 'clang']
+    if lang == 'c++':
+        cmd += ['-isystem', str(lib / 'libcxx/include'), '-isystem', str(lib / 'libcxxabi/include'),
+                '-D_LIBCPP_ABI_VERSION=1', '-D_LIBCPP_ABI_NAMESPACE=__1', '-D_LIBCPP_HAS_THREADS=1',
+                '-D_LIBCPP_HAS_MONOTONIC_CLOCK', '-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS',
+                '-D_LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS=0', '-D_LIBCPP_HAS_THREAD_API_WIN32=1',
+                '-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE',
+                '-D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_IGNORE']
+    cmd += ['-isystem', str(lib / 'include'), '-isystem', str(lib / 'libc/include/any-windows-any')]
+    for flag in flags:
+        if flag.startswith('-mcpu='):
+            cpu, *features = flag[6:].split('+')
+            cmd.append('-march=' + cpu.replace('x86_64', 'x86-64').replace('_v', '-v'))
+            cmd.extend('-m' + f.replace('sse4_', 'sse4.') for f in features)
+        else:
+            cmd.append('-O2' if flag == '-O1' else flag)  # match zig c++'s release optimisation
+    return cmd
+
+
+def proton_link(out, objects, dll=False):
+    """Use the same MinGW startup and libraries as zig c++ (prepare_proton.py)."""
+    mode = ['-DLL'] if dll else ['-STACK:134217728', '-SUBSYSTEM:WINDOWS', str(PROTON / 'fefw.res')]
+    return ([ZIG, 'lld-link', '-lldmingw', '-MACHINE:X64', '-BREPRO', '-OUT:' + out] + mode + objects +
+            [os.path.join(SDK, 'fefw_rt.lib'), '-ALTERNATENAME:__image_base__=__ImageBase',
+             str(PROTON / ('dllcrt2.obj' if dll else 'crt2.obj'))] + sorted(map(str, PROTON.glob('*.lib'))))
+
+
 CREATE_NO_WINDOW = 0x08000000
 # subprocess's creationflags exist on Windows only: elsewhere a non-zero value raises ValueError (fefw-recomp #172, metrist38)
 NO_WINDOW = {'creationflags': CREATE_NO_WINDOW} if WINDOWS else {}
@@ -413,6 +453,8 @@ def tool_stamp(variant, patch_stamp=None, sites_stamp=None):
         stamp['renderer'] = [sha256(HOOK_CHECK), RENDERER_RECORD_VERSION]
     if LINUX_TARGET:
         stamp['target'] = ZIG_TARGET     # (the Windows stamp stays as it was; cxxflags carries its target)
+    if WINE:
+        stamp['proton'] = [PROTON_FORMAT, tree_hash(HERE, ['proton'])]
     if patch_stamp:
         stamp['exefs_patches'] = patch_stamp
     if sites_stamp:
@@ -2948,8 +2990,6 @@ def free_memory():
             pass
         return None
     try:
-        import ctypes
-
         class MS(ctypes.Structure):
             _fields_ = [('len', ctypes.c_uint32), ('load', ctypes.c_uint32)] + [(n, ctypes.c_uint64) for n in
                         ('total', 'avail', 'pagetotal', 'pageavail', 'virttotal', 'virtavail', 'extavail')]
@@ -3009,7 +3049,10 @@ def compile_inputs(runner, env, variant):
     rc, version = runner.run([ZIG, 'version'], env=env)
     if rc != 0:
         raise Fail('The bundled compiler does not run (exit %d):\n%s' % (rc, version))
-    return [version, cxxflags(variant), tree_hash(RECOMP, ['include'])]
+    shared = [version, cxxflags(variant), tree_hash(RECOMP, ['include'])]
+    if WINE:
+        shared.append(['proton', PROTON_FORMAT])
+    return shared
 
 
 def object_key(shared, headers, src):
@@ -3184,7 +3227,7 @@ def compile_all(runner, gen, cache, jobs, env, variant, kept=None):
     def one(t):
         name, src, stem = t
         tmp = stem + '.o.tmp'
-        cmd = [ZIG, 'c++'] + cxxflags(variant) + ['-I', os.path.join(RECOMP, 'include'), '-I', os.path.dirname(src), '-c', src, '-o', tmp]
+        cmd = compiler('c++', cxxflags(variant)) + ['-I', os.path.join(RECOMP, 'include'), '-I', os.path.dirname(src), '-c', src, '-o', tmp]
         if os.path.basename(src) == 'renderer_hooks.cpp':
             cmd += ['-I', SDK]
         if PGO['gen'] and pgo_gen_skip(src):     # see pgo_gen_skip
@@ -3339,8 +3382,8 @@ def empty_zig_cache(build):
 
 def fma_object(runner, src, o, env, variant):
     """Compiles sdk/<src>, one of the variant's own link sources (CPU_VARIANTS 'link'), to o."""
-    rc, tail = runner.run([ZIG, 'cc', '-target', ZIG_TARGET, '-mcpu=' + mcpu(variant), '-O1', '-ffp-contract=off',
-                           '-fno-math-errno', '-c', os.path.join(SDK, src), '-o', o], env=env)
+    cmd = compiler('cc', ['-target', ZIG_TARGET, '-mcpu=' + mcpu(variant), '-O1', '-ffp-contract=off', '-fno-math-errno'])
+    rc, tail = runner.run(cmd + ['-c', os.path.join(SDK, src), '-o', o], env=env)
     if rc != 0:
         raise Fail('Compiling %s failed (exit %d):\n%s' % (src, rc, tail))
 
@@ -3374,8 +3417,8 @@ def link(runner, objects, obj, game, env, variant, before_replace=None, before_r
                                                        for f in sorted(os.listdir(os.path.join(zdir, sub))) if f.endswith('.c')]
     for src, lang in hle:
         o = os.path.join(obj, 'hle_' + os.path.basename(src) + '.o')
-        cmd = [ZIG, lang, '-target', ZIG_TARGET, '-mcpu=' + CPU_VARIANTS[variant]['mcpu'], '-O2', '-g0', '-w', '-DZSTD_DISABLE_ASM',
-               '-DZSTD_LEGACY_SUPPORT=0', '-I', zdir, '-I', os.path.join(RECOMP, 'include')]
+        cmd = compiler(lang, ['-target', ZIG_TARGET, '-mcpu=' + CPU_VARIANTS[variant]['mcpu'], '-O2', '-g0', '-w', '-DZSTD_DISABLE_ASM',
+                              '-DZSTD_LEGACY_SUPPORT=0', '-I', zdir, '-I', os.path.join(RECOMP, 'include')])
         if lang == 'c++':
             cmd += ['-std=c++20', '-fno-exceptions', '-fno-rtti', '-DFEFW_BUILD_' + MAIN_BUILD]   # fefw_hle_build.h: main's addresses
             if variant == 'compat' and TUNE['fast_fma'] and not TUNE['cpu']:
@@ -3404,6 +3447,15 @@ def link(runner, objects, obj, game, env, variant, before_replace=None, before_r
         cmd = ([ZIG, 'c++', '-target', ZIG_TARGET, '-mcpu=x86_64+cx16', '-O1', '-g0', '-fno-exceptions', '-fno-rtti', '-I', SDK] + needs + record +
                [os.path.join(SDK, 'fefw_stub.cpp')] + extra + libs + [os.path.join(SDK, 'libfefw_rt.a')] +
                ['-no-pie', '-rdynamic', '-o', tmp] + ['-l' + l for l in syslibs])
+    elif WINE:
+        stub = os.path.join(obj, 'fefw_stub.o')
+        cmd = compiler('c++', ['-target', ZIG_TARGET, '-mcpu=x86_64+cx16', '-O1', '-g0', '-fno-exceptions', '-fno-rtti', '-I', SDK])
+        if PGO['gen']:
+            cmd.append('-DFEFW_PGO_GEN')
+        rc, tail = runner.run(cmd + needs + record + ['-c', os.path.join(SDK, 'fefw_stub.cpp'), '-o', stub], env=env)
+        if rc != 0:
+            raise Fail('Compiling fefw_stub.cpp failed (exit %d):\n%s' % (rc, tail))
+        cmd = proton_link(tmp, [stub] + extra + libs + ([PGO['gen']] if PGO['gen'] else []))
     else:
         cmd = ([ZIG, 'c++', '-target', ZIG_TARGET, '-mcpu=x86_64+cx16', '-O1', '-fno-exceptions', '-fno-rtti', '-I', SDK] + needs +
                (['-DFEFW_PGO_GEN'] if PGO['gen'] else []) + record +
@@ -3676,7 +3728,7 @@ def build_swap(runner, src, obj, exe, jobs, env, variant, before_retry=None):
 
     def one(u):
         o = os.path.join(obj, os.path.basename(u)[:-4] + '.o')
-        rc, tail = runner.run([ZIG, 'c++'] + cxxflags(variant) + stamp + ['-I', os.path.join(RECOMP, 'include'), '-I', src, '-c', u, '-o', o], env=env)
+        rc, tail = runner.run(compiler('c++', cxxflags(variant)) + stamp + ['-I', os.path.join(RECOMP, 'include'), '-I', src, '-c', u, '-o', o], env=env)
         if rc != 0:
             return 'Compiling %s failed (exit %d):\n%s' % (os.path.basename(u), rc, tail)
         done.append(o)
@@ -3702,8 +3754,9 @@ def build_swap(runner, src, obj, exe, jobs, env, variant, before_retry=None):
         objects.append(o)
     progress('link', 0, 1, 'Linking what the mods change')
     tmp = os.path.join(obj, 'mod_swap.dll')
-    cmd = [ZIG, 'c++', '-target', 'x86_64-windows-gnu', '-mcpu=x86_64+cx16', '-O1', '-shared'] + objects + [
-        os.path.join(SDK, 'fefw_rt.lib'), '-o', tmp]
+    cmd = proton_link(tmp, objects, dll=True) if WINE else [
+        ZIG, 'c++', '-target', 'x86_64-windows-gnu', '-mcpu=x86_64+cx16', '-O1', '-shared'] + objects + [
+            os.path.join(SDK, 'fefw_rt.lib'), '-o', tmp]
     rc, tail = runner.run(cmd, env=env, cwd=SDK)
     if rc != 0 and before_retry:
         before_retry()
@@ -3813,6 +3866,10 @@ def main():
                        'Rename the folder so it has no ":" and run Set up again.' % game)
         if not os.path.isfile(ZIG):
             raise Fail('The bundled compiler is missing (%s). Extract the release zip again.' % ZIG)
+        if WINE:
+            if not all((PROTON / f).is_file() for f in ('crt2.obj', 'dllcrt2.obj', 'fefw.res', 'c++.lib', 'libmingw32.lib')):
+                raise Fail('The Proton build files are missing. Extract the complete Windows release zip again.')
+            progress('verify', 0, 1, 'Building the Windows game through Proton / Wine')
         variant, why = pick_variant(a.cpu)
         if not variant:
             raise Fail(why)
@@ -3967,7 +4024,7 @@ def main():
         pgo = bool(PGO['gen'] or PGO['use'])
         cache = os.path.join(obj, 'objcache') if pgo else cache_dir
         shared = compile_inputs(runner, env, variant)
-        zig_kept = open_zig_cache(build, shared[0])
+        zig_kept = not WINE and open_zig_cache(build, shared[0])
         before_retry = (lambda: empty_zig_cache(build)) if zig_kept else None
 
         renderer = exe_done.get('renderer') if exe_done else None

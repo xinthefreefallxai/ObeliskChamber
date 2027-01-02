@@ -75,7 +75,7 @@ async function picture(game = {}, game_version = '131072', scene_env = {}, nativ
   };
   let guard;
   const navigation = [];
-  await render(el, { keys: k => keys = k, guard(fn) { guard = fn; }, help() {}, go(page) { navigation.push([page, guard]); } });
+  await render(el, { tab: 'graphics', keys: k => keys = k, guard(fn) { guard = fn; }, help() {}, go(page) { navigation.push([page, guard]); } });
   return { controls, el, navigation, save: async () => { await keys[1].run(); return Object.fromEntries(edits.map(e => [e.section + '.' + e.key, e.value])); } };
 }
 
@@ -236,6 +236,14 @@ test('a verified hook problem explains Game in both languages', async () => {
     await controls.own_renderer.change('0');
     assert.ok(!el.innerHTML.includes(key));
   }
+});
+
+test('RecompLauncher declares direct play through the headless launcher for both platforms', () => {
+  const { start, prepare } = JSON.parse(readFileSync(new URL('../../recomplauncher.json', import.meta.url), 'utf8'));
+  assert.equal(start.opens, 'game');
+  assert.deepEqual(start.args, ['--play']);
+  assert.deepEqual(start.program, ['ObeliskChamber-launcher.exe', 'ObeliskChamber-launcher.AppImage']);
+  assert.deepEqual(prepare.args, ['--prepare', '--game={input:game}']);
 });
 
 test('RecompLauncher describes the same water reflections as the settings page', () => {

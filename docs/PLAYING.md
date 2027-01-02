@@ -34,7 +34,7 @@ Everything about installing, setting up and playing Obelisk Chamber. The [README
 
 1. Download `ObeliskChamber-<version>-win64.zip` from the [Releases](https://github.com/xinthefreefallxai/ObeliskChamber/releases) page and extract it to its own folder.
 2. Run `ObeliskChamber-launcher.exe`.
-3. On **Setup**, choose your dump folder (or **.nup** file) and press **Set up**. The launcher checks your files, builds the game on
+3. On **Setup**, choose your dump folder (or **.nup** file) and select **Use these game files**, then **Set up**. The launcher checks your files, builds the game on
    your PC and prepares the shaders. The first setup takes a while; you can **Pause** it and continue later.
 4. Press **Play**.
 
@@ -49,8 +49,38 @@ moves them to the `-131072` folders once. Don't go back to a 0.4.x release after
 
 Download `ObeliskChamber-<version>-linux-x64.tar.gz` instead, extract it and run `ObeliskChamber-launcher.AppImage`; the steps are the same. The
 game runs through Proton: Play needs Steam with a Proton installed, [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) (`umu-run`) or Wine, or
-press **Add to Steam** on the Play page and start it from Steam (also in the Steam Deck's Game Mode). After an update, if the launcher says
+open **Play > Installation details > Add to Steam** and start it from Steam (also in the Steam Deck's Game Mode). After an update, if the launcher says
 Set up has to run again, run it (Desktop Mode on a Deck) before playing from Steam.
+
+#### Windows package through Proton
+
+When using the **Windows** build in RecompLauncher on Linux, choose your own decrypted `.nup` or the folder
+that directly contains `exefs/` and `romfs/` (for example, `updates/131072/`). RecompLauncher runs the Windows
+launcher's setup and play commands through Proton. Keep the dump accessible in the same location after setup.
+Use a separate install folder for each build so their settings, generated files and saves stay separate.
+
+RecompLauncher's setup and play commands skip the launcher window and need no WebView2 download.
+After setup, **Play** goes straight to the game for either supported update (131072 or 1.2.0).
+If setup reports missing Proton build files, extract the entire updated Windows zip, including `tools/build/proton/`.
+
+To open the **Windows launcher window** on Linux, run `ObeliskChamber-launcher.exe` through Proton without any
+arguments. If WebView2 is missing, the launcher downloads Microsoft's x64 runtime (about 417 MiB), verifies it,
+then extracts it inside your Proton prefix. Allow 1.5 GiB of free space for the first start. You can cancel
+and open the launcher again to retry. Reuse the same prefix to avoid another download.
+The Windows package includes the tools for GameBanana, Trinity and launcher updates. You can use these
+features without installing Windows `curl.exe` or `tar.exe` in your prefix.
+
+On graphical starts, the Windows launcher checks for a tested WebView2 update at most once a week.
+It downloads the runtime from Microsoft in the background. The next start tries the new version
+and keeps the previous one for recovery. If the window fails to load after an update, close it
+and reopen the launcher to return to the working version. Cached launches work offline.
+To stop background checks for both the launcher and WebView2, turn off **Check when the launcher starts**
+in **About**. An explicit runtime override is always managed by you.
+
+For offline setup, point `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` at the Windows path of an extracted
+[Microsoft WebView2 Fixed Version x64 runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/),
+for example `C:\OCWebView2`. That folder should contain `msedgewebview2.exe`. The Linux AppImage above also
+provides a graphical launcher without WebView2.
 
 #### The native Linux version (beta)
 
@@ -62,7 +92,7 @@ or Wine. It is a first version: if you just want to play, take the Proton packag
   `ObeliskChamber-launcher.AppImage`, choose your dump, press **Set up**, then **Play**. If it complains about FUSE, start it with
   `--appimage-extract-and-run`.
 - **Your saves** are not shared with the other install. Close both games, set up the same game update here, then open **Play**, press
-  **Import saves** under **Saves** and choose the other install's `save` folder (1.2.0) or `save-131072` folder (131072). The launcher
+  **Import saves** under **Manage saves** and choose the other install's `save` folder (1.2.0) or `save-131072` folder (131072). The launcher
   keeps a safety copy of what it replaces.
 - **Mods:** file mods, code patches and mods with their own Linux library (`.so`) work. Mods with a Windows DLL, and Trinity Core,
   need the Proton package. Keep the whole mod out of this version's mods folder: Set up, Play and Add to Steam stop while a Windows DLL
@@ -120,7 +150,12 @@ old folder only when the game runs with the new files and you need nothing that 
 
 ### Where the settings are
 
-The launcher's **Settings** page covers resolution, frame rate, upscaling, window mode, sound and controls. Press **F1** in game for
+In the launcher, open **Settings** and pick a category from the left list or the selector at the top of smaller windows.
+Use **Display** for window mode and output resolution, **Graphics** for render scale and upscaling, and **Performance**
+for gameplay speed and the frame rate limit. Choose **Unlimited** to remove the limit. Press **F1** for the selected
+setting's full explanation and **Ctrl+S** to save. Change the run folder separately under **Launcher > Advanced settings**.
+
+Press **F1** in game for
 the overlay, or open **+ > System > Recomp Options**. [docs/SETTINGS_GUIDE.md](SETTINGS_GUIDE.md) lists the settings worth
 changing, what each does and who gains from changing it (slower GPUs, small CPUs, Intel, ultrawide, HDR). Every option is described in
 [runtime/docs/CONFIG.md](../runtime/docs/CONFIG.md).
@@ -145,7 +180,7 @@ sl.interposer.dll   sl.common.dll   sl.dlss.dll   nvngx_dlss.dll
 
 Then choose **DLSS** (or **Automatic**, which picks DLSS when the files and an RTX GPU are there) as the Upscaler in **Settings**, and
 restart the game. `ObeliskChamber.log` says `Streamline ... started` and `DLSS (Streamline)` when it works. The folder can be somewhere else:
-set it under **Settings > Picture > DLSS (Streamline) folder**.
+set it under **Settings > Graphics > Advanced settings > DLSS (Streamline) folder**.
 
 For DLSS frame generation (RTX 40 or newer, with Windows' hardware-accelerated GPU scheduling on) add five more files from the same
 folder: `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll` and `NvLowLatencyVk.dll`.
@@ -170,7 +205,7 @@ amd_fidelityfx_vk.dll                                            FSR 3 frame gen
 Choose **AMD FSR 3 upscaling** as the Upscaler and/or **AMD FSR 3 frame generation** under **Settings > Frame rate**, then restart
 the game. Frame generation adds one generated frame between two real ones; the HUD and text are taken from the real frames, so they
 stay sharp. It works best with VSync off on a 120 Hz or faster display: with VSync on the game renders at most half the refresh
-rate, and on a display slower than twice the game's frame rate generation pauses. **Settings > Picture > FSR 3 (AMD) folder** shows
+rate, and on a display slower than twice the game's frame rate generation pauses. **Settings > Graphics > Advanced settings > FSR 3 (AMD) folder** shows
 whether the files are found, and can point to another folder. If a file is missing, `ObeliskChamber.log` names it and the game carries on with TAAU (or without frame generation).
 
 ### XeSS (any GPU, best on Intel Arc)
@@ -266,7 +301,7 @@ page lists the DLC it found.
 
 #### RomFS mods
 
-RomFS mods go in the `mods\` folder next to the launcher (**Play** > **Open mods folder**), in the layout emulators use:
+RomFS mods go in the `mods\` folder next to the launcher (**Play > Installation details > Open mods folder**), in the layout emulators use:
 `mods\<mod name>\romfs\...`. Files in a mod replace the game's files at the same path. If two mods change the same file, the mod
 whose name sorts first wins (as on Eden), so you can name them `01-...` and `02-...`. Rename a mod to start with `-` or `_` to turn it off.
 

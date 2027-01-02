@@ -8,6 +8,7 @@ mod diag;
 mod diskspace;
 mod dump;
 mod handheld;
+mod http;
 mod ini;
 mod layout;
 mod locale;
@@ -26,6 +27,8 @@ mod setup;
 mod steam;
 mod trinity;
 mod update;
+#[cfg(windows)]
+mod webview2;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -356,6 +359,13 @@ struct Overview {
     exe_gone: bool,
 }
 
+// A window alone isn't enough to confirm a new runtime. Wait for the UI to boot.
+#[tauri::command]
+fn launcher_ready(_app: AppHandle) {
+    #[cfg(windows)]
+    webview2::ready(|| !load_config(&_app).skip_update_check);
+}
+
 #[tauri::command]
 fn get_config(app: AppHandle) -> Result<Config, String> {
     // Pages can send this whole object back to save_config. Never give them defaults on a read error.
@@ -372,6 +382,13 @@ fn save_config(app: AppHandle, mut config: Config) -> Result<(), String> {
     let path = config_path(&app)?;
     let _guard = CONFIG_WRITE.lock().unwrap();
     let disk = read_config(&path).map_err(|e| format!("cannot save launcher settings: {e}"))?;
+    if disk.repo_dir != config.repo_dir || disk.game_dir != config.game_dir {
+        let dir = game_dir_of(&config, &need_repo(&config)?);
+        if !diskspace::writable(&dir) {
+            return Err(format!("Cannot write to the run folder {}", dir.display()));
+        }
+        settings::read(&dir, None)?;
+    }
     if path.is_file() {
         config.pipelines_driver = disk.pipelines_driver;
         config.pipelines_cold_log = disk.pipelines_cold_log;
@@ -502,7 +519,7 @@ async fn import_nup(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path: 
     let res = tauri::async_runtime::spawn_blocking(move || {
         let _lease = lease;
         let mut last = 0u64;
-        nup::extract(
+        let imported = nup::extract(
             &cfg,
             &src,
             &out,
@@ -513,7 +530,10 @@ async fn import_nup(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path: 
                 }
             },
             &|| false,
-        )
+        )?;
+        // A replacement can change ExeFS without changing the saved path or build ID.
+        setup::forget_build_check();
+        Ok::<_, String>(imported)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -556,7 +576,7 @@ fn read_settings(app: AppHandle) -> Result<settings::SettingsDump, String> {
     let version = scan_dump(&cfg, &cfg.dump_dir, &repo).scene_version();
     let dir = game_dir_of(&cfg, &repo);
     let exe = if package_tools().is_some() { dir.join(GAME) } else { setup::exe_path(&repo) };
-    let mut data = settings::read(&dir, version);
+    let mut data = settings::read(&dir, version)?;
     data.native_hooks = settings::native_hooks(&dir, &exe, data.game_version.as_deref());
     Ok(data)
 }
@@ -1462,6 +1482,14 @@ async fn mods_browse_detail(app: AppHandle, source: String, id: String) -> Resul
     tauri::async_runtime::spawn_blocking(move || mod_browse::fetch_mod_detail(&cfg.mods_registry, &source, &id)).await.map_err(|e| e.to_string())?
 }
 
+// reserve_change serializes downloads. Only the worker holding the lease clears this flag.
+static CANCEL_MOD_DOWNLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+fn mods_cancel_download() {
+    CANCEL_MOD_DOWNLOAD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Downloads one file of a mod and looks into it as the installer does ("mods-download" events give the progress); the Mods page then
 /// shows the same install panel as for an archive the player picked.
 #[tauri::command]
@@ -1470,9 +1498,10 @@ async fn mods_download(app: AppHandle, target: String, state: State<'_, Arc<setu
     let lease = reserve_change(&app, || mods_may_change(&app, &state))?;
     let mods_dir = mods_target(&app)?.install_root(&target)?;
     let app2 = app.clone();
+    CANCEL_MOD_DOWNLOAD.store(false, std::sync::atomic::Ordering::Relaxed);
     tauri::async_runtime::spawn_blocking(move || {
         let _lease = lease;
-        mod_browse::download_and_inspect(&mods_dir, &item, &file, |p| {
+        mod_browse::download_and_inspect(&mods_dir, &item, &file, &CANCEL_MOD_DOWNLOAD, |p| {
             let _ = app2.emit("mods-download", p);
         })
     })
@@ -1689,6 +1718,12 @@ fn main() {
         std::process::exit(prepare::play(&args));
     }
     wait_for_previous(&args);
+    // The GUI is the only entry point that needs WebView2. Provision it
+    // before Tauri or any worker threads can start creating windows.
+    #[cfg(windows)]
+    if !webview2::prepare() {
+        std::process::exit(1);
+    }
     tauri::Builder::default()
         // One launcher at a time: a second start brings this window forward and ends. Two windows would edit the same ini, saves and
         // mods folder, and each would take the other's mod installs in progress for leftovers (mod_install.rs clean_stale). First
@@ -1704,6 +1739,24 @@ fn main() {
         // After the single-instance plugin, so only the one launcher that runs does this: an update that never ended is undone
         // (update::cleanup). When that fails, Play and Set up refuse with its message (unfinished_update) and About shows it.
         .setup(|app| {
+            // Work areas and the decorated frame are in physical pixels, even on a scaled desktop.
+            if let Some(w) = app.get_webview_window("main") {
+                if let (Ok(Some(monitor)), Ok(outer), Ok(inner)) = (w.current_monitor(), w.outer_size(), w.inner_size()) {
+                    let area = monitor.work_area();
+                    if outer.width > area.size.width || outer.height > area.size.height {
+                        let width = outer.width.min(area.size.width);
+                        let height = outer.height.min(area.size.height);
+                        let _ = w.set_size(tauri::PhysicalSize::new(
+                            width.saturating_sub(outer.width.saturating_sub(inner.width)),
+                            height.saturating_sub(outer.height.saturating_sub(inner.height)),
+                        ));
+                        let _ = w.set_position(tauri::PhysicalPosition::new(
+                            area.position.x + ((area.size.width - width) / 2) as i32,
+                            area.position.y + ((area.size.height - height) / 2) as i32,
+                        ));
+                    }
+                }
+            }
             if package_tools().is_some() {
                 // a Rebuild whose Set up was ended by closing the launcher: the old build record goes back (setup::settle_rebuild)
                 let cfg = load_config(app.handle());
@@ -1734,6 +1787,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            launcher_ready,
             get_config,
             make_bug_report,
             rebuild_game_code,
@@ -1788,6 +1842,7 @@ fn main() {
             mods_browse,
             mods_browse_detail,
             mods_download,
+            mods_cancel_download,
             mods_open_page,
             open_setup_log,
             check_update,

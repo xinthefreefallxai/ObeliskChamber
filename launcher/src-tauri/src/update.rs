@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Updates of the release package from inside the launcher: asks GitHub for the latest release, downloads its package for this
-//! platform (the -win64.zip, or the -linux-x64.tar.gz) with curl (Windows' own curl.exe), checks it against the SHA-256 digest
-//! GitHub lists for the asset, unpacks it with tar (Windows' own tar.exe) and moves the new files over the install folder. Everything the old package had is moved to update/old first and moved back if any step fails.
+//! platform, checks it against the SHA-256 digest GitHub lists for the asset, unpacks it and moves the new files over the
+//! install folder. Everything the old package had is moved to update/old first and moved back if any step fails.
 //! The player's files (ObeliskChamber.exe, ObeliskChamber.ini, controls.ini, save/, shader_cache/, build/, logs) are not in the zip and stay as they are.
 //! Afterwards the new package's `fefw_build.py --check` says whether ObeliskChamber.exe has to be built again (Set up).
 
+use crate::http::Get;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
@@ -31,7 +32,6 @@ const PACKAGE: (&str, &str, [&str; 4]) = ("-win64.zip", "Windows", ["ObeliskCham
 const PACKAGE: (&str, &str, [&str; 4]) =
     ("-linux-x64.tar.gz", "Linux", ["ObeliskChamber-launcher.AppImage", "fefw_rt.dll", "tools/build/fefw_build.py", "tools/python/bin/python3"]);
 const AGENT: &str = "fefw-launcher";
-const CURL: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
 const TAR: &str = if cfg!(windows) { "tar.exe" } else { "tar" };
 /// The launcher's working folder inside the install folder: downloads, the unpacked package, the previous version's files.
 const WORK: &str = "update";
@@ -98,22 +98,13 @@ pub(crate) fn system_tool(name: &str) -> PathBuf {
     if p.is_file() { p } else { PathBuf::from(name) }
 }
 
-pub(crate) fn curl() -> Command {
-    let mut c = Command::new(system_tool(CURL));
-    c.args(["--fail", "--location", "--silent", "--show-error", "--user-agent", AGENT]);
-    crate::setup::quiet(&mut c);
-    c
-}
-
 /// The latest published release of REPO and its package for this platform. A release without one (Linux, while only the Windows
 /// zip is published) comes back with an empty asset: it can be shown, not installed.
 pub fn latest() -> Result<Release, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let out = curl()
-        .args(["--retry", "2", "--retry-all-errors", "--max-time", "30", "--header", "Accept: application/vnd.github+json", &url])
-        .stdin(Stdio::null())
+    let out = Get::github(&url)
         .output()
-        .map_err(|e| format!("cannot run {CURL}: {e}"))?;
+        .map_err(|e| format!("Cannot start release check: {e}"))?;
     if !out.status.success() {
         return Err(format!("Could not reach GitHub: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -267,15 +258,12 @@ impl Run<'_> {
         let part = work.join(format!("{}.part", rel.asset_name));
         let _ = fs::remove_file(&zip);
         let _ = fs::remove_file(&part);
-        let mut child = curl()
-            .args(["--retry", "3", "--speed-limit", "1024", "--speed-time", "60", "--output"])  // a stalled connection fails after a minute instead of hanging
-            .arg(&part)
-            .arg(&rel.asset_url)
-            .stdin(Stdio::null())
+        let mut child = Get { retries: 3, stall: 60, ..Default::default() }
+            .command(AGENT, &rel.asset_url, Some(&part))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("cannot run {CURL}: {e}"))?;
+            .map_err(|e| format!("Cannot start update download: {e}"))?;
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
         let status = loop {
             if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
@@ -316,15 +304,7 @@ impl Run<'_> {
             fs::remove_dir_all(stage).map_err(|e| format!("cannot clear {}: {e}", stage.display()))?;
         }
         fs::create_dir_all(stage).map_err(|e| format!("cannot create {}: {e}", stage.display()))?;
-        let mut c = Command::new(system_tool(TAR));
-        // -m: do not restore the file times. The files only need to be there; a zip with a time the file system cannot hold
-        // ("Can't restore time: Invalid argument", seen on some Windows setups) must not fail the whole update.
-        c.arg("-xmf").arg(zip).arg("-C").arg(stage);
-        crate::setup::quiet(&mut c);
-        let out = c.stdin(Stdio::null()).output().map_err(|e| format!("cannot run {TAR}: {e}"))?;
-        if !out.status.success() && !only_time_errors(&String::from_utf8_lossy(&out.stderr)) {
-            return Err(format!("Unpacking failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
+        unpack_release(zip, stage)?;
         let dirs: Vec<PathBuf> = fs::read_dir(stage).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         let top = match dirs.as_slice() {
             [one] => one.clone(),
@@ -338,6 +318,46 @@ impl Run<'_> {
         }
         Ok(top)
     }
+}
+
+fn unpack_release(archive: &Path, stage: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    if crate::webview2::wine() {
+        return unpack_zip(archive, stage).map_err(|e| format!("Unpacking failed: {e}"));
+    }
+    let mut c = Command::new(system_tool(TAR));
+    // -m: ignore timestamps unsupported by the destination filesystem.
+    c.arg("-xmf").arg(archive).arg("-C").arg(stage);
+    crate::setup::quiet(&mut c);
+    let out = c.stdin(Stdio::null()).output().map_err(|e| format!("cannot run {TAR}: {e}"))?;
+    if !out.status.success() && !only_time_errors(&String::from_utf8_lossy(&out.stderr)) {
+        return Err(format!("Unpacking failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+// The verified Windows release contains only files and directories. Proton
+// doesn't supply tar.exe. Write into the new, empty staging directory only.
+#[cfg(any(windows, test))]
+fn unpack_zip(path: &Path, stage: &Path) -> zip::result::ZipResult<()> {
+    let mut archive = zip::ZipArchive::new(fs::File::open(path)?)?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let name = entry.name().replace('\\', "/");
+        let relative = Path::new(&name);
+        if entry.is_symlink() || name.contains(':') || name.is_empty()
+            || relative.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            return Err(zip::result::ZipError::InvalidArchive("Invalid release path".into()));
+        }
+        let dest = stage.join(relative);
+        if entry.is_dir() {
+            fs::create_dir_all(dest)?;
+        } else {
+            fs::create_dir_all(dest.parent().unwrap())?;
+            std::io::copy(&mut entry, &mut fs::File::create_new(dest)?)?;
+        }
+    }
+    Ok(())
 }
 
 /// True when every line tar printed is a failure to set a file time (the contents were written). The package check after
@@ -615,6 +635,49 @@ pub fn cleanup(install: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proton_zip_extracts_package_files_and_rejects_invalid_names() {
+        use std::io::Write;
+        let root = tmp("zip");
+        let package = root.join("package.zip");
+        let stage = root.join("stage");
+        for name in ["pkg/tools/example.txt", "../outside", "pkg/..\\../outside", "C:/outside"] {
+            let mut z = zip::ZipWriter::new(fs::File::create(&package).unwrap());
+            z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(b"hello").unwrap();
+            z.finish().unwrap();
+            let result = unpack_zip(&package, &stage);
+            if name == "pkg/tools/example.txt" {
+                result.unwrap();
+                assert_eq!(get(stage.join(name)), "hello");
+            } else {
+                assert!(result.is_err(), "{name}");
+            }
+        }
+        assert!(!root.join("outside").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "run the test exe next to the packaged launcher under Proton with network access"]
+    fn proton_online_services() {
+        assert!(crate::webview2::wine() && crate::package_tools().is_some());
+        let root = tmp("online");
+        let page = crate::mod_browse::browse_mods("", "gamebanana", "likes", "", 1);
+        assert!(!page.items.is_empty(), "{:?}", page.gamebanana_error);
+        crate::mod_browse::fetch_mod_detail("", "gamebanana", &page.items[0].id).unwrap();
+        let trinity = crate::trinity::latest().unwrap();
+        crate::trinity::install_release(&trinity, &root.join("mods"), &root.join("work")).unwrap();
+        let shared = Shared::default();
+        let run = Run { shared: &shared, install: root.clone(), game_dir: root.clone(), emit: &|_| {} };
+        let rel = latest().unwrap();
+        let archive = run.download(&rel, &root).unwrap();
+        let top = run.unpack(&archive, &root.join("stage")).unwrap();
+        assert!(top.join("recomplauncher.json").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn another_launcher_leaves_a_live_update_alone() {
