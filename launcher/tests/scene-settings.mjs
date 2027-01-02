@@ -238,6 +238,14 @@ test('a verified hook problem explains Game in both languages', async () => {
   }
 });
 
+test('RecompLauncher declares direct play through the headless launcher for both platforms', () => {
+  const { start, prepare } = JSON.parse(readFileSync(new URL('../../recomplauncher.json', import.meta.url), 'utf8'));
+  assert.equal(start.opens, 'game');
+  assert.deepEqual(start.args, ['--play']);
+  assert.deepEqual(start.program, ['ObeliskChamber-launcher.exe', 'ObeliskChamber-launcher.AppImage']);
+  assert.deepEqual(prepare.args, ['--prepare', '--game={input:game}']);
+});
+
 test('RecompLauncher describes the same water reflections as the settings page', () => {
   const config = JSON.parse(readFileSync(new URL('../../recomplauncher.json', import.meta.url), 'utf8'));
   assert.equal(config.settings.find(s => s.id === 'reflections').help, en.strings['settings.reflections.hint']);
