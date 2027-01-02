@@ -41,6 +41,7 @@
 #include "nxrt/gauge.h"
 #include "nxrt/host_device.h"
 #include "nxrt/log.h"
+#include "nxrt/mod_notice.h"
 #include "nxrt/services_api.h"
 #include "services_internal.h"
 
@@ -205,19 +206,33 @@ bool save_exists(const std::string& key) {
     return stdfs::exists(meta_of(key), ec) && stdfs::is_directory(root_of(key), ec);
 }
 
+void save_folder_unusable(const std::string& key) {
+    const auto path = root_of(key).u8string();
+    const std::string hint = "Cannot use save folder " + std::string(path.begin(), path.end()) +
+                             ". Check free disk space and write permissions for [fs] save_dir.";
+    NXLOG_E("fs", "%s", hint.c_str());
+    crash_set_hint(hint.c_str());
+}
+
 uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t owner) {
     const std::string key = save_key(a);
     if (save_exists(key)) return fs::rc::kPathAlreadyExists;
     std::error_code ec;
     stdfs::create_directories(root_of(key), ec);
-    if (ec) return fs::rc::kGenericFailure;
+    if (ec) {
+        save_folder_unusable(key);
+        return fs::rc::kGenericFailure;
+    }
     SaveMeta m;
     m.size = size;
     m.journal = journal;
     m.owner = owner ? owner : profile().save_data_owner_id;
     m.attr_hex = hex_of(a.raw, 0x40);
     // Without its .meta the save does not exist (save_exists): the game is told it failed, not that it was made (outside review, Dec 2026)
-    if (!write_meta(key, m)) return fs::rc::kGenericFailure;
+    if (!write_meta(key, m)) {
+        save_folder_unusable(key);
+        return fs::rc::kGenericFailure;
+    }
     std::lock_guard<std::mutex> lk(st().mu);
     st().ids[save_id_of(key)] = key;
     NXLOG_I("fs", "save data created: %s (%lld bytes, journal %lld)", key.c_str(), static_cast<long long>(size), static_cast<long long>(journal));
@@ -231,7 +246,10 @@ std::shared_ptr<Volume> open_save_volume(const std::string& key, bool read_only)
         if (auto v = it->second.lock()) return v;
     const SaveMeta m = read_meta(key);
     auto v = std::make_shared<Volume>(root_of(key).string(), true, read_only, static_cast<uint64_t>(m.size));
-    if (!v->ok()) return nullptr;
+    if (!v->ok()) {
+        save_folder_unusable(key);
+        return nullptr;
+    }
     if (!read_only) st().saves[key] = v;
     st().ids[save_id_of(key)] = key;
     return v;
@@ -442,10 +460,11 @@ std::shared_ptr<Service> make_filesystem(std::shared_ptr<Volume> v, std::string 
             return 0;
         });
         s.add_cmd(10, "Commit", [v, sr](Request&, Response&) -> uint32_t {
-            const uint32_t rc = v->commit();
-            if (!sr.empty()) {
-                if (const auto hook = g_save_commit_hook.load())
-                    if (!hook(sr, rc == 0) && !rc) return fs::rc::kGenericFailure;
+            const auto hook = sr.empty() ? nullptr : g_save_commit_hook.load();
+            const uint32_t rc = v->commit(hook != nullptr);
+            if (hook && !hook(sr, rc == 0) && !rc) {
+                modnotice::post(modnotice::kHostOwner, modnotice::kLevelError, "Could not finish saving the selected slot. Check the save folder and try again.");
+                return fs::rc::kGenericFailure;
             }
             return rc;
         });

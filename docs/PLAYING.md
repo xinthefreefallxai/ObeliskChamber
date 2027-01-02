@@ -45,6 +45,10 @@ not copied: a mod made for one version may not work on the other. The save backu
 (`save-backups\` and `save-backups-131072\`). Coming from 0.4.x, whose `save\` and `mods\` held 131072's files, the launcher
 moves them to the `-131072` folders once. Don't go back to a 0.4.x release after that: it would read 1.2.0's saves.
 
+If the first copy fails, the game stops so it can retry on the next launch. Leave the original saves in place.
+If you see a save error during play, check free space and write access, pause any sync tool holding the files, and
+save again. If the game says a save is still pending, close it and restart after resolving the problem.
+
 ### Linux and Steam Deck
 
 Download `ObeliskChamber-<version>-linux-x64.tar.gz` instead, extract it and run `ObeliskChamber-launcher.AppImage`; the steps are the same. The

@@ -815,8 +815,15 @@ constexpr const char* kTestSuffix = "-1.2.0";               // PR 414's name for
 bool has_save_files(const std::string& d) {
     namespace fsys = std::filesystem;
     std::error_code e;
-    for (fsys::recursive_directory_iterator it(utf8_path(d), e), end; !e && it != end; it.increment(e))
+    fsys::recursive_directory_iterator it(utf8_path(d), e), end;
+    if (e == std::errc::no_such_file_or_directory) return false;
+    while (!e && it != end) {
         if (it->is_regular_file(e)) return true;
+        if (!e) it.increment(e);
+    }
+    // An inaccessible save is not an empty save. Starting the game here
+    // could populate the destination and prevent migration on the next run.
+    if (e) die("Cannot check save folder %s (%s). Check access and start the game again.", d.c_str(), e.message().c_str());
     return false;
 }
 
@@ -914,17 +921,23 @@ void version_saves(const MainBuild& b) {
     }
     const fsys::path tmp = utf8_path(mine + ".copying");
     fsys::remove_all(tmp, ec);
-    ec.clear();
-    fsys::copy(utf8_path(old), tmp, fsys::copy_options::recursive, ec);
+    if (!ec) fsys::copy(utf8_path(old), tmp, fsys::copy_options::recursive, ec);
     if (!ec) {
         remove_empty_tree(mine);   // no files in it (has_save_files above); one that still holds a file makes the rename fail
-        fsys::rename(tmp, utf8_path(mine), ec);
+        for (int attempt = 0; attempt <= 20; ++attempt) {
+            if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            fsys::rename(tmp, utf8_path(mine), ec);
+            if (ec != std::errc::permission_denied && ec != std::errc::device_or_resource_busy) break;
+        }
     }
     if (ec) {
-        NXLOG_E("boot", "update %s: copying the update 131072 saves from %s to %s failed (%s): this start uses %s as it is", b.version,
-                old.c_str(), mine.c_str(), ec.message().c_str(), mine.c_str());
+        const std::string message = "Could not copy update 131072 saves to " + mine + " (" + ec.message() +
+                                    "). Your originals are in " + old + ". Check free space and file access, then restart to retry.";
         fsys::remove_all(tmp, ec);
-        return;
+#ifdef _WIN32
+        std::ofstream("ObeliskChamber_fatal.txt") << message << '\n';
+#endif
+        die("%s", message.c_str());
     }
     size_t n = 0;
     for (fsys::recursive_directory_iterator it(utf8_path(mine), ec), end; !ec && it != end; it.increment(ec)) n += it->is_regular_file(ec) ? 1 : 0;

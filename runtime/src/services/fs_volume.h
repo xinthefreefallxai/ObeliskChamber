@@ -74,7 +74,9 @@ public:
     uint32_t open_file(const std::string& path, uint32_t mode, std::shared_ptr<VFile>* out);
     uint32_t list_dir(const std::string& path, std::vector<DirItem>* out);   // sorted by name
     uint32_t file_times(const std::string& path, FileTimes* out);
-    uint32_t commit();                                  // journalled volumes; a no-op for direct ones
+    // A slot publisher needs the definitive result before it releases its target.
+    // Other saves can retry a blocked marker rename at unmount if nothing changed.
+    uint32_t commit(bool publish_slot = false);
     // Journalled volumes: hands the uncommitted changes below folder `from` ("/001": files written, files and folders deleted) to folder
     // `to` ("/002"), so the next commit applies them there; `from` is left as it was at the last commit. Pending changes below `to` are
     // dropped first. For a save path hook that moves the game's save to another folder of the save data while the game is writing it
@@ -97,6 +99,7 @@ public:
     void after_copy_for_tests(std::function<void(const std::string&)> hook);   // after the copy, before its result is handled
 
 private:
+    uint32_t commit_impl(bool publish_slot, bool closing);
     struct Impl;
     std::unique_ptr<Impl> p_;
     uint64_t capacity_;
