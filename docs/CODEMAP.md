@@ -18,8 +18,10 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## game-build/release
 
-- `fefw_build.py` (4144) First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
+- `fefw_build.py` (4201) First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
 - `object_cache_test.py` (200) Ported from fefw-recomp #208 (metrist38).
+- `proton_http.py` (76) HTTPS downloads for the Windows launcher in a Proton prefix without curl.exe.
+- `provision_webview2.py` (119) Provision or refresh the Proton GUI runtime.
 
 ## game-build/release/tests
 
@@ -28,7 +30,10 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `renderer_stub_test.cpp` (50) Link the real release stub to a stand-in for the runtime, without any game files.
 - `test_dump_versions.py` (366) Tests of Set up's handling of more than one supported version (fefw_build.py): the dump check of a complete dump and of a patch dump (the update's main and main.npdm, the other ...
 - `test_exefs_patches.py` (2127) Tests of Set up's exefs patch handling (fefw_build.py) on a synthetic NSO: patches inside a segment, code caves in the padding after text, mods left out instead of failing Set u...
+- `test_proton.py` (69) Windows setup under Wine. These command and cache tests require no dump or Zig.
+- `test_proton_http.py` (55) Tests for the bundled Proton downloader, with no network or Wine required.
 - `test_setup_finishes.py` (119) Tests of what keeps Set up from failing for reasons that look like something else (fefw_build.py): a PC that slept during the lift, compilers that have not taken their memory ye...
+- `test_webview2.py` (67) Proton bootstrap tests. No network, WebView2 installation or game dump required.
 - `zig_cache_test.py` (123) Zig's kept libraries (build/zig-cache): when a build may use an earlier build's, and the link's second try when one of them is damaged.
 
 ## game-build/scripts
@@ -40,7 +45,9 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `build_shader_tools_linux.sh` (39)
 - `check_renderer_hooks.py` (216) Verify the source build's renderer callouts in the final lifted functions and write their linked inventory.
 - `make-release-linux.sh` (248)
-- `make-release.ps1` (274) Packs the player zip: no game code or data in it.
+- `make-release.ps1` (278) Packs the player zip: no game code or data in it.
+- `prepare_proton.py` (56) Stage Zig's Windows runtime for Windows packages used through Wine/Proton.
+- `sign-webview2.ps1` (52) Requires -Version 7.2 Run under the Windows account that owns the release key.
 - `stage_native_player.sh` (67)
 - `stage_release_linux.sh` (39)
 
@@ -58,8 +65,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `experimental.js` (34) Experimental features: the off-by-default switches of runtime/docs/experimental.json, imported at build time, so the launcher's Settings > Experimental tab, the Play page's chip...
 - `gameart.js` (349) The launcher drawn with the game's own menu art, read from the player's own game files when the launcher starts (Settings, Launcher, "Use the game's assets").
 - `i18n.js` (103)
-- `main.js` (174)
-- `menu.js` (396) Game-menu behaviour for the launcher: a cursor that follows the focus, the arrow keys and a controller to move it, confirm and back, tabs on Q / E (L / R on a pad), the help box...
+- `main.js` (194)
+- `menu.js` (464) Game-menu behaviour for the launcher: a cursor that follows the focus, the arrow keys and a controller to move it, confirm and back, tabs on Q / E (L / R on a pad), the help box...
 - `rusttext.js` (243)
 - `target.js` (2) Set by make-release-linux.sh --native together with Cargo's native-linux feature.
 - `update.js` (29)
@@ -76,43 +83,50 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `diskspace.rs` (72) Free disk space and whether a folder can be written, for the Setup and Play pages' warnings: Set up needs about 30 GB free the first time (README), and a launcher unpacked into ...
 - `dump.rs` (565) Checks the player's own decrypted dump. Read-only: nothing here writes to the dump.
 - `handheld.rs` (73) Whether this PC is a gaming handheld, so a first Set up can pick the Handheld graphics preset (settings.rs).
+- `http.rs` (84) HTTPS requests for the mod browser, Trinity and launcher releases.
 - `ini.rs` (290) A careful line editor for the runtime's ini files (ObeliskChamber.ini, controls.ini).
 - `layout.rs` (241) Each supported update of the game keeps its own saves, save backups and mods: the newest update (1.2.0) uses the plain folders (`save`, `save-backups`, `mods`), an older one the...
 - `locale.rs` (112) Language packs: plain data files next to the launcher, `<launcher folder>/locales/<code>.json`.
-- `main.rs` (1983) Launcher for the fefw recomp (ObeliskChamber.exe).
-- `mod_browse.rs` (872) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
+- `main.rs` (2038) Launcher for the fefw recomp (ObeliskChamber.exe).
+- `mod_browse.rs` (856) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
 - `mod_install.rs` (2039) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
 - `mods.rs` (1460) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
 - `native.rs` (180) The native Linux tar is portable. Its config and build belong to this install, even if the player already has the Proton launcher configured.
 - `nup.rs` (585) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
 - `pipelines.rs` (404) The pipeline build before play (S1). `ObeliskChamber.exe --build-pipelines` builds every pipeline the player's own earlier sessions recorded (pipeline_keys.bin in the run folder...
-- `play.rs` (524) Starts ObeliskChamber.exe in the run folder, watches it, and reports how it ended.
-- `preflight.rs` (337) What Set up looks at or holds while it runs: the PC stays awake, and before the long build the player is warned about what would only show after it (no Vulkan 1.3 graphics card,...
+- `play.rs` (537) Starts ObeliskChamber.exe in the run folder, watches it, and reports how it ended.
+- `preflight.rs` (341) What Set up looks at or holds while it runs: the PC stays awake, and before the long build the player is warned about what would only show after it (no Vulkan 1.3 graphics card,...
 - `prepare.rs` (429) `ObeliskChamber-launcher.exe --prepare --game <dump folder or .nup>`: Set up without a window, for RecompLauncher (recomplauncher.json at the top of the release;
 - `saves.rs` (1271) Save backups: copies of the game's save folder in `save-backups/` of the run folder, made by the launcher before Play when something changed (the first Play, a new launcher vers...
-- `settings.rs` (592) Reads and edits the runtime's ini files in the run folder: ObeliskChamber.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the play-mode file the game writes on its fir...
+- `settings.rs` (604) Reads and edits the runtime's ini files in the run folder: ObeliskChamber.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the play-mode file the game writes on its fir...
 - `setup.rs` (2201) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
-- `steam.rs` (587) Linux: adds ObeliskChamber.exe to Steam as a non-Steam game (userdata/<account>/config/shortcuts.vdf), so it can be started from Steam and from the Steam Deck's Game Mode.
-- `trinity.rs` (781) Trinity Core (XiØN's shared plugin layer, github.com/XiONDiGiTaL/Trinity) as a bundled code mod with updates.
-- `update.rs` (786) Updates of the release package from inside the launcher: asks GitHub for the latest release, downloads its package for this platform (the -win64.zip, or the -linux-x64.tar.gz) w...
+- `steam.rs` (611) Linux: adds ObeliskChamber.exe to Steam as a non-Steam game (userdata/<account>/config/shortcuts.vdf), so it can be started from Steam and from the Steam Deck's Game Mode.
+- `trinity.rs` (776) Trinity Core (XiØN's shared plugin layer, github.com/XiONDiGiTaL/Trinity) as a bundled code mod with updates.
+- `update.rs` (849) Updates of the release package from inside the launcher: asks GitHub for the latest release, downloads its package for this platform, checks it against the SHA-256 digest GitHub...
+- `webview2.rs` (293) The Windows GUI needs WebView2 before Tauri can show its first window.
+
+## launcher/src-tauri/src/webview2
+
+- `feed.rs` (104) The same signed release record ships in the exe and on the project branch.
+- `state.rs` (163)
 
 ## launcher/src/locales
 
-- `en.js` (866) English: the source text. Every key here is the fallback for the other packs.
-- `zh.js` (864) 简体中文。键与 en.js 一一对应；缺的键回退英文，不会显示原始 key。
+- `en.js` (934) English: the source text. Every key here is the fallback for the other packs.
+- `zh.js` (932) 简体中文。键与 en.js 一一对应；缺的键回退英文，不会显示原始 key。
 
 ## launcher/src/pages
 
 - `about.js` (163)
-- `mods.js` (897)
-- `play.js` (305)
-- `settings.js` (753)
-- `setup.js` (317)
+- `mods.js` (1044)
+- `play.js` (327)
+- `settings.js` (803)
+- `setup.js` (345)
 - `trinity.js` (96) The launcher's Trinity page (ours; see ../trinity/README.md).
 
 ## launcher/src/trinity
 
-- `trinity-ui.js` (227) The launcher's Trinity page (ObeliskChamber's own, from XiØN's Trinity launcher surface, github.com/XiONDiGiTaL/Trinity, MIT: see LICENSE in this folder).
+- `trinity-ui.js` (243) The launcher's Trinity page (ObeliskChamber's own, from XiØN's Trinity launcher surface, github.com/XiONDiGiTaL/Trinity, MIT: see LICENSE in this folder).
 
 ## launcher/tests
 
@@ -182,7 +196,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `cpu_limit.h` (19) "Potato mode" for performance tests (M5, Road to 0.4.0): [sched] cpu_limit = N holds the whole process to N physical cores, so a fast PC runs the game the way a small one would.
 - `diag.h` (181) Diagnostics: crash report ("HOST EXCEPTION"), thread registry, recent-file ring, freeze watchdog.
 - `dispatch.h` (71) Indirect-call dispatch: guest address -> lifted function (hash table), and HLE thunks (placeholder guest addresses for host functions: imports, run-time handed-out function poin...
-- `driver_env.h` (20) Linux: the variables a graphics driver reads from the environment.
+- `driver_env.h` (21) Linux: the variables a graphics driver reads from the environment.
 - `eh.h` (160) C++ exception support for lifted code: the unwinder (the runtime IS _Unwind_RaiseException / _Unwind_Resume), Itanium-ABI typeinfo matching (__do_catch semantics) and the catch ...
 - `entry_patch.h` (23) Jumps from lifted functions to their replacements (mod_swap.h): the first 5 bytes of each function are overwritten with a jump, once, before any guest thread runs, so no call pa...
 - `experimental.h` (54) Experimental features: off-by-default switches offered to players in the launcher's Settings > Experimental tab and the F1 menu's Experimental tab.
@@ -248,7 +262,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `runlog.h` (59) Run record for tests (docs/TESTING.md): one JSON-lines file per run that says what the run was, what the game and the runtime did, and how the run ended, so a test tool reads on...
 - `runtime.h` (32) One-call bring-up of the runtime skeleton: config, log, symbols, crash handler, memory map, SVC table, watchdog, memory guard.
 - `scene.h` (79) The graphics shell's test scene and the frame loop that drives it (S4b).
-- `services.h` (178) Horizon system services at IPC level (S3c): what the recompiled SDK's own service client code (nn::fs, nn::oe, nn::account, nn::time, nn::hid, nn::audio, nn::vi, ...) gets back ...
+- `services.h` (181) Horizon system services at IPC level (S3c): what the recompiled SDK's own service client code (nn::fs, nn::oe, nn::account, nn::time, nn::hid, nn::audio, nn::vi, ...) gets back ...
 - `services_api.h` (109) Cross-service and host-facing entry points of the service library (S3c): what one service asks of another, and what the PC layers (window focus, settings UI) call to change cons...
 - `svc.h` (62) SVC dispatch table. Calling convention of every handler (Switchbrew "SVC" page, AArch64 column): inputs in x0..x7, the result code in w0 (x0 upper half zero) and further outputs...
 - `symbols.h` (37) Host-code symbolisation from the MSVC-format linker map (link.exe /MAP) that sits next to the exe.
@@ -752,11 +766,11 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `audio_wav.cpp` (302) 16-bit PCM WAV writer (WavWriter) and the tee sink behind [audio] wav_dump (include/nxrt/audio_sink.h).
 - `audio_xaudio2.cpp` (658) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
 - `common.cpp` (748) Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
-- `fs.cpp` (1287) fsp-srv (S3c): the file system service of the application.
+- `fs.cpp` (1289) fsp-srv (S3c): the file system service of the application.
 - `fs_romfs.cpp` (1366) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
 - `fs_romfs.h` (121) A RomFS image synthesised from a host folder: the byte-addressed storage nn::fs::MountRom reads (fsp-srv OpenDataStorageByCurrentProcess returns it as an IStorage;
-- `fs_volume.cpp` (1162) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
-- `fs_volume.h` (113) Host-folder file systems for fsp-srv (S3c): the volume behind an IFileSystem.
+- `fs_volume.cpp` (1216) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
+- `fs_volume.h` (114) Host-folder file systems for fsp-srv (S3c): the volume behind an IFileSystem.
 - `hid.cpp` (1422) hid service (IHidServer, S3c): the applet resource, the shared memory the SDK reads controller state from, the sampling that fills it from nxrt::hid::input_source(), and the com...
 - `hid_shm.h` (169) HID shared memory (S3c): the 0x40000-byte block the guest reads controller state from, and the sampling hooks of the hid service.
 - `input_source.cpp` (46) The input source the hid service reads (include/nxrt/input_source.h), and the vibration sink the hid service forwards to.
@@ -1273,7 +1287,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `run_suite.ps1` (20) Runs tools/test/testrun.py with the repository's Python (tools\.venv when it exists, else py -3 / python), passing every argument on.
 - `test_testlib.py` (608) Unit tests of the test runner's own pieces that need no game: the A/B statistics and the route and reference screenshot checks.
-- `testrun.py` (731) One command for the game's test suites, A/B runs and the overnight queue (docs/TESTING.md).
+- `testrun.py` (736) One command for the game's test suites, A/B runs and the overnight queue (docs/TESTING.md).
 
 ## tools/test/routes
 

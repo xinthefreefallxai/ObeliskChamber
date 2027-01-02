@@ -19,7 +19,7 @@ the game.
 
 ### Smooth and sharp
 - **[3D Renderer](docs/SETTINGS_GUIDE.md#3d-renderer-and-glow)** defaults to **Game**. **Tessera** is our experimental 3D renderer for updates 131072 and 1.2.0.
-  Choose it under **Picture** in the launcher or **Graphics** in the game and restart. **F1 > Graphics > Live render state** shows which renderer drew the scene.
+  Choose it under **Graphics** in the launcher or in the game and restart. **F1 > Graphics > Live render state** shows which renderer drew the scene.
   If the picture goes black or play becomes unstable, choose **Game** in the launcher and restart.
 - **60 or 120 fps**, at any resolution and render scale, with dynamic resolution if you want it.
 - **DLSS, FSR 3 and XeSS** upscaling, and **DLSS or FSR 3 frame generation**.

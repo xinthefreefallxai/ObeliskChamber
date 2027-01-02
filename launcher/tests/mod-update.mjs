@@ -32,7 +32,7 @@ test('launcher refusals and unfinished builds have translatable messages', async
   const template = JSON.parse(readFileSync(new URL('../locales/template.json', import.meta.url))).strings;
   const { en } = await import('../src/locales/en.js');
   const { zh } = await import('../src/locales/zh.js');
-  for (const key of Object.keys(en.strings).filter(k => /^(mods|play|setup|saves|common)\./.test(k))) {
+  for (const key of Object.keys(en.strings).filter(k => /^(mods|play|setup|saves|common|trinity|trinityPage)\./.test(k))) {
     assert.ok(key in template && key in zh.strings, key);
   }
 });
@@ -108,15 +108,32 @@ test('the chooser keeps a matching folder but leaves a missing or ambiguous repl
   }
 });
 
-test('only a single replacement file goes directly to the install preview', async () => {
-  const { html, downloads } = await update([variant]);
+test('when the original file disappears even a lone replacement requires a choice', async () => {
+  for (const files of [[variant], [older], []]) {
+    const { html, downloads } = await update(files);
+    assert.deepEqual(downloads, []);
+    assert.match(html, /mods.updateUnknown/);
+    assert.match(html, files.length ? /data-file=/ : /mods.noFiles/);
+  }
+  const { html, downloads } = await update([variant], true);
   assert.deepEqual(downloads, [variant.id]);
+  assert.match(html, /Renamed · source.zip/);
   assert.match(html, /value="01-Example"/);
   assert.match(html, /id="install-go"/);
 });
 
+test('the chooser labels the installed archive and explains files the launcher cannot open', async () => {
+  const { html, downloads } = await update([installed, { ...variant, name: 'manual.rar' }, { ...variant, id: '4', size_bytes: 5 * 1024 ** 3 }]);
+  assert.deepEqual(downloads, []);
+  assert.match(html, /mods.installedFile/);
+  assert.match(html, /mods.manualFile/);
+  assert.match(html, /mods.tooLarge/);
+  assert.match(html, /mods.sizeUnknown/);
+  assert.doesNotMatch(html, /data-file="(2|4)"/);
+});
+
 test('no newer file keeps the installed list open', async () => {
-  for (const files of [[], [installed], [installed, older]]) {
+  for (const files of [[installed], [installed, older]]) {
     const { html, downloads } = await update(files);
     assert.deepEqual(downloads, []);
     assert.doesNotMatch(html, /data-file=|id="install-go"/);
@@ -270,4 +287,95 @@ test('partial install keeps the folder and translates its reason', () => {
   } finally {
     delete globalThis.translateError;
   }
+});
+
+test('Browse stays offline until enabled and late responses cannot repaint the next page', async () => {
+  const calls = [];
+  let enable, browse, leave, resolvePage;
+  const page = new Promise(resolve => { resolvePage = resolve; });
+  globalThis.command = async (name, args) => {
+    calls.push(name);
+    if (name === 'get_config') return { mods_browse: false, game_dir: 'keep' };
+    if (name === 'mods_list') return { mods: [], clashes: [] };
+    if (name === 'save_config') assert.deepEqual(args.config, { mods_browse: true, game_dir: 'keep' });
+    if (name === 'mods_browse') return page;
+    return {};
+  };
+  const el = {
+    querySelector: selector => selector === '#enable-browse' ? { addEventListener(_, fn) { enable = fn; } } : null,
+    querySelectorAll: selector => selector === '[data-tab]' ? [{ dataset: { tab: '1' }, addEventListener(_, fn) { browse = fn; } }] : [],
+  };
+  await render(el, { guard(fn) { leave = fn; }, onStatus() {}, onSetup() {}, help() {} });
+  browse();
+  assert.match(el.innerHTML, /mods.optIn/);
+  assert.ok(!calls.includes('mods_browse'));
+  await enable();
+  assert.ok(calls.indexOf('save_config') < calls.indexOf('mods_browse'));
+  assert.equal(await leave(), true);
+  el.innerHTML = 'Next screen';
+  resolvePage({ items: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(el.innerHTML, 'Next screen');
+});
+
+test('Browse uses the current profile and releases a preview that finishes during cancellation', async () => {
+  const item = { id: '8', source: 'gamebanana', name: 'Old title' };
+  const profile = { ...item, name: 'Current title' };
+  const released = [];
+  let resolveDownload, downloadArgs;
+  globalThis.command = async (name, args) => {
+    if (name === 'get_config') return { mods_browse: true };
+    if (name === 'mods_list') return { target: 'here', mods: [], clashes: [] };
+    if (name === 'mods_browse') return { items: [item] };
+    if (name === 'mods_browse_detail') return { item: profile, files: [variant], screenshots: [] };
+    if (name === 'mods_download') {
+      downloadArgs = args;
+      return new Promise(resolve => { resolveDownload = resolve; });
+    }
+    if (name === 'mods_cancel_download') resolveDownload({ session: 'late', candidates: [] });
+    if (name === 'mods_cancel_install') released.push(args.session);
+    return {};
+  };
+  const button = dataset => ({ dataset, focus() {}, closest: () => null, addEventListener(_, fn) { this.click = fn; } });
+  const browse = button({ tab: '1' }), result = button({ browse: '0' }), file = button({ file: variant.id });
+  const cancel = button({});
+  const el = {
+    querySelector: q => q === '#cancel-download' ? cancel : null,
+    querySelectorAll: q => ({ '[data-tab]': [browse], '[data-browse]': [result], '[data-file]': [file] })[q] || [],
+  };
+  await render(el, { guard() {}, onStatus() {}, onSetup() {}, help() {} });
+  browse.click();
+  await new Promise(resolve => setImmediate(resolve));
+  await result.click();
+  const pending = file.click();
+  assert.match(el.innerHTML, /id="cancel-download"/);
+  await cancel.click();
+  await pending;
+  assert.equal(downloadArgs.item.name, profile.name);
+  assert.deepEqual(released, ['late']);
+  assert.doesNotMatch(el.innerHTML, /id="install-go"/);
+});
+
+test('a staged mod is kept when Back is cancelled and released on confirmed discard', async () => {
+  let leave, add, confirm = false;
+  const cancelled = [];
+  globalThis.command = async (name, args) => {
+    if (name === 'mods_list') return { mods: [], clashes: [], target: 'mods' };
+    if (name === 'mods_pick_archive') return 'mod.zip';
+    if (name === 'mods_inspect') return { candidates: [{ name: 'Test' }], session: 'preview' };
+    if (name === 'mods_cancel_install') cancelled.push(args.session);
+    return {};
+  };
+  const el = {
+    querySelector: selector => selector === '#mods-add-archive' ? { addEventListener(_, fn) { add = fn; } } : null,
+    querySelectorAll: () => [],
+  };
+  await render(el, { guard(fn) { leave = fn; }, onStatus() {}, onSetup() {}, help() {}, confirm: async () => confirm });
+  await add();
+  assert.match(el.innerHTML, /id="install-go"/);
+  assert.equal(await leave(), false);
+  assert.deepEqual(cancelled, []);
+  confirm = true;
+  assert.equal(await leave(), true);
+  assert.deepEqual(cancelled, ['preview']);
 });

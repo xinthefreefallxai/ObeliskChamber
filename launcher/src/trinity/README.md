@@ -17,10 +17,17 @@ What we own and change here:
 What stays Trinity's, copied as is: `catalog.json`, `prefixes.json` and the validator `prefix-core.mjs`, from Trinity
 v0.4.0 (commit 869f78e, 2026-12-21). Refresh them from a newer Trinity commit, by Trinity's
 `integrations/sync-trinity.ps1` or by hand, and copy only these three files; the sync script's other files would overwrite
-our page. The listings, launcher cards and capabilities come from this data and read in English, as Trinity publishes them.
+our page. Listings and capabilities use the original English catalog text.
+
+The host cards use the [Trinity compatibility record](https://github.com/XiONDiGiTaL/Trinity/blob/d83519a81b73d844ab3a10571051c9088be3305d/docs/COMPATIBILITY.md)
+from 1 January 2027. The published catalog predates the API 7 update in ObeliskChamber. Refresh the compatibility table in
+`trinity-ui.js`, its date and the localized notice evidence together. A host API check alone cannot verify on-screen rendering.
 
 The release package also carries Trinity Core itself (pinned in `game-build/release/trinity.json`, see `make-release.ps1`); the
 launcher installs it into the game's `mods/TrinityCore` (the mods folder of the game update that plays: `mods` or
 `mods-131072`) at Play and when this page opens, if none is installed or the installed
 one is older. It leaves alone a copy without a readable `plugin.json`, and does not put back a copy the player deleted (the
 `.trinity-bundled` marker in the mods folder records that it installed one).
+
+The unmodified Trinity logo comes from [assets/brand/trinity.png](https://github.com/XiONDiGiTaL/Trinity/blob/d83519a81b73d844ab3a10571051c9088be3305d/assets/brand/trinity.png).
+The catalog, validator, prefixes and bundled Core version remain pinned independently of the artwork.

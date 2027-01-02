@@ -18,7 +18,7 @@ const helpBox = () => document.getElementById('help');
 const keysBox = () => document.getElementById('keys');
 const dialog = () => document.getElementById('dialog');
 
-const FOCUSABLE = 'button:not(:disabled):not([tabindex="-1"]), input:not(:disabled), select:not(:disabled), [tabindex="0"]';
+const FOCUSABLE = 'summary, button:not(:disabled):not([tabindex="-1"]), input:not(:disabled), select:not(:disabled), [tabindex="0"]';
 const isTyping = (el) => el && el.tagName === 'INPUT' && (el.type === 'text' || el.type === 'search' || el.type === 'number');
 const visible = (el) => el.offsetParent !== null || el.getClientRects().length > 0;
 const onTitle = () => document.body.dataset.screen === 'title';
@@ -28,31 +28,36 @@ let keytabs = [];
 let defaultHelp = '';
 let lastKey = { view: '', nav: '' };
 let dialogDone = null;
+let opener = null;
 
 // ----- focus stops -----
 const stops = (root) => (root ? [...root.querySelectorAll(FOCUSABLE)].filter(visible) : []);
-const groupOf = (el) => el.closest('.field') || el.closest('.row') || el;
+const groupOf = (el) => el.closest('.field, .browse-bar') || el.tagName === 'SUMMARY' ? el : el.closest('.row') || el;
 const scopeOf = (el) => (dialog().contains(el) ? dialog() : nav().contains(el) ? nav() : view().contains(el) ? view() : null);
 
 /** A selector that finds the same control again after its page was drawn anew. */
 function keyOf(el) {
   if (el.dataset.f) return `[data-f="${el.dataset.f}"]${el.dataset.part ? `[data-part="${el.dataset.part}"]` : ''}`;
+  if (el.dataset.tab) return `[data-tab="${el.dataset.tab}"]`;
+  const mod = el.closest('[data-mod]');
+  if (mod && el.dataset.act) return `[data-mod="${CSS.escape(mod.dataset.mod)}"] [data-act="${el.dataset.act}"]`;
   if (el.id) return `#${CSS.escape(el.id)}`;
   for (const k of ['page', 'open', 'browse']) if (el.dataset[k]) return `[data-${k}="${el.dataset[k]}"]`;
   return '';
 }
 
 function focus(el) {
-  if (!el) return false;
+  if (!el || !visible(el) || el.disabled) return false;
   el.focus({ preventScroll: true });
   el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   return true;
 }
 
 /** Puts the focus where it was (or on the first stop) when a redraw dropped it. */
-export function restoreFocus(prefer) {
+export function restoreFocus(prefer, directional = false) {
   const active = document.activeElement;
-  if (active && active !== document.body && document.contains(active) && scopeOf(active)) return;
+  // A redraw must preserve Tab focus in the footer. An arrow or D-pad press returns to the page.
+  if (active && active !== document.body && document.contains(active) && (scopeOf(active) || (!directional && active.closest('#foot')))) return;
   if (!dialog().hidden) return void focus(stops(dialog())[0]);
   const order = prefer === 'nav' || (onTitle() && prefer !== 'view') ? ['nav', 'view'] : ['view', 'nav'];
   for (const name of order) {
@@ -68,7 +73,19 @@ export function restoreFocus(prefer) {
 function moveVertical(dir) {
   const el = document.activeElement;
   const scope = scopeOf(el);
-  if (!scope) return restoreFocus();
+  if (!scope) return restoreFocus(undefined, true);
+  if (el.classList.contains('mod-long')) {
+    const remaining = dir < 0 ? el.scrollTop : el.scrollHeight - el.clientHeight - el.scrollTop;
+    if (remaining > 1) {
+      el.scrollTop += dir * Math.max(1, el.clientHeight - 24);
+      return;
+    }
+  }
+  if (el.classList.contains('settings-scroll')) {
+    const first = stops(el)[0];
+    if (first) return void focus(first);
+    return void focus(view().querySelector('.category[aria-current=true]') || view().querySelector('#category-picker'));
+  }
   const list = stops(scope);
   const g = groupOf(el);
   let i = list.indexOf(el);
@@ -81,8 +98,15 @@ function moveVertical(dir) {
 function moveHorizontal(dir) {
   const el = document.activeElement;
   const scope = scopeOf(el);
-  if (!scope) return restoreFocus();
-  const inGroup = stops(groupOf(el));
+  if (!scope) return restoreFocus(undefined, true);
+  if (el.getAttribute('role') === 'tab') return turnTab(dir);
+  if (el.classList.contains('category') && dir > 0) {
+    const current = view().querySelector('.category[aria-current=true]');
+    if (current !== el) el.click();
+    const panel = view().querySelector('.settings-scroll');
+    return void focus(stops(panel)[0] || panel);
+  }
+  const inGroup = stops(el.closest('.field') || groupOf(el));
   const next = inGroup[inGroup.indexOf(el) + dir];
   if (next) return void focus(next);
   if (onTitle() && scope === nav() && dir > 0) return void (focus(view().querySelector(lastKey.view || 'none')) || focus(stops(view())[0]));
@@ -94,7 +118,13 @@ function changeValue(el, dir) {
   if (el.tagName === 'SELECT') {
     const n = el.options.length;
     if (!n) return true;
-    el.selectedIndex = (el.selectedIndex + dir + n) % n;
+    let index = el.selectedIndex;
+    for (let i = 0; i < n; i++) {
+      index = (index + dir + n) % n;
+      if (!el.options[index].disabled) break;
+    }
+    if (el.options[index].disabled) return true;
+    el.selectedIndex = index;
     el.dispatchEvent(new Event('change', { bubbles: true }));
     return true;
   }
@@ -112,6 +142,8 @@ function changeValue(el, dir) {
 }
 
 function turnTab(dir) {
+  const turn = view().querySelector(`.category-heading [data-turn="${dir}"]`);
+  if (turn) return turn.click();
   const tabs = [...view().querySelectorAll('.tab')];
   if (!tabs.length) return;
   const i = tabs.findIndex((x) => x.classList.contains('active'));
@@ -167,8 +199,17 @@ function followCursor() {
 
 function showHelp() {
   const el = document.activeElement;
+  if (el === document.getElementById('help-more') || !dialog().hidden) return;
   const from = el && el.closest ? el.closest('[data-help]') : null;
-  helpBox().textContent = (from && from.dataset.help) || defaultHelp;
+  const text = from?.dataset.help || defaultHelp;
+  helpBox().textContent = text;
+  const more = document.getElementById('help-more');
+  more.hidden = !view().querySelector('.settings-page') || !text;
+  if (!more.hidden) {
+    const first = text.match(/^.*?[。！？]|^.*?[.!?](?=\s|$)/)?.[0] || text;
+    helpBox().textContent = first;
+    more.dataset.full = text;
+  }
 }
 
 /** The text of the help box while nothing with its own help has the cursor. */
@@ -187,7 +228,7 @@ export function setKeys(list) {
   keysBox().innerHTML = keytabs
     .map(
       (k, i) =>
-        `<button class="keytab ${k.run ? '' : 'plain'}" tabindex="-1" data-keytab="${i}" ${k.disabled ? 'disabled' : ''}>` +
+        `<button class="keytab ${k.run ? '' : 'plain'}" ${k.run ? '' : 'tabindex="-1"'} data-keytab="${i}" ${k.disabled ? 'disabled' : ''}>` +
         (k.kbd ? `<span class="key kbd">${esc(k.kbd === 'Enter' ? '↵' : k.kbd.toUpperCase())}</span>` : '') +
         (k.pad ? `<span class="key pad">${esc(k.pad)}</span>` : '') +
         `<span>${esc(k.label)}</span>${k.note ? `<span class="note">${esc(k.note)}</span>` : ''}</button>`,
@@ -207,17 +248,25 @@ function closeDialog(answer) {
   dialogDone = null;
   dialog().hidden = true;
   dialog().innerHTML = '';
-  restoreFocus();
+  document.getElementById('app').inert = false;
+  if (!opener?.isConnected || !focus(opener)) restoreFocus();
+  opener = null;
   if (done) done(answer);
 }
 
 /** Asks a yes / no question in the game's manner. Resolves true for yes; back answers no. */
-export function confirmBox(message, yes, no) {
+export function confirmBox(message, yes, no, discard) {
   if (dialogDone) closeDialog(false);
   const d = dialog();
-  d.innerHTML = `<div class="box"><p>${esc(message)}</p><div class="row"><button class="btn" id="dialog-yes">${esc(yes)}</button><button class="btn" id="dialog-no">${esc(no)}</button></div></div>`;
+  opener = document.activeElement;
+  document.getElementById('app').inert = true;
+  d.innerHTML = `<div class="box"><p id="dialog-text">${esc(message)}</p><div class="row wrap">
+    ${yes ? `<button class="btn" id="dialog-yes">${esc(yes)}</button>` : ''}
+    ${discard ? `<button class="btn" id="dialog-discard">${esc(discard)}</button>` : ''}
+    <button class="btn" id="dialog-no">${esc(no)}</button></div></div>`;
+  d.querySelector('#dialog-discard')?.addEventListener('click', () => closeDialog('discard'));
   d.hidden = false;
-  d.querySelector('#dialog-yes').addEventListener('click', () => closeDialog(true));
+  d.querySelector('#dialog-yes')?.addEventListener('click', () => closeDialog(true));
   d.querySelector('#dialog-no').addEventListener('click', () => closeDialog(false));
   focus(d.querySelector('#dialog-no'));
   return new Promise((resolve) => {
@@ -227,7 +276,7 @@ export function confirmBox(message, yes, no) {
 
 // ----- keyboard -----
 function onKeyDown(e) {
-  if (e.altKey || e.metaKey) return;
+  if (e.altKey || e.metaKey || e.isComposing || e.keyCode === 229) return;
   document.body.dataset.input = 'kbd';
   const el = document.activeElement;
   const typing = isTyping(el);
@@ -235,6 +284,16 @@ function onKeyDown(e) {
     e.preventDefault();
     e.stopPropagation();
   };
+  if (e.key === 'Tab' && !dialog().hidden) {
+    stop();
+    const list = stops(dialog());
+    return focus(list[(list.indexOf(el) + (e.shiftKey ? -1 : 1) + list.length) % list.length]);
+  }
+  if (dialog().hidden && e.ctrlKey && e.key.toLowerCase() === 's' && runKey(k => k.kbd === 'S')) return stop();
+  if (dialog().hidden && e.key === 'F1' && !document.getElementById('help-more').hidden) {
+    stop();
+    return document.getElementById('help-more').click();
+  }
   switch (e.key) {
     case 'ArrowUp':
       stop();
@@ -251,7 +310,7 @@ function onKeyDown(e) {
       return;
     }
     case 'Enter':
-      if (typing || !el || el.tagName === 'BUTTON') return;       // a text box and a button handle Enter themselves
+      if (typing || !el || el.tagName === 'BUTTON' || el.tagName === 'SUMMARY') return;       // a text box and a button handle Enter themselves
       stop();
       return confirm();
     case 'Escape':
@@ -294,12 +353,17 @@ function padAction(name) {
   if (name === 'down') return moveVertical(1);
   if (name === 'left' || name === 'right') {
     const dir = name === 'left' ? -1 : 1;
-    if (isTyping(el) || !changeValue(el, dir)) moveHorizontal(dir);
+    if (el.type === 'number') {
+      if (dir > 0) el.stepUp();
+      else el.stepDown();
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    } else if (isTyping(el) || !changeValue(el, dir)) moveHorizontal(dir);
     return;
   }
   if (name === 'A') return confirm();
   if (name === 'B') return back();
   if (!dialog().hidden) return;
+  if (name === '+' && !document.getElementById('help-more').hidden) return document.getElementById('help-more').click();
   if (name === 'L') return turnTab(-1);
   if (name === 'R') return turnTab(1);
   runKey((x) => x.pad === name);
@@ -371,6 +435,8 @@ export function initMenu(options) {
     const item = e.target.closest('.nav-item:not(:disabled)');
     if (item && document.activeElement !== item) item.focus({ preventScroll: true });
   });
+  const more = document.getElementById('help-more');
+  more.addEventListener('click', () => confirmBox(more.dataset.full, null, more.dataset.close));
   keysBox().addEventListener('click', (e) => {
     const b = e.target.closest('[data-keytab]');
     const k = b && keytabs[Number(b.dataset.keytab)];
@@ -390,7 +456,9 @@ export function resetViewFocus() {
 /** Puts the cursor at the start of a screen: the open entry of the title list, or the first row of a panel. */
 export function focusStart(name) {
   const root = name === 'nav' ? nav() : view();
-  const first = name === 'nav' ? root.querySelector('.nav-item.active:not(:disabled)') || stops(root)[0] : stops(root)[0];
+  const selected = root.querySelector('.category[aria-current=true], .setup-page #to-play, .setup-page #setup-run:enabled, .setup-page #browse:enabled');
+  const first = name === 'nav' ? root.querySelector('.nav-item.active:not(:disabled)') || stops(root)[0]
+    : root.querySelector('.setup-page #to-play') || (selected && visible(selected) ? selected : stops(root)[0]);
   if (!focus(first)) restoreFocus(name);
   placeCursor();
 }

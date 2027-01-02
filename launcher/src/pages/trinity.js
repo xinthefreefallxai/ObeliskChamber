@@ -38,19 +38,19 @@ export async function render(view, ctx) {
 
   function draw() {
     const broken = status?.installed && !status.installed.has_dll;
-    const upToDate = latest && !newer() && !broken;
+    const upToDate = latest && status?.ready && status.installed?.version && !newer() && !broken;
     card.innerHTML = `
       <h2>${icon('package')}${esc(t('trinity.coreTitle'))}</h2>
       <div class="stack">
         <p>${esc(line())}</p>
         ${status?.bundled ? `<p class="dim">${esc(t('trinity.bundled', { version: status.bundled }))}</p>` : ''}
-        ${latest && (!broken || newer()) ? `<p class="dim">${esc(upToDate ? t('trinity.latestSame', { version: latest.version }) : t('trinity.latestNewer', { version: latest.version }))}</p>` : ''}
+        ${latest ? `<p class="dim">${esc(t(upToDate ? 'trinity.latestSame' : newer() ? 'trinity.latestNewer' : 'trinity.unverified', { version: latest.version }))}</p>` : ''}
         ${busy ? `<p class="dim">${esc(busy)}</p>` : ''}
         ${status?.duplicates?.length ? `<div class="banner warn">${esc(t('trinity.duplicates', { folders: status.duplicates.join(', ') }))}</div>` : ''}
         ${error ? `<div class="banner warn">${esc(error)}</div>` : ''}
       </div>
       <div class="row wrap">
-        <button class="btn" id="trinity-check" ${busy ? 'disabled' : ''}>${icon('refresh-cw')}${esc(t('trinity.check'))}</button>
+        <button class="btn" id="trinity-check" ${busy || !status?.ready ? 'disabled' : ''}>${icon('refresh-cw')}${esc(t('trinity.check'))}</button>
         ${broken && status.installed.version ? `<button class="btn primary" id="trinity-repair" ${busy ? 'disabled' : ''}>${esc(t('trinity.repair', { version: status.installed.version }))}</button>` : ''}
         ${latest && newer() ? `<button class="btn primary" id="trinity-update" ${busy ? 'disabled' : ''}>${icon('download')}${esc(t('trinity.updateTo', { version: latest.version }))}</button>` : ''}
       </div>`;
@@ -71,7 +71,7 @@ export async function render(view, ctx) {
   }
 
   async function check() {
-    busy = t('trinity.checking'); error = ''; draw();
+    latest = null; busy = t('trinity.checking'); error = ''; draw();
     try {
       latest = await api('trinity_check');
     } catch (e) {

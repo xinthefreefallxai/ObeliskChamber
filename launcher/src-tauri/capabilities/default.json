@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Main window: events and the core API. App commands need no extra permission.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-destroy"]
 }

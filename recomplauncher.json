@@ -49,6 +49,7 @@
     ]
   },
   "start": {
+    "opens": "game",
     "program": [
       "ObeliskChamber-launcher.exe",
       "ObeliskChamber-launcher.AppImage"

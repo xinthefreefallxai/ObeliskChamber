@@ -154,76 +154,90 @@ export async function render(el, ctx) {
     el.querySelector('#open-log')?.addEventListener('click', () => api('open_setup_log').catch((e) => toast(errText(e), 'error')));
   }
 
-  function draw() {
-    const ok = report && report.chosen;
+  function draw(advance = false) {
+    const opened = [...el.querySelectorAll('details[open]')].map(d => d.id);
+    const ok = !importError && report?.chosen;
     if (!ov.repo_ok) {
       el.innerHTML = `<div class="page"><div class="hero"><h1>${esc(t('setup.title'))}</h1></div>
-        <div class="banner danger">${icon('circle-x')}<div>${esc(t('setup.repoMissing'))}</div></div></div>`;
+        <div class="banner danger">${icon('circle-x')}<div>${esc(t('setup.repoMissing'))}</div></div>
+        <button class="btn primary" id="choose-repo">${esc(t('settings.repoDir.label'))}</button></div>`;
+      el.querySelector('#choose-repo').onclick = () => ctx.go('settings', { tab: 'launcher' });
       refreshIcons();
       return;
     }
+    const confirmed = ok && saved === path && savedChoice === base + '|' + build;
+    const stage = !confirmed ? 0 : status.complete && status.progress.state !== 'running' ? 2 : 1;
     el.innerHTML = `
-      <div class="page">
+      <div class="page setup-page">
+        <div class="journey">${['play.gameFiles', 'setup.setUp', 'nav.play'].map((key, i) =>
+          `<span ${i === stage ? 'aria-current="step"' : ''}>${i + 1} · ${esc(t(key))}</span>`).join('<i></i>')}</div>
         <div class="hero">
           <h1>${esc(ctx.firstRun ? t('setup.titleFirstRun') : t('setup.title'))}</h1>
-          <p class="dim">${esc(t('setup.intro'))}</p>
+          ${confirmed ? '' : `<p class="dim">${esc(t('setup.chooseIntro'))}</p>`}
           ${nativeLinux ? `<div class="banner info">${icon('info')}<div>${esc(t('linux.mods'))}</div></div>` : ''}
         </div>
         ${ov.exe_gone && status && !status.complete ? `<div class="banner warn">${icon('triangle-alert')}<div>${esc(t('play.exeGone'))}</div></div>` : ''}
         ${ov.not_writable ? `<div class="banner danger">${icon('circle-x')}<div>${esc(t('common.notWritable', { path: ov.game_dir }))}</div></div>` : ''}
         ${status && !status.complete && ov.free_bytes != null && ov.free_bytes < LOW_SPACE ? `<div class="banner warn">${icon('triangle-alert')}<div>${esc(t('setup.lowSpace', { free: Math.floor(ov.free_bytes / 1e9), path: ov.game_dir }))}</div></div>` : ''}
 
+        ${confirmed ? stepsHtml(status) : ''}
+        <details id="source-files" ${confirmed ? '' : 'open'}><summary id="select-files">${esc(t('play.gameFiles'))}${ok ? ' · ' + esc(t('setup.valid')) : ''}</summary>
         <div class="card">
-          <h2>${icon('folder-search')}${esc(t('setup.yourDump'))}</h2>
           <div class="stack">
-            <div class="row">
-              <input type="text" id="path" spellcheck="false" placeholder="${esc(t('setup.pathPlaceholder'))}" value="${esc(path)}" />
-              <button class="btn" id="browse" ${nupBusy ? 'disabled' : ''}>${icon('folder-open')}${esc(t('common.browse'))}</button>
+            <div class="row wrap">
+              <input type="text" aria-label="${esc(t('play.gameFiles'))}" id="path" spellcheck="false" placeholder="${esc(t('setup.pathPlaceholder'))}" value="${esc(path)}" />
+              <button class="btn ${ok ? '' : 'primary'}" id="browse" ${nupBusy ? 'disabled' : ''}>${icon('folder-open')}${esc(t('common.browse'))}</button>
               <button class="btn" id="browse-nup" ${nupBusy ? 'disabled' : ''}>${icon('file-archive')}${esc(t('setup.nup'))}</button>
             </div>
             ${nupBusy ? `<p class="dim" id="nup-msg">${esc(nupMsg(nupProgress))}</p><progress max="100" value="${nupPct(nupProgress)}"></progress>` : ''}
             ${backup ? `<p class="dim">${esc(backup)}</p>` : ''}
-            <p class="faint">${esc(t('setup.nupHint'))}</p>
-            <p class="faint">${esc(t('setup.dumpHint'))}</p>
+            <details id="file-help"><summary id="show-file-help">${esc(t('settings.details'))}</summary>
+              <p class="dim">${esc(t('setup.intro'))}</p><p class="dim">${esc(t('setup.nupHint'))}</p>
+              <p class="dim">${esc(t('setup.dumpHint'))}</p></details>
             ${status.package ? `<p class="faint">${esc(t('setup.packageComplete'))}</p>` : ''}
           </div>
         </div>
 
         ${report && report.errors.length ? `<div class="banner danger">${icon('circle-x')}<div>${report.errors.map((e) => esc(dumpError(e))).join('<br>')}</div></div>` : ''}
-        ${report && report.candidates.length ? `<div class="stack">${report.candidates.map((c) => candidateHtml(c, report.chosen)).join('')}</div>` : ''}
+        ${report && report.candidates.length ? `<details id="checks" ${ok ? '' : 'open'}><summary id="show-checks">${esc(t('setup.fileChecks'))}</summary>
+          <div class="stack">${report.candidates.map((c) => candidateHtml(c, report.chosen)).join('')}</div></details>` : ''}
         ${report && report.versions && report.versions.length > 1 ? `<div class="card"><h2>${icon('layers')}${esc(t('setup.versionTitle'))}</h2>
           <div class="row"><select id="game-build">${report.versions.map(([id, v], i) => `<option value="${esc(id)}" ${report.chosen && report.chosen.build === id ? 'selected' : ''}>${esc(t(i === 0 ? 'setup.versionNewest' : 'setup.versionItem', { version: v }))}</option>`).join('')}</select></div>
           <p class="faint">${esc(t('setup.versionHint'))}</p></div>` : ''}
-        ${importError ? `<div class="banner danger">${esc(importError)}</div>` : ''}
+        ${importError ? `<div class="banner danger" id="import-error" role="alert" tabindex="-1">${esc(importError)}</div>` : ''}
         ${importError || report?.candidates.some((c) => c.patch) || base ? `<div class="card"><h2>${icon('folder')}${esc(t('setup.baseTitle'))}</h2>
           <div class="row"><input type="text" id="base" spellcheck="false" placeholder="${esc(t('setup.basePlaceholder'))}" value="${esc(base)}" />
           <button class="btn" id="browse-base">${icon('folder-open')}${esc(t('common.browse'))}</button></div>
           <p class="faint">${esc(t('setup.baseHint'))}</p></div>` : ''}
         ${report && report.dlc && report.dlc.length ? `<div class="banner info">${icon('package')}<div>${esc(t('setup.dlcFound', { list: report.dlc.join(', ') }))}</div></div>` : ''}
 
-        <div class="row">
-          <button class="btn ${ok && (saved !== path || savedChoice !== base + '|' + build) ? 'primary' : ''}" id="use" ${ok && status.progress.state !== 'running' ? '' : 'disabled'}>${icon('circle-check')}${esc(t('setup.useFiles'))}</button>
+        <div class="row" ${ok && !confirmed ? '' : 'hidden'}>
+          <button class="btn primary" id="use" ${ok && status.progress.state !== 'running' ? '' : 'disabled'}>${icon('circle-check')}${esc(t('setup.useFiles'))}</button>
         </div>
 
+        </details>
         ${status.cpu_problem ? `<div class="banner danger" id="cpu-problem">${icon('circle-x')}<div><strong>${esc(t('setup.cpuProblem'))}</strong> ${esc(status.cpu_problem)}</div></div>` : ''}
         ${!status.cpu_problem && status.cpu_note ? `<div class="banner info" id="cpu-note">${icon('info')}<div><strong>${esc(t('setup.cpuCompat'))}</strong> ${esc(status.cpu_note)}</div></div>` : ''}
 
-        ${status.package ? '' : toolsHtml(status.tools)}
-        ${ok && saved === path && savedChoice === base + '|' + build ? stepsHtml(status) : ''}
-
-        <div class="card">
-          <h2>${icon('terminal')}${esc(t('setup.log'))}</h2>
+        ${status.package ? '' : `<details id="tools" ${status.tools.some(tool => !tool.ok) ? 'open' : ''}>
+          <summary id="show-tools">${esc(t('setup.toolsTitle'))}</summary>${toolsHtml(status.tools)}</details>`}
+        <details id="setup-log"><summary id="show-log">${esc(t('setup.log'))}</summary>
           <div class="logbox" id="log"></div>
-        </div>
+        </details>
       </div>`;
+    for (const id of opened) {
+      if (id === 'source-files' && advance && confirmed) continue;
+      el.querySelector('#' + id)?.setAttribute('open', '');
+    }
     if (nupBusy) el.querySelectorAll('button, input, select').forEach((control) => { control.disabled = true; });
     refreshIcons();
     drawLog();
     const input = el.querySelector('#path');
     const check = async () => {
+      importError = '';
       path = input.value.trim();
       report = path ? await api('validate_dump', scanArgs()).catch((e) => ({ errors: [errText(e)], candidates: [], chosen: null })) : null;
-      draw();
+      draw(true);
     };
     input.addEventListener('change', check);
     el.querySelector('#game-build')?.addEventListener('change', (e) => {
@@ -262,12 +276,15 @@ export async function render(el, ctx) {
         if (unpacked.base) base = unpacked.base;
         path = unpacked.path;
         if (unpacked.backup) backup = t('setup.unpackBackup', { path: unpacked.backup, files: unpacked.extras.join(', ') || '—' });
-        report = await api('validate_dump', scanArgs());
+        // Import can replace nup_dump in place, even when the saved path is unchanged.
+        await refresh();
       } catch (e) {
+        report = null;
         importError = errText(e);
       }
       nupBusy = false;
-      draw();
+      draw(!importError);
+      if (importError) el.querySelector('#import-error')?.focus();
     });
     el.querySelector('#use').addEventListener('click', async () => {
       try {
@@ -276,12 +293,16 @@ export async function render(el, ctx) {
         savedChoice = base + '|' + build;
         status = await api('setup_status');
         toast(t('setup.filesSaved'), 'ok');
-        draw();
+        draw(true);
       } catch (e) {
         toast(errText(e), 'error');
       }
     });
     bindSteps();
+    if (advance) {
+      const next = confirmed ? (status.complete ? '#to-play' : '#setup-run:enabled, #setup-cancel') : '#use:enabled';
+      el.querySelector(next)?.focus();
+    }
   }
 
   nupHandler = (p) => {
@@ -306,9 +327,16 @@ export async function render(el, ctx) {
     }
     const card = el.querySelector('#steps-card');
     if (card) {
+      const stage = status.complete && p.state !== 'running' ? 2 : 1;
+      el.querySelectorAll('.journey span').forEach((step, i) => {
+        if (stage === i) step.setAttribute('aria-current', 'step');
+        else step.removeAttribute('aria-current');
+      });
+      const follow = card.contains(document.activeElement);
       card.outerHTML = stepsHtml(status);
       refreshIcons();
       bindSteps();
+      if (follow && status.complete) el.querySelector('#to-play')?.focus();
     } else {
       draw();
     }

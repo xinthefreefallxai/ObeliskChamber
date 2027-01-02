@@ -79,10 +79,10 @@ fn file_for(dir: &Path, which: &str) -> Result<PathBuf, String> {
     }
 }
 
-pub fn read(dir: &Path, game_version: Option<String>) -> SettingsDump {
-    let game = load(&game_ini(dir));
-    let controls = load(&dir.join(CONTROLS_INI));
-    SettingsDump {
+pub fn read(dir: &Path, game_version: Option<String>) -> Result<SettingsDump, String> {
+    let game = load_for_write(&game_ini(dir))?;
+    let controls = load_for_write(&dir.join(CONTROLS_INI))?;
+    Ok(SettingsDump {
         game_dir: crate::dump::fwd(dir),
         game_version,
         native_hooks: None,
@@ -95,7 +95,7 @@ pub fn read(dir: &Path, game_version: Option<String>) -> SettingsDump {
         controls_exists: controls.is_some(),
         game: map_of(&game),
         controls: map_of(&controls),
-    }
+    })
 }
 
 /// A refusal is specific to the last program and version. Ignore older sessions after
@@ -190,7 +190,7 @@ fn owned(p: &Paths) -> Vec<(&'static str, &'static str, String)> {
 /// "nup_dump/..." for an unpacked .nup), as [fs] save_dir already is. For `--prepare` (prepare.rs): RecompLauncher starts
 /// ObeliskChamber.exe in the game folder without this launcher, and can move that folder (Manage > Move) without running the
 /// setup step again, so absolute paths there would point at the old place. Paths outside the folder (a dump folder elsewhere) stay
-/// as they are. This launcher writes them absolute again before its own Play (play_paths_ok), which is harmless.
+/// as they are. The next setup check accepts either spelling of paths inside the game folder.
 pub fn relative_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
     let path = game_ini(dir);
     let Some(mut ini) = load(&path) else { return Ok(()) };
@@ -213,9 +213,11 @@ pub fn relative_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
 
 pub fn play_paths_ok(dir: &Path, p: &Paths) -> bool {
     let Some(ini) = load(&game_ini(dir)) else { return false };
+    // Compare in the game's path syntax, including the Linux launcher's Z:/ mapping.
+    let prefix = format!("{}/", crate::dump::game_path(dir).trim_end_matches('/'));
     owned(p).iter().all(|(s, k, v)| {
         let actual = ini.get(s, k).unwrap_or_default().replace('\\', "/");
-        actual == *v || (crate::NATIVE && !actual.is_empty() && dir.join(&actual) == Path::new(v))
+        actual == *v || (!actual.is_empty() && v.strip_prefix(&prefix) == Some(actual.as_str()))
     })
 }
 
@@ -444,9 +446,7 @@ mod tests {
         let text = fs::read_to_string(game_ini(&dir)).unwrap();
         assert!(text.contains(&format!("settings of {}.", crate::GAME)));
         relative_play_paths(&dir, &p).unwrap();
-        if crate::NATIVE {
-            assert!(play_paths_ok(&dir, &p), "headless prepare must leave a playable Linux build");
-        }
+        assert!(play_paths_ok(&dir, &p), "repeating --prepare must recognize its own relative paths");
         let ini = load(&game_ini(&dir)).unwrap();
         assert_eq!(ini.get("fs", "exefs").unwrap_or_default(), "exefs");
         assert_eq!(ini.get("fefw", "output").unwrap_or_default(), "screen");
@@ -457,6 +457,9 @@ mod tests {
         assert_eq!(ini.get("fs", "save_dir").unwrap_or_default(), "save");
         // outside the game folder: left absolute
         assert_eq!(ini.get("aoc", "dir").unwrap_or_default(), crate::dump::game_path(&elsewhere.join("dlc")));
+        let mut changed = p;
+        changed.romfs = elsewhere.join("romfs");
+        assert!(!play_paths_ok(&dir, &changed), "changing the dump still requires setup");
         let _ = fs::remove_dir_all(&dir);
     }
     use super::*;
@@ -537,6 +540,15 @@ mod tests {
     }
 
     #[test]
+    fn missing_settings_are_optional_but_read_errors_are_reported() {
+        let d = tmp("read-error");
+        assert!(read(&d, None).is_ok());
+        fs::create_dir(d.join(CONTROLS_INI)).unwrap();
+        assert!(read(&d, None).err().unwrap().contains(CONTROLS_INI));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn scene_choices_keep_developer_overrides_and_other_settings() {
         let d = tmp("scene");
         fs::write(d.join(GAME_INI), "[gfx]\nown_renderer_only = 0\nown_renderer_uncalled = 0\n[fefw]\nreflections = reduced\n").unwrap();
@@ -544,7 +556,7 @@ mod tests {
             file: "game".into(), section: "gfx".into(), key: key.into(), value: value.into(), remove: false,
         };
         apply(&d, &[edit("own_renderer", "1"), edit("own_glow_width", "picture")]).unwrap();
-        let result = read(&d, Some("131072".into()));
+        let result = read(&d, Some("131072".into())).unwrap();
         assert_eq!(result.game["gfx.own_renderer"], "1");
         assert_eq!(result.game["gfx.own_glow_width"], "picture");
         assert_eq!(result.game["gfx.own_renderer_only"], "0");

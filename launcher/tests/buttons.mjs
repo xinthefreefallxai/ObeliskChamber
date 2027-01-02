@@ -4,10 +4,11 @@ import * as menu from '../src/menu.js';
 
 test('launcher face buttons follow the saved layout, including a change while holding Save', () => {
   const actions = [];
-  const buttons = Array.from({ length: 10 }, () => ({ pressed: false }));
+  const buttons = Array.from({ length: 16 }, () => ({ pressed: false }));
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { getGamepads: () => [{ buttons, axes: [] }] } });
   const box = { hidden: true, addEventListener() {} };
-  globalThis.window = box;
+  let keydown;
+  globalThis.window = { addEventListener(name, fn) { if (name === 'keydown') keydown = fn; } };
   globalThis.document = {
     body: { dataset: {} }, hasFocus: () => true, getElementById: () => box, addEventListener() {},
     activeElement: { tagName: 'BUTTON', click: () => actions.push('confirm') },
@@ -38,4 +39,21 @@ test('launcher face buttons follow the saved layout, including a change while ho
   menu.setNintendoButtons(false);
   press(0);
   assert.deepEqual(actions, ['confirm']);
+
+  // Clicking Details, then closing it, leaves focus on its footer button.
+  // Tab stays there across redraws. Both directional inputs return to the view.
+  const footer = { tagName: 'BUTTON', closest: sel => sel === '#foot' };
+  const row = { offsetParent: {}, focus() { document.activeElement = this; }, scrollIntoView() {} };
+  const view = { contains: el => el === row, offsetParent: {}, querySelectorAll: () => [row] };
+  box.contains = () => false;
+  document.contains = () => true;
+  document.getElementById = id => id === 'view' ? view : box;
+  document.activeElement = footer;
+  menu.restoreFocus();
+  assert.equal(document.activeElement, footer);
+  keydown({ key: 'ArrowUp', preventDefault() {}, stopPropagation() {} });
+  assert.equal(document.activeElement, row);
+  document.activeElement = footer;
+  press(15);
+  assert.equal(document.activeElement, row);
 });

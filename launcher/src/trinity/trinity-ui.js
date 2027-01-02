@@ -1,7 +1,7 @@
 /*
  * The launcher's Trinity page (ObeliskChamber's own, from XiØN's Trinity launcher surface, github.com/XiONDiGiTaL/Trinity, MIT:
  * see LICENSE in this folder). We own the page: its text goes through the launcher's translations and every part can be reached
- * with a controller. The data, catalog.json and prefixes.json, is Trinity's and is copied from it as is, so the launcher cards,
+ * with a controller. The data, catalog.json and prefixes.json, is Trinity's and is copied from it as is, so the
  * listings and capabilities read in English, as Trinity publishes them.
  */
 import catalog from './catalog.json';
@@ -29,26 +29,35 @@ const labelForHost = (id) => catalog.houses.find((house) => house.id === id)?.na
 const logoUrl = new URL('./trinity.png', import.meta.url).href;
 const KINDS = ['runtime', 'launcher', 'standard', 'bridge'];
 
+// The compatibility record is newer than the catalog. Keep catalog versions separate from host API versions.
+// XiONDiGiTaL/Trinity d83519a, docs/COMPATIBILITY.md §2e, checked 2027-01-01.
+const compatibility = {
+  'obelisk-chamber': { release: '0.6.0', api: 7, key: 'obelisk', tone: 'warn' },
+  emblemweave: { release: '0.1.48-beta.1', api: 7, key: 'emblem', tone: 'ok' },
+  'fefw-recomp': { release: '0.7.0-beta.1', api: 6, key: 'fefw', tone: 'warn' },
+};
+
 // tabindex="0": a stop for the launcher's controller focus (menu.js), so a pad reaches and scrolls to each card and listing
 function hostCard(house) {
-  return `<article class="trinity-house" tabindex="0" id="trinity-house-${esc(house.id)}" data-tone="${esc(house.tone)}" style="--house-accent:${esc(house.accent)}">
+  const host = compatibility[house.id];
+  return `<article class="trinity-house" tabindex="0" id="trinity-house-${esc(house.id)}" data-tone="${esc(host?.tone ?? house.tone)}" style="--house-accent:${esc(house.accent)}">
     <div class="trinity-house-top">
       <span class="trinity-monogram">${esc(house.monogram)}</span>
-      <span class="trinity-status"><i></i>${esc(house.status)}</span>
+      <span class="trinity-status"><i></i>${host ? tx(`${host.key}Status`) : esc(house.status)}</span>
     </div>
     <div class="trinity-house-name">${esc(house.name)}</div>
     <dl class="trinity-house-meta">
       <div><dt>${tx('prefix')}</dt><dd><code>${esc(house.prefix)}</code></dd></div>
-      <div><dt>${tx('hostApi')}</dt><dd>${esc(house.host_api)}</dd></div>
+      <div><dt>${tx('hostApi')}</dt><dd>${host ? `NxModApi ${host.api} · v${host.release}` : esc(house.host_api)}</dd></div>
       <div><dt>${tx('surface')}</dt><dd>${esc(house.launcher)}</dd></div>
     </dl>
-    <p>${esc(house.evidence)}</p>
+    <p>${host ? tx(`${host.key}Evidence`) : esc(house.evidence)}</p>
   </article>`;
 }
 
 function listingRow(item) {
   const kind = KINDS.includes(item.kind) ? t(`trinityPage.kind.${item.kind}`) : item.kind;
-  return `<article class="trinity-listing" tabindex="0" id="trinity-listing-${esc(item.id)}" data-kind="${esc(item.kind)}" data-hosts="${esc(item.hosts.join(' '))}" data-search="${esc(`${item.id} ${item.name} ${item.summary} ${item.kind} ${kind} ${item.hosts.map(labelForHost).join(' ')}`.toLowerCase())}">
+  return `<article class="trinity-listing" tabindex="0" id="trinity-listing-${esc(item.id)}" data-kind="${esc(item.kind)}" data-hosts="${esc(item.hosts.join(' '))}" data-search="${esc(`${item.id} ${item.name} ${item.summary} ${item.kind} ${kind} ${item.hosts.map(id => `${labelForHost(id)} ${catalog.houses.find(h => h.id === id)?.prefix ?? ""}`).join(' ')}`.toLowerCase())}">
     <div class="trinity-listing-main">
       <div class="trinity-listing-id">${esc(item.id)}</div>
       <h3>${esc(item.name)}</h3>
@@ -87,18 +96,35 @@ export function renderTrinity(view) {
         <img class="trinity-logo" src="${logoUrl}" alt="Trinity">
       </div>
       <div class="trinity-hero-copy">
-        <div class="trinity-eyebrow"><i></i>${tx('eyebrow', { version: catalog.version })}</div>
+        <div class="trinity-eyebrow"><i></i>${tx('eyebrow')}</div>
         <p class="trinity-intro">${tx('intro')}</p>
         <div class="trinity-badges">
           <span>${icon('cube')} ${tx('badgeLaunchers', { count: catalog.houses.length })}</span>
-          <span>${icon('layers')} ${tx('badgeCatalog')}</span>
-          <span>${icon('key')} ${tx('badgePrefixes', { count: prefixes.hosts.length })}</span>
+          <span>${icon('layers')} ${tx('badgeCatalog', { version: catalog.version })}</span>
+          <span>${icon('key')} ${tx('badgePrefixes', { count: prefixes.hosts.length + prefixes.neutral.length })}</span>
           <span class="${validation.ok ? 'ok' : 'warn'}">${icon(validation.ok ? 'check' : 'compass')} ${tx(validation.ok ? 'registryValid' : 'registryAttention')}</span>
         </div>
         <button type="button" class="trinity-jump" id="trinity-jump">${icon('arrow-down')} ${tx('browse')}</button>
       </div>
     </section>
 
+    <section class="trinity-section" id="trinity-registry">
+      <div class="trinity-section-head">
+        <div><span class="trinity-kicker">${tx('registryKicker')}</span><h2>${tx('registryTitle')}</h2></div>
+        <span class="trinity-count" id="trinity-result-count">${esc(listings(total))}</span>
+      </div>
+      <div class="trinity-toolbar">
+        <label class="trinity-search">${icon('search')}<input id="trinity-search" aria-label="${tx('searchPlaceholder')}" type="search" placeholder="${tx('searchPlaceholder')}" autocomplete="off" spellcheck="false"></label>
+        <div class="trinity-filters row" role="group" aria-label="${tx('filterLabel')}">
+          <button type="button" class="active" aria-pressed="true" data-filter="all">${tx('kind.all')}</button>
+          ${KINDS.map((k) => `<button type="button" aria-pressed="false" data-filter="${k}">${tx(`kind.${k}`)}</button>`).join('')}
+        </div>
+      </div>
+      <div class="trinity-list">${catalog.listings.map(listingRow).join('')}</div>
+      <p class="trinity-empty" id="trinity-empty" hidden>${tx('empty')}</p>
+    </section>
+
+    <details><summary id="trinity-hosts">${tx('supported')}</summary>
     <section class="trinity-metrics" aria-label="${tx('glance')}">
       <div><strong>${catalog.houses.length}</strong><span>${tx('metricLaunchers')}</span><em>${tx('metricLaunchersSub')}</em></div>
       <div><strong>${total}</strong><span>${tx('metricListings')}</span><em>${tx('metricListingsSub')}</em></div>
@@ -108,28 +134,14 @@ export function renderTrinity(view) {
 
     <section class="trinity-section">
       <div class="trinity-section-head">
-        <div><span class="trinity-kicker">${tx('launchersKicker')}</span><h2>${tx('launchersTitle')}</h2></div>
+        <div><span class="trinity-kicker">${tx('launchersKicker', { date: '2027-01-01' })}</span><h2>${tx('launchersTitle')}</h2></div>
         <span class="trinity-count">${tx('launchersCount', { count: catalog.houses.length })}</span>
       </div>
-      <div class="trinity-houses">${catalog.houses.map(hostCard).join('')}</div>
+      <div class="trinity-houses">${[current, ...catalog.houses.filter(h => h !== current)].filter(Boolean).map(hostCard).join('')}</div>
     </section>
 
-    <section class="trinity-section" id="trinity-registry">
-      <div class="trinity-section-head">
-        <div><span class="trinity-kicker">${tx('registryKicker')}</span><h2>${tx('registryTitle')}</h2></div>
-        <span class="trinity-count" id="trinity-result-count">${esc(listings(total))}</span>
-      </div>
-      <div class="trinity-toolbar">
-        <label class="trinity-search">${icon('search')}<input id="trinity-search" type="search" placeholder="${tx('searchPlaceholder')}" autocomplete="off" spellcheck="false"></label>
-        <div class="trinity-filters row" role="group" aria-label="${tx('filterLabel')}">
-          <button type="button" class="active" data-filter="all">${tx('kind.all')}</button>
-          ${KINDS.map((k) => `<button type="button" data-filter="${k}">${tx(`kind.${k}`)}</button>`).join('')}
-        </div>
-      </div>
-      <div class="trinity-list">${catalog.listings.map(listingRow).join('')}</div>
-      <p class="trinity-empty" id="trinity-empty" hidden>${tx('empty')}</p>
-    </section>
-
+    </details>
+    <details><summary id="trinity-developer">${tx('developer')}</summary>
     <section class="trinity-lower">
       <div class="trinity-panel trinity-prefix-panel">
         <div class="trinity-panel-head">
@@ -157,6 +169,7 @@ export function renderTrinity(view) {
       </div>
     </section>
 
+    </details>
     <footer class="trinity-footer">
       <span><i class="${validation.ok ? 'ok' : 'warn'}"></i>${tx(validation.ok ? 'footerOk' : 'footerBad')}</span>
       <span>${tx('footerCatalog', { schema: catalog.schema, revision: catalog.revision })}</span>
@@ -204,7 +217,10 @@ export function renderTrinity(view) {
   view.querySelectorAll('[data-filter]').forEach((button) => {
     button.addEventListener('click', () => {
       kind = button.dataset.filter;
-      view.querySelectorAll('[data-filter]').forEach((other) => other.classList.toggle('active', other === button));
+      view.querySelectorAll('[data-filter]').forEach(other => {
+        other.classList.toggle('active', other === button);
+        other.setAttribute('aria-pressed', String(other === button));
+      });
       applyFilter();
     });
   });

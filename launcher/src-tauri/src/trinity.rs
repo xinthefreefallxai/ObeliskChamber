@@ -15,11 +15,11 @@
 //! The game is a Windows program on every platform the launcher runs on (Proton/Wine on Linux), so the payload is always the
 //! Windows x64 one.
 
+use crate::http::Get;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,7 +33,7 @@ const ASSET_SUFFIX: &str = "-windows-x64.zip";
 const SUMS: &str = "SHA256SUMS";
 /// Written in mods/ once the bundled copy has been installed: a copy the player deleted afterwards is not put back.
 const MARKER: &str = ".trinity-bundled";
-/// Where release downloads may come from (curl follows GitHub's redirect to its download host from there).
+/// Where release downloads may start before GitHub redirects to its download host.
 const DOWNLOAD_PREFIX: &str = "https://github.com/XiONDiGiTaL/Trinity/releases/download/";
 
 /// Set while an online update downloads: a second one, and Play, wait for it.
@@ -226,11 +226,9 @@ pub fn latest() -> Result<Release, String> {
 
 fn release(which: &str) -> Result<Release, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/{which}");
-    let out = crate::update::curl()
-        .args(["--retry", "2", "--retry-all-errors", "--max-time", "30", "--header", "Accept: application/vnd.github+json", &url])
-        .stdin(Stdio::null())
+    let out = Get::github(&url)
         .output()
-        .map_err(|e| format!("cannot run curl: {e}"))?;
+        .map_err(|e| format!("Cannot start Trinity release check: {e}"))?;
     if !out.status.success() {
         return Err(format!("Could not reach GitHub: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -278,13 +276,10 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
     if !url.starts_with(DOWNLOAD_PREFIX) {
         return Err(format!("Not a GitHub download: {url}"));
     }
-    let out = crate::update::curl()
-        .args(["--retry", "3", "--max-time", "300", "--output"])
-        .arg(to)
-        .arg(url)
-        .stdin(Stdio::null())
+    let out = Get { retries: 3, timeout: 300, ..Default::default() }
+        .command("fefw-launcher", url, Some(to))
         .output()
-        .map_err(|e| format!("cannot run curl: {e}"))?;
+        .map_err(|e| format!("Cannot start Trinity download: {e}"))?;
     if !out.status.success() {
         let _ = fs::remove_file(to);
         return Err(format!("The download failed: {}", String::from_utf8_lossy(&out.stderr).trim()));

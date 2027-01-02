@@ -3,6 +3,8 @@ import './theme.css';
 import './layout.css';
 import './components.css';
 import './trinity/trinity.css';
+import './launcher.css';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
 import { api, esc, icon, refreshIcons, errText, toast } from './util.js';
 import { t, initLang, getLang } from './i18n.js';
@@ -40,12 +42,14 @@ let setupHandler = null;
 let logHandler = null;
 let titleState = { ready: false, running: false };     // from the title page: whether Play can start the game
 let pageKeys = [];                                     // key help of the open page
+let displayHandler = null;
 let leaveGuard = null;                                 // asked before a panel screen is left
 
 const ctx = {
   go,
   onStatus(fn) { statusHandler = fn; },
   onSetup(fn) { setupHandler = fn; },
+  onDisplayChange(fn) { displayHandler = fn; },
   onLog(fn) { logHandler = fn; },
   /** Repaints the surrounding chrome only: window title, nav labels, language attribute. The open page keeps its state. */
   shell() { drawShell(); },
@@ -107,6 +111,9 @@ async function back() {
 
 /** Repaints the chrome. Translations come from a language pack, so they are escaped like any other text. */
 function drawShell() {
+  const more = document.getElementById('help-more');
+  more.innerHTML = `<span class="key kbd">F1</span><span class="key pad">+</span> ${esc(t('settings.details'))}`;
+  more.dataset.close = t('keys.back');
   document.title = t('window.title');
   nav.setAttribute('aria-label', t('nav.main'));
   document.getElementById('screen-title').textContent = current === TITLE || !current ? t('brand.title') : t(PAGES[current].key);
@@ -122,6 +129,7 @@ function redrawForLang() {
 
 async function go(page, opts = {}) {
   if (leaveGuard && !(await leaveGuard())) return;
+  displayHandler = null;
   current = page;
   statusHandler = null;
   setupHandler = null;
@@ -141,10 +149,21 @@ async function go(page, opts = {}) {
   }
   refreshIcons();
   focusStart(page === TITLE ? 'nav' : 'view');
+  if (page !== 'settings') document.getElementById('help-more').hidden = true;
 }
 
 async function boot() {
   initMenu({ back });
+  if (window.__TAURI_INTERNALS__?.metadata) {
+    const win = getCurrentWindow();
+    await win.onCloseRequested(async event => {
+      if (current !== 'settings' && current !== 'mods') return;
+      if (!document.getElementById('dialog').hidden || (leaveGuard && !(await leaveGuard(true)))) event.preventDefault();
+    });
+    await win.onMoved(() => displayHandler?.());
+    await win.onScaleChanged(() => displayHandler?.());
+  }
+  window.addEventListener('resize', () => displayHandler?.());
   await listen('game-status', (ev) => statusHandler && statusHandler(ev.payload));
   await listen('setup-status', (ev) => setupHandler && setupHandler(ev.payload));
   await listen('setup-log', (ev) => logHandler && logHandler(ev.payload));
@@ -164,6 +183,7 @@ async function boot() {
   drawShell();
   // first run: no game files chosen yet
   go(cfg.dump_dir ? 'play' : 'setup', { firstRun: !cfg.dump_dir });
+  if (window.__TAURI_INTERNALS__?.metadata) api('launcher_ready').catch(console.warn);
   // the game's own menu art, when asked for: read in the background, the drawn look stays until (and unless) it is ready
   if (cfg.game_art && cfg.dump_dir) applyGameArt((name) => api('read_game_layout', { name })).catch((e) => console.warn('game art:', errText(e)));
   if (!nativeLinux && !cfg.skip_update_check) checkNow(); // quietly: a failure only shows on the About page
