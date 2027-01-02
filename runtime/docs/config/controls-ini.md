@@ -58,7 +58,7 @@ Defaults revision 1 added these keys. Before it the fefw module had no factory k
 
 `window_mode` is `windowed`, `borderless` or `exclusive`. Borderless covers the display at its desktop mode. Exclusive asks Windows for the desktop mode. If the display refuses (a remote or locked session, some drivers), the game logs "window mode 'exclusive' was refused" and uses borderless instead. The setting in the file stays as it was. Alt+Enter and the F1 page switch modes while playing.
 
-`keep_aspect`, default `1`, fits the picture inside the window with bars. Set it to `0` to stretch the picture. Restart after changing this setting. Mouse coordinates change immediately, but the picture changes at the next start.
+`keep_aspect`, default `1`, preserves the output aspect ratio, including ultrawide, and adds black bars where needed. Set it to `0` to stretch the picture to fill the window. The picture and mouse coordinates update together without a restart.
 
 The game's picture size (internal resolution) is fixed when the game starts. It is the size of the window or screen at that moment, unless `render_width` and `render_height`, or `render_scale`, are set. Start in `borderless` on a 4K screen and the game renders at 3840x2160. Start windowed and press Alt+Enter, and the picture keeps the window's size and is scaled up, with bars when `keep_aspect = 1`. For a sharp full-screen picture, set the window mode before starting (the launcher does this), or set `render_width` and `render_height`.
 

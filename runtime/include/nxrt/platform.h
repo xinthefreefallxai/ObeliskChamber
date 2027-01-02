@@ -40,6 +40,7 @@ enum class FullscreenMode { Windowed, Borderless, Exclusive };
 // reports the new state or ~2 s.
 bool set_fullscreen(FullscreenMode mode, int w = 0, int h = 0, float hz = 0.f);
 FullscreenMode fullscreen_mode();
+uint32_t display_hdr_serial();              // changes on monitor or HDR state events, readable from the render thread
 float display_refresh_hz();                   // refresh rate of the display the window is on (desktop mode), 0 if unknown
 bool desktop_pixel_size(int* w, int* h);      // desktop size in pixels of the display the window is on; false (0, 0) if unknown
 

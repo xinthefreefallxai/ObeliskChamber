@@ -38,6 +38,7 @@
 #include "nxrt/config.h"
 #include "nxrt/platform.h"
 #include "nxrt/menu_i18n.h"
+#include "nxrt/nvn_backend.h"
 #include "nxrt/own_scene.h"
 
 namespace nxrt::games::ObeliskChamber {
@@ -65,8 +66,21 @@ inline const char* scene_setting_reason(std::string_view key) {
         return problem ? problem : "Game sets glow width in pixels. Choose {renderer} and restart to adjust it.";
     if (native && key == "reflections" && (!g_build.own || !own_addresses().draws_water_reflections()))
         return "{renderer} uses room reflections on this update. Nearby reflections need 1.2.0.";
-    if (native && key == "shading_rate") return "Scene shading rate only affects Game.";
+    if (key == "shading_rate" && nvn::backend_installed() && !nvn::backend_shading_rate_supported())
+        return "This GPU or driver does not support scene shading rate.";
     return nullptr;
+}
+
+// Vertical pairs are optional. Keep them last so both menus can omit them on those GPUs.
+inline constexpr const char* kRateVals[] = {"off", "scene:2x1", "scene:2x2", "scene:1x2"};
+inline int scene_rate_count() {
+    return !nvn::backend_installed() || nvn::backend_shading_rate_supported(1, 2) ? 4 : 3;
+}
+inline const char* scene_rate_help() {
+    if (own::running()) return "{renderer} shades opaque scenery in groups of 2 or 4 pixels. Fine detail can soften. Applies immediately.";
+    return nvn::backend_shading_rate_ready()
+        ? "Shades 3D surfaces in groups of 2 or 4 pixels. Fine detail can soften. Applies immediately."
+        : "Shades 3D surfaces in groups of 2 or 4 pixels. Fine detail can soften. Restart to enable shading rate in Game.";
 }
 
 // Restore Defaults also prepares the renderer that will run after a restart.

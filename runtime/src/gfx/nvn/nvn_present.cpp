@@ -19,6 +19,7 @@
 #include "nvn_framegen.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/gauge.h"
+#include "nxrt/gfx_tuning.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/log.h"
 #include "nxrt/own_scene.h"
@@ -160,6 +161,10 @@ void present_on_render_thread(Window* w, int index, bool again, uint32_t frame) 
     if (skipped.native && !own_cover_may_present(frame, again, alone, pre.require_picture)) return;
     if (!rend || !pp) return;
     { NXFT("present.tex"); if (!tex_gpu(t)) return; }
+    // Both Fortune's Weave builds use RGB10A2 for graphics modes 2/4/6 and RGBA8_SRGB otherwise.
+    // A queued present (or a repeat of it) can still have the old window after the VI change.
+    const bool game_window = game::info().vi_hdr_status_sdr;
+    if (game_window) extras::hdr_note_native_frame(t->b.format == NVN_FORMAT_RGB10A2);
     extras::pace_note_present();
     uint64_t frame_wait = 0;
     double frame_rate = 0;
@@ -214,7 +219,7 @@ void present_on_render_thread(Window* w, int index, bool again, uint32_t frame) 
         src = tex_present_view(t);
     }
     if (extras::hdr_game_pq()) {
-        // [hdr] mode = native: the format the game presents its own HDR picture in, once per change (PQ in 10-bit UNORM is expected; 8-bit would band)
+        // Native HDR: the format the game presents its own HDR picture in, once per change (PQ in 10-bit UNORM is expected; 8-bit would band)
         static VkFormat s_logged = VK_FORMAT_UNDEFINED;
         if (const VkFormat vf = tex_vk_format(t); vf != s_logged) {
             s_logged = vf;
@@ -230,24 +235,29 @@ void present_on_render_thread(Window* w, int index, bool again, uint32_t frame) 
     pp->set_flip_y(window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT);   // the game runs with the lower-left origin (mode 0)
     // HDR scene / HDR swapchain / FSR 1 or NIS / picture controls go through the output pass (S14); everything else is the plain present pass of the SDR path
     const extras::HdrState hs = extras::hdr_state();
+    // Snapshot once for the picture and frame generation's HUD-less copy. SDR needs no HDR settings.
+    const auto hdr = hs.output != extras::OutputKind::Sdr8 ? extras::settings().hdr : extras::HdrSettings{};
     const extras::PictureLive pic = extras::picture_live();
+    // Use the same rectangle for the picture, the HUD-less copy and frame generation even if a menu changes it mid-frame.
+    const bool keep_aspect = gfx::tuning().keep_aspect.load(std::memory_order_relaxed);
     extras::OutputPass* op = output_pass();
     auto draw_picture = [&](VkImageView from, VkExtent2D from_extent, const int32_t* from_crop, VkImageView to) {   // also frame generation's HUD-less colour (nvn_framegen.h)
-        if (op && (hs.scene_hdr || hs.output != extras::OutputKind::Sdr8 || extras::upscale_mode() == extras::UpscaleMode::Fsr1 ||
+        if (op && (pp->format() != fi.format || hs.scene_hdr || hs.output != extras::OutputKind::Sdr8 || extras::upscale_mode() == extras::UpscaleMode::Fsr1 ||
                    extras::upscale_mode() == extras::UpscaleMode::Nis || pic.active)) {
             extras::OutputParams prm;
             prm.src = from;
             prm.src_extent = from_extent;
             for (int i = 0; i < 4; ++i) prm.crop[i] = from_crop[i];
-            prm.keep_aspect = keep_aspect();
+            prm.keep_aspect = keep_aspect;
             prm.flip_y = window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
-            prm.src_linear = hs.scene_hdr;
-            prm.src_pq = hs.game_pq && hs.output == extras::OutputKind::Hdr10;
+            prm.src_linear = game_window ? tex_hdr_promoted(t) : hs.scene_hdr;
+            prm.src_pq = (game_window ? hs.native_frame : hs.game_pq) && hs.output != extras::OutputKind::Sdr8;
             prm.out = hs.output;
             prm.paper_white_nits = extras::hdr_output_white_nits(hs);   // the UI's white with [hdr] ui_nits, when this frame's scene got the gain
             prm.peak_nits = hs.peak_nits;
-            // [hdr] sdr_gamma: the game's SDR range on a TV's power curve instead of the sRGB curve (HDR scene only; by moistman7 in fefw-recomp, 27d07ad)
-            prm.sdr_gamma = hs.scene_hdr ? static_cast<float>(extras::settings().hdr.sdr_gamma) : 0.0f;
+            // [hdr] sdr_gamma: the game's SDR range on a TV's power curve (HDR output only, by moistman7 in fefw-recomp, 27d07ad)
+            prm.native_boost = hdr.native_highlights ? static_cast<float>(hdr.highlight_boost) : 0.0f;
+            prm.sdr_gamma = static_cast<float>(hdr.sdr_gamma);
             prm.scene_gain = prm.paper_white_nits > 0 ? hs.paper_white_nits / prm.paper_white_nits : 1.0f;   // the 2.2 re-decode works on the game's own signal
             prm.fsr1 = extras::upscale_mode() == extras::UpscaleMode::Fsr1;
             prm.nis = extras::upscale_mode() == extras::UpscaleMode::Nis;
@@ -264,10 +274,10 @@ void present_on_render_thread(Window* w, int index, bool again, uint32_t frame) 
             prm.tone[2] = pic.highlights;
             prm.tone[3] = pic.highlight_saturation;
             prm.dither = pic.dither;
-            prm.gamut_expand = hs.scene_hdr ? static_cast<float>(extras::settings().hdr.gamut_expand) : 0.0f;
+            prm.gamut_expand = static_cast<float>(hdr.gamut_expand);
             op->record(fi.cmd, to, rend->format(), fi.extent, prm);
-        } else {
-            pp->record(fi.cmd, to, fi.extent, from, from_extent, from_crop, keep_aspect());
+        } else if (pp->format() == fi.format) {
+            pp->record(fi.cmd, to, fi.extent, from, from_extent, from_crop, keep_aspect);
         }
     };
     draw_picture(src, VkExtent2D{e.width, e.height}, crop, fi.view);
@@ -276,7 +286,7 @@ void present_on_render_thread(Window* w, int index, bool again, uint32_t frame) 
     // the frame's own submissions go first: in the present's submission ([nvn] submit_batch = frame), or on their own before it
     static thread_local std::vector<VkCommandBuffer> cmds;
     const bool merged = take_batch_for_present(&cmds, &pre);
-    extras::framegen_present_begin(fi.cmd, fi.extent, VkExtent2D{e.width, e.height}, crop, keep_aspect(), again);
+    extras::framegen_present_begin(fi.cmd, fi.extent, VkExtent2D{e.width, e.height}, crop, keep_aspect, again);
     render_status::Scene scene;
     if (!again && skipped.native) scene = own_status(frame);
     else if (const char* problem = own::start_problem()) scene.why = problem;

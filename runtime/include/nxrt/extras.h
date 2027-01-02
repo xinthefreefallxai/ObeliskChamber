@@ -35,13 +35,8 @@ constexpr bool kFsr4Word = true;
 #endif
 
 // ---- settings --------------------------------------------------------------------------------------------------------------------
-// Auto: HDR when the display offers it. On: the HDR scene pipeline even without an HDR display (the runtime expands the game's SDR picture).
-// Native: the game's own HDR picture, as on a Switch 2 with an HDR TV: with an HDR10 swapchain the display is reported to the game as HDR
-// (nn::vi::QueryDisplayHdrStatus, QueryDisplayHdrPaperWhite), the game renders PQ-encoded BT.2020 and the present passes it through unchanged
-// unless a [picture] control or the colour-blind filter is set (then decoded to nits, worked on, encoded again) (no HDR scene pipeline, no
-// tone-map patch); the swapchain metadata carries the levels the game declares. Without HDR10 it behaves like On.
-// (Before 0.3.0 Native was the HDR scene pipeline with the game's declared levels; "game" is read as Native too.)
-enum class HdrMode : uint8_t { Off = 0, Auto, On, Native };
+// Both HDR modes use the game's BT.2020 PQ output. Auto checks that the OS has HDR enabled.
+enum class HdrMode : uint8_t { Off = 0, On, Auto };
 enum class HdrFormat : uint8_t { Auto = 0, Hdr10, ScRgb };     // swapchain flavour (Auto: HDR10 when offered, else scRGB)
 
 struct HdrSettings {
@@ -49,16 +44,13 @@ struct HdrSettings {
     HdrFormat format = HdrFormat::Auto;
     double peak_nits = 0;            // 0 = the display's reported peak (1000 when it reports none), else 200..10000
     double paper_white_nits = 0;     // 0 = Windows' SDR content brightness when HDR is on there (203 otherwise), else 80..500
-    double highlight_boost = 1.0;    // 0 = the game's SDR look up to its own white, 1 = highlights reach the peak (0 .. 2)
-    // Fire Emblem Fortune's Weave's SDR tone map with its shoulder moved to the display's peak (spirv_hdr_tonemap_gt; by moistman7
-    // in fefw-recomp, 8c190fc). Off by default: the HDR scene then shows the game's SDR picture at paper white, as before. Restart to apply.
-    bool gt_tonemap = false;
-    double sdr_gamma = 0;            // HDR output: the power the game's SDR range is shown with, like a TV (0 = the sRGB curve, else 1.8..2.6)
-    // 0 = the UI's white is paper white (as before), else 40..500: the UI's own white; the 3D scene keeps paper white (by moistman7 in
-    // fefw-recomp, 63667db)
-    double ui_nits = 0;
-    // 0 = the console's colours (the exact BT.709 -> BT.2020 conversion), up to 1: saturated colours partly re-read with DCI-P3 primaries
-    // so they reach past BT.709 on a wide-gamut display; greys, skin and most of the UI stay. HDR output of the HDR scene only. Live.
+    double highlight_boost = 1.0;    // 0 limits to paper white, 1 preserves the game's highlights, 2 boosts them
+    // Preserve the old SDR extension keys on round trip. Neither On nor Auto enables that pipeline.
+    bool gt_tonemap = false;         // legacy extended tone map (moistman7 in fefw-recomp, 8c190fc)
+    bool native_highlights = true;   // Off limits highlights to paper white
+    double sdr_gamma = 0;            // shadow depth on the game's PQ picture (0 = original, else 1.8..2.6)
+    double ui_nits = 0;              // legacy UI gain (moistman7 in fefw-recomp, 63667db)
+    // Live chroma expansion within BT.2020. 0 keeps the game's colours.
     double gamut_expand = 0;
 };
 
@@ -89,7 +81,7 @@ struct LatencySettings {
 
 // Picture controls applied in the present step (the output pass). The tone controls (exposure, shadows, highlights, highlight saturation) work
 // first, on linear light; then black level, contrast, saturation and gamma on the display-encoded picture. In SDR, the HDR scene and the game's
-// own HDR picture ([hdr] mode = native) alike. All neutral: the present step is left exactly as it is (the pass is skipped).
+// own HDR picture alike. All neutral: the present step is left exactly as it is (the pass is skipped).
 // The controls act on the whole finished picture, so the UI moves with them.
 struct PictureSettings {
     double contrast = 1.0;     // 0.5 .. 1.5, around mid grey (0.5 of the encoded signal)
@@ -234,31 +226,34 @@ struct HdrState {
     bool display_hdr = false;        // Windows reports HDR on for the monitor (informational)
     float display_peak_nits = 0;
     float display_sdr_white_nits = 80;
-    // What the game declares about its own output (0 / -1: not declared). Used by HdrMode::Native (the swapchain metadata).
+    // What the game declares about its own output (0 / -1: not declared). Used for swapchain metadata.
     float game_standard_nits = 0;    // nn::vi::SetLayerNextHdrStandardContentLuminanceRangeMetadata: the SDR-graded (paper white) range's maximum
     float game_extended_nits = 0;    // nn::vi::SetLayerNextHdrExtendedContentLuminanceRangeMetadata: the content's highlight maximum
     int game_color_space = -1;       // nvnWindowBuilderSetColorSpace value (NVN2 enum, raw)
     float game_max_cll = 0, game_max_fall = 0;   // nvnWindow(Builder)SetHdrContentMetadata
     float game_display_max_nits = 0; // nvnWindow(Builder)SetHdrDisplayMetadata maximum luminance
     uint32_t metadata_serial = 0;    // bumped whenever the swapchain's HDR metadata should be sent again
-    bool game_pq = false;            // HdrMode::Native with an HDR10 swapchain: the game renders PQ itself, the present passes it through
+    bool game_pq = false;            // Native game source is PQ, independent of the HDR output encoding
+    bool native_frame = false;       // the most recent game window texture is actually PQ, including queued frames
 };
 // Readable from any thread (a copy of a snapshot behind a lock-free sequence).
 HdrState hdr_state();
 void hdr_set_state(const HdrState& s);
+void hdr_set_output(HdrState s);   // keep game declarations that arrived during a swapchain rebuild
+void hdr_note_native_frame(bool pq);
+void hdr_request_sdr();   // withdraw PQ from the game while queued HDR frames finish
 inline bool hdr_scene_active() { return hdr_state().scene_hdr; }
 
 // Recomputes paper white, peak and the peak ratio from settings() and the display numbers kept in the state (after a live settings change).
-// The swapchain's output kind and scene_hdr never change here (they are decided when the renderer is created).
+// The renderer owns the output kind. The scene's texture format stays fixed for the session.
 void hdr_refresh_levels();
 
-// The game's declarations (HdrMode::Native). Thread-safe; each call refreshes the swapchain metadata and logs the native decision once.
+// The game's HDR declarations. Thread-safe; each call refreshes the swapchain metadata and logs the native decision once.
 void hdr_note_layer_luminance(bool extended, unsigned min_nits, unsigned max_nits);
 // color_space: the NVN2 value (-1 = not set); display: 10 floats (red, green, blue, white x/y, max, min luminance) or null; content: max CLL, max FALL or null.
 void hdr_note_window_hdr(int color_space, const float* display, const float* content);
 bool hdr_mode_native();
-// HdrMode::Native is in effect: an HDR10 swapchain, and the game is told the display is HDR (core/switch2.cpp).
-inline bool hdr_game_pq() { const HdrState s = hdr_state(); return s.game_pq && s.output == OutputKind::Hdr10; }
+inline bool hdr_game_pq() { const HdrState s = hdr_state(); return s.game_pq && s.output != OutputKind::Sdr8; }
 
 // UI brightness ([hdr] ui_nits; by moistman7 in fefw-recomp). The output pass maps 1.0 of the window texture to ui_nits, and the scene's
 // last pass before the UI (the first draw after the HDR tone-map draw into a target of the window's kind, or the tone-map draw itself when it

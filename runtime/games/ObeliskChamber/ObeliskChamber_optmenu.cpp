@@ -35,6 +35,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -42,6 +43,7 @@
 
 #include "ObeliskChamber_game.h"
 #include "ObeliskChamber_build.h"
+#include "ObeliskChamber_framerate.h"
 #include "ObeliskChamber_presets.h"
 #include "extras/temporal.h"   // temporal_ffx_version_changed (FSR Version)
 #include "nxrt/abi.h"
@@ -52,6 +54,7 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/extras.h"
 #include "nxrt/input_source.h"
+#include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/nvn_backend.h"
@@ -215,6 +218,7 @@ struct Row {
     int (*get)() = nullptr;
     void (*set)(int) = nullptr;
     void (*name)(int, char*, size_t) = nullptr;
+    PicturePage preview = PicturePage::None;
 };
 
 std::string lower(std::string s) {
@@ -333,13 +337,8 @@ constexpr const char* kReflNames[] = {"Full", "Reduced", "Off"};   // also Motio
 constexpr const char* kReflVals[] = {"full", "reduced", "off"};
 // Accessibility
 constexpr const char* kColourBlindNames[] = {"Off", "Protanopia", "Deuteranopia", "Tritanopia"};
-constexpr double kStrengths[] = {0.25, 0.5, 0.75, 1.0};
-constexpr const char* kStrengthNames[] = {"25%", "50%", "75%", "100%"};
 int strength_get() {
-    const double v = settings().extras.picture.colour_blind_strength;
-    for (int i = 0; i < 4; ++i)
-        if (std::fabs(v - kStrengths[i]) < 0.01) return i;
-    return -1;
+    return std::clamp(static_cast<int>(std::lround(settings().extras.picture.colour_blind_strength * 20)), 0, 20);
 }
 constexpr const char* kShakeNames[] = {"100%", "75%", "50%", "25%", "Off"};
 constexpr const char* kShakeVals[] = {"1", "0.75", "0.5", "0.25", "0"};
@@ -351,8 +350,6 @@ constexpr const char* kNpcNames[] = {"0.5x (fewer)", "0.75x (fewer)", "Console",
 constexpr const char* kNpcVals[] = {"0.5", "0.75", "1", "1.5", "2", "3", "4"};
 constexpr const char* kOffOnNames[] = {"Off", "On"};
 constexpr const char* kOffOnVals[] = {"0", "1"};
-constexpr const char* kTargetNames[] = {"Paused", "60 fps", "72 fps", "80 fps", "90 fps", "100 fps", "110 fps", "120 fps", "144 fps"};
-constexpr const char* kTargetVals[] = {"0", "60", "72", "80", "90", "100", "110", "120", "144"};
 constexpr const char* kMinNames[] = {"50%", "60%", "67%", "70%", "75%", "80%", "85%"};
 constexpr const char* kMinVals[] = {"0.5", "0.6", "0.67", "0.7", "0.75", "0.8", "0.85"};
 constexpr const char* kGainNames[] = {"Off", "1%", "2%", "3%", "5%"};
@@ -375,8 +372,7 @@ constexpr const char* kUpscalerVals[] = {"taau", "bilinear"};
 #endif
 constexpr const char* kPresetNames[] = {"Default", "K", "J", "L", "M", "E", "F"};
 constexpr const char* kPresetVals[] = {"default", "k", "j", "l", "m", "e", "f"};
-constexpr const char* kRateNames[] = {"Off", "2x1", "1x2", "2x2"};
-constexpr const char* kRateVals[] = {"off", "scene:2x1", "scene:1x2", "scene:2x2"};
+constexpr const char* kRateNames[] = {"Off", "2x1", "2x2", "1x2"};
 constexpr const char* kFsrVerNames[] = {"Auto", "FSR 3.1", "FSR 4"};
 constexpr const char* kFsrVerVals[] = {"auto", "3.1", "4"};
 constexpr const char* kSharpNames[] = {"Off", "0.25", "0.5", "0.75", "1"};
@@ -483,7 +479,6 @@ void fg_name(int i, char* out, size_t n) {
 }
 
 // Frame rate
-constexpr int kFpsChoices[] = {-1, 0, 30, 60, 72, 90, 120, 144, 165, 240, 360};   // -1 = the refresh rate (play_ui.cpp)
 constexpr const char* kSmoothNames[] = {"Auto", "On", "Off"};
 constexpr const char* kSmoothVals[] = {"auto", "1", "0"};
 constexpr const char* kLatencyNames[] = {"Off", "Auto", "On", "Boost"};
@@ -493,14 +488,14 @@ bool rate_locked() {
         if (!std::strcmp(config_source("fefw", key), "env")) return true;
     return false;
 }
-int rate_get() { return ini_on("fps240") ? -1 : ini_on("fps120") ? 2 : ini_on("fps60") ? 1 : 0; }
-void apply_saved_rate() {
-    const int rate = rate_get();
-    play_set_rate(rate < 0 ? 240 : rate == 2 ? 120 : rate == 1 ? 60 : 30);
+int rate_get() {
+    const int fps = saved_gameplay_fps();
+    return fps == 240 ? -1 : fps == 120 ? 2 : fps == 60 ? 1 : 0;
 }
+void apply_saved_rate() { play_set_rate(saved_gameplay_fps()); }
 void rate_set(int i) {
     if (rate_locked()) return;
-    if (ini_on("fps240")) ini_write("fefw", "fps240", "0");   // the F1 menu's 240 (testing) gives way to a choice made here
+    if (ini_on("fps240")) ini_write("fefw", "fps240", "0");   // the ini's 240 (testing) gives way to a choice made here
     if (i == 2) {
         ini_write("fefw", "fps120", "1");
     } else {
@@ -632,6 +627,18 @@ void playing_name(int, char* out, size_t n) {
 #define FN_ROW(page, label, help, count, get, set, name) \
     Row { page, label, help, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, count, get, set, name }
 
+Row with_preview(PicturePage page, Row row) {
+    row.preview = page;
+    return row;
+}
+template<PicturePage Page>
+Row preview_action(const char* label, const char* help) {
+    static int selected = 0;
+    return with_preview(Page, FN_ROW(kPageDisplay, label, help, [] { return picture_count(Page); }, [] { return selected; },
+                                    [](int i) { selected = i; },
+                                    [](int i, char* out, size_t n) { std::snprintf(out, n, "%s", picture_label(Page, i)); }));
+}
+
 const Row kRows[] = {
     // Display
     FN_ROW(kPageDisplay, "Window Mode", "Borderless keeps the desktop resolution. Exclusive takes over the display.", three, mode_get,
@@ -641,7 +648,7 @@ const Row kRows[] = {
            [](int i) { edit([i](play::Settings& s) { s.display.monitor = i; }); }, monitor_name),
     FN_ROW(kPageDisplay, "Window Size", "The window's size in windowed mode.", [] { return 5; }, size_get,
            [](int i) { edit([i](play::Settings& s) { s.display.width = kSizes[i][0], s.display.height = kSizes[i][1]; }); }, size_name),
-    FN_ROW(kPageDisplay, "Keep 16:9", "On letterboxes the picture. Off stretches it to the window.", two,
+    FN_ROW(kPageDisplay, "Keep Aspect Ratio", "On keeps the output's shape, adding black bars where needed. Off stretches the picture to fill the window. Applies at once.", two,
            [] { return settings().display.keep_aspect ? 1 : 0; }, [](int i) { edit([i](play::Settings& s) { s.display.keep_aspect = i == 1; }); }, onoff),
     FN_ROW(kPageDisplay, "Output Size", "What the game draws at, not the window. Screen Resolution follows your display, ultrawide too. Applies on restart.",
            output_count, output_get, output_set, output_name),
@@ -649,9 +656,11 @@ const Row kRows[] = {
             "ultrawide", "auto", kWideNames, kWideVals, nullptr),
     INI_ROW(kPageDisplay, "Ultrawide HUD", "With Ultrawide: Centre keeps the HUD with the menus; Edges moves it to the screen's sides; 21:9 Edges for 32:9 screens. Applies on restart.",
             "fefw", "ultrawide_hud", "centre", kHudNames, kHudVals, nullptr),
-    FN_ROW(kPageDisplay, "Filter", "How the game's output is scaled to the window. FSR 1 and NIS sharpen as they enlarge.", three, filter_get,
+    preview_action<PicturePage::Hdr>("HDR Settings", "Choose a setting with left or right. Confirm to resume play and adjust it. The panel shows the active signal and any restart needed."),
+    preview_action<PicturePage::Picture>("Picture Filters", "Choose a filter with left or right. Confirm to resume play and adjust it. Changes save as you go."),
+    with_preview(PicturePage::Filter, FN_ROW(kPageDisplay, "Filter", "Confirm to adjust over the game. FSR 1 and NIS sharpen only when enlarging Output Size to fit the window.", three, filter_get,
            [](int i) { edit([i](play::Settings& s) { s.extras.upscale.mode = kFilterModes[i]; }); },
-           [](int i, char* o, size_t n) { std::snprintf(o, n, "%s", i >= 0 && i < 3 ? kFilterNames[i] : "Other"); }),
+           [](int i, char* o, size_t n) { std::snprintf(o, n, "%s", i >= 0 && i < 3 ? kFilterNames[i] : "Other"); })),
     FN_ROW(kPageDisplay, "Camera Speed (Stick)", "How fast the right stick turns the camera, on top of the game's own Camera Speed. 100% is the game's own. Applies at once.",
            cam_count, [] { return cam_index("camera_speed_pad"); }, [](int i) { cam_write("camera_speed_pad", i); }, cam_name),
     FN_ROW(kPageDisplay, "Camera Speed (Mouse)", "How fast the mouse turns the camera, on top of the game's own Camera Speed (Mouse). 100% is the game's own. Applies at once.",
@@ -682,7 +691,7 @@ const Row kRows[] = {
     FN_ROW(kPageGraphics, "Texture Filtering", "Anisotropic filtering: sharper floors and walls at a slant. Game Default keeps the game's own. Applies at once.",
            [] { return 5; }, aniso_get, [](int i) { edit([i](play::Settings& s) { s.display.anisotropy = kAnisoValues[i]; }); },
            [](int i, char* o, size_t n) { std::snprintf(o, n, "%s", i >= 0 && i < 5 ? kAnisoNames[i] : "Other"); }),
-    INI_ROW(kPageGraphics, "Scene Shading Rate", "Shades 3D surfaces once per 2 or 4 pixels. Edges and the UI stay sharp.", "nvn", "shading_rate", "off",
+    INI_ROW(kPageGraphics, "Scene Shading Rate", "", "nvn", "shading_rate", "off",
             kRateNames, kRateVals, rate_after),
     // Upscaling (end of Graphics)
     INI_ROW(kPageGraphics, "Upscaler", "Applies at once. DLSS and XeSS only when the game started with them; otherwise TAAU until the next start.", "dlss",
@@ -705,7 +714,7 @@ const Row kRows[] = {
             "fefw", "frame_fixes", "1", kOffOnNames, kOffOnVals, frame_fixes_after),
     FN_ROW(kPageFrameRate, "Vsync", "Off works with G-Sync and FreeSync and the frame limit. On lets the display pace.", two,
            [] { return settings().display.vsync ? 1 : 0; }, [](int i) { edit([i](play::Settings& s) { s.display.vsync = i == 1; }); }, onoff),
-    FN_ROW(kPageFrameRate, "Frame Limit", "Refresh rate follows the display. The gameplay frame rate still holds under it.", cap_count, cap_get,
+    FN_ROW(kPageFrameRate, "Frame Limit", "Refresh rate follows the display. Gameplay raises lower numeric limits to its own rate. A higher limit does not speed up gameplay.", cap_count, cap_get,
            [](int i) { edit([i](play::Settings& s) { s.display.fps_cap = kFpsChoices[i]; }); }, cap_name),
     FN_ROW(kPageFrameRate, "Low Latency", "NVIDIA Reflex or AMD Anti-Lag 2. Keep it off with frame generation. Applies on restart.", four,
            [] { return std::clamp(static_cast<int>(settings().extras.latency.mode), 0, 3); },
@@ -713,7 +722,7 @@ const Row kRows[] = {
            [](int i, char* o, size_t n) { std::snprintf(o, n, "%s", kLatencyNames[std::clamp(i, 0, 3)]); }),
     INI_ROW(kPageFrameRate, "Dynamic Resolution", "Lowers the 3D render size in 10% steps under the target frame rate. Needs an Output Size.", "nvn", "dynres", "0",
             kOffOnNames, kOffOnVals, dynres_switch_after),
-    INI_ROW(kPageFrameRate, "Dynamic Target", "The frame rate dynamic resolution works towards. Set it at or under the frame limit.", "nvn", "dynres_target", "0",
+    INI_ROW(kPageFrameRate, "Dynamic Target", "Targets up to the gameplay rate. A lower frame limit also caps the target. Paused keeps full size. A higher saved target returns when the rate rises.", "nvn", "dynres_target", "0",
             kTargetNames, kTargetVals, dynres_after),
     INI_ROW(kPageFrameRate, "Dynamic Lowest Scale", "Dynamic resolution never goes under this share of the render size.", "nvn", "dynres_min", "0.7",
             kMinNames, kMinVals, dynres_after),
@@ -759,13 +768,13 @@ const Row kRows[] = {
     FN_ROW(kPageAudio, "Speaker Test", "Plays noise on one speaker so you can check it and set the levels above. The game is silent meanwhile; "
            "it stops by itself after 30 seconds.", speaker_test_count, speaker_test_get, speaker_test_set, speaker_test_name),
     // Accessibility (its own tab with [fefw] options_accessibility_tab, else the end of Graphics: page_of)
-    FN_ROW(kPageAccess, "Colour Blind Filter", "Moves the colour differences you can't see into ones you can. Pick your type. Applies at once.",
+    with_preview(PicturePage::ColourBlind, FN_ROW(kPageAccess, "Colour Blind Filter", "Moves the colour differences you can't see into ones you can. Confirm to adjust over the game.",
            [] { return 4; }, [] { return std::clamp(settings().extras.picture.colour_blind, 0, 3); },
            [](int i) { edit([i](play::Settings& s) { s.extras.picture.colour_blind = i; }); },
-           [](int i, char* o, size_t n) { std::snprintf(o, n, "%s", i >= 0 && i < 4 ? kColourBlindNames[i] : "Other"); }),
-    FN_ROW(kPageAccess, "Filter Strength", "How strongly the Colour Blind Filter shifts colours. Applies at once.", [] { return 4; }, strength_get,
-           [](int i) { edit([i](play::Settings& s) { s.extras.picture.colour_blind_strength = kStrengths[i]; }); },
-           [](int i, char* o, size_t n) { std::snprintf(o, n, "%s", i >= 0 && i < 4 ? kStrengthNames[i] : "Other"); }),
+           [](int i, char* o, size_t n) { std::snprintf(o, n, "%s", i >= 0 && i < 4 ? kColourBlindNames[i] : "Other"); })),
+    with_preview(PicturePage::Strength, FN_ROW(kPageAccess, "Filter Strength", "How strongly the Colour Blind Filter shifts colours. Confirm to adjust over the game.", [] { return 21; }, strength_get,
+           [](int i) { edit([i](play::Settings& s) { s.extras.picture.colour_blind_strength = i * 0.05; }); },
+           [](int, char* o, size_t n) { std::snprintf(o, n, "%.0f%%", settings().extras.picture.colour_blind_strength * 100); })),
     INI_ROW(kPageAccess, "Motion Blur", "Camera blur on fast moves. The game's own is already subtle and only in towns. Off can help with motion sickness. Applies on restart.", "fefw",
             "motion_blur", "full", kReflNames, kReflVals, nullptr),
     INI_ROW(kPageAccess, "Camera Shake", "How much the camera shakes in battles, cutscenes and events. Off can help with motion sickness. Applies at once.",
@@ -774,20 +783,26 @@ const Row kRows[] = {
 constexpr int kRowCount = static_cast<int>(std::size(kRows));
 int page_of(const Row& r) { return r.page == kPageAccess && !five_tabs() ? kPageGraphics : r.page; }
 
-int row_count(const Row& r) { return r.sec ? r.n : r.count(); }
+int row_count(const Row& r) {
+    if (r.vals == kRateVals) return scene_rate_count();
+    if (r.vals == kTargetVals) return dynamic_target_count();
+    return r.sec ? r.n : r.count();
+}
 int row_get(const Row& r) {
     if (!r.sec) return r.get();
+    if (r.vals == kTargetVals) return dynamic_target_index();
     if (r.vals == kRendererVals) return config_get_bool(r.sec, r.key, false) ? 1 : 0;
     std::string now = r.after == preset_after ? extras::dlss_preset_word(extras::dlss_preset()) : norm(ini(r.sec, r.key, r.def));
     if (extras::kFsr4Word && r.after == upscaler_after && (now == "fsr" || now == "fsr4")) now = "fsr3";   // the same upscaler under its other words
-    for (int i = 0; i < r.n; ++i)
+    for (int i = 0; i < row_count(r); ++i)
         if (norm(r.vals[i]) == now) return i;
     return -1;
 }
 const char* row_blocked(const Row& r) {
     if (!r.sec) return nullptr;
     if (const char* reason = scene_setting_reason(r.key)) return reason;
-    if ((r.vals == kRendererVals || r.vals == kGlowVals || r.after == preset_after) && !std::strcmp(config_source(r.sec, r.key), "env"))
+    if ((r.vals == kRendererVals || r.vals == kGlowVals || r.vals == kRateVals || r.vals == kTargetVals || r.after == preset_after) &&
+        !std::strcmp(config_source(r.sec, r.key), "env"))
         return "Set by the environment. Change the override before starting the game.";
     return nullptr;
 }
@@ -807,6 +822,8 @@ bool row_set(const Row& r, int i, bool warn = true) {
 }
 void row_name(const Row& r, int i, char* out, size_t n) {
     if (!r.sec) r.name(i, out, n);
+    else if (r.vals == kRateVals && i < 0 && lower(ini(r.sec, r.key, r.def)) == "scene:1x2")
+        std::snprintf(out, n, "Off (no 1x2)");
     else if (r.after == preset_after && i >= 0 && i < r.n && !std::strcmp(config_source(r.sec, r.key), "env"))
         std::snprintf(out, n, "%s (env)", r.names[i]);
     else if (i >= 0 && i < r.n) std::snprintf(out, n, "%s", r.vals == kRendererVals ? gfx::renderer_text(r.names[i]) : r.names[i]);
@@ -886,14 +903,32 @@ void item_value(::Ctx* c) {
     if (!r || !base) return;
     char* text = g_value[r - kRows];
     const bool blocked = row_blocked(*r) != nullptr;
-    if (blocked && scene_setting_reason(r->key))
+    if (blocked && r->vals == kRateVals && scene_setting_reason(r->key))
+        std::snprintf(text, sizeof g_value[0], "Unsupported");
+    else if (blocked && r->key && scene_setting_reason(r->key))
         std::snprintf(text, sizeof g_value[0], "%s", r->vals == kGlowVals ? "Set by Game" : "Game only");
     else row_name(*r, row_get(*r), text, sizeof g_value[0]);
     call(c, g_base + kSetText, {base, g_base + kStrTxt, ptr(text)});
     if (blocked && g_arrows_ok) call(c, g_base + kArrowsShow, {base, 0});
 }
-// A preset changes seven rows. Editing any one of them can change the preset name.
-bool links_rows(const Row* r) { return r && (r->set == preset_set || preset_field(*r)); }
+// A held pause menu can replace the scene with a blurred still. Result 4 closes through the
+// outermost MenuProcInst on both builds, including the game's normal cleanup and transition.
+uint64_t g_acall_orig = 0;
+void item_acall(::Ctx* c) {
+    const uint64_t item = c->x[0];
+    const Row* r = row_of(item);
+    if (!r || r->preview == PicturePage::None) return pass(c, g_acall_orig);
+    if (!(call(c, g_ivt[2 + kISlotReady], {item}) & 1)) { c->x[0] = 1; return; }
+    const int offset = r->preview == PicturePage::Hdr || r->preview == PicturePage::Picture ? row_get(*r) : 0;
+    if (!menu_open_picture(r->preview, offset)) {
+        modnotice::post(modnotice::kHostOwner, modnotice::kLevelWarning, "Picture adjustments need the settings overlay.");
+        c->x[0] = 1;
+        return;
+    }
+    c->x[0] = 4;
+}
+// A preset changes seven rows. The gameplay rate also changes the visible Dynamic Target.
+bool links_rows(const Row* r) { return r && (r->set == preset_set || preset_field(*r) || r->set == rate_set); }
 // The rows' update (slot 18, every frame for a row on screen; the game's own, then ours). After a step on Graphics Preset, Render Scale, Shadow
 // Resolution or Quality, and after Restore Defaults, every row on screen draws its value again a few times over 1.5 s (long enough for a render-target rebuild that holds frames): those steps rebuild
 // the render targets (twice: the second rebuild a few frames later), and on a PC the preset row kept showing its old name though the step
@@ -1559,6 +1594,9 @@ const char* help_wrap(const char* in) {
     return out;
 }
 const char* row_help(const Row& r) {
+    if (r.vals == kRateVals) return scene_rate_help();
+    if (r.after == scale_after && !ini("fefw", "render", "").empty())
+        return "A fixed render size overrides this setting. Clear the fixed size in F1 > Graphics to use Render Scale.";
     if (r.set == preset_set && !ini("fefw", "render", "").empty())
         return "Fixed render size (F1 > Graphics) overrides Render Scale. If render and output aspect ratios differ by over 2%, Game draws the scene. "
                "Shadows and Quality apply now. Restart for Reflections, Ambient Occlusion, Crowd and Scenery Detail.";
@@ -2029,9 +2067,87 @@ bool slot_is(uint64_t vt, int slot, uint64_t fn) {
 
 namespace {
 int mod_open_list(::Ctx* c, uint64_t item, const ::NxModList* list);   // below: the pick list for code mods
+
+// The overlay runs on the renderer. Coalesce edits there, then call the game's slider
+// functions at the next main-thread frame. Never hold the lock across game callbacks.
+struct BrightnessState {
+    std::atomic<bool> poll{false};
+    std::mutex mutex;
+    UiBrightness shown;
+    bool pending = false;
+    uint64_t record = 0;   // identity only, never dereferenced
+    int observed = -1;
+} g_brightness;
+
+uint64_t brightness_record(::Ctx* c, uint64_t base) {
+    const auto& a = g_build.optmenu;
+    if (!c || !base || !extras::hdr_game_pq() || !extras::hdr_mode_native()) return 0;
+    for (uint64_t fn : {a.kOptionKey, a.kFindOption, a.kGetUiBrightness, a.kSetUiBrightness})
+        if (!fn || !fn_lookup(base + fn)) return 0;
+    // Getter(0) also returns zero before the option is loaded. Check for the actual
+    // UI record (0x1d), distinct from scene brightness (0x1c), before accepting zero.
+    uint64_t state, options;
+    if (!rd(base + g_build.saveslot.kGameState, &state) || !state || !rd(state + 0x30, &options) ||
+        !options || !mem::is_mapped(options, 0x28)) return 0;
+    const uint64_t key = call(c, base + a.kOptionKey, {0x1d});
+    return key && mem::is_mapped(key, 16) ? call(c, base + a.kFindOption, {options, key}) : 0;
 }
+
+void brightness_frame(::Ctx* c, uint64_t base) {
+    auto& b = g_brightness;
+    const uint64_t record = brightness_record(c, base);
+    const auto read_level = [&] {
+        const uint32_t level = static_cast<uint32_t>(call(c, base + g_build.optmenu.kGetUiBrightness, {0}));
+        return level <= 10 ? static_cast<int>(level) : -1;
+    };
+    const int level = record ? read_level() : -1;
+    UiBrightness edit;
+    {
+        std::lock_guard lock(b.mutex);
+        // A load, a change in the original menu or leaving Native takes priority over a stale edit.
+        if (record != b.record || level != b.observed || !b.pending) {
+            if (record != b.record || level != b.shown.level) ++b.shown.revision;
+            b.record = record;
+            b.shown.level = b.observed = level;
+            b.pending = false;
+            return;
+        }
+        edit = b.shown;
+    }
+    // The game's setter scales by ten, notifies option listeners and refreshes the display levels.
+    if (level != edit.level) call(c, base + g_build.optmenu.kSetUiBrightness, {static_cast<uint64_t>(edit.level)});
+    const int applied = read_level();
+    std::lock_guard lock(b.mutex);
+    b.observed = applied;
+    if (b.shown.revision == edit.revision) {
+        if (b.shown.level != applied) ++b.shown.revision;
+        b.shown.level = applied;
+        b.pending = false;
+    }
+}
+}
+
+UiBrightness native_ui_brightness() {
+    auto& b = g_brightness;
+    std::lock_guard lock(b.mutex);
+    b.poll.store(true);
+    return b.shown;
+}
+
+void set_native_ui_brightness(UiBrightness from, int level) {
+    auto& b = g_brightness;
+    std::lock_guard lock(b.mutex);
+    if (from.revision != b.shown.revision || b.shown.level < 0 || level < 0 || level > 10 || level == b.shown.level) return;
+    b.shown = {level, b.shown.revision + 1};
+    b.pending = true;
+    b.poll.store(true);
+}
+
+void brightness_frame_for_tests(::Ctx* c, uint64_t base) { brightness_frame(c, base); }
+
 void optmenu_install(uint64_t base) {
     g_base = base;
+    brightness_frame(nullptr, 0);
     g_on = config_get_bool("fefw", "native_options", true);
 }
 
@@ -2054,6 +2170,15 @@ void reset_options_for_tests() {
 
 // Main thread, once per frame: checks this is the build the addresses are for, then makes the vtables and hooks the builder.
 void optmenu_frame() {
+    // F1 also works when the Recomp Options entry is disabled. Retire the snapshot
+    // after the panel closes, allowing for game frames queued ahead of the renderer.
+    static int idle = 0;
+    if (g_brightness.poll.exchange(false)) {
+        idle = 3;
+        brightness_frame(kernel::current_ctx(), g_base);
+    } else if (idle && !--idle) {
+        brightness_frame(nullptr, 0);
+    }
     if (g_ready || g_failed || !g_on || !g_base) return;
     uint64_t probe = 0;
     if (!rd(g_base + kVtMenu + kMSlotBuild * 8, &probe) || !probe) return;      // the game's data is not there yet
@@ -2112,6 +2237,8 @@ void optmenu_frame() {
     g_mvt[2 + kMSlotMinus] = hle_register("fefw.optmenu.minus", menu_minus);
     g_mvt[2 + kMSlotKeyHelp] = hle_register("fefw.optmenu.keyhelp", menu_keyhelp);
     g_ivt[2 + kISlotText] = hle_register("fefw.optmenu.item_text", item_text);
+    g_acall_orig = g_ivt[2 + kISlotACall];
+    g_ivt[2 + kISlotACall] = hle_register("fefw.optmenu.item_acall", item_acall);
     g_ivt[2 + kISlotNext] = hle_register("fefw.optmenu.item_next", item_next);
     g_ivt[2 + kISlotPrev] = hle_register("fefw.optmenu.item_prev", item_prev);
     g_ivt[2 + kISlotReady] = hle_register("fefw.optmenu.item_ready", item_ready);

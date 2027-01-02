@@ -65,10 +65,13 @@ bool OverlayComposite::init(gfx::Device& dev) {
     if (vkCreateSampler(d, &sci, nullptr, &linear_) != VK_SUCCESS) return fail("overlay sampler");
     vk_gauge_samplers().add(1);
 
-    VkDescriptorSetLayoutBinding binding = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutBinding bindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+    };
     VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    li.bindingCount = 1;
-    li.pBindings = &binding;
+    li.bindingCount = 2;
+    li.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(d, &li, nullptr, &set_layout_) != VK_SUCCESS) return fail("overlay set layout");
     vk_gauge_descriptor_set_layouts().add(1);
 
@@ -81,7 +84,7 @@ bool OverlayComposite::init(gfx::Device& dev) {
     if (vkCreatePipelineLayout(d, &pli, nullptr, &layout_) != VK_SUCCESS) return fail("overlay pipeline layout");
     vk_gauge_pipeline_layouts().add(1);
 
-    const VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSetRing};
+    const VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kSetRing};
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = kSetRing;
     dpi.poolSizeCount = 1;
@@ -109,6 +112,9 @@ void OverlayComposite::shutdown() {
     dev_->wait_idle();
     if (target_) dev_->destroy_image(target_);
     target_ = gfx::Image();
+    if (background_) dev_->destroy_image(background_);
+    background_ = {};
+    background_format_ = VK_FORMAT_UNDEFINED;
     for (auto& [f, p] : pipes_)
         if (p) { vkDestroyPipeline(d, p, nullptr); vk_gauge_pipelines().sub(1); }
     pipes_.clear();
@@ -138,6 +144,9 @@ bool OverlayComposite::ensure_target(VkExtent2D extent) {
         dev_->wait_idle();
         dev_->destroy_image(target_);
         target_ = gfx::Image();
+        if (background_) dev_->destroy_image(background_);
+        background_ = {};
+        background_format_ = VK_FORMAT_UNDEFINED;
     }
     gfx::ImageDesc id;
     id.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -178,7 +187,7 @@ VkPipeline OverlayComposite::pipeline(VkFormat fmt) {
     rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    // premultiplied-alpha "over" of the encoded colour onto the swapchain: colour SRC_ALPHA / ONE_MINUS_SRC_ALPHA, alpha ONE / ONE_MINUS_SRC_ALPHA
+    // Straight alpha on scRGB. For PQ the shader returns alpha 1 after blending, or 0 outside the overlay.
     VkPipelineColorBlendAttachmentState cba = {};
     cba.blendEnable = VK_TRUE;
     cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
@@ -233,10 +242,54 @@ void OverlayComposite::begin_overlay(VkCommandBuffer cb) {
     target_read_ = false;
 }
 
-void OverlayComposite::composite(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_format, VkExtent2D dst_extent, OutputKind kind, float paper_white_nits,
-                                 float peak_nits) {
-    if (!dev_ || !target_ || kind == OutputKind::Sdr8 || !dst_extent.width || !dst_extent.height) return;
-    VkPipeline pipe = pipeline(dst_format);
+bool OverlayComposite::copy_background(const gfx::FrameInfo& f, const std::vector<VkRect2D>& regions) {
+    if (!f.transfer_src || regions.empty()) return false;
+    if (background_format_ != f.format) {
+        if (background_) {
+            dev_->wait_idle();
+            dev_->destroy_image(background_);
+            background_ = {};
+        }
+        background_format_ = f.format;
+        gfx::ImageDesc id;
+        id.format = f.format;
+        id.width = f.extent.width;
+        id.height = f.extent.height;
+        id.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        id.name = "HDR10 overlay background";
+        std::string why;
+        if (dev_->create_image(id, &background_, &why) != VK_SUCCESS) {
+            NXLOG_W(kTag, "Using encoded HDR10 overlay blending: %s", why.c_str());
+            background_ = {};
+        }
+    }
+    if (!background_) return false;
+    constexpr auto colour = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    constexpr auto copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+    constexpr auto shader = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    image_barrier(f.cmd, f.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  colour, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, copy, VK_ACCESS_2_TRANSFER_READ_BIT);
+    // Discard the previous frame after its shader reads. Only the scissored areas below are subsequently sampled.
+    image_barrier(f.cmd, background_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  shader, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    for (const auto& r : regions) {
+        VkImageCopy region{};
+        region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.srcOffset = region.dstOffset = {r.offset.x, r.offset.y, 0};
+        region.extent = {r.extent.width, r.extent.height, 1};
+        vkCmdCopyImage(f.cmd, f.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, background_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    }
+    image_barrier(f.cmd, background_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  copy, VK_ACCESS_2_TRANSFER_WRITE_BIT, shader, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    image_barrier(f.cmd, f.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  copy, VK_ACCESS_2_TRANSFER_READ_BIT, colour, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    return true;
+}
+
+void OverlayComposite::composite(const gfx::FrameInfo& f, const std::vector<VkRect2D>& regions, OutputKind kind, float paper_white_nits, float peak_nits) {
+    if (!dev_ || !target_ || kind == OutputKind::Sdr8 || !f.extent.width || !f.extent.height) return;
+    const auto cb = f.cmd;
+    VkPipeline pipe = pipeline(f.format);
     if (!pipe) return;
 
     // the overlay rendered into the target: make it readable by the fragment shader
@@ -244,41 +297,46 @@ void OverlayComposite::composite(VkCommandBuffer cb, VkImageView dst_view, VkFor
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     target_read_ = true;
+    if (regions.empty()) return;
+    const bool background = kind == OutputKind::Hdr10 && copy_background(f, regions);
 
     CompositePush pc = {};
     pc.p[0] = kind == OutputKind::Hdr10 ? 2.0f : 3.0f;
     pc.p[1] = paper_white_nits;
     pc.p[2] = peak_nits;
+    pc.p[3] = background ? 1.f : 0.f;
 
     VkDescriptorSet set = sets_[next_set_];
     next_set_ = (next_set_ + 1) % kSetRing;
-    VkDescriptorImageInfo dii = {linear_, target_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo dii[] = {{linear_, target_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                   {linear_, background ? background_.view : target_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet = set;
-    w.descriptorCount = 1;
+    w.descriptorCount = 2;   // consecutive bindings of the same type and stage
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w.pImageInfo = &dii;
+    w.pImageInfo = dii;
     vkUpdateDescriptorSets(dev_->device(), 1, &w, 0, nullptr);
 
     VkRenderingAttachmentInfo att = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    att.imageView = dst_view;
+    att.imageView = f.view;
     att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
-    ri.renderArea = {{0, 0}, dst_extent};
+    ri.renderArea = {{0, 0}, f.extent};
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &att;
     vkCmdBeginRendering(cb, &ri);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set, 0, nullptr);
-    const VkViewport vpt = {0, 0, static_cast<float>(dst_extent.width), static_cast<float>(dst_extent.height), 0, 1};
-    const VkRect2D scissor = {{0, 0}, dst_extent};
+    const VkViewport vpt = {0, 0, static_cast<float>(f.extent.width), static_cast<float>(f.extent.height), 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vpt);
-    vkCmdSetScissor(cb, 0, 1, &scissor);
     vkCmdPushConstants(cb, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
-    vkCmdDraw(cb, 3, 1, 0, 0);
+    for (const auto& r : regions) {
+        vkCmdSetScissor(cb, 0, 1, &r);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+    }
     vkCmdEndRendering(cb);
 }
 

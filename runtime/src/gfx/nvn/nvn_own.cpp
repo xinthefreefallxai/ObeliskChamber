@@ -722,7 +722,8 @@ Turn take_turn(const Frame& f, uint64_t present) {
     return t;
 }
 
-own::FrameScene with_marks(const own::FrameScene& scene) {
+own::FrameScene for_drawing(const own::FrameScene& scene) {
+    g_own.set_scene_shading_rate(replay_scene_shading_rate());
     own::FrameScene s = scene;
     s.missed = own::marks_waiting(s);
     return s;
@@ -878,14 +879,19 @@ void own_repeated(const own::GraphFrame& graph, const Texture* target, uint32_t 
     }
 }
 
+static bool native_scene(const own::FrameScene* scene, const extras::HdrState& hs) {
+    return scene && scene->effects ? scene->effects->tone.native_hdr : hs.game_pq;
+}
+
 own::Output own_output(VkFormat target, const own::FrameScene* scene) {
     own::Output out;
     const extras::HdrState hs = extras::hdr_state();
-    if (!own::Place::holds_highlights(target) || !(hs.game_pq || hs.scene_hdr)) return out;
+    const bool native = native_scene(scene, hs);
+    if (!own::Place::holds_highlights(target) || !(native || hs.scene_hdr)) return out;
     out.encoding = own::Output::Encoding::Linear;
     // The game's own curve goes above an ordinary white only where the runtime extends it (hdr_nvn.cpp), and it leaves a ratio of 1 alone.
-    if (hs.peak_ratio > 1.001f && extras::settings().hdr.gt_tonemap) out.peak = hs.peak_ratio;
-    if (hs.game_pq) {                       // the game's own HDR picture: 1.0 is the curve's unit, and an ordinary white lies above it
+    if (!native && hs.peak_ratio > 1.001f && extras::settings().hdr.gt_tonemap) out.peak = hs.peak_ratio;
+    if (native) {                           // the game's own HDR picture: 1.0 is the curve's unit, and an ordinary white lies above it
         const own::ToneCurve tone = scene && scene->effects ? scene->effects->tone : own::ToneCurve();
         out.peak = tone.peak;
         out.gain = tone.white;
@@ -997,7 +1003,7 @@ const OwnCanvas* own_canvas(Frame& f, own::GraphFrame& graph, const OwnGoal& goa
         if (turn.proven && !mixed) replay_handle_images_begin();
         const Refusals refusals;
         if (turn.proven && !mixed)
-            g_open.scene = g_own.scene(f.cb, turn.slot, with_marks(*graph.scene), e, top_first, VK_NULL_HANDLE, own_resolve, own_texture,
+            g_open.scene = g_own.scene(f.cb, turn.slot, for_drawing(*graph.scene), e, top_first, VK_NULL_HANDLE, own_resolve, own_texture,
                                        smoothing(*graph.scene->world, goal.texture, goal.level, e, turn.pause), true);
         refusals.name();
         if (!g_open.scene && turn.proven && !mixed && g_own.short_of_memory()) not_ready();
@@ -1163,7 +1169,7 @@ bool own_place(Frame& f, own::GraphFrame& graph, const own::FrameScene* scene, f
             tried = turn.proven;
             if (tried) replay_handle_images_begin();
             if (tried)
-                picture = g_own.record(f.cb, slot, with_marks(*scene), e, window_origin_mode() != NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, VK_NULL_HANDLE, own_resolve,
+                picture = g_own.record(f.cb, slot, for_drawing(*scene), e, window_origin_mode() != NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, VK_NULL_HANDLE, own_resolve,
                                        own_texture, out, smoothing(*scene->world, t, graph.level, e, turn.pause));
         }
         refusals.name();
@@ -1247,7 +1253,7 @@ bool own_place(Frame& f, own::GraphFrame& graph, const own::FrameScene* scene, f
     to.format = format;
     to.extent = e;
     to.width = half ? e.width / 2 : e.width;
-    to.bt2020 = extras::hdr_game_pq() && own::Place::holds_highlights(format);
+    to.bt2020 = native_scene(scene, extras::hdr_state()) && own::Place::holds_highlights(format);
     to.linear = fresh ? now.linear : old && old->linear;
     to.wide = fresh ? now.wide : old && old->wide;
     to.gain = gain;

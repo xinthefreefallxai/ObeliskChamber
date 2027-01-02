@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -26,6 +27,7 @@ constexpr const char* kTag = "platform";
 constexpr Uint64 kFullscreenWaitMs = 2000;
 
 // All SDL state lives in this file. Everything runs on the thread that created the window.
+std::atomic<uint32_t> g_hdr_serial{0};
 bool g_inited = false;
 bool g_quit = false;
 SDL_Window* g_window = nullptr;
@@ -319,6 +321,10 @@ void translate(const SDL_Event& ev) {
             break;
         }
 
+        case SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+            g_hdr_serial.fetch_add(1, std::memory_order_relaxed);
+            break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
             input::Event e = make_event(input::EventType::WindowResized, ts);
             e.u.window.w = ev.window.data1;
@@ -536,6 +542,8 @@ FullscreenMode fullscreen_mode() {
     if (!window_flag(SDL_WINDOW_FULLSCREEN)) return FullscreenMode::Windowed;
     return SDL_GetWindowFullscreenMode(g_window) ? FullscreenMode::Exclusive : FullscreenMode::Borderless;
 }
+
+uint32_t display_hdr_serial() { return g_hdr_serial.load(std::memory_order_relaxed); }
 
 float display_refresh_hz() {
     if (!g_window) return 0.f;

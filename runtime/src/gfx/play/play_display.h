@@ -2,7 +2,7 @@
 // Display options of play mode (S10): internal resolution, aspect ratio, field of view, dynamic resolution, filtering and post effects.
 //
 // Two halves. This one (no game, no host state) is the arithmetic every option reduces to and is covered by unit tests, plus the renderer
-// tuning (anisotropy, LOD bias) that applies to every game. The other half applies the options to one game's own objects through hooks
+// tuning (aspect, anisotropy, LOD bias) that applies to every game. The other half applies the options to one game's own objects through hooks
 // and belongs to the game module (Metroid Prime Remastered: games/mpr/display_hooks.h); play mode reaches it through GamePlay
 // (play_game.h: install_render, settings_changed, display_live).
 #pragma once
@@ -45,7 +45,7 @@ struct DisplayLive {
     bool chromatic_aberration = true;
 };
 
-// The renderer's sampler tuning from the settings ([display] anisotropy, lod_bias): at start and whenever the settings change.
+// Presentation and sampler settings at start and whenever the settings change.
 void display_tuning(const DisplaySettings& d);
 
 }  // namespace nxrt::play

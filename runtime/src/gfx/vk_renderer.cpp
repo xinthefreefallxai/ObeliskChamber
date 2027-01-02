@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -364,7 +365,10 @@ struct Renderer::Impl {
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
     // display extras (S14)
-    extras::OutputKind wanted = extras::OutputKind::Sdr8;     // what the settings and the surface asked for at creation
+    extras::OutputKind wanted = extras::OutputKind::Sdr8;
+    uint32_t display_serial = 0;
+    bool waiting_for_sdr = false;
+    std::optional<extras::HdrState> pending_hdr;   // publish with the swapchain, even if the format did not change
     extras::OutputKind kind = extras::OutputKind::Sdr8;       // what the swapchain in use carries
     VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     uint32_t format_serial = 0;
@@ -484,21 +488,21 @@ struct Renderer::Impl {
         kind = k;
         color_space = cs;
         format = f;
-        if (changed) {
-            ++format_serial;
-            extras::HdrState hs = extras::hdr_state();
+        if (changed) ++format_serial;
+        if (changed || pending_hdr) {
+            extras::HdrState hs = pending_hdr ? *pending_hdr : extras::hdr_state();
+            pending_hdr.reset();
             hs.output = k;
             if (k == extras::OutputKind::Sdr8) hs.peak_ratio = 1.0f;
-            if (hs.game_pq && k != extras::OutputKind::Hdr10) {
-                // the game's own PQ picture needs an HDR10 swapchain; without one the game keeps its SDR picture (it is only told HDR with HDR10)
+            if (hs.game_pq && k == extras::OutputKind::Sdr8) {
                 hs.game_pq = false;
-                NXLOG_W(kTag, "HDR native: the swapchain is %s, not HDR10: the game is told the display is SDR", extras::output_kind_name(k));
+                NXLOG_W(kTag, "HDR native: no HDR output available, telling the game the display is SDR");
             }
-            extras::hdr_set_state(hs);
+            extras::hdr_set_output(hs);
         }
     }
 
-    // The swapchain's HDR metadata (VK_EXT_hdr_metadata): the display's peak; with the game's own PQ picture ([hdr] mode = native) the content levels are the game's own
+    // The swapchain's HDR metadata (VK_EXT_hdr_metadata): the display's peak; with the game's own PQ picture the content levels are the game's own
     // declarations (NVN window content metadata, else the nn::vi extended content range). Sent again when HdrState::metadata_serial moves.
     uint32_t md_serial = 0;
     void apply_hdr_metadata() {
@@ -525,21 +529,11 @@ struct Renderer::Impl {
     }
 
     // HDR decision (S14): from [hdr] and what the surface offers. Publishes the HdrState (scene_hdr, levels, peak ratio).
-    void decide_output() {
+    void decide_output(bool live = false) {
         const extras::Settings es = extras::settings();
-        const extras::HdrState prev = extras::hdr_state();
+        display_serial = platform::display_hdr_serial();
         extras::HdrState hs;
-        // what the game declared so far (nn::vi layer ranges, NVN window HDR) survives a new decision
-        hs.game_standard_nits = prev.game_standard_nits;
-        hs.game_extended_nits = prev.game_extended_nits;
-        hs.game_color_space = prev.game_color_space;
-        hs.game_max_cll = prev.game_max_cll;
-        hs.game_max_fall = prev.game_max_fall;
-        hs.game_display_max_nits = prev.game_display_max_nits;
-        hs.metadata_serial = prev.metadata_serial + 1;
-        // Native: the game's own PQ picture, forced like On, and HDR10 whenever the surface offers it ([hdr] format is not read).
-        const bool game = es.hdr.mode == extras::HdrMode::Native;
-        const bool forced = es.hdr.mode == extras::HdrMode::On || game;
+        const bool forced = es.hdr.mode == extras::HdrMode::On;
         wanted = extras::OutputKind::Sdr8;
         if (es.hdr.mode != extras::HdrMode::Off) {
             bool o10 = false, osc = false;
@@ -568,25 +562,22 @@ struct Renderer::Impl {
                 if (o10 || osc) NXLOG_I(kTag, "HDR: the surface lists HDR formats but Windows does not report HDR on for this monitor (%s): SDR output (set [hdr] mode = on to force HDR)", di.how);
                 o10 = osc = false;
             }
-            const bool pick10 = game ? o10 : es.hdr.format == extras::HdrFormat::Hdr10 ? o10 : es.hdr.format == extras::HdrFormat::ScRgb ? false : o10;
-            const bool pickSc = game ? (!o10 && osc) : es.hdr.format == extras::HdrFormat::ScRgb ? osc : es.hdr.format == extras::HdrFormat::Hdr10 ? false : (!o10 && osc);
-            if (pick10) wanted = extras::OutputKind::Hdr10;
-            else if (pickSc) wanted = extras::OutputKind::ScRgb;
-            // Game with HDR10: the game renders PQ itself, so no HDR scene pipeline (float targets, tone-map patch); otherwise it falls back to On
-            hs.game_pq = game && wanted == extras::OutputKind::Hdr10;
-            if (game && !hs.game_pq) NXLOG_W(kTag, "HDR native: the surface offers no HDR10 format: the HDR scene pipeline (as [hdr] mode = on) is used instead");
-            hs.scene_hdr = !hs.game_pq && (wanted != extras::OutputKind::Sdr8 || forced);
-            hs.display_hdr = di.hdr_enabled;
+            if (osc && es.hdr.format == extras::HdrFormat::ScRgb) wanted = extras::OutputKind::ScRgb;
+            else if (o10) wanted = extras::OutputKind::Hdr10;
+            else if (osc) wanted = extras::OutputKind::ScRgb;
+            hs.game_pq = wanted != extras::OutputKind::Sdr8;
+            if (forced && !hs.game_pq) NXLOG_W(kTag, "HDR: no HDR signal available, keeping SDR");
+            hs.display_hdr = di.valid && di.hdr_enabled;
             hs.display_peak_nits = di.valid ? di.max_nits : 0.0f;
             hs.display_sdr_white_nits = di.valid ? di.sdr_white_nits : 80.0f;
             extras::hdr_resolve_levels(es.hdr, di.valid && di.hdr_enabled, di.valid ? di.max_nits : 0.0f, di.sdr_white_nits, &hs.paper_white_nits, &hs.peak_nits);
             hs.peak_ratio = wanted == extras::OutputKind::Sdr8 ? 1.0f : extras::peak_ratio(hs.peak_nits, hs.paper_white_nits, static_cast<float>(es.hdr.highlight_boost));
             hs.ui_nits = static_cast<float>(es.hdr.ui_nits);
         }
-        hs.output = extras::OutputKind::Sdr8;     // the swapchain sets the real one
-        extras::hdr_set_state(hs);
-        NXLOG_I(kTag, "HDR: mode %d, scene %s%s, wanted output %s, paper white %.0f nits, peak %.0f nits, peak ratio %.2f", static_cast<int>(es.hdr.mode),
-                hs.scene_hdr ? "HDR" : "SDR", hs.game_pq ? " (the game's own PQ picture)" : "",
+        if (live) pending_hdr = hs;
+        else extras::hdr_set_output(hs);
+        NXLOG_I(kTag, "HDR: mode %d, scene %s, wanted output %s, paper white %.0f nits, peak %.0f nits, peak ratio %.2f", static_cast<int>(es.hdr.mode),
+                hs.game_pq ? "PQ" : "SDR",
                 extras::output_kind_name(wanted), hs.paper_white_nits, hs.peak_nits, hs.peak_ratio);
     }
 
@@ -969,6 +960,9 @@ Renderer::~Renderer() {
 bool Renderer::begin_frame(FrameInfo* out) {
     Impl& s = *impl_;
     if (s.in_frame) end_frame();   // a forgotten end_frame must not wedge the slot
+    if ((!s.headless && s.display_serial != platform::display_hdr_serial()) ||
+        (s.waiting_for_sdr && !extras::hdr_state().native_frame))
+        refresh_hdr_output();
     int pw = static_cast<int>(s.headless_w), ph = static_cast<int>(s.headless_h);
     if (!s.headless) platform::pixel_size(&pw, &ph);
     if (pw == 0 || ph == 0) {
@@ -981,6 +975,10 @@ bool Renderer::begin_frame(FrameInfo* out) {
         s.last_px_h = ph;
     }
     if (s.dirty && !s.recreate(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph))) {
+        if (s.pending_hdr && s.wanted != extras::OutputKind::Sdr8) {
+            NXLOG_W(kTag, "HDR output change failed, retrying in SDR");
+            s.wanted = extras::OutputKind::Sdr8;
+        }
         s.st.skipped++;
         return false;
     }
@@ -1052,7 +1050,8 @@ bool Renderer::begin_frame(FrameInfo* out) {
     barrier(slot.cmd, t.image, s.validation_fixes && !s.headless ? kAcquired : kUndefined, kColorAtt);
 
     s.cur_image = idx;
-    s.info = FrameInfo{slot.cmd, t.image, t.view, s.format, s.extent, s.cur_slot, idx, s.frame_number, s.kind != extras::OutputKind::Sdr8};
+    s.info = FrameInfo{slot.cmd, t.image, t.view, s.format, s.extent, s.cur_slot, idx, s.frame_number, s.kind != extras::OutputKind::Sdr8,
+                       s.headless || s.capture_supported};
     s.in_frame = true;
     if (out) *out = s.info;
     return true;
@@ -1357,6 +1356,23 @@ bool Renderer::set_present_mode(PresentMode m) {
 }
 
 PresentMode Renderer::requested_present_mode() const { return impl_->requested; }
+void Renderer::refresh_hdr_output() {
+    Impl& s = *impl_;
+    s.decide_output(true);
+    // Off and Auto on an SDR display must first let the game replace its PQ window.
+    // Do not send queued ten-bit frames to an SDR swapchain in the meantime.
+    s.waiting_for_sdr = s.wanted == extras::OutputKind::Sdr8 && extras::hdr_state().native_frame;
+    if (s.waiting_for_sdr) {
+        extras::hdr_request_sdr();
+        s.wanted = s.kind;
+        s.pending_hdr.reset();
+    } else if (s.wanted == s.kind) {
+        // On <-> Auto on an HDR display only changes the policy and possibly the display levels.
+        s.set_kind(s.kind, s.color_space, s.format);
+    } else {
+        s.dirty = true;
+    }
+}
 PresentMode Renderer::present_mode() const { return impl_->active; }
 
 bool Renderer::present_mode_supported(PresentMode m) const {

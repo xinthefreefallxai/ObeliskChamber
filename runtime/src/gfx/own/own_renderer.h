@@ -74,6 +74,8 @@ public:
         if (!retired_.empty() && done_ && done_(taken)) retired_.all(*shared_.dev);
     }
     bool initialised() const { return ready_; }
+    // A supported single-sample rate, set on the render thread before scene or record.
+    void set_scene_shading_rate(VkExtent2D rate) { shared_.scene_shading_rate = rate; }
 
     // Records the scene into cb, outside a render pass. slot (below kSlots) goes round: its earlier commands have finished. game (optional) is
     // the game's picture of the same size, in SHADER_READ_ONLY_OPTIMAL. With it the right half shows that picture. Returns a view of the

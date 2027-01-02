@@ -267,10 +267,11 @@ VkPipeline build(VkDevice d, const PipelineDesc& desc, bool only_ready) {
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = colors;
     cb.pAttachments = blends;
-    VkDynamicState dyn[8] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkDynamicState dyn[9] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dy.dynamicStateCount = 2;
     if (desc.dynamic_stride) dyn[dy.dynamicStateCount++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+    if (desc.dynamic_rate) dyn[dy.dynamicStateCount++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
     if (desc.dynamic_depth)
         for (const VkDynamicState s : {VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP}) dyn[dy.dynamicStateCount++] = s;
     if (desc.dynamic_faces) {
@@ -327,7 +328,7 @@ VkPipeline make_pipeline(VkDevice d, const PipelineDesc& desc, bool& later) {
         key.append(reinterpret_cast<const char*>(&v), sizeof v);
     };
     add(desc.layout), add(desc.vs), add(desc.fs), add(desc.cull), add(desc.front), add(desc.color), add(desc.depth), add(desc.compare);
-    for (const bool b : {desc.dynamic_faces, desc.dynamic_depth, desc.dynamic_stride, desc.robust_vertices, desc.depth_test, desc.depth_write, desc.depth_clamp,
+    for (const bool b : {desc.dynamic_faces, desc.dynamic_depth, desc.dynamic_stride, desc.dynamic_rate, desc.robust_vertices, desc.depth_test, desc.depth_write, desc.depth_clamp,
                          desc.surfaces, desc.over_surfaces, desc.projected, desc.one_layer, desc.common, desc.lamp_shadows, desc.plain, desc.no_color, desc.blend != nullptr})
         add(b);
     add(desc.figure);

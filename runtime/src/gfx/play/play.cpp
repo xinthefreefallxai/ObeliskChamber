@@ -292,6 +292,7 @@ struct G {
 
     // present mode requested by the page, applied on the presenting thread
     std::atomic<int> want_present{-1};
+    std::atomic<bool> refresh_hdr{false};
 
     // vibration from the game (hid thread) -> pads (main thread)
     std::atomic<float> vib[2][2] = {};   // [hand][low, high] amplitude
@@ -431,7 +432,10 @@ void pre_frame(void*) {
     // On the presenting thread, before the frame: the one place a present-mode change cannot collide with a frame in flight.
     G& st = g();
     const int want = st.want_present.exchange(-1);
-    if (st.renderer && want >= 0) st.renderer->set_present_mode(static_cast<gfx::PresentMode>(want));
+    if (st.renderer && st.refresh_hdr.exchange(false))
+        st.renderer->refresh_hdr_output();
+    if (st.renderer && want >= 0 && st.renderer->requested_present_mode() != static_cast<gfx::PresentMode>(want))
+        st.renderer->set_present_mode(static_cast<gfx::PresentMode>(want));
     if (st.overlay) st.overlay->apply_present_pending();
 }
 
@@ -551,13 +555,17 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
 }
 
 void apply_live_extras(extras::Settings s) {
-    // Save the edits in controls.ini, but keep the restart-only HDR choices in both renderers.
+    // On and Auto share the game's live PQ window and calibration.
     const auto running = extras::settings().hdr;
-    s.hdr.mode = running.mode;
-    s.hdr.format = running.format;
-    s.hdr.gt_tonemap = running.gt_tonemap;
+    if ((s.hdr.mode != running.mode || s.hdr.format != running.format) && nvn::backend_installed() && !nvn::backend_output_ready()) {
+        NXLOG_W(kTag, "HDR change saved for restart: the output pass is unavailable");
+        s.hdr.mode = running.mode;
+        s.hdr.format = running.format;
+    }
     extras::set_settings(s);
     extras::hdr_refresh_levels();
+    if (s.hdr.mode != running.mode || s.hdr.format != running.format)
+        g().refresh_hdr.store(true);
 }
 
 namespace {
@@ -1495,6 +1503,7 @@ extras::Settings merge_env(const extras::Settings& from_file) {
     if (config_has("hdr", "paper_white_nits")) r.hdr.paper_white_nits = env.hdr.paper_white_nits;
     if (config_has("hdr", "highlight_boost")) r.hdr.highlight_boost = env.hdr.highlight_boost;
     if (config_has("hdr", "gt_tonemap")) r.hdr.gt_tonemap = env.hdr.gt_tonemap;
+    if (config_has("hdr", "native_highlights")) r.hdr.native_highlights = env.hdr.native_highlights;
     if (config_has("hdr", "sdr_gamma")) r.hdr.sdr_gamma = env.hdr.sdr_gamma;
     if (config_has("hdr", "ui_nits")) r.hdr.ui_nits = env.hdr.ui_nits;
     if (config_has("hdr", "gamut_expand")) r.hdr.gamut_expand = env.hdr.gamut_expand;
@@ -1802,9 +1811,11 @@ void stop() {
     st.started = false;
 }
 
-void open_settings_menu() {
+bool open_settings_menu(int selection) {
     G& st = g();
-    if (st.overlay) st.overlay->set_visible(true);
+    if (!st.overlay) return false;
+    st.overlay->show_settings(selection);
+    return true;
 }
 
 Stats stats() {

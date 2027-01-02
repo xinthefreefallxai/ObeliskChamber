@@ -37,7 +37,7 @@ Most `auto` defaults look at your hardware and write what they chose to `Obelisk
 | **An AMD GPU** | Nothing. If you see corrupted pictures, report it with your log | The tracked GPU barrier set (`[nvn] dispatch_barriers`, `game_barriers`) has only been tested on NVIDIA |
 | **An RTX 20 or 30 card with DLSS** | Leave `[upscale] dlss_preset_auto` on | It picks DLSS model E, which costs these cards less GPU time than the newer default model |
 | **An ultrawide monitor** | Pick your output in the 21:9 or 32:9 group; `[fefw] ultrawide_images` = `fill` or `fit` | `fill` crops full-screen pictures to cover the screen, `fit` keeps them whole with bars |
-| **An HDR TV or monitor** | `[hdr] mode = native` | The game's own HDR picture, as on a Switch 2 on an HDR TV |
+| **An HDR TV or monitor** | `[hdr] mode = auto` | The game's own HDR picture, as on a Switch 2 on an HDR TV |
 | **A 120 Hz or faster display** | `[fefw] fps120 = 1` (F1 > Frame rate) | `frame_fixes` keeps capes, hair, physics, dialogue typing and the map at their real speed at 60 and 120 fps |
 | **A handheld PC** (Steam Deck, ROG Ally, Legion Go, MSI Claw) | The **Handheld** graphics preset; a new install picks it by itself on the ones it recognizes. **Low** if it is still too slow. Docked to a 4K TV, or on the first Legion Go's 2560x1600 screen, set `[fefw] output = 1080p` | 3D at 540p, as the console's own handheld mode, with lighter shadows and effects. Outputs above 1080p render at half their size, which is more than 540p. Not measured on a handheld yet, so please tell us how it runs |
 
@@ -81,9 +81,11 @@ Tessera needs more video memory than Game: about 7 to 17 % more in our measureme
 
 Open **F1 > Graphics > Live render state** to see which renderer drew the scene. With Tessera enabled, **F7** cycles through Game, a split view and back to Tessera. The comparison does not change your saved choice. If the picture goes black or play becomes unstable, choose **Game** in the launcher and restart.
 
-The 3D renderer is separate from the game's own HDR mode (`[hdr] mode = native`) and the audio renderer.
+The 3D renderer is separate from the game's own HDR mode (`[hdr] mode = auto`) and the audio renderer.
 
-**Reflections** works with both renderers on 1.2.0. On update 131072, Tessera uses room reflections and ignores this row when matching presets. Applying a preset still saves its reflection setting for when you switch back to Game. **Scene shading rate** is available with Game. Presets never change the renderer or glow. Until you restart, the in-game controls follow the current renderer.
+**Reflections** works with both renderers on 1.2.0. On update 131072, Tessera uses room reflections and ignores this row when matching presets. Applying a preset still saves its reflection setting for when you switch back to Game. Presets never change the renderer or glow. Until you restart, the in-game controls follow the current renderer.
+
+**Scene shading rate** works on supported GPUs with either renderer. Tessera applies it immediately to opaque scenery. Characters, cutouts, fades, shadows and UI keep full detail. Game can require one restart to enable the feature if you started without a shading rate setting. Larger groups of pixels can save GPU time at the cost of fine detail.
 
 ## Graphics presets
 
@@ -122,7 +124,7 @@ crowd detail and scenery detail. The menus show **Custom** when the settings do 
 | `ultrawide_hud` | `centre` | Where the HUD goes on an output wider than 16:9: `centre` (with the menus), `edges` (the unit and terrain windows, minimaps, button guides and the title menu at the screen's sides) or `21:9` (at the sides of a 21:9 area, for 32:9 screens) | You want the HUD at the sides of an ultrawide screen, as in most PC games |
 | `rt_pool_overflow_mb` | `3072` | Room past the game's render-target pool for large outputs | Leave it. Only lower it if memory is very tight and you play at 1080p |
 
-In **Display**, **Keep 16:9** (`[display] keep_aspect` in `controls.ini`, on by default) fits the picture inside the window with bars. Turn it off to stretch the picture. Restart after changing this setting. The mouse area changes immediately, but the picture changes at the next start.
+In **Display**, **Keep Aspect Ratio** (`[display] keep_aspect` in `controls.ini`, on by default) preserves the shape of the output, including ultrawide. Black bars fill any unused space. Turn it off to stretch the picture to fill the window. The picture and mouse area change together without a restart.
 
 Texture filtering (anisotropic filtering) is `[display] anisotropy` in `controls.ini`: `0` (the game's own), `2`, `4`, `8` or `16`. Higher makes floors and walls seen at a slant sharper for a little GPU time. It changes live in F1 (Graphics > Picture), Recomp Options (Graphics) and the launcher's **Graphics > Advanced settings**.
 
@@ -151,12 +153,32 @@ Texture filtering (anisotropic filtering) is `[display] anisotropy` in `controls
 | `[fefw] portrait_smooth` | `0` | Talk portraits move every frame at 60 and 120 fps instead of in 30 Hz steps (head and body; blinks and mouth shapes are image swaps and look the same). Needs Set up after updating; read at start | You play at 60 or 120 and want smoother talk portraits |
 | `[fefw] cursor_real_time` | `1` | The map cursor keeps its speed when the game runs below its target | Leave it |
 | `[fefw] real_step` | `move` | Units walking, the map camera and other map movement keep their speed when the game runs below its target (e.g. 80 fps with `fps120`), instead of slowing down. `ui` (fades, timers) and `demo` (cutscenes, combat effects) can be added as a comma list, or `all`. Needs Set up after updating | `off` only to compare; add `ui,demo` to try those too |
-| `[nvn] dynres`, `dynres_target`, `dynres_min` | `false`, `0`, `0.7` | Dynamic resolution: lowers the render size in 10 % steps when the frame rate drops below the target. Needs an output size other than Console. Tessera can pause briefly at each step. F1 > Graphics | Slower GPUs that hold the target most of the time but dip in busy areas |
+| `[nvn] dynres`, `dynres_target`, `dynres_min` | `false`, `0`, `0.7` | Dynamic resolution lowers the render size in 10 % steps when the frame rate drops below the target. Needs an output size other than Console. Tessera can pause briefly at each step. Recomp Options > Frame Rate or F1 > Graphics | Slower GPUs that hold the target most of the time but dip in busy areas |
 | `[nvn] dynres_host` | `true` | Game can resize textures on the host. Tessera always rebuilds render targets because host scaling cannot resize its scene. Your Game preference is kept | Restart after changing the method. F1 > Graphics > Live render state shows the 3D renderer, actual sizes and upscaler |
 | `[latency] mode` (`controls.ini`) | `off` | NVIDIA Reflex or AMD Anti-Lag 2 | You want lower input delay. Needs a restart |
 | `[latency] frames_ahead` | `1` | With low latency enabled, wait until at most this many earlier frames are still waiting for presentation. Frame generation disables low latency and this wait. Set this in `controls.ini` and restart. The game ignores overrides in `ObeliskChamber.ini` and the environment | Choose 0 to 3, or −1 to disable this wait |
 
+Both menus offer **Dynamic Target** values up to the chosen gameplay rate (30, 60 or 120 fps). A lower pacing limit also caps the target while playing. If you lower the gameplay rate, your higher saved target returns when you raise the rate again.
+
 ## Upscaling and HDR (`controls.ini` unless noted)
+
+In **Recomp Options > Display**, highlight **HDR Settings** or **Picture Filters**. Choose a setting with Left or Right and press Confirm. **Gameplay resumes** so you can judge the undimmed picture. The small panel above the HUD takes input while the game world continues to run. Up and Down select a setting, Left and Right adjust it, and B or Esc closes the panel. Changes save as you go.
+
+You can also confirm **Filter**, **Colour Blind Filter** or **Filter Strength** directly, or choose **F1 > Graphics > Adjust over gameplay**. The value on the top row is your saved choice. The lower left shows the active output. For example, Auto can be selected while SDR is active.
+
+**HDR output** can change during gameplay. Both HDR choices use the game's own HDR picture and the same calibration. Switching output formats may pause the game briefly.
+
+- **Off** keeps the game in SDR.
+- **On** requests HDR whenever the display driver offers an HDR signal. This leaves the operating system's HDR setting unchanged.
+- **Auto** (default) checks whether the operating system has HDR enabled for the current display. The game checks again when the window moves to another display or the system reports an HDR change.
+
+**Signal** selects how the display receives the picture. HDR10 and scRGB should look alike. Auto prefers HDR10, which preserves the original picture exactly at neutral settings. If the chosen signal is unavailable the game tries the other HDR signal, then SDR.
+
+For the original HDR picture, start with **Highlights to peak** on, **Highlight boost** at 1, **Shadow depth** set to Original, **Wider colour** at 0 and neutral picture filters. The game reads **Peak brightness** and **Paper white** as the display levels. Try raising Highlight boost while looking at sunlight or fire. Turning Highlights to peak off limits highlights to paper white and keeps the boost setting. Boost, Shadow depth and Wider colour affect the finished picture, including the HUD.
+
+**UI brightness** in Recomp Options and F1 shares the 0–10 slider in the game's **Brightness** menu. The game saves this value with its own settings. If the slider hasn't loaded yet, the panel directs you to the Brightness menu.
+
+Existing `native` and `game` settings load as **On**. The old `gt_tonemap` and `ui_nits` settings have no effect on the game's HDR picture.
 
 | Key | Default | What it does | Change it if... |
 |---|---|---|---|
@@ -167,14 +189,14 @@ Texture filtering (anisotropic filtering) is `[display] anisotropy` in `controls
 | `[upscale] mode` | `off` | Spatial upscaling of the final picture to the window: `fsr1` or `nis`. Fortune's Weave upscales its own scene, so the temporal modes (`fsr3`, `dlss`, `dlaa`, `xess`) are ignored here | You render below your window size and want it sharper |
 | `[upscale] sharpness` | `0.8` | FSR 1 / NIS / FSR 3 sharpening, 0 to 1 | Taste |
 | `[dlss] frame_gen` (`ObeliskChamber.ini`) | `0` | Frame generation: `dlss` (RTX 40+) or `fsr3` | You have a 120 Hz+ display and the files |
-| `[hdr] mode` | `auto` | `off`; `auto` (the game's SDR picture made into HDR when Windows has HDR on); `on`; `native`, the game's own HDR picture as on a Switch 2 with an HDR TV | You have an HDR display: `native`. The game's own Brightness options then work |
-| `[hdr] peak_nits` / `paper_white_nits` | `0` / `0` | `0` takes your display's peak and Windows' SDR brightness | Your display reports wrong levels. With `native` the game may need a restart to see a change |
-| `[hdr] gt_tonemap` | `0` | `1`: the game's own tone curve, its highlights rolled off up to your display's peak instead of stopping at paper white. Applies at the next start. Only with `mode = on` or `auto` | Highlights look flat or clipped in `on`/`auto` |
-| `[hdr] sdr_gamma` | `srgb` | `2.2`: the SDR range on a 2.2 power curve (deeper shadows, like a Switch on a TV) instead of sRGB. Only with `mode = on` or `auto` | Dark scenes look washed out in `on`/`auto` |
-| `[hdr] ui_nits` | `0` | Menu, text and HUD brightness in nits (40 to 500), including full-screen menus after a Tessera scene. `0` keeps them at paper white. Game needs `gt_tonemap = 1`. Only with `mode = on` or `auto` | Menus are too bright or too dim in `on`/`auto` |
-| `[hdr] gamut_expand` | `0` | 0 to 1: strongly saturated colours reach past the game's own colour range on a wide-colour HDR display; greys and skin stay. Only with `mode = on` or `auto`. F1 > Graphics > HDR > Wider colour. By moistman7 in fefw-recomp | You want more vivid reds, greens and blues in HDR |
-| `[picture] exposure` | `0` | Brightness of the whole picture in camera stops (-2 to 2); bright parts roll off to white (SDR) or your peak (HDR) instead of clipping. SDR, `on`/`auto` and `native` alike, menus included. F1 > Graphics > Picture | The game looks too dark or too bright overall |
-| `[picture] shadows` / `highlights` | `0` / `0` | -1 to 1: up to a stop darker or brighter for the dark tones (black stays black) or the bright tones; mid-tones stay | Shadows are crushed or murky, or bright areas are too harsh or too dull |
+| `[hdr] mode` | `auto` | `off` uses SDR, `on` requests the game's HDR, and `auto` follows the display's HDR setting | Use `on` if HDR detection fails on your HDR display |
+| `[hdr] peak_nits` / `paper_white_nits` | `0` / `0` | `0` takes your display's peak and Windows' SDR brightness | Your display reports wrong levels |
+| `[hdr] native_highlights` | `1` | 1 enables highlights above paper white and 0 limits them to paper white | Compare the highlight range live |
+| `[hdr] highlight_boost` | `1` | 0 to 2. 1 keeps the original highlights. Higher values brighten highlights towards the display peak | Adjust bright details without lifting midtones |
+| `[hdr] sdr_gamma` | `srgb` | 2.2 deepens shadows. `srgb` means Original and 2.2 affects only the dark end of the picture | Dark scenes look washed out |
+| `[hdr] gamut_expand` | `0` | 0 to 1. Wider colour expands saturated colours while preserving greys. Expansion stays within BT.2020 | You want more vivid reds, greens and blues in HDR |
+| `[picture] exposure` | `0` | Brightness of the whole picture in camera stops (-2 to 2); bright parts roll off to white (SDR) or your peak (HDR) instead of clipping. Applies in SDR and HDR, including menus. F1 > Graphics > Picture | The game looks too dark or too bright overall |
+| `[picture] shadows` / `highlights` | `0` / `0` | From -1 to 1, darken or brighten dark or bright tones by up to one stop. Shadows affects all dark colours and fades out at middle grey. Black stays black. | Try Shadows on shaded clothing or inside a doorway. Use Highlights for bright areas. |
 | `[picture] highlight_saturation` | `1` | 0 to 2: below 1 bright tones fade toward white, above 1 they keep more colour | Bright lights and skies look too coloured or too washed out |
 | `[picture] dither` | `0` | `1`: a fine grain of one code value against banding in smooth gradients (skies, fog), where the colours were worked on (HDR, or any picture setting). By moistman7 in fefw-recomp | You see steps in skies or fog |
 

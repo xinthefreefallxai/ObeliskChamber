@@ -18,7 +18,7 @@ constexpr const char* kTag = "outpass";
 struct EncodePush {
     float pic[4];     // picture rectangle in destination UV: x, y, w, h
     float crop[4];    // source crop in texels: x, y, w, h
-    float src[4];     // whole source size, z = flip
+    float src[4];     // whole source size, z = flip, w = Native highlight boost
     float p[4];       // x = mode, y = paper white nits, z = peak nits, w = 1: apply the picture controls
     float adj[4];     // picture controls: contrast, saturation, black, gamma
     float g[4];       // x = SDR display gamma for HDR output (0 = the sRGB curve), y = scene gain of this frame, z = gamut expansion, w = dither step (0 = off)
@@ -193,7 +193,7 @@ VkPipeline OutputPass::encode_pipeline(VkFormat fmt) {
 
 void OutputPass::encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_format, VkExtent2D dst_extent, VkImageView src, VkExtent2D src_extent, const int32_t crop_in[4],
                         bool keep_aspect, bool flip_y, int mode, float paper, float peak, VkImageLayout src_layout, const float* pic, float sdr_gamma, float gain,
-                        int colour_blind, bool src_pq, float colour_blind_strength, const float* tone, float gamut_expand, float dither_step) {
+                        int colour_blind, bool src_pq, float colour_blind_strength, const float* tone, float gamut_expand, float dither_step, bool decode_srgb, float native_boost) {
     VkPipeline pipe = encode_pipeline(dst_format);
     if (!pipe) return;
     const int32_t sw = static_cast<int32_t>(src_extent.width), sh = static_cast<int32_t>(src_extent.height);
@@ -234,6 +234,7 @@ void OutputPass::encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_f
     pc.src[0] = static_cast<float>(sw);
     pc.src[1] = static_cast<float>(sh);
     pc.src[2] = flip_y ? 1.0f : 0.0f;
+    pc.src[3] = native_boost;
     pc.p[0] = static_cast<float>(mode);
     pc.p[1] = paper;
     pc.p[2] = peak;
@@ -246,6 +247,7 @@ void OutputPass::encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_f
     pc.cb[0] = static_cast<float>(colour_blind);   // 0 unless the run asked for it (the picture is active)
     pc.cb[1] = colour_blind_strength;
     pc.cb[2] = src_pq ? 1.0f : 0.0f;
+    pc.cb[3] = decode_srgb ? 1.0f : 0.0f;
     for (int i = 0; i < 4; ++i) pc.tone[i] = tone ? tone[i] : (i == 3 ? 1.0f : 0.0f);
 
     VkDescriptorSet set = enc_sets_[next_enc_];
@@ -291,19 +293,21 @@ int OutputPass::record(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_fo
     }
 
     // the game's own PQ picture: the shader decodes it to light for every control (cb.z) and copies it unchanged when none is set
-    const bool pq_copy = p.src_pq && p.out == OutputKind::Hdr10;
+    const bool pq = p.src_pq && p.out != OutputKind::Sdr8;
+    // A game started in SDR keeps its encoded, 8-bit window textures when HDR output is enabled live.
+    const bool decode_srgb = mode >= 2 && !p.src_linear && !pq;
     const int colour_blind = p.picture ? p.colour_blind : 0;
     // the colour controls run when one of them is set, or (as before) with the colour-blind filter on a picture that is not the game's own PQ
     // one; with the tone controls alone, or the filter alone on the PQ picture, they stay off, so neutral values add no rounding
     const bool pic_set = p.pic[0] != 1.0f || p.pic[1] != 1.0f || p.pic[2] != 0.0f || p.pic[3] != 1.0f;
-    const float* pic = p.picture && (pic_set || (colour_blind && !pq_copy)) ? p.pic : nullptr;
+    const float* pic = p.picture && (pic_set || (colour_blind && !pq)) ? p.pic : nullptr;
     const bool tone_set = p.picture && (p.tone[0] != 0.0f || p.tone[1] != 0.0f || p.tone[2] != 0.0f || p.tone[3] != 1.0f);
     const float* tone = tone_set ? p.tone : nullptr;
     // dither: one code value of the destination (scRGB is float: none), only where the colours were worked on: a scene-linear source, or
     // any control on a copied one (the game's 8-bit SDR picture or 10-bit PQ picture copied as it is has nothing between its code values)
-    const bool worked_on = mode != 0 || pic || colour_blind || tone;
+    const bool worked_on = mode != 0 || pic || colour_blind || tone || (pq && (p.native_boost != 1 || p.sdr_gamma > 0 || p.gamut_expand > 0));
     const float dither_step = !p.dither || !worked_on ? 0.0f : p.out == OutputKind::Sdr8 ? 1.0f / 255.0f : p.out == OutputKind::Hdr10 ? 1.0f / 1023.0f : 0.0f;
-    const float gamut = mode >= 2 ? p.gamut_expand : 0.0f;
+    const float gamut = mode >= 2 || pq ? p.gamut_expand : 0.0f;
 
     // FSR 1: only when the picture on screen is larger than the source crop and the crop starts at the origin
     const int32_t sw = static_cast<int32_t>(p.src_extent.width), sh = static_cast<int32_t>(p.src_extent.height);
@@ -330,13 +334,13 @@ int OutputPass::record(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_fo
         // display-referred picture: the HDR window texture is 1.0 = paper white, so no pre-scale; SDR bytes are already [0,1]
         if (VkImageView up = su ? su->upscale(cb, p.src, in_view, p.src_extent, out, p.src_linear, 1.0f, p.sharpness) : VK_NULL_HANDLE) {
             const int32_t whole[4] = {0, 0, 0, 0};
-            encode(cb, dst_view, dst_format, dst_extent, up, VkExtent2D{upw, uph}, whole, p.keep_aspect, p.flip_y, mode, p.paper_white_nits, p.peak_nits, VK_IMAGE_LAYOUT_GENERAL, pic, p.sdr_gamma, p.scene_gain, colour_blind, pq_copy,
-                   p.colour_blind_strength, tone, gamut, dither_step);
+            encode(cb, dst_view, dst_format, dst_extent, up, VkExtent2D{upw, uph}, whole, p.keep_aspect, p.flip_y, mode, p.paper_white_nits, p.peak_nits, VK_IMAGE_LAYOUT_GENERAL, pic, p.sdr_gamma, p.scene_gain, colour_blind, pq,
+                   p.colour_blind_strength, tone, gamut, dither_step, decode_srgb, p.native_boost);
             return mode;
         }
     }
-    encode(cb, dst_view, dst_format, dst_extent, p.src, p.src_extent, p.crop, p.keep_aspect, p.flip_y, mode, p.paper_white_nits, p.peak_nits, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, pic, p.sdr_gamma, p.scene_gain, colour_blind, pq_copy,
-                   p.colour_blind_strength, tone, gamut, dither_step);
+    encode(cb, dst_view, dst_format, dst_extent, p.src, p.src_extent, p.crop, p.keep_aspect, p.flip_y, mode, p.paper_white_nits, p.peak_nits, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, pic, p.sdr_gamma, p.scene_gain, colour_blind, pq,
+           p.colour_blind_strength, tone, gamut, dither_step, decode_srgb, p.native_boost);
     return mode;
 }
 

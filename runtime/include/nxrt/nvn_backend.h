@@ -33,6 +33,7 @@ struct BackendDesc {
 bool install_backend(const BackendDesc& desc);   // idempotent per process: a second call with another device fails
 void shutdown_backend();                         // waits for the GPU, destroys every Vulkan object of the back end
 bool backend_installed();
+bool backend_output_ready();   // the format-dependent HDR conversion pass is available
 // Writes the on-disk caches (the pipeline cache) now. For the paths that end the process without shutting the back end down (window closed).
 void backend_flush_caches();
 // Shows the game's last frame again (with the overlay on top) when the game has not presented for 50 ms and no present is queued. For while
@@ -42,8 +43,12 @@ void present_last_frame_again();
 // Traces the next whole presented frame like [nvn] trace_frame (the scripted `@shot nvntrace_<name>` calls this).
 void backend_trace_next_frame();
 
-// The [nvn] shading_rate rules ("scene:2x2", "off"), from a settings menu; they replace the ini value until the process ends. Without
-// the ini key at start (or VK_KHR_fragment_shading_rate) the pipelines have no dynamic shading rate and nothing changes.
+// Hardware support for the single-sample scene rates. The translated pipelines also need the key at start (ready).
+// Both queries are safe on menu threads and return false without a back end.
+bool backend_shading_rate_supported(uint32_t width = 2, uint32_t height = 2);
+bool backend_shading_rate_ready();
+// The [nvn] shading_rate rules ("scene:2x2", "off") replace the ini value until the process ends. Our renderer's
+// solid scenery accepts scene and all rules even when the key was absent at start.
 void backend_set_shading_rate(const char* spec);
 
 // [nvn] dynres: a frame-rate controller for a render scale (1 down to [nvn] dynres_min, 10% steps) that the game module applies:

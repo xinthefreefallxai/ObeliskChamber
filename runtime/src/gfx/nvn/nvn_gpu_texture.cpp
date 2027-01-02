@@ -1200,7 +1200,7 @@ void set_scale(float to, const char* why, double fps, double tgt) {
 // One 0.5 s window's frame rate (a window with a long frame in it, loading or a hitch, is not judged).
 void window(double fps, bool noisy) {
     Ctl& c = g_ctl;
-    const double tgt = target();
+    const double tgt = dynres_paced_target(target(), limiter());
     const auto now = Ctl::Clock::now();
     if (tgt <= 0.0) {                       // paused from the menu: back to full size
         if (g_cur != 1.0f) set_scale(1.0f, "target off", fps, tgt);
@@ -2352,6 +2352,12 @@ void dynres_host_prepare() {
                 static_cast<double>(g_spare_bytes.load(std::memory_order_relaxed)) / 1048576.0);
         g_prep.clear();
     }
+}
+
+// A lower present rate can be intentional (menus, cutscenes, a slower display). Losing pixels cannot overcome a pacing limit.
+double dynres_paced_target(double requested, const FrameLimiter* lim) {
+    const double pace = lim ? lim->effective_fps() : 0.0;
+    return pace > 0.0 ? std::min(requested, pace) : requested;
 }
 
 static void dynres_host_start() {

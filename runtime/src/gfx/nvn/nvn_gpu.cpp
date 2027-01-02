@@ -39,6 +39,7 @@
 #include "nxrt/frame_limiter.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
+#include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
 #include "nxrt/os/os.h"
@@ -238,7 +239,6 @@ struct Gpu {
     gfx::Device* dev = nullptr;
     gfx::Renderer* rend = nullptr;
     FrameLimiter* limiter = nullptr;
-    bool keep_aspect = false;
     bool installed_entry_points = false;
     VkSemaphore timeline = VK_NULL_HANDLE;
     std::atomic<uint64_t> completed{0};
@@ -315,6 +315,24 @@ bool batch_flush_wanted() {
     return want > g->flushed && g->batch.back()->serial >= want;
 }
 std::mutex g_install_mu;
+// The menus can read these even as the device goes away. VK_KHR_fragment_shading_rate requires
+// single-sample 2x1 and 2x2, but 1x2 is optional.
+enum : uint32_t { kPipelineRate = 1, kVerticalRate = 2, kGameDynamicRate = 4 };
+std::atomic<uint32_t> g_shading_rates{0};
+
+uint32_t shading_rates(const gfx::Device& dev) {
+    if (!dev.features().fragment_shading_rate) return 0;
+    uint32_t flags = kPipelineRate;
+    if (shading_rate_enabled()) flags |= kGameDynamicRate;
+    uint32_t count = 0;
+    if (vkGetPhysicalDeviceFragmentShadingRatesKHR(dev.physical(), &count, nullptr) == VK_SUCCESS && count) {
+        std::vector<VkPhysicalDeviceFragmentShadingRateKHR> rates(count, {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR});
+        if (vkGetPhysicalDeviceFragmentShadingRatesKHR(dev.physical(), &count, rates.data()) == VK_SUCCESS)
+            for (const auto& r : rates)
+                if (r.fragmentSize.width == 1 && r.fragmentSize.height == 2 && (r.sampleCounts & VK_SAMPLE_COUNT_1_BIT)) flags |= kVerticalRate;
+    }
+    return flags;
+}
 std::atomic<uint64_t> g_copy_inflight{0};
 std::mutex g_copy_done_mu;
 std::condition_variable g_copy_done_cv;
@@ -2022,7 +2040,6 @@ gfx::Renderer* renderer() { return g ? g->rend : nullptr; }
 FrameLimiter* limiter() { return g ? g->limiter : nullptr; }
 PresentPass* present_pass() { return g && g->present_ok ? &g->present : nullptr; }
 extras::OutputPass* output_pass() { return g && g->output_ok ? &g->output : nullptr; }
-bool keep_aspect() { return g && g->keep_aspect; }
 
 uint64_t timestamp_ns() {
     static const auto t0 = std::chrono::steady_clock::now();
@@ -2051,7 +2068,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     texup::set_integrated_gpu(dev.properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     gp->rend = rend;
     gp->limiter = limiter;
-    gp->keep_aspect = keep_aspect;
+    gfx::tuning().keep_aspect.store(keep_aspect);
     {   // [nvn] submit_batch: auto = frame under Wine and on Linux (each kernel submission walks the imported pools again, flush_batch), 1 elsewhere.
         // frame: one kernel submission per frame, the present's; N: flush every N submissions and whenever the render thread idles.
         std::string b = nxrt::config_get_str("nvn", "submit_batch", "auto");
@@ -2125,6 +2142,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     diag_set_submit_state(gpu_report);   // the first Vulkan failure notes the submission state (gpu_diag.cpp)
     (void)report_registered;
     register_counter_gauges();
+    g_shading_rates.store(shading_rates(dev), std::memory_order_relaxed);
     cmdq::install();      // [nvn] replay_threads: before the render thread records anything
     ckpt_install();       // [gfx] gpu_checkpoints = all: on top of the queue's wrappers, so markers stay in order with the commands
     gp->th = std::thread(render_loop);
@@ -2240,6 +2258,7 @@ void tear_down() {
     if (gp->qpool) { vkDestroyQueryPool(d.device(), gp->qpool, nullptr); vk_gauge_query_pools().sub(1); }
     if (gp->gpool) { vkDestroyQueryPool(d.device(), gp->gpool, nullptr); vk_gauge_query_pools().sub(1); }
     if (gp->timeline) { vkDestroySemaphore(d.device(), gp->timeline, nullptr); vk_gauge_semaphores().sub(1); }
+    g_shading_rates.store(0, std::memory_order_relaxed);
     g = nullptr;
     delete gp;
 }
@@ -2283,8 +2302,19 @@ bool build_pipelines(const PipelineBuildOptions& o, PipelineBuildResult* r) {
     return be::gpu::prewarm_build_all(o, &out);
 }
 bool backend_installed() { return be::gpu::active(); }
+bool backend_output_ready() { return be::gpu::output_pass() != nullptr; }
 void backend_flush_caches() {
     if (be::gpu::active()) be::gpu::flush_caches();
+}
+
+bool backend_shading_rate_supported(uint32_t width, uint32_t height) {
+    const uint32_t flags = be::gpu::g_shading_rates.load(std::memory_order_relaxed);
+    if (!(flags & be::gpu::kPipelineRate) || width < 1 || width > 2 || height < 1 || height > 2) return false;
+    return width != 1 || height != 2 || (flags & be::gpu::kVerticalRate);
+}
+
+bool backend_shading_rate_ready() {
+    return (be::gpu::g_shading_rates.load(std::memory_order_relaxed) & be::gpu::kGameDynamicRate) != 0;
 }
 
 void backend_set_shading_rate(const char* spec) {

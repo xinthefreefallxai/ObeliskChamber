@@ -202,6 +202,38 @@ NXTEST(places_and_depth) {
     CHECK(b == near_only);
 }
 
+NXTEST(scene_shading_rate_changes_only_opaque_scenery_and_resets_live) {
+    Rig r;
+    REQUIRE(r.make());
+    // Interpolate normals so neighbouring pixels have different lighting. The right square fades in dots,
+    // which need an independent coverage decision for every pixel.
+    Mesh mesh;
+    for (auto& v : mesh.v) v.n[1] = v.p[0] * 2 - 1;
+    std::memcpy(g_mesh.mapped, &mesh, sizeof mesh);
+    r.dev->flush_buffer(g_mesh);
+    own::Scene s = empty_scene();
+    add(s, square(), -1, -1, 0.5f, 1, 2, 7);
+    add(s, square(), 0, -1, 0.5f, 1, 2, 7);
+    s.materials.emplace_back().whole = 0.5f;
+    s.instances.back().material_index = 0;
+    std::vector<uint8_t> full, coarse, restored;
+    REQUIRE(r.draw(s, &full));
+    r.own.set_scene_shading_rate({2, 2});
+    REQUIRE(r.draw(s, &coarse));
+    r.own.set_scene_shading_rate({1, 1});
+    REQUIRE(r.draw(s, &restored));
+    CHECK(restored == full);
+    bool solid_changed = false, fading_changed = false;
+    for (uint32_t y = 0; y < kH; ++y)
+        for (uint32_t x = 0; x < kW; ++x)
+            if (!same(at(full, x, y), at(coarse, x, y))) {
+                if (x < kW / 2) solid_changed = true;
+                else fading_changed = true;
+            }
+    CHECK(solid_changed == r.dev->features().fragment_shading_rate);
+    CHECK(!fading_changed);
+}
+
 NXTEST(groups_and_missing_data) {
     Rig r;
     REQUIRE(r.make());

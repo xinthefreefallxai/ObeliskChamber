@@ -2,7 +2,7 @@
 // Fire Emblem: Fortune's Weave: the F1 menu (GamePlay::settings_menu, in place of the base settings page and the Diagnostics window).
 // notes/menu.md has the design and how it was tested.
 //
-// One window over the dimmed game, tabs Display, Graphics, Frame rate, Audio, Controls, Game, Experimental (off-by-default features from
+// One window over the game, tabs Display, Graphics, Frame rate, Audio, Controls, Game, Experimental (off-by-default features from
 // runtime/docs/experimental.json) and Debug. F1 or Minus + Plus on the pad open
 // and close it ([gfx] overlay_key, [gfx] overlay_pad); while it is open the game gets no input (play.cpp holds the keyboard, the mouse and
 // the pad back). The mouse clicks and drags as usual; the pad navigates: the d-pad or the left stick moves, left / right change the value of
@@ -17,6 +17,7 @@
 // frame generation are set up once, the frame-rate hooks are installed at start) says "restart", and the row shows the value in force until
 // then; nothing pretends to be live. A key set by an environment variable (NXRT_...) wins over the file: the row says so and is locked.
 #include "ObeliskChamber_game.h"
+#include "ObeliskChamber_framerate.h"
 #include "ObeliskChamber_presets.h"
 
 #include <algorithm>
@@ -56,6 +57,7 @@
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
 #include "nxrt/overlay.h"
+#include "nxrt/play.h"
 #include "nxrt/menu_i18n.h"
 #include "nxrt/haptic.h"
 #include "nxrt/platform.h"
@@ -101,10 +103,7 @@ struct IniKey {
 // The live paths (ObeliskChamber_res.cpp, ObeliskChamber_play.cpp, the upscaler, the frame summary thread).
 void live_scale() { res_live_apply(false); }        // render scale, fixed render size: a new size rebuilds by itself
 void live_rebuild() { res_live_apply(true); }       // shadows, quality: the same size, so the rebuild is forced (two short pauses)
-void live_rate() {
-    const bool f240 = config_get_bool("fefw", "fps240", false), f120 = config_get_bool("fefw", "fps120", false), f60 = config_get_bool("fefw", "fps60", false);
-    play_set_rate(f240 ? 240 : f120 ? 120 : f60 ? 60 : 30);
-}
+void live_rate() { play_set_rate(saved_gameplay_fps()); }
 void live_smooth() {
     std::string v = config_get_str("fefw", "smooth_step", "auto");
     for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -113,6 +112,7 @@ void live_smooth() {
 void live_frame_fixes() { frame_set_enabled(config_get_bool("fefw", "frame_fixes", true)); }
 void live_dynres() { res_dynres_live(config_get_bool("nvn", "dynres", false)); }
 void live_upscaler() { nxrt::nvn::backend_set_upscaler(config_get_str("dlss", "upscaler", "taau").c_str()); }
+void live_shading_rate() { nvn::backend_set_shading_rate(config_get_str("nvn", "shading_rate", "off").c_str()); }
 void live_model() { extras::set_dlss_preset_override(extras::dlss_preset_from_word(config_get_str("dlss", "preset"))); }
 void live_tuning() {
     nxrt::nvn::backend_upscale_tuning(config_get_double("dlss", "history_weight", 12.0), config_get_double("dlss", "sharpness", 0.0));
@@ -147,7 +147,7 @@ constexpr IniKey kIni[] = {
     {"fefw", "camera_speed_mouse", "1", Norm::Number, false, "camera speed (mouse)", camera_live},
     {"dlss", "upscaler", "taau", Norm::Text, false, "upscaler", live_upscaler},
     {"dlss", "preset", "default", Norm::Text, false, "DLSS model", live_model},
-    {"nvn", "shading_rate", "off", Norm::Text, false, "scene shading rate"},
+    {"nvn", "shading_rate", "off", Norm::Text, false, "scene shading rate", live_shading_rate},
     {"nvn", "dynres", "0", Norm::Bool, false, "dynamic resolution", live_dynres},
     {"nvn", "dynres_target", "0", Norm::Number, false, "dynamic resolution target"},
     {"nvn", "dynres_min", "0.7", Norm::Number, false, "dynamic resolution lowest scale"},
@@ -199,7 +199,11 @@ struct Menu {
     int tab = kTabDisplay, tab_request = -1;
     bool focus_first = false;     // the first row of focus_tab takes the gamepad cursor (a tab switched by L / R)
     int focus_tab = -1;
-    int last_frame = -100;        // ImGui frame of the last draw: a gap means the menu was just opened
+    uint64_t opening = 0;
+    bool preview = false;
+    ImFont* picture_font = nullptr;
+    int adjustment = 0;
+    bool from_options = false;
     bool busy_last = false;       // a popup was open or a widget held at the end of the last frame (B / Escape belonged to it)
     std::string row_help;         // the current row's description
     std::string help;             // the focused or hovered row's description (bottom bar)
@@ -248,7 +252,10 @@ const std::string& ini_boot(Menu& m, const IniKey& k) {
     }
     return it->second;
 }
-bool ini_pending(Menu& m, const IniKey& k) { return k.restart && normalized(k, ini_now(k)) != normalized(k, ini_boot(m, k)); }
+bool ini_pending(Menu& m, const IniKey& k) {
+    const bool restart = k.live == live_shading_rate ? !own::running() && !nvn::backend_shading_rate_ready() : k.restart;
+    return restart && normalized(k, ini_now(k)) != normalized(k, ini_boot(m, k));
+}
 
 bool ini_put(Menu& m, const IniKey& k, const std::string& value, bool live = true) {
     ini_boot(m, k);   // the value in force is known before the first write
@@ -385,21 +392,28 @@ bool check(Menu& m, const char* id, bool* v) {
     return changed;
 }
 
+// For HDR luminance, zero means automatic. Step directly between zero and the first valid manual value.
+double stepped(double value, int dir, double lo, double hi, double step, double minimum = 0) {
+    const double next = std::clamp(std::round((value + dir * step) / step) * step, lo, hi);
+    return minimum && next < minimum ? (dir < 0 ? 0 : minimum) : next;
+}
+
 // A slider; true when the value is to be applied (released after a drag, or stepped with left / right). *dragging: it moved this frame.
 bool slider(Menu& m, const char* id, double* v, double lo, double hi, double step, const char* fmt, bool* dragging = nullptr,
-            ImGuiSliderFlags flags = 0) {
+            ImGuiSliderFlags flags = 0, double minimum = 0) {
     float f = static_cast<float>(*v);
     const bool moved = ImGui::SliderFloat(id, &f, static_cast<float>(lo), static_cast<float>(hi), fmt, flags | ImGuiSliderFlags_AlwaysClamp);
     after_item(m);
     if (moved) *v = f;
     bool commit = ImGui::IsItemDeactivatedAfterEdit();
     if (const int d = step_dir()) {
-        const double to = std::clamp(std::round((*v + d * step) / step) * step, lo, hi);
+        const double to = stepped(*v, d, lo, hi, step, minimum);
         if (to != *v) {
             *v = to;
             commit = true;
         }
     }
+    if (commit && minimum && *v > 0 && *v < minimum) *v = minimum;
     if (dragging) *dragging = moved;
     return commit;
 }
@@ -552,7 +566,7 @@ void display_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
             apply(host, m);
         }
 
-        row(m, "Keep 16:9, letterbox the rest", When::Live, "Off stretches the picture to the window.");
+        row(m, "Keep aspect ratio", When::Live, "On keeps the output's shape, adding black bars where needed. Off stretches the picture to fill the window.");
         if (check(m, "##ka", &d.keep_aspect)) apply(host, m);
         end_rows();
     }
@@ -699,7 +713,7 @@ const UpscalerList& upscaler_list() {
 }
 constexpr const char* kFgNames[] = {"Off", "DLSS Frame Generation (RTX 40 or newer)", "FSR 3 frame generation"};
 constexpr const char* kFgVals[] = {"0", "dlss", "fsr3"};
-constexpr const char* kHdrModeNames[] = {"Off", "Auto", "On", "Native"};
+constexpr const char* kHdrModeNames[] = {"Off", "On", "Auto"};
 constexpr const char* kHdrFormatNames[] = {"Auto", "HDR10", "scRGB"};
 
 // The output size an [fefw] output value means (0 x 0: the config's own), as ObeliskChamber_res.cpp works it out: a window is fitted to 16:9 unless
@@ -848,11 +862,12 @@ void resolution_group(Menu& m) {
             const int pct = nxrt::nvn::backend_dynres_scale_percent();
             const std::string now_note = pct > 0 ? std::string(tr("Dynamic resolution is running. Requested scale")) + ": " + std::to_string(pct) + "%. "
                                                  : std::string(tr("Dynamic resolution is not running (turn it on above; it needs an Output size other than Console).")) + " ";
-            ini_combo_row(m, tk, "  Target frame rate",
-                          (now_note + tr("The frame rate dynamic resolution works towards. Set it at or under the frame rate cap. Paused: full "
-                                         "size until a target is chosen.")).c_str(),
-                          std::array<const char*, 9>{"Paused", "60", "72", "80", "90", "100", "110", "120", "144"}.data(),
-                          std::array<const char*, 9>{"0", "60", "72", "80", "90", "100", "110", "120", "144"}.data(), 9);
+            row(m, "  Target frame rate", When::Live,
+                (now_note + tr("The target follows the gameplay rate and frame limit when either is lower. A higher saved target returns when the rate rises. Paused keeps full size.")).c_str());
+            if (!env_locked(tk)) {
+                int idx = dynamic_target_index();
+                if (combo(m, "##dynres_target", &idx, kTargetNames, dynamic_target_count(), "Custom (set in the ini)")) ini_put(m, tk, kTargetVals[idx]);
+            }
             ini_combo_row(m, mk, "  Lowest scale", "Dynamic resolution never goes under this share of the render size (per side).",
                           std::array<const char*, 7>{"50%", "60%", "67%", "70%", "75%", "80%", "85%"}.data(),
                           std::array<const char*, 7>{"0.5", "0.6", "0.67", "0.7", "0.75", "0.8", "0.85"}.data(), 7);
@@ -973,13 +988,11 @@ void upscaler_group(Menu& m, const render_status::Snapshot& s) {
             ImGui::TextDisabled(tr("DLSS request: %s (%s)"), model ? letter : tr("library default"), source);
         }
         {
-            const IniKey& sk = *ini_key("nvn", "shading_rate");
-            ini_combo_row(m, sk, "Scene shading rate",
-                          "Shades surfaces once per 2 or 4 pixels to save GPU time. Detail softens slightly. Edges, menus and shadows "
-                          "stay sharp. First use needs a restart and rebuilds shader pipelines. Later changes apply immediately.",
-                          std::array<const char*, 4>{"Off (every pixel)", "2x1 (half, horizontal)", "1x2 (half, vertical)", "2x2 (quarter)"}.data(),
-                          std::array<const char*, 4>{"off", "scene:2x1", "scene:1x2", "scene:2x2"}.data(), 4, "Custom rules (set in the ini)");
-            if (!scene_setting_reason(sk.key) && !ini_env(sk)) nxrt::nvn::backend_set_shading_rate(lower(ini_now(sk)).c_str());
+            IniKey sk = *ini_key("nvn", "shading_rate");
+            sk.restart = !own::running() && !nvn::backend_shading_rate_ready();
+            ini_combo_row(m, sk, "Scene shading rate", scene_rate_help(),
+                          std::array<const char*, 4>{"Off (every pixel)", "2x1 (half, horizontal)", "2x2 (quarter)", "1x2 (half, vertical)"}.data(),
+                          kRateVals, scene_rate_count(), lower(ini_now(sk)) == "scene:1x2" ? "Off (1x2 unavailable)" : "Custom rules (set in the ini)");
         }
         if (extras::ffx_upscaler_built() && u == "fsr3")
             ini_combo_row(m, *ini_key("dlss", "sharpness"), "FSR 3 sharpening", nullptr,
@@ -1027,9 +1040,27 @@ void upscaler_group(Menu& m, const render_status::Snapshot& s) {
                                              "renders at most half the display's refresh rate."));
 }
 
+// The selector holds the saved choice. Report the actual signal and the window texture
+// being presented separately, including Auto on an SDR monitor and Native transitions.
+const char* active_hdr(const extras::HdrState& hs) {
+    if (hs.output == extras::OutputKind::Sdr8) return "Active: SDR";
+    if (hs.native_frame) return hs.output == extras::OutputKind::ScRgb ? "Active: Native scRGB" : "Active: Native HDR10";
+    return hs.output == extras::OutputKind::Hdr10 ? "Active: HDR10" : "Active: scRGB";
+}
+
+constexpr const char* kHdrHelp = "On requests the game's HDR picture. Auto uses it when the operating system has HDR enabled for this display.";
+constexpr const char* kAutoHdr = "Auto follows the display's HDR setting";
+constexpr const char* kShadowHelp = "2.2 (TV) darkens near-black tones";
+constexpr const char* kNativeUiBrightness = "Use the game's Brightness menu";
+constexpr const char* kSharedUiBrightness = "Shared with the game's Brightness menu";
+constexpr const char* kNativeHighlights = "Off limits highlights to paper white";
+constexpr const char* kNativeBoost = "1 keeps the original highlights. 2 brightens them.";
+constexpr const char* kNativeShadowNames[] = {"Original", "2.2 (TV)"};
+
 void hdr_group(UiHost& host, Menu& m) {
     extras::HdrSettings& h = m.edit.extras.hdr;
     const auto& boot = m.boot.extras.hdr;
+    const auto hs = extras::hdr_state();
     auto locked = [](const char* key, const char* value) {
         const auto source = !std::strcmp(config_source("hdr", key), "env") ? config_env_name("hdr", key) : std::string("ObeliskChamber.ini [hdr] ") + key;
         ImGui::TextDisabled(tr("%s (set by %s)"), tr(value), source.c_str());
@@ -1037,19 +1068,18 @@ void hdr_group(UiHost& host, Menu& m) {
     section("HDR");
     if (begin_rows("hdr")) {
         const bool mode_fixed = config_has("hdr", "mode");
-        row(m, "HDR output", mode_fixed ? When::Info : When::Restart, "Off keeps SDR; Auto and On turn the game's SDR picture into HDR (Auto when the display and Windows offer it); Native is the game's own HDR picture (HDR10 only).");
+        row(m, "HDR output", mode_fixed ? When::Info : When::Live, kHdrHelp);
         const char* mode_name = kHdrModeNames[static_cast<int>(boot.mode)];
         if (mode_fixed) locked("mode", mode_name);
         else {
             int mode = static_cast<int>(h.mode);
-            if (combo(m, "##hm", &mode, kHdrModeNames, 4)) {
+            if (combo(m, "##hm", &mode, kHdrModeNames, static_cast<int>(std::size(kHdrModeNames)))) {
                 h.mode = static_cast<extras::HdrMode>(mode);
                 apply(host, m);
             }
-            pending_note(h.mode != boot.mode, mode_name);
         }
         const bool format_fixed = config_has("hdr", "format");
-        row(m, "Signal", format_fixed ? When::Info : When::Restart, "HDR10 or scRGB; Auto picks HDR10 when the display offers it.");
+        row(m, "Signal", format_fixed ? When::Info : When::Live, "HDR10 and scRGB carry the same picture. Auto prefers HDR10 when available.");
         const char* format_name = kHdrFormatNames[static_cast<int>(boot.format)];
         if (format_fixed) locked("format", format_name);
         else {
@@ -1058,61 +1088,75 @@ void hdr_group(UiHost& host, Menu& m) {
                 h.format = static_cast<extras::HdrFormat>(fmt);
                 apply(host, m);
             }
-            pending_note(h.format != boot.format, format_name);
         }
-        row(m, "Peak brightness", When::Live, "Nits of the brightest highlights; 0 = what the display reports. "
-            "With Highlights to peak on, Game updates the highlight curve after a restart, {renderer} at once.");
-        if (slider(m, "##pk", &h.peak_nits, 0, 4000, 50, h.peak_nits <= 0 ? tr("auto") : tr("%.0f nits"))) {
-            if (h.peak_nits > 0 && h.peak_nits < 200) h.peak_nits = 200;
-            apply(host, m);
-        }
-        row(m, "Paper white", When::Live, "Nits of ordinary white; 0 = Windows' SDR content brightness (203 without it). "
-            "With Highlights to peak on, Game updates the highlight curve after a restart, {renderer} at once.");
-        if (slider(m, "##pw", &h.paper_white_nits, 0, 500, 10, h.paper_white_nits <= 0 ? tr("auto") : tr("%.0f nits"))) {
-            if (h.paper_white_nits > 0 && h.paper_white_nits < 80) h.paper_white_nits = 80;
-            apply(host, m);
-        }
-        row(m, "Highlight boost", When::Live, "0 keeps the SDR look, 1 lets highlights reach the peak, 2 pushes them further. "
-            "With Highlights to peak on, Game updates the highlight curve after a restart, {renderer} at once.");
-        if (slider(m, "##hb", &h.highlight_boost, 0.0, 2.0, 0.1, "%.2f")) apply(host, m);
-        // [hdr] gt_tonemap, sdr_gamma: the SDR-extended HDR by moistman7 in fefw-recomp (8c190fc, 27d07ad)
-        const bool gt_fixed = config_has("hdr", "gt_tonemap");
-        row(m, "Highlights to peak", gt_fixed ? When::Info : When::Restart, "In HDR On or Auto, let sunlight, fire and magic reach the display's peak brightness. Off limits them to menu "
-            "white. Shadows and mid-tones stay unchanged. Native HDR handles this itself.");
-        const char* gt_name = boot.gt_tonemap ? "On" : "Off";
-        if (gt_fixed) locked("gt_tonemap", gt_name);
-        else {
-            if (check(m, "##gt", &h.gt_tonemap)) apply(host, m);
-            pending_note(h.gt_tonemap != boot.gt_tonemap, gt_name);
-        }
-        row(m, "Shadow depth", When::Live, "HDR On and Auto only. sRGB curve: dark areas look a little lifted and greyish. 2.2 (TV): dark areas as deep as a Switch shows them on a TV. Bright areas don't change.");
+        row(m, "Peak brightness", When::Live, "Peak brightness in nits. Auto uses the display's peak.");
+        if (slider(m, "##pk", &h.peak_nits, 0, 4000, 50, h.peak_nits <= 0 ? tr("auto") : tr("%.0f nits"), nullptr, 0, 200)) apply(host, m);
+        row(m, "Paper white", When::Live, "Ordinary white in nits. Auto follows Windows SDR brightness.");
+        if (slider(m, "##pw", &h.paper_white_nits, 0, 500, 10, h.paper_white_nits <= 0 ? tr("auto") : tr("%.0f nits"), nullptr, 0, 80)) apply(host, m);
+        const bool boost_off = !h.native_highlights;
+        row(m, "Highlight boost", boost_off ? When::Info : When::Live, kNativeBoost);
+        if (boost_off) ImGui::TextDisabled("%s", tr("Needs Highlights to peak"));
+        else if (slider(m, "##hb", &h.highlight_boost, 0.0, 2.0, 0.1, "%.2f")) apply(host, m);
+        const bool fixed = config_has("hdr", "native_highlights");
+        row(m, "Highlights to peak", fixed ? When::Info : When::Live, kNativeHighlights);
+        if (fixed) locked("native_highlights", boot.native_highlights ? "On" : "Off");
+        else if (check(m, "##nativeHighlights", &h.native_highlights)) apply(host, m);
+        row(m, "Shadow depth", When::Live, kShadowHelp);
         {
-            constexpr const char* kGammaNames[] = {"sRGB curve", "2.2 (TV)"};
             int gi = h.sdr_gamma <= 0 ? 0 : h.sdr_gamma == 2.2 ? 1 : -1;
-            if (combo(m, "##sg", &gi, kGammaNames, 2)) {
+            if (combo(m, "##sg", &gi, kNativeShadowNames, 2)) {
                 h.sdr_gamma = gi == 1 ? 2.2 : 0.0;
                 apply(host, m);
             }
         }
-        // [hdr] ui_nits (by moistman7 in fefw-recomp)
-        row(m, "UI brightness", When::Live, "Menu and HUD white in HDR On or Auto (nits). 0 uses paper white. Only Game needs Highlights to peak. "
-            "{renderer} works with it off, in its scenes and in menus after them.");
-        if (slider(m, "##ui", &h.ui_nits, 0, 500, 10, h.ui_nits <= 0 ? tr("same as paper white") : tr("%.0f nits"))) {
-            if (h.ui_nits > 0 && h.ui_nits < 40) h.ui_nits = 40;
-            apply(host, m);
+        const auto ui = hs.game_pq ? native_ui_brightness() : UiBrightness{};
+        row(m, "UI brightness", ui.level < 0 ? When::Info : When::Live, ui.level < 0 ? nullptr : kSharedUiBrightness);
+        if (ui.level < 0) ImGui::TextDisabled("%s", tr(hs.game_pq ? kNativeUiBrightness : "Needs active HDR output"));
+        else {
+            int level = ui.level;
+            islider(m, "##nativeUi", &level, 0, 10, 1, "%d / 10");
+            if (level != ui.level) set_native_ui_brightness(ui, level);
         }
-        row(m, "Wider colour", When::Live, "0 keeps the game's colours; up to 1 lets strongly saturated colours reach past them on a wide-colour HDR display. Greys and skin stay. HDR from the SDR picture only (not Native).");
+        row(m, "Wider colour", When::Live, "0 keeps the game's colours. Higher values make saturated colours more vivid while preserving greys.");
         if (slider(m, "##ge", &h.gamut_expand, 0.0, 1.0, 0.05, "%.2f")) apply(host, m);
         end_rows();
     }
-    const extras::HdrState hs = extras::hdr_state();
-    ImGui::TextDisabled(tr("Now: HDR scene %s, swapchain %s, paper white %.0f, peak %.0f nits; the display reports HDR: %s"), hs.scene_hdr ? tr("on") : tr("off"),
-                        extras::output_kind_name(hs.output), static_cast<double>(hs.paper_white_nits), static_cast<double>(hs.peak_nits),
-                        hs.display_hdr ? tr("yes") : tr("no"));
+    ImGui::TextDisabled("%s", tr(active_hdr(hs)));
+    if (hs.output != extras::OutputKind::Sdr8) {
+        ImGui::TextDisabled(tr("Paper white %.0f nits, peak %.0f nits"), hs.paper_white_nits, hs.peak_nits);
+    }
 }
 
 constexpr const char* kAnisoNames[] = {"Game default", "2x", "4x", "8x", "16x"};
 constexpr int kAnisoValues[] = {0, 2, 4, 8, 16};
+
+constexpr const char* kPresets[] = {"Neutral", "Vivid"};
+int picture_preset_index(const extras::PictureSettings& c) {
+    int preset = c.controls_neutral() ? 0 : -1;
+    extras::PictureSettings vivid;
+    extras::picture_preset("vivid", &vivid);
+    if (c.contrast == vivid.contrast && c.saturation == vivid.saturation && c.black == vivid.black && c.gamma == vivid.gamma && c.tone_neutral()) preset = 1;
+    return preset;
+}
+
+struct PictureSlider {
+    const char* label;
+    const char* id;
+    double extras::PictureSettings::*field;
+    double lo, hi, step;
+    const char* fmt;
+    const char* help;
+};
+constexpr PictureSlider kPictureSliders[] = {
+    {"Contrast", "##ct", &extras::PictureSettings::contrast, 0.5, 1.5, 0.05, "%.2f", "Spreads the tones from mid grey; 1 is the game's own."},
+    {"Saturation", "##sa", &extras::PictureSettings::saturation, 0.0, 2.0, 0.05, "%.2f", "Colour intensity; 0 is grey, 1 the game's own."},
+    {"Black level", "##bl", &extras::PictureSettings::black, -0.5, 0.25, 0.01, "%.2f", "Below 0 pulls dark tones to black, above 0 lifts them."},
+    {"Gamma", "##gm", &extras::PictureSettings::gamma, 0.5, 2.0, 0.05, "%.2f", "Mid-tone brightness: above 1 brightens."},
+    {"Exposure", "##ex", &extras::PictureSettings::exposure, -2.0, 2.0, 0.1, "%.1f stops", "Brightness of the whole picture in camera stops; bright parts roll off instead of clipping. 0 is the game's own."},
+    {"Shadows", "##sh", &extras::PictureSettings::shadows, -1.0, 1.0, 0.05, "%.2f", "Above 0 brightens dark tones, below 0 deepens them; black, mid-tones and highlights stay."},
+    {"Highlights", "##hi", &extras::PictureSettings::highlights, -1.0, 1.0, 0.05, "%.2f", "Above 0 brightens bright tones, below 0 tames them; shadows and mid-tones stay."},
+    {"Highlight colour", "##hs", &extras::PictureSettings::highlight_saturation, 0.0, 2.0, 0.05, "%.2f", "Below 1 bright tones fade toward white, above 1 they keep more colour."}
+};
 
 void picture_group(UiHost& host, Menu& m) {
     extras::PictureSettings& c = m.edit.extras.picture;
@@ -1129,29 +1173,16 @@ void picture_group(UiHost& host, Menu& m) {
             apply(host, m);
         }
         row(m, "Preset", When::Live, "Neutral is the game's own picture; Vivid adds a little contrast and colour.");
-        int preset = c.controls_neutral() ? 0 : -1;
-        extras::PictureSettings vivid;
-        extras::picture_preset("vivid", &vivid);
-        if (c.contrast == vivid.contrast && c.saturation == vivid.saturation && c.black == vivid.black && c.gamma == vivid.gamma && c.tone_neutral()) preset = 1;
-        constexpr const char* kPresets[] = {"Neutral", "Vivid"};
+        int preset = picture_preset_index(c);
         if (combo(m, "##pp", &preset, kPresets, 2, "Custom")) {
             extras::picture_preset(preset == 0 ? "neutral" : "vivid", &c);
             extras::set_picture_live(c);
             apply(host, m);
         }
-        struct S { const char* label; const char* id; double* v; double lo, hi, step; const char* fmt; const char* help; };
-        const S rows[] = {{"Contrast", "##ct", &c.contrast, 0.5, 1.5, 0.05, "%.2f", "Spreads the tones from mid grey; 1 is the game's own."},
-                          {"Saturation", "##sa", &c.saturation, 0.0, 2.0, 0.05, "%.2f", "Colour intensity; 0 is grey, 1 the game's own."},
-                          {"Black level", "##bl", &c.black, -0.5, 0.25, 0.01, "%.2f", "Below 0 pulls dark tones to black, above 0 lifts them."},
-                          {"Gamma", "##gm", &c.gamma, 0.5, 2.0, 0.05, "%.2f", "Mid-tone brightness: above 1 brightens."},
-                          {"Exposure", "##ex", &c.exposure, -2.0, 2.0, 0.1, tr("%.1f stops"), "Brightness of the whole picture in camera stops; bright parts roll off instead of clipping. 0 is the game's own."},
-                          {"Shadows", "##sh", &c.shadows, -1.0, 1.0, 0.05, "%.2f", "Above 0 brightens dark tones, below 0 deepens them; black, mid-tones and highlights stay."},
-                          {"Highlights", "##hi", &c.highlights, -1.0, 1.0, 0.05, "%.2f", "Above 0 brightens bright tones, below 0 tames them; shadows and mid-tones stay."},
-                          {"Highlight colour", "##hs", &c.highlight_saturation, 0.0, 2.0, 0.05, "%.2f", "Below 1 bright tones fade toward white, above 1 they keep more colour."}};
-        for (const S& s : rows) {
+        for (const auto& s : kPictureSliders) {
             row(m, s.label, When::Live, s.help);
             bool d = false;
-            const bool commit = slider(m, s.id, s.v, s.lo, s.hi, s.step, s.fmt, &d);
+            const bool commit = slider(m, s.id, &(c.*s.field), s.lo, s.hi, s.step, tr(s.fmt), &d);
             if (d || commit) extras::set_picture_live(c);   // shows while dragged
             if (commit) apply(host, m);
         }
@@ -1244,6 +1275,241 @@ void live_status_group(const render_status::Snapshot& s) {
     if (s.fg_dlss && s.status) ImGui::TextDisabled(tr("Streamline status %u"), s.status);
 }
 
+// One control over the live picture. Keep the pending settings separate from the active HDR
+// output, just as in the full menu. The game can still be running in SDR after selecting HDR.
+enum Adjustment {
+    Output, Signal, HighlightsToPeak, Peak, White, Boost, ShadowDepth, UiWhite, Gamut,
+    Preset, FirstSlider, Dither = FirstSlider + std::size(kPictureSliders), ScaleFilter, Sharpness, Blind, Strength, Count
+};
+
+int first_adjustment(PicturePage page) {
+    switch (page) {
+        case PicturePage::Hdr: return Output;
+        case PicturePage::Filter: return ScaleFilter;
+        case PicturePage::ColourBlind: return Blind;
+        case PicturePage::Strength: return Strength;
+        default: return Preset;
+    }
+}
+
+const char* adjustment_label(int index) {
+    constexpr const char* hdr[] = {"HDR output", "Signal", "Highlights to peak", "Peak brightness", "Paper white", "Highlight boost",
+                                   "Shadow depth", "UI brightness", "Wider colour"};
+    static_assert(std::size(hdr) == Preset - Output);
+    constexpr const char* tail[] = {"Dither", "Filter", "Sharpness", "Colour Blind Filter", "Filter Strength"};
+    static_assert(std::size(tail) == Count - Dither);
+    if (index < Preset) return hdr[index];
+    if (index == Preset) return "Preset";
+    if (index >= Dither) return tail[index - Dither];
+    return kPictureSliders[index - FirstSlider].label;
+}
+
+struct PictureValue {
+    const char* label = "";
+    char text[80] = {};
+    const char* note = "";
+    bool changed = false;
+};
+
+PictureValue picture_value(play::Settings& edit, const extras::HdrSettings& boot, int index, int dir, const extras::HdrState& hs, UiBrightness ui) {
+    auto& h = edit.extras.hdr;
+    auto& p = edit.extras.picture;
+    auto& u = edit.extras.upscale;
+    PictureValue v;
+    v.label = adjustment_label(index);
+    if (index == UiWhite) {
+        if (ui.level < 0) {
+            std::snprintf(v.text, sizeof v.text, "--");
+            v.note = hs.game_pq ? kNativeUiBrightness : "Needs active HDR output";
+        } else {
+            const int level = std::clamp(ui.level + dir, 0, 10);
+            if (level != ui.level) set_native_ui_brightness(ui, level);
+            std::snprintf(v.text, sizeof v.text, "%d / 10", level);
+            v.note = kSharedUiBrightness;
+        }
+        return v;   // This belongs to the game's settings, never controls.ini.
+    }
+    const auto choice = [&](int current, const auto& names) {
+        const int count = static_cast<int>(std::size(names));
+        const int next = !dir ? current : current < 0 ? (dir > 0 ? 0 : count - 1) : (current + count + dir) % count;
+        v.changed = next != current;
+        std::snprintf(v.text, sizeof v.text, "%s", tr(next >= 0 && next < count ? names[next] : "Custom"));
+        return next;
+    };
+    const auto number = [&](double& x, double lo, double hi, double step, const char* fmt = "%.2f", double minimum = 0) {
+        if (dir) {
+            const double next = stepped(x, dir, lo, hi, step, minimum);
+            v.changed = x != next;
+            x = next;
+        }
+        if (minimum && !x) std::snprintf(v.text, sizeof v.text, "%s", tr("auto"));
+        else std::snprintf(v.text, sizeof v.text, tr(fmt), x);
+    };
+    constexpr const char* toggle[] = {"Off", "On"};
+    if (index <= HighlightsToPeak) {
+        const char* key = index == Output ? "mode" : index == Signal ? "format" : "native_highlights";
+        const bool fixed = config_has("hdr", key);
+        if (fixed) {
+            const char* value = index == Output ? kHdrModeNames[static_cast<int>(boot.mode)]
+                              : index == Signal ? kHdrFormatNames[static_cast<int>(boot.format)] : toggle[boot.native_highlights];
+            std::snprintf(v.text, sizeof v.text, "%s", tr(value));
+            v.note = "Set by configuration";
+            return v;
+        }
+        if (index == Output) {
+            h.mode = static_cast<extras::HdrMode>(choice(static_cast<int>(h.mode), kHdrModeNames));
+            if (h.mode == extras::HdrMode::Auto) v.note = kAutoHdr;
+            else if (h.mode == extras::HdrMode::On && !hs.game_pq && !v.changed) v.note = "No HDR signal available";
+            else if (h.mode == extras::HdrMode::On && !hs.native_frame) v.note = "Waiting for the game's HDR10 picture";
+        } else if (index == Signal) {
+            h.format = static_cast<extras::HdrFormat>(choice(static_cast<int>(h.format), kHdrFormatNames));
+            v.note = hs.output == extras::OutputKind::Sdr8 ? "Needs active HDR output" : "Same HDR picture, different encoding";
+        } else {
+            h.native_highlights = choice(h.native_highlights, toggle) != 0;
+            v.note = hs.game_pq ? kNativeHighlights : "Needs active HDR output";
+        }
+    } else if (index < Preset) {
+        if (!hs.game_pq) v.note = "Needs active HDR output";
+        else if (index == Boost) v.note = kNativeBoost;
+        else if (index == ShadowDepth) v.note = kShadowHelp;
+        switch (index) {
+            case Peak: number(h.peak_nits, 0, 4000, 50, "%.0f nits", 200); break;
+            case White: number(h.paper_white_nits, 0, 500, 10, "%.0f nits", 80); break;
+            case Boost:
+                if (!h.native_highlights) {
+                    std::snprintf(v.text, sizeof v.text, "%s", tr("Off"));
+                    v.note = "Needs Highlights to peak";
+                } else number(h.highlight_boost, 0, 2, 0.1);
+                break;
+            case ShadowDepth: {
+                const int i = choice(h.sdr_gamma <= 0 ? 0 : h.sdr_gamma == 2.2 ? 1 : -1, kNativeShadowNames);
+                if (v.changed) h.sdr_gamma = i ? 2.2 : 0;
+                break;
+            }
+            case Gamut: number(h.gamut_expand, 0, 1, 0.05); break;
+        }
+    } else if (index == Preset) {
+        const int i = choice(picture_preset_index(p), kPresets);
+        if (v.changed) extras::picture_preset(i ? "vivid" : "neutral", &p);
+    } else if (index < Dither) {
+        const auto& s = kPictureSliders[index - FirstSlider];
+        number(p.*s.field, s.lo, s.hi, s.step, s.fmt);
+        if (s.field == &extras::PictureSettings::shadows) v.note = "Left deepens dark tones. Right lifts them.";
+    } else if (index == Dither) {
+        p.dither = choice(p.dither, toggle) != 0;
+    } else if (index == ScaleFilter || index == Sharpness) {
+        if (index == ScaleFilter) {
+            constexpr const char* filters[] = {"Bilinear", "FSR 1", "NIS"};
+            int i = -1;
+            for (int j = 0; j < 3; ++j) if (u.mode == kScaleModes[j]) i = j;
+            i = choice(i, filters);
+            if (v.changed) u.mode = kScaleModes[i];
+        } else number(u.sharpness, 0, 1, 0.05);
+        v.note = "FSR 1 and NIS only apply when enlarging the output";
+    } else if (index == Blind) {
+        constexpr const char* types[] = {"Off", "Protanopia", "Deuteranopia", "Tritanopia"};
+        p.colour_blind = choice(p.colour_blind, types);
+    } else {
+        number(p.colour_blind_strength, 0, 1, 0.05);
+        std::snprintf(v.text, sizeof v.text, "%.0f%%", p.colour_blind_strength * 100);
+        if (!p.colour_blind) v.note = "Colour Blind Filter is off";
+    }
+    return v;
+}
+
+// Keep the configured face for translations and custom fonts. For English, use a local serif face
+// when the overlay supports adding a font while open. The ImGui atlas owns it.
+ImFont* picture_font() {
+    ImFontAtlas* fonts = ImGui::GetIO().Fonts;
+    for (auto* font : fonts->Fonts)
+        if (!std::strcmp(font->GetDebugName(), "Picture controls")) return font;
+    const auto lang = config_get_str("gfx", "ui_language", "auto");
+    if (!fonts->Locked && config_get_str("gfx", "ui_font").empty() && (lang.empty() || lang == "auto" || lang == "en" || lang == "en-US")) {
+#ifdef _WIN32
+        const char* path = "C:/Windows/Fonts/georgia.ttf";
+#else
+        const char* path = "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf";
+#endif
+        ImFontConfig cfg;
+        std::snprintf(cfg.Name, sizeof cfg.Name, "Picture controls");
+        cfg.Flags |= ImFontFlags_NoLoadError;
+        if (auto* font = fonts->AddFontFromFileTTF(path, 0, &cfg)) return font;
+    }
+    return ImGui::GetFont();
+}
+
+// Draw only the bottom plaque. The host composites it after picture processing, including on HDR swapchains.
+bool picture_strip(UiHost& host, Menu& m) {
+    const ImVec2 screen = ImGui::GetIO().DisplaySize;
+    if (!m.picture_font) m.picture_font = picture_font();
+    const float w = std::min(px(684), screen.x - px(16)), h = px(78);
+    ImGui::SetNextWindowPos(ImVec2(screen.x * 0.5f, screen.y * .90f), ImGuiCond_Always, ImVec2(0.5f, 1));
+    ImGui::SetNextWindowSize(ImVec2(w, h));
+    ImGui::Begin("##picture_strip", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                            ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav);
+    const ImVec2 at = ImGui::GetWindowPos();
+    auto* dl = ImGui::GetWindowDrawList();
+    const auto pos = [&](float x, float y) { return ImVec2(at.x + x, at.y + px(y)); };
+    const ImU32 gold = IM_COL32(236, 209, 153, 255), ivory = IM_COL32(255, 245, 218, 255);
+    // An opaque backing keeps HDR highlights from washing out the calibration text.
+    dl->AddRectFilledMultiColor(at, pos(w, 78), IM_COL32(16, 53, 61, 255), IM_COL32(8, 33, 40, 255),
+                               IM_COL32(4, 23, 29, 255), IM_COL32(8, 36, 43, 255));
+    dl->AddRect(pos(px(1), 1), pos(w - px(1), 77), gold, 0, px(1));
+    dl->AddRect(pos(px(4), 4), pos(w - px(4), 74), IM_COL32(169, 160, 124, 150));
+    for (float x : {px(8), w - px(8)})
+        for (float y : {8.f, 70.f}) {
+            dl->AddQuad(pos(x, y - 4), pos(x + px(4), y), pos(x, y + 4), pos(x - px(4), y), gold, px(1));
+        }
+    const auto value_l = pos(w * .54f - px(20), 9), value_r = pos(w - px(10), 40);
+    dl->AddRectFilled(value_l, value_r, IM_COL32(82, 76, 46, 210), px(16));
+    dl->AddRect(value_l, value_r, IM_COL32(191, 162, 101, 210), px(16), px(1));
+    dl->AddLine(pos(px(14), 44), pos(w - px(14), 44), IM_COL32(193, 170, 128, 120));
+    const auto centre = [&](float left, float right, float y, const char* text, ImU32 color) {
+        const float base = px(y < 44 ? 22 : 17);
+        const float width = m.picture_font->CalcTextSizeA(base, FLT_MAX, 0, text).x;
+        const float size = base * std::min(1.f, (right - left) / std::max(1.f, width));
+        dl->AddText(m.picture_font, size, pos((left + right - width * size / base) * .5f, y - size / px(2)), color, text);
+    };
+    const auto arrow = [&](const char* id, float x, ImGuiDir d) {
+        ImGui::SetCursorScreenPos(pos(x - px(16), 10));
+        ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
+        const bool hit = ImGui::InvisibleButton(id, ImVec2(px(32), px(30)));
+        ImGui::PopItemFlag();
+        const float dx = d == ImGuiDir_Left ? -1.f : d == ImGuiDir_Right ? 1.f : 0.f;
+        const float dy = d == ImGuiDir_Up ? -1.f : d == ImGuiDir_Down ? 1.f : 0.f;
+        for (float t : {-2.f, 2.f}) {
+            const auto a = pos(x + px(dx * (t - 3) - dy * 5), 25 + dy * (t - 3) + dx * 5);
+            const auto b = pos(x + px(dx * (t + 2)), 25 + dy * (t + 2));
+            const auto c = pos(x + px(dx * (t - 3) + dy * 5), 25 + dy * (t - 3) - dx * 5);
+            const auto col = ImGui::IsItemHovered() ? ivory : gold;
+            dl->AddLine(a, b, col, px(1.5f));
+            dl->AddLine(b, c, col, px(1.5f));
+        }
+        return hit;
+    };
+    const bool up = arrow("##up", px(30), ImGuiDir_Up) || pressed(ImGuiKey_GamepadDpadUp, ImGuiKey_UpArrow);
+    const bool down = arrow("##down", px(64), ImGuiDir_Down) || pressed(ImGuiKey_GamepadDpadDown, ImGuiKey_DownArrow);
+    m.adjustment = (m.adjustment + Count + int(down) - int(up)) % Count;
+    const auto hs = extras::hdr_state();
+    const auto ui = hs.game_pq && m.adjustment < Preset ? native_ui_brightness() : UiBrightness{};
+    const auto& hdr = m.edit.extras.hdr;
+    const bool adjustable = (m.adjustment != UiWhite || ui.level >= 0) &&
+                            !(m.adjustment == Boost && !hdr.native_highlights);
+    const bool left = adjustable && (arrow("##left", w * .54f, ImGuiDir_Left) || pressed(ImGuiKey_GamepadDpadLeft, ImGuiKey_LeftArrow));
+    const bool right = adjustable && (arrow("##right", w - px(30), ImGuiDir_Right) || pressed(ImGuiKey_GamepadDpadRight, ImGuiKey_RightArrow));
+    const auto v = picture_value(m.edit, m.boot.extras.hdr, m.adjustment, int(right) - int(left), hs, ui);
+    if (v.changed) apply(host, m);
+    centre(px(84), w * .54f - px(18), 25, tr(v.label), ivory);
+    centre(w * .54f + px(18), w - px(48), 25, v.text, gold);
+    centre(px(12), px(176), 59, tr(active_hdr(hs)), gold);
+    centre(px(182), w - px(102), 59, tr(*v.note ? v.note : "Up / down select    Left / right adjust"), ivory);
+    ImGui::SetCursorScreenPos(pos(w - px(98), 46));
+    const bool done = ImGui::InvisibleButton("##back", ImVec2(px(88), px(26)));
+    centre(w - px(98), w - px(10), 59, tr("B / Esc Back"), ImGui::IsItemHovered() ? ivory : gold);
+    ImGui::End();
+    return done || ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
+}
+
 void graphics_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
     if (int key = ov.blocked_comparison_key())
         ImGui::TextWrapped(tr("The comparison key is disabled. Your controls already use %s."), play::input_name({play::InKind::Key, key}).c_str());
@@ -1253,12 +1519,16 @@ void graphics_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
     const auto live = render_status::live_snapshot();
     upscaler_group(m, live);
     live_status_group(live);
+    if (button(m, "Adjust over gameplay")) {
+        m.preview = true;
+        m.adjustment = Preset;
+        m.from_options = false;
+    }
     hdr_group(host, m);
     picture_group(host, m);
 }
 
 // ---- Frame rate -------------------------------------------------------------------------------------------------------------------------
-constexpr int kFpsChoices[] = {-1, 0, 30, 60, 72, 90, 120, 144, 165, 240};
 constexpr const char* kLatencyNames[] = {"Off", "Auto", "On", "Boost"};
 
 void fps_name(int v, char* buf, size_t n) {
@@ -1324,7 +1594,7 @@ void framerate_page(UiHost& host, Menu& m, const play::LiveStatus& live, gfx::Ov
     if (begin_rows("pres")) {
         row(m, "Vsync", When::Live, "Off: no forced vsync, the lowest latency; works with G-Sync / FreeSync and the frame limit. On: the display paces.");
         if (check(m, "##vs", &d.vsync)) apply(host, m);
-        row(m, "Frame limit", When::Live, "Refresh rate follows the display. The game's own pace (30 / 60 / 120) still holds under it.");
+        row(m, "Frame limit", When::Live, "Refresh rate follows the display. Gameplay raises lower numeric limits to its own rate. A higher limit does not speed up gameplay.");
         std::vector<std::string> names;
         int idx = -1;
         for (int i = 0; i < static_cast<int>(std::size(kFpsChoices)); ++i) {
@@ -2046,9 +2316,6 @@ std::string pending_list(Menu& m) {
         if (ini_pending(m, k)) add(k.label);
     const play::Settings& e = m.edit;
     const play::Settings& b = m.boot;
-    if (e.extras.hdr.mode != b.extras.hdr.mode && !config_has("hdr", "mode")) add("HDR output");
-    if (e.extras.hdr.format != b.extras.hdr.format && !config_has("hdr", "format")) add("HDR signal");
-    if (e.extras.hdr.gt_tonemap != b.extras.hdr.gt_tonemap && !config_has("hdr", "gt_tonemap")) add("Highlights to peak");
     if (e.extras.latency.mode != b.extras.latency.mode) add("low latency");
     if (e.extras.latency.log_timings != b.extras.latency.log_timings) add("latency log");
     if (e.audio.device != b.audio.device) add("audio device");
@@ -2182,7 +2449,29 @@ void draw_footer_for_tests(const char* help, const char* notice) {
 
 void menu_ask_quit() { g_quit_asked_ms.store(now_ms(), std::memory_order_release); }
 
+int picture_count(PicturePage page) {
+    return page == PicturePage::Hdr ? Preset - Output : page == PicturePage::Picture ? Count - Preset : page == PicturePage::None ? 0 : 1;
+}
+
+const char* picture_label(PicturePage page, int offset) {
+    return offset >= 0 && offset < picture_count(page) ? adjustment_label(first_adjustment(page) + offset) : "";
+}
+
+bool menu_open_picture(PicturePage page, int offset) {
+    if (offset < 0 || offset >= picture_count(page)) return false;
+    return play::open_settings_menu(first_adjustment(page) + offset);
+}
+
 void draw_upscaler_for_tests() { upscaler_group(menu(), render_status::live_snapshot()); }
+
+bool draw_picture_for_tests(PicturePage page, int& row) {
+    Menu m;
+    m.boot = m.edit = play::ui_host()->settings();
+    m.adjustment = row < 0 ? first_adjustment(page) : row;
+    const bool done = picture_strip(*play::ui_host(), m);
+    row = m.adjustment;
+    return done;
+}
 
 std::string pending_hdr_for_tests(const extras::HdrSettings& boot, const extras::HdrSettings& edit, bool draw) {
     Menu state;
@@ -2210,15 +2499,26 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
     menu_remember_start(host);
     Menu& m = menu();
 
-    const int frame = ImGui::GetFrameCount();
-    const bool opened = frame != m.last_frame + 1;
-    m.last_frame = frame;
+    const uint64_t opening = ov.opening();
+    const bool opened = m.opening != opening;
+    m.opening = opening;
     if (quit_prompt(ov, opened)) return;   // the System menu's Quit Game asked for the quit prompt
     if (opened) {   // the gamepad cursor starts on the first row of the page shown, so A and the d-pad work at once
+        m.adjustment = ov.settings_selection();
+        m.picture_font = nullptr;   // the previous overlay may have been destroyed
+        m.from_options = m.preview = m.adjustment >= 0 && m.adjustment < Count;
+        m.busy_last = false;
         m.focus_first = true;
         m.focus_tab = m.tab;
     }
-    if (!ImGui::IsAnyItemActive()) m.edit = host.settings();   // the working copy follows the game (the counter hotkey, Alt+Enter)
+    if (m.preview || !ImGui::IsAnyItemActive()) m.edit = host.settings();   // follow hotkeys too during a held preview arrow
+    if (m.preview) {
+        if (picture_strip(host, m)) {
+            m.preview = false;
+            if (m.from_options) ov.request_hide();
+        }
+        return;
+    }
     const play::LiveStatus live = host.status();
 
     // B or Escape go back; with nothing open or held they close the menu

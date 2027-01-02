@@ -8,6 +8,7 @@
 #include <string>
 
 #include "ObeliskChamber_game.h"
+#include "nvn_gpu_internal.h"
 #include "nxrt/config.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/game.h"
@@ -43,12 +44,31 @@ std::string text_of(const stdfs::path& p) {
 }
 }  // namespace
 
+NXTEST(dynamic_resolution_respects_the_actual_pace) {
+    using nvn::be::gpu::dynres_paced_target;
+    FrameLimiter lim;
+    CHECK_EQ(dynres_paced_target(144, nullptr), 144);
+    CHECK_EQ(dynres_paced_target(144, &lim), 144);
+    lim.set_game_fps(120);
+    CHECK_EQ(dynres_paced_target(144, &lim), 120);
+    CHECK_EQ(dynres_paced_target(90, &lim), 90);
+    lim.set_target_fps(59.94);
+    CHECK_EQ(dynres_paced_target(120, &lim), 59.94);
+    lim.set_game_fps(30);
+    CHECK_EQ(dynres_paced_target(120, &lim), 30);
+    CHECK_EQ(dynres_paced_target(0, &lim), 0);
+    lim.set_target_fps(0);
+    lim.set_game_fps(240);
+    CHECK_EQ(dynres_paced_target(144, &lim), 144);
+}
+
 NXTEST(the_frame_limit_follows_the_gameplay_rate) {
-    for (const char* set : {"NXRT_FEFW_FPS60", "NXRT_FEFW_FPS120", "NXRT_FEFW_FPS240", "NXRT_LATENCY_VSYNC_CAP"}) nxtest::set_env(set, "");   // the file below counts
+    for (const char* set : {"NXRT_FEFW_FPS60", "NXRT_FEFW_FPS120", "NXRT_FEFW_FPS240", "NXRT_LATENCY_VSYNC_CAP", "NXRT_NVN_DYNRES_TARGET"})
+        nxtest::set_env(set, "");   // the file below counts
     const auto dir = stdfs::temp_directory_path() / ("nxrt_frame_cap_" + std::to_string(nxtest::process_id()));
     stdfs::create_directories(dir);
     const auto controls = dir / "controls.ini", ini = dir / "game.ini";
-    std::ofstream(ini) << "[play]\ncontrols = " << controls.string() << "\ngame_base = 0x5B00000000\n[fefw]\nfps60 = 0\nfps120 = 0\n";
+    std::ofstream(ini) << "[play]\ncontrols = " << controls.string() << "\ngame_base = 0x5B00000000\n[fefw]\nfps60 = 0\nfps120 = 0\n[nvn]\ndynres_target = 144\n";
     REQUIRE(config_load_file(ini.string().c_str()));
     nxtest::set_env("NXRT_FORCE_REFRESH_HZ", "100");
     REQUIRE(platform::init());
@@ -83,17 +103,31 @@ NXTEST(the_frame_limit_follows_the_gameplay_rate) {
             now(rate == 120 ? row.at120 : rate == 60 ? row.at60 : row.at30);
         }
         // The in-game options: 30, 60, 120 and back.
+        using games::ObeliskChamber::option_for_tests;
         const char* const kRow = "Gameplay Frame Rate";
-        CHECK_EQ(games::ObeliskChamber::option_for_tests(kRow, 1), "60 fps");
+        CHECK_EQ(option_for_tests("Dynamic Target"), "30 fps");
+        CHECK_EQ(option_for_tests(kRow, 1), "60 fps");
+        CHECK_EQ(option_for_tests("Dynamic Target"), "60 fps");
         now(row.at60);
-        CHECK_EQ(games::ObeliskChamber::option_for_tests(kRow, 1), "120 fps");
+        CHECK_EQ(option_for_tests(kRow, 1), "120 fps");
+        CHECK_EQ(option_for_tests("Dynamic Target"), "120 fps");
         now(row.at120);
-        CHECK_EQ(games::ObeliskChamber::option_for_tests(kRow, -1), "60 fps");
+        CHECK_EQ(option_for_tests(kRow, -1), "60 fps");
         now(row.at60);
-        CHECK_EQ(games::ObeliskChamber::option_for_tests(kRow, -1), "30 fps");
+        CHECK_EQ(option_for_tests(kRow, -1), "30 fps");
         now(row.at30);
+        CHECK_EQ(config_get_int("nvn", "dynres_target"), 144);
+        if (row.limit == 240) CHECK_EQ(option_for_tests("Frame Limit"), "240 fps");
         CHECK_EQ(play::ui_host()->settings().display.fps_cap, row.limit);
         CHECK(!saved.empty() && text_of(controls) == saved);
+    }
+    using games::ObeliskChamber::option_for_tests;
+    CHECK_EQ(option_for_tests("Dynamic Target", 1), "Paused");
+    for (const char* rate : {"30 fps", "60 fps", "120 fps"}) {
+        CHECK_EQ(option_for_tests("Gameplay Frame Rate"), rate);
+        CHECK_EQ(option_for_tests("Dynamic Target", -1), rate);
+        CHECK_EQ(option_for_tests("Dynamic Target", 1), "Paused");
+        option_for_tests("Gameplay Frame Rate", 1);
     }
     play::stop();
     config_clear();

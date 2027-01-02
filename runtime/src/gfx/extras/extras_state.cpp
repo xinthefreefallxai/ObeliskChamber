@@ -77,7 +77,8 @@ const char* output_kind_name(OutputKind k) {
 Settings settings_from_config() {
     Settings s;
     const std::string hm = lower(config_get_str("hdr", "mode", "auto"));
-    s.hdr.mode = hm == "off" || hm == "0" || hm == "false" ? HdrMode::Off : hm == "on" || hm == "1" || hm == "true" ? HdrMode::On : hm == "native" || hm == "game" ? HdrMode::Native : HdrMode::Auto;
+    s.hdr.mode = hm == "off" || hm == "0" || hm == "false" ? HdrMode::Off :
+                 hm == "on" || hm == "1" || hm == "true" || hm == "native" || hm == "game" ? HdrMode::On : HdrMode::Auto;
     const std::string hf = lower(config_get_str("hdr", "format", "auto"));
     s.hdr.format = hf == "hdr10" ? HdrFormat::Hdr10 : hf == "scrgb" ? HdrFormat::ScRgb : HdrFormat::Auto;
     s.hdr.peak_nits = std::clamp(config_get_double("hdr", "peak_nits", 0.0), 0.0, 10000.0);
@@ -86,6 +87,7 @@ Settings settings_from_config() {
     if (s.hdr.paper_white_nits != 0 && s.hdr.paper_white_nits < 80) s.hdr.paper_white_nits = 80;
     s.hdr.highlight_boost = std::clamp(config_get_double("hdr", "highlight_boost", 1.0), 0.0, 2.0);
     s.hdr.gt_tonemap = config_get_bool("hdr", "gt_tonemap", false);
+    s.hdr.native_highlights = config_get_bool("hdr", "native_highlights", true);
     s.hdr.ui_nits = std::clamp(config_get_double("hdr", "ui_nits", 0.0), 0.0, 500.0);
     if (s.hdr.ui_nits != 0 && s.hdr.ui_nits < 40) s.hdr.ui_nits = 40;
     {
@@ -307,14 +309,59 @@ void hdr_set_state(const HdrState& s) {
     g_seq.store(a + 2, std::memory_order_release);
 }
 
-void hdr_refresh_levels() {
-    HdrState hs = hdr_state();
-    if (!hs.scene_hdr && !hs.game_pq) return;
+namespace {
+// Serialize read/modify/write updates from game metadata, live controls and the renderer.
+std::mutex g_note_mu;
+void resolve_levels(HdrState& hs) {
+    if (!hs.scene_hdr && !hs.game_pq && hs.output == OutputKind::Sdr8) return;
     const Settings es = settings();
+    const float old_peak = hs.peak_nits, old_white = hs.paper_white_nits;
     hdr_resolve_levels(es.hdr, hs.display_hdr, hs.display_peak_nits, hs.display_sdr_white_nits, &hs.paper_white_nits, &hs.peak_nits);
     hs.peak_ratio = hs.output == OutputKind::Sdr8 ? 1.0f : peak_ratio(hs.peak_nits, hs.paper_white_nits, static_cast<float>(es.hdr.highlight_boost));
     hs.ui_nits = static_cast<float>(es.hdr.ui_nits);
+    if (old_peak != hs.peak_nits || old_white != hs.paper_white_nits) ++hs.metadata_serial;
+}
+}  // namespace
+
+void hdr_refresh_levels() {
+    std::lock_guard<std::mutex> lk(g_note_mu);
+    HdrState hs = hdr_state();
+    resolve_levels(hs);
     hdr_set_state(hs);
+}
+
+void hdr_set_output(HdrState hs) {
+    std::lock_guard<std::mutex> lk(g_note_mu);
+    const HdrState prev = hdr_state();
+    hs.game_standard_nits = prev.game_standard_nits;
+    hs.game_extended_nits = prev.game_extended_nits;
+    hs.game_color_space = prev.game_color_space;
+    hs.game_max_cll = prev.game_max_cll;
+    hs.game_max_fall = prev.game_max_fall;
+    hs.game_display_max_nits = prev.game_display_max_nits;
+    hs.native_frame = hs.game_pq && prev.native_frame;
+    hs.metadata_serial = prev.metadata_serial + 1;
+    resolve_levels(hs);
+    hdr_set_state(hs);
+}
+
+void hdr_request_sdr() {
+    std::lock_guard<std::mutex> lk(g_note_mu);
+    auto hs = hdr_state();
+    hs.game_pq = false;
+    hdr_set_state(hs);
+}
+
+void hdr_note_native_frame(bool pq) {
+    // A ten-bit window also appears briefly during startup in SDR. Only the combination of an
+    // HDR10 agreement with the game and a ten-bit frame is evidence of Native HDR.
+    const auto current = hdr_state();
+    if (current.native_frame == (pq && (current.game_pq || current.native_frame))) return;
+    std::lock_guard<std::mutex> lk(g_note_mu);
+    auto hs = hdr_state();
+    hs.native_frame = pq && (hs.game_pq || hs.native_frame);
+    hdr_set_state(hs);
+    NXLOG_I("hdr", "Game window changed to %s", hs.native_frame ? "native HDR10" : "SDR");
 }
 
 namespace {
@@ -331,10 +378,14 @@ float hdr_output_white_nits(const HdrState& hs) {
     return hdr_ui_split(hs) && g_ui_white_frame.load(std::memory_order_relaxed) ? hs.ui_nits : hs.paper_white_nits;
 }
 
-bool hdr_mode_native() { return settings().hdr.mode == HdrMode::Native; }
+bool hdr_mode_native() {
+    // Called at the game's display poll. Avoid copying the full settings (including paths) every frame.
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_settings_set && (g_settings.hdr.mode == HdrMode::On ||
+                              (g_settings.hdr.mode == HdrMode::Auto && g_state.game_pq));
+}
 
 namespace {
-std::mutex g_note_mu;
 std::string g_native_logged;
 
 const char* output_format_name(OutputKind k) {
@@ -346,8 +397,9 @@ const char* output_space_name(OutputKind k) {
 
 // After a declaration: levels, a metadata resend, and the one decision line (again only when what it says changes).
 void after_note() {
-    hdr_refresh_levels();
-    const HdrState hs = hdr_state();
+    HdrState hs = hdr_state();
+    resolve_levels(hs);
+    hdr_set_state(hs);
     if (!hs.game_pq) return;
     char line[512];
     std::snprintf(line, sizeof line,

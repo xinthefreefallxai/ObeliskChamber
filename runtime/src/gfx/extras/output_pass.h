@@ -4,6 +4,7 @@
 //
 //   encode   mode 0 copy (the SDR picture as the game wrote it: sRGB-encoded bytes), 1 scene-linear to sRGB, 2 scene-linear to HDR10 (BT.2020, ST 2084),
 //            3 scene-linear to scRGB. "Scene-linear" is the HDR scene pipeline's window texture: float16, 1.0 = paper white, values above 1 are highlights.
+//            After a live SDR to HDR switch, modes 2 and 3 first decode the existing sRGB window texture to linear light.
 //   picture  optional colour controls (black level, contrast, saturation, gamma) on the display-encoded signal before the encode; for the
 //            scene-linear modes the signal is rgb^(1/2.2) and goes back with ^2.2. Off: the encode is exactly the plain one.
 //   upscale  AMD FSR 1: EASU into a float16 image the size of the picture, then RCAS (sharpen), then the encode above reads that image. Used when the
@@ -31,8 +32,8 @@ struct OutputParams {
     bool keep_aspect = true;                 // letterbox instead of stretching
     bool flip_y = false;                     // lower-left window origin
     bool src_linear = false;                 // scene-linear float source (HDR scene) rather than sRGB-encoded bytes
-    bool src_pq = false;                     // the source is already HDR10 PQ (the game's own HDR picture, [hdr] mode = native): copied into an HDR10 destination
-                                             // unchanged unless a control is set (then decoded, worked on, encoded again)
+    bool src_pq = false;                     // Native BT.2020 PQ source, copied exactly to HDR10 at neutral settings
+    float native_boost = 1;                  // only PQ input, 0 caps at paper white, 1 unchanged, 2 lifts highlights towards peak
     OutputKind out = OutputKind::Sdr8;       // what the destination carries
     float paper_white_nits = 203, peak_nits = 1000;
     float sdr_gamma = 0;                     // HDR output: re-decode the game's SDR range with this power ([hdr] sdr_gamma); 0 = the sRGB curve
@@ -45,7 +46,7 @@ struct OutputParams {
     int colour_blind = 0;                    // PictureSettings::colour_blind (0 off), applied with the picture controls
     float colour_blind_strength = 1;
     float tone[4] = {0, 0, 0, 1};            // exposure, shadows, highlights, highlight saturation (PictureSettings; used when picture is set)
-    float gamut_expand = 0;                  // [hdr] gamut_expand, HDR output of a scene-linear source (modes 2 and 3)
+    float gamut_expand = 0;                  // [hdr] gamut_expand, including Native
     bool dither = false;                     // [picture] dither: one code value of the destination, where the colours were worked on
 };
 
@@ -73,7 +74,7 @@ private:
     VkPipeline encode_pipeline(VkFormat fmt);
     void encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_format, VkExtent2D dst_extent, VkImageView src, VkExtent2D src_extent, const int32_t crop[4],
                 bool keep_aspect, bool flip_y, int mode, float paper, float peak, VkImageLayout src_layout, const float* pic, float sdr_gamma, float gain,
-                int colour_blind, bool src_pq, float colour_blind_strength, const float* tone, float gamut_expand, float dither_step);
+                int colour_blind, bool src_pq, float colour_blind_strength, const float* tone, float gamut_expand, float dither_step, bool decode_srgb, float native_boost);
 
     gfx::Device* dev_ = nullptr;
     VkSampler linear_ = VK_NULL_HANDLE, nearest_ = VK_NULL_HANDLE;

@@ -13,6 +13,7 @@
 #include "test_platform.h"
 #include "nxrt/config.h"
 #include "nxrt/game.h"
+#include "nxrt/extras.h"
 #include "nxrt/hooks.h"
 #include "nxrt/input_source.h"
 #include "nxrt/kernel.h"
@@ -51,7 +52,7 @@ struct Rig {
     std::unique_ptr<Overlay> overlay;
     bool window = false;
 
-    bool make(bool with_window) {
+    bool make(bool with_window, bool swapchain = false) {
         window = with_window;
         if (window) {
             if (!platform::init()) return false;
@@ -61,7 +62,7 @@ struct Rig {
         }
         DeviceDesc dd;
         dd.validation = 1;
-        dd.headless = 1;
+        dd.headless = swapchain ? 0 : 1;
         dev = Device::create(dd);
         if (!dev) return false;
         RendererDesc rd;
@@ -173,6 +174,151 @@ NXTEST(toggle_key_through_the_input_queue) {
     CHECK(o.visible());
     rig.frame();
     CHECK(o.frames_drawn() >= 1);
+}
+
+NXTEST(hdr_on_starts_with_the_game_pq_window) {
+    using namespace nxrt::extras;
+    const auto saved = settings();
+    const auto state = hdr_state();
+    auto edit = saved;
+    edit.hdr.mode = HdrMode::On;
+    edit.hdr.gt_tonemap = true;  // legacy controls.ini
+    edit.hdr.ui_nits = 140;
+    set_settings(edit);
+    {
+        Rig rig;
+        CHECK(rig.make(false));
+        CHECK(hdr_game_pq() && !hdr_scene_active());
+        CHECK(!hdr_ui_split(hdr_state()));
+    }
+    set_settings(saved);
+    hdr_set_state(state);
+}
+
+NXTEST(overlay_survives_live_hdr_signal_and_mode_changes) {
+    using namespace nxrt::extras;
+    struct Restore {
+        Settings saved = settings();
+        HdrState state = hdr_state();
+        ~Restore() { set_settings(saved); hdr_set_state(state); }
+    } restore;
+    auto edit = restore.saved;
+    edit.hdr.mode = HdrMode::Off;
+    set_settings(edit);
+    Rig rig;
+    REQUIRE(rig.make(false));
+    rig.overlay->set_visible(true);
+    const auto show = [&](HdrMode mode, HdrFormat signal, OutputKind expected) {
+        edit.hdr.mode = mode;
+        edit.hdr.format = signal;
+        set_settings(edit);
+        rig.rend->refresh_hdr_output();
+        const auto before = rig.overlay->frames_drawn();
+        rig.frame();
+        CHECK(rig.overlay->frames_drawn() > before);
+        CHECK(rig.rend->output_kind() == expected);
+        CHECK(hdr_state().output == expected);
+        CHECK(!hdr_scene_active());
+        CHECK(hdr_game_pq() == (expected != OutputKind::Sdr8));
+    };
+    show(HdrMode::On, HdrFormat::Hdr10, OutputKind::Hdr10);
+    show(HdrMode::On, HdrFormat::Auto, OutputKind::Hdr10);
+    show(HdrMode::On, HdrFormat::ScRgb, OutputKind::ScRgb);
+    // Auto has no HDR display in headless mode. Hold the output until queued PQ frames drain.
+    hdr_note_native_frame(true);
+    edit.hdr.mode = HdrMode::Auto;
+    set_settings(edit);
+    rig.rend->refresh_hdr_output();
+    hdr_note_native_frame(true);
+    rig.frame();
+    CHECK(!hdr_game_pq() && hdr_state().native_frame);
+    CHECK(rig.rend->output_kind() == OutputKind::ScRgb);
+    hdr_note_native_frame(false);
+    rig.frame();
+    CHECK(rig.rend->output_kind() == OutputKind::Sdr8);
+    CHECK(!hdr_state().native_frame);
+    show(HdrMode::On, HdrFormat::Auto, OutputKind::Hdr10);
+    CHECK(hdr_game_pq());
+    hdr_note_native_frame(true);
+    show(HdrMode::On, HdrFormat::ScRgb, OutputKind::ScRgb);
+    CHECK(hdr_game_pq() && hdr_state().native_frame);
+    show(HdrMode::On, HdrFormat::Hdr10, OutputKind::Hdr10);
+    CHECK(hdr_game_pq() && hdr_state().native_frame);
+    hdr_note_native_frame(false);
+    show(HdrMode::Off, HdrFormat::Auto, OutputKind::Sdr8);
+    CHECK(!hdr_game_pq());
+    CHECK_EQ(rig.dev->validation_stats().errors, 0ull);
+}
+
+NXTEST(live_hdr_window_swapchain_round_trip) {
+    REQUIRE_DISPLAY();
+    namespace ex = nxrt::extras;
+    struct Restore {
+        ex::Settings saved = ex::settings();
+        ex::HdrState state = ex::hdr_state();
+        ~Restore() { ex::set_settings(saved); ex::hdr_set_state(state); }
+    } restore;
+    auto edit = restore.saved;
+    edit.hdr.mode = ex::HdrMode::Off;
+    ex::set_settings(edit);
+    Rig rig;
+    REQUIRE(rig.make(true, true));
+    rig.overlay->set_visible(true);
+    const auto show = [&](ex::HdrMode mode, ex::HdrFormat format = ex::HdrFormat::Auto) {
+        edit.hdr.mode = mode;
+        edit.hdr.format = format;
+        ex::set_settings(edit);
+        rig.rend->refresh_hdr_output();
+        const auto before = rig.overlay->frames_drawn();
+        for (int i = 0; i < 3; ++i) rig.frame();
+        const auto hs = ex::hdr_state();
+        CHECK_EQ(hs.output, rig.rend->output_kind());
+        CHECK(!hs.scene_hdr);
+        CHECK(hs.game_pq == (hs.output != ex::OutputKind::Sdr8));
+        if (mode == ex::HdrMode::Off || (mode == ex::HdrMode::Auto && !hs.display_hdr)) CHECK(hs.output == ex::OutputKind::Sdr8);
+        CHECK(rig.overlay->frames_drawn() > before);
+        std::printf("    mode %d, active %s\n", int(mode), ex::output_kind_name(hs.output));
+    };
+    show(ex::HdrMode::On);
+    const auto forced = ex::hdr_state().output;
+    ex::hdr_note_native_frame(true);
+    show(ex::HdrMode::On, ex::HdrFormat::ScRgb);
+    CHECK(ex::hdr_state().native_frame == ex::hdr_game_pq());
+    show(ex::HdrMode::On, ex::HdrFormat::Hdr10);
+    ex::hdr_note_native_frame(false);
+    show(ex::HdrMode::Auto);
+    CHECK(ex::hdr_state().output == (ex::hdr_state().display_hdr ? forced : ex::OutputKind::Sdr8));
+    const auto automatic = ex::hdr_state().output;
+    // Re-query the actual monitor on SDL notifications, without changing the user's OS settings.
+    for (auto event : {SDL_EVENT_WINDOW_DISPLAY_CHANGED, SDL_EVENT_WINDOW_HDR_STATE_CHANGED}) {
+        const auto serial = platform::display_hdr_serial();
+        const auto metadata = ex::hdr_state().metadata_serial;
+        SDL_Event e{};
+        e.type = event;
+        REQUIRE(SDL_PushEvent(&e));
+        platform::pump_events(false);
+        CHECK(platform::display_hdr_serial() != serial);
+        rig.frame();
+        CHECK(ex::hdr_state().metadata_serial != metadata);
+        CHECK(ex::hdr_state().output == automatic);
+    }
+    show(ex::HdrMode::Off);
+    CHECK_EQ(rig.dev->validation_stats().errors, 0ull);
+}
+
+NXTEST(settings_selection_expires_even_if_closed_before_the_first_frame) {
+    Rig rig;
+    REQUIRE(rig.make(false));
+    Overlay& o = *rig.overlay;
+    o.show_settings(3);
+    CHECK(o.visible());
+    CHECK_EQ(o.settings_selection(), 3);
+    const auto first = o.opening();
+    o.set_visible(false);
+    o.handle_event(key(SDL_SCANCODE_F1, true));
+    CHECK(o.visible());
+    CHECK(o.opening() != first);
+    CHECK_EQ(o.settings_selection(), -1);
 }
 
 NXTEST(mouse_is_wanted_only_over_the_menu) {
