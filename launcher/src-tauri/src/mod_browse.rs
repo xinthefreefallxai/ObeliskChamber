@@ -14,7 +14,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -666,7 +666,7 @@ fn make_private_download_dir() -> Result<PathBuf, String> {
 
 /// Downloads a remote mod archive (emitting progress via `on_progress`) + optional thumbnail,
 /// verifies `sha256` if supplied, and inspects it into a Phase 2 install session.
-pub fn download_and_inspect<F>(mods_dir: &Path, item: &BrowseModItem, file: &BrowseFile, mut on_progress: F) -> Result<Preview, String>
+pub fn download_and_inspect<F>(mods_dir: &Path, item: &BrowseModItem, file: &BrowseFile, cancelled: &AtomicBool, mut on_progress: F) -> Result<Preview, String>
 where
     F: FnMut(DownloadProgress),
 {
@@ -729,17 +729,19 @@ where
     on_progress(DownloadProgress { file_id: file.id.clone(), done: 0, total: file.size_bytes });
     let status = loop {
         let done = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
-        if done > MAX_ARCHIVE_DOWNLOAD_BYTES {
+        let stop = cancelled.load(Ordering::Relaxed);
+        if stop || done > MAX_ARCHIVE_DOWNLOAD_BYTES {
             let _ = child.kill();
             let _ = child.wait();
             if let Some(h) = stderr_handle {
                 let _ = h.join();
             }
             let _ = fs::remove_dir_all(&dl_dir);
-            return Err("Downloaded file exceeds the maximum allowed size.".into());
+            return Err(if stop { "Download cancelled." } else { "Downloaded file exceeds the maximum allowed size." }.into());
         }
-        mod_install::set_progress("download", done, file.size_bytes.max(done));
-        on_progress(DownloadProgress { file_id: file.id.clone(), done, total: file.size_bytes.max(done) });
+        let total = if done > file.size_bytes { 0 } else { file.size_bytes };
+        mod_install::set_progress("download", done, total);
+        on_progress(DownloadProgress { file_id: file.id.clone(), done, total });
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
@@ -776,6 +778,10 @@ where
     }
 
     let thumb_path = item.thumbnail_url.as_deref().and_then(|u| download_thumb_best_effort(u, &dl_dir));
+    if cancelled.load(Ordering::Relaxed) {
+        let _ = fs::remove_dir_all(&dl_dir);
+        return Err("Download cancelled.".into());
+    }
 
     let remote = Remote {
         name: item.name.clone(),

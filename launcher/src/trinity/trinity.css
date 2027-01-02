@@ -405,3 +405,32 @@ body[data-screen="panel"] #view > .trinity-page { overflow: hidden; }
   .trinity-prefix-row { grid-template-columns: 110px minmax(0, 1fr); }
   .trinity-prefix-row .trinity-kind { display: none; }
 }
+
+/* Keep installation status and catalog search near the top at handheld sizes. */
+.trinity-page .trinity-scroll { gap: var(--space-4); overflow-wrap: anywhere; }
+.trinity-page .trinity-hero { flex-direction: row; align-items: center; padding: 12px 20px; gap: 22px; }
+.trinity-page .trinity-logo-row { width: clamp(84px, 13vw, 135px); flex: none; }
+.trinity-page .trinity-logo { width: 100%; max-width: 100%; }
+.trinity-page .trinity-hero-copy { align-items: flex-start; text-align: left; }
+.trinity-page .trinity-intro { font-size: var(--font-size-md); line-height: 1.4; max-width: none; margin-top: 6px !important; }
+.trinity-page .trinity-badges, .trinity-page .trinity-jump { margin-top: 8px; }
+.trinity-page .trinity-hero::before { display: none; }
+.trinity-page .trinity-scroll > details { border-top: 1px solid var(--t-line); }
+.trinity-page .trinity-metrics { margin-bottom: 14px; }
+.trinity-page .trinity-house-meta > div { grid-template-columns: auto minmax(0, 1fr); }
+.trinity-page .trinity-house-meta :is(dt,dd,code) { font-size: var(--font-size-sm); }
+.trinity-page :is(.trinity-status, .trinity-listing-id, .trinity-version, .trinity-kind, .trinity-listing-status, .trinity-search input) { font-size: var(--font-size-sm); }
+.trinity-page .trinity-status { color: var(--t-dim); }
+.trinity-page .trinity-section-head { flex-wrap: wrap; }
+.trinity-page :is(.trinity-footer, .trinity-kicker, .trinity-eyebrow, .trinity-rules p, .trinity-note, .trinity-listing p, .trinity-house p, .trinity-prefix-row, .trinity-filters button) { font-size: var(--font-size-sm); }
+.trinity-page .trinity-filters { flex-wrap: wrap; overflow: visible; }
+.trinity-page .trinity-toolbar { flex-wrap: wrap; }
+.trinity-page .trinity-core-card { gap: 8px; }
+.trinity-page .trinity-core-card .stack { gap: 3px; }
+.trinity-page .trinity-core-card h2 { color: var(--color-accent-strong); }
+@media (max-width: 700px), (max-height: 540px) {
+  .trinity-page .trinity-hero { padding: 10px; gap: 12px; }
+  .trinity-page .trinity-logo-row { width: 86px; }
+  .trinity-page .trinity-badges > span:not(.warn) { display: none; }
+  .trinity-page .trinity-intro { font-size: var(--font-size-sm); }
+}

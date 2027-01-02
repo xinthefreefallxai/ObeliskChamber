@@ -17,8 +17,8 @@
         "title": "Obelisk Chamber",
         "width": 1080,
         "height": 720,
-        "minWidth": 860,
-        "minHeight": 560,
+        "minWidth": 560,
+        "minHeight": 360,
         "center": true
       }
     ],

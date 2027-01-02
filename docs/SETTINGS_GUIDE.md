@@ -71,7 +71,7 @@ Being tested (off by default, for mods that behave differently here than on Eden
 
 ## 3D Renderer and glow
 
-Choose **3D Renderer** in the launcher's **Picture** tab, **F1 > Graphics** or **Recomp Options > Graphics**. Restart the game to switch.
+Choose **3D Renderer** in the launcher's **Graphics** category, **F1 > Graphics** or **Recomp Options > Graphics**. Restart the game to switch.
 
 - **Game** is the default (`[gfx] own_renderer = 0` in `ObeliskChamber.ini`). It draws glow in pixels, so the glow looks narrower at higher resolutions.
 - **Tessera** (`own_renderer = 1`) is our experimental renderer for 3D scenes on updates 131072 and 1.2.0. Menus and movies stay the same. If the game detects a problem starting Tessera, a notice and F1 explain why Game is drawing the scene. Your choice stays saved.
@@ -87,7 +87,7 @@ The 3D renderer is separate from the game's own HDR mode (`[hdr] mode = native`)
 
 ## Graphics presets
 
-A preset is not a key of its own. Picking one (launcher **Picture** tab, F1 **Graphics**, or Recomp Options **Graphics**) writes
+A preset is not a key of its own. Picking one (launcher **Graphics** category, F1 **Graphics**, or Recomp Options **Graphics**) writes
 the seven keys below. Render scale, shadows and quality change while playing. Restart for reflections, ambient occlusion,
 crowd detail and scenery detail. The menus show **Custom** when the settings do not match a preset.
 
@@ -124,7 +124,7 @@ crowd detail and scenery detail. The menus show **Custom** when the settings do 
 
 In **Display**, **Keep 16:9** (`[display] keep_aspect` in `controls.ini`, on by default) fits the picture inside the window with bars. Turn it off to stretch the picture. Restart after changing this setting. The mouse area changes immediately, but the picture changes at the next start.
 
-Texture filtering (anisotropic filtering) is `[display] anisotropy` in `controls.ini`: `0` (the game's own), `2`, `4`, `8` or `16`. Higher makes floors and walls seen at a slant sharper for a little GPU time. It changes live in F1 (Graphics > Picture), Recomp Options (Graphics) and the launcher's Picture tab.
+Texture filtering (anisotropic filtering) is `[display] anisotropy` in `controls.ini`: `0` (the game's own), `2`, `4`, `8` or `16`. Higher makes floors and walls seen at a slant sharper for a little GPU time. It changes live in F1 (Graphics > Picture), Recomp Options (Graphics) and the launcher's **Graphics > Advanced settings**.
 
 ### Texture memory (`[gfx]`)
 

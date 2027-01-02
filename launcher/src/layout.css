@@ -44,22 +44,23 @@ body[data-screen="panel"] #rings { opacity: 0.35; }
 }
 
 #head { grid-area: head; display: flex; align-items: center; gap: var(--space-4); padding: 0 var(--space-5); }
-#nav { grid-area: nav; display: flex; flex-direction: column; justify-content: center; gap: var(--space-2); padding: var(--space-5) 0 var(--space-6); min-height: 0; }
+#nav { grid-area: nav; display: flex; flex-direction: column; justify-content: safe center; overflow-y: auto; gap: var(--space-2); padding: var(--space-5) 0 var(--space-6); min-height: 0; }
 #view { grid-area: view; overflow-y: auto; min-height: 0; padding: var(--space-5) var(--space-6) var(--space-5) var(--space-3); }
 #foot { grid-area: foot; display: flex; align-items: flex-end; justify-content: space-between; gap: var(--space-4); min-height: 44px; padding-left: var(--space-5); }
-#help { flex: 1 1 auto; min-width: 0; align-self: center; }
+#guide { display: flex; align-items: center; gap: var(--space-2); flex: 1; min-width: 0; align-self: center; }
+#help { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 #keys { display: flex; align-items: flex-end; flex: 0 0 auto; }
 
 /* A panel screen (Setup, Settings, About): no list, one framed panel in the middle, the help box under it. */
 body[data-screen="panel"] #app { grid-template-columns: minmax(0, 1fr); grid-template-areas: "head" "view" "foot"; }
 body[data-screen="panel"] #nav { display: none; }
 body[data-screen="panel"] #view { padding: var(--space-4) var(--space-6) var(--space-3); overflow: hidden; display: flex; flex-direction: column; align-items: center; }
-body[data-screen="panel"] #view > .page { width: min(880px, 100%); flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+body[data-screen="panel"] #view > .page { width: min(1160px, 100%); flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 /* a page with tabs keeps them in place: only its rows scroll */
 body[data-screen="panel"] #view > .page:has(> .tabs) { overflow: hidden; }
 .page > .fields { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 2px var(--space-2) 2px 2px; scrollbar-color: var(--color-border-strong) transparent; }
 body[data-screen="panel"] #foot { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; padding: 0; }
-body[data-screen="panel"] #help { width: min(760px, calc(100% - 2 * var(--space-6))); margin-bottom: var(--space-2); }
+body[data-screen="panel"] #guide { width: min(1040px, calc(100% - 2 * var(--space-6))); margin-bottom: var(--space-2); }
 body[data-screen="panel"] #keys { justify-self: end; }
 
 .page { display: flex; flex-direction: column; gap: var(--space-4); }
@@ -114,5 +115,62 @@ body[data-screen="title"] .page { max-width: 600px; margin: 0 0 0 auto; min-heig
 
 @media (max-width: 860px) {
   #app { grid-template-columns: minmax(220px, 34%) minmax(0, 1fr); }
-  .field { grid-template-columns: 1fr; gap: var(--space-1); padding-bottom: var(--space-2); }
+  .field:not(.settings-page .field) { grid-template-columns: minmax(0, 1fr); gap: var(--space-1); padding-bottom: var(--space-2); }
+}
+
+/* Keep both navigation and actions visible. Each pane scrolls independently. */
+body[data-screen="panel"] #view > .settings-page {
+  display: grid; grid-template-columns: clamp(175px, 22%, 250px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr); gap: var(--space-5); overflow: hidden;
+}
+.categories, .settings-scroll { overflow-y: auto; scrollbar-color: var(--color-border-strong) transparent; padding: 3px var(--space-2) 3px 3px; }
+.categories { border-right: 1px solid var(--color-border); }
+.settings-body { display: flex; flex-direction: column; min-width: 0; gap: var(--space-3); }
+.settings-scroll { container-type: inline-size; min-height: 0; }
+.settings-scroll > * { flex: none; }
+.category-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); border-bottom: 1px solid var(--color-border); padding-bottom: var(--space-2); }
+.category-heading .tabs { border: 0; padding: 0; }
+#category-picker { display: none; }
+.settings-page .field { grid-template-columns: minmax(0, 0.87fr) minmax(0, 1.13fr); overflow-wrap: anywhere; }
+.settings-page .control > :is(select,input) { min-width: 0; }
+.settings-page .control input[type=number] { width: min(112px, 42%); padding-inline: var(--space-1); }
+.settings-page .tested { grid-column: 1 / -1; }
+@container (max-width: 510px) {
+  .settings-page .field { grid-template-columns: minmax(0, 1fr); gap: 3px; padding: 4px 8px; }
+}
+#keys { max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
+#dialog .box { max-height: 92vh; overflow: auto; overflow-wrap: anywhere; }
+#toast { max-width: calc(100% - 48px); overflow-wrap: anywhere; }
+body:has(.settings-page) #help { height: 60px; overflow-y: auto; }
+body[data-screen="panel"]:has(.mods-page,.trinity-page,.setup-page) #help { max-height: 62px; overflow-y: auto; }
+body[data-screen="panel"] #guide:has(#help:empty) { display: none; }
+@media (max-width: 940px) {
+  body[data-screen="panel"] #view { padding-inline: var(--space-4); }
+  body[data-screen="panel"] #view > .settings-page { grid-template-columns: minmax(0,1fr); }
+  .categories, .category-heading h2 { display: none; }
+  #category-picker { display: block; min-width: 0; }
+  body[data-screen="panel"] #guide { width: calc(100% - 32px); }
+  .nav-item { padding-left: 32px; overflow-wrap: anywhere; }
+  .row { flex-wrap: wrap; }
+  .row > .btn, .control > .btn { max-width: 100%; white-space: normal; }
+  .card > h2 { flex-wrap: wrap; }
+}
+@media (max-width: 720px) {
+  #app { grid-template-columns: minmax(0,1fr); grid-template-areas: "head" "nav" "view" "foot"; grid-template-rows: var(--header-height) auto minmax(0,1fr) auto; }
+  body[data-screen="panel"] #app { grid-template-rows: var(--header-height) minmax(0, 1fr) auto; }
+  #nav { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); padding: 4px 8px; gap: 2px; max-height: 26vh; }
+  #nav .nav-item { font-size: var(--font-size-lg); padding: 2px 6px; justify-content: center; margin: 0; }
+  body[data-screen="title"] #view { padding: 6px 16px; }
+  body[data-screen="title"] .page { margin: auto; }
+}
+@media (max-height: 610px) {
+  :root { --header-height: 40px; }
+  #nav { padding-block: 6px; gap: 2px; }
+  .nav-item { font-size: var(--font-size-lg); padding-block: 6px; }
+  body[data-screen="panel"] #view { padding-block: 5px; }
+  body[data-screen="panel"] #view > .page { padding-block: 10px; }
+  body[data-screen="panel"] #guide { margin-bottom: 3px; }
+  body[data-screen="panel"] #guide #help, body[data-screen="title"] #help { min-height: 0; max-height: 44px; padding-block: 3px; overflow-y: auto; }
+  .settings-body { gap: var(--space-1); }
+  .category-heading { padding-bottom: 4px; }
 }

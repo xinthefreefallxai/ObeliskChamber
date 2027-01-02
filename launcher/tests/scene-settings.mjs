@@ -75,7 +75,7 @@ async function picture(game = {}, game_version = '131072', scene_env = {}, nativ
   };
   let guard;
   const navigation = [];
-  await render(el, { keys: k => keys = k, guard(fn) { guard = fn; }, help() {}, go(page) { navigation.push([page, guard]); } });
+  await render(el, { tab: 'graphics', keys: k => keys = k, guard(fn) { guard = fn; }, help() {}, go(page) { navigation.push([page, guard]); } });
   return { controls, el, navigation, save: async () => { await keys[1].run(); return Object.fromEntries(edits.map(e => [e.section + '.' + e.key, e.value])); } };
 }
 
