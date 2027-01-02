@@ -36,7 +36,7 @@ still here: see [what Goldoire's fefw-recomp gives players](CREDITS.md#the-origi
   If the picture goes black or play becomes unstable, choose **Game** in the launcher and restart.
 - **Graphics presets** (Low / Handheld / Medium / High / Ultra) in the launcher, the F1 menu and Recomp Options, including the game's own
   reflections, ambient occlusion, crowd and scenery detail.
-- **Native HDR** for both On and Auto, with live calibration and a choice of HDR10 or scRGB. Auto follows the display's HDR setting.
+- **The game's own HDR** for both On and Auto, with live calibration and a choice of HDR10 or scRGB. Auto follows the display's HDR setting.
 - **More of ultrawide**: talk portraits widened to show much more of their art, full-screen pictures and framed panels that keep their
   shape, and the world map's dots and routes staying on the map.
 - **DLSS writes straight into the game's output**, a DLSS model choice that applies live, and dynamic resolution that lowers the

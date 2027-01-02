@@ -277,7 +277,7 @@ NXTEST(chinese_live_state) {
                             "Adjust over gameplay", "Up / down select    Left / right adjust", "Set by configuration", "Applies on restart",
                             "Needs active HDR output", "Original", "Use the game's Brightness menu",
                             "Shared with the game's Brightness menu", "Needs Highlights to peak",
-                            "Active: SDR", "Active: HDR10", "Active: Native HDR10", "Active: scRGB", "Active: Native scRGB",
+                            "Active: SDR", "Active: HDR10", "Active: scRGB", "Starting HDR",
                             "Same HDR picture, different encoding", "Left deepens dark tones. Right lifts them.",
                             "HDR10 and scRGB carry the same picture. Auto prefers HDR10 when available.",
                             "Off limits highlights to paper white", "1 keeps the original highlights. 2 brightens them.",

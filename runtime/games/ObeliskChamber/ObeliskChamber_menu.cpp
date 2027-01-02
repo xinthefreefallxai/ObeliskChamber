@@ -1044,7 +1044,7 @@ void upscaler_group(Menu& m, const render_status::Snapshot& s) {
 // being presented separately, including Auto on an SDR monitor and Native transitions.
 const char* active_hdr(const extras::HdrState& hs) {
     if (hs.output == extras::OutputKind::Sdr8) return "Active: SDR";
-    if (hs.native_frame) return hs.output == extras::OutputKind::ScRgb ? "Active: Native scRGB" : "Active: Native HDR10";
+    if (hs.game_pq && !hs.native_frame) return "Starting HDR";
     return hs.output == extras::OutputKind::Hdr10 ? "Active: HDR10" : "Active: scRGB";
 }
 
