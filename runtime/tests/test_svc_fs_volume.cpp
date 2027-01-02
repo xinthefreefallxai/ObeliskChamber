@@ -796,6 +796,109 @@ NXTEST(failed_change_list_drops_the_whole_save) {
     nxrt::modnotice::reset_for_tests();
 }
 
+// A file in an earlier marker counts as committed even before its first move.
+// Keep its deletion in the next transaction when replay finally succeeds.
+NXTEST(delete_before_first_install_survives_replay) {
+    TempDir t("delpending");
+    Volume v(t.root("save"), true, false, 0);
+    REQUIRE(v.create_dir("/slot") == 0);
+    REQUIRE(put(v, "/slot/Auto", "pending"));
+    std::ofstream(t.p / "save" / "slot") << "blocks directory creation";
+    REQUIRE(v.commit() != 0);
+    REQUIRE(stdfs::exists(t.p / "save.commit"));
+    REQUIRE(stdfs::remove(t.p / "save" / "slot"));
+    CHECK(names_are(v, "/slot", {"Auto"}));
+    CHECK_EQ(read_all(v, "/slot/Auto"), std::string("pending"));
+    REQUIRE(v.delete_file("/slot/Auto") == 0);
+    CHECK(names_are(v, "/slot", {}));
+    REQUIRE(v.commit() == 0);
+    CHECK(!stdfs::exists(t.p / "save" / "slot" / "Auto"));
+    CHECK(!stdfs::exists(t.p / "save.commit"));
+}
+
+NXTEST(retry_requires_fresh_handle_after_discard) {
+    TempDir t("stale");
+    Volume v(t.root("save"), true, false, 0);
+    REQUIRE(put(v, "/Auto", "old"));
+    REQUIRE(v.commit() == 0);
+    std::shared_ptr<VFile> f;
+    REQUIRE(v.open_file("/Auto", kModeWrite | kModeAppend, &f) == 0);
+    REQUIRE(f->write(0, "bad", 3) == 0);
+    REQUIRE(stdfs::create_directory(beside(t, "journal")));
+    REQUIRE(v.commit() != 0);
+    REQUIRE(stdfs::remove(beside(t, "journal")));
+    CHECK(f->write(0, "new", 3) != 0);
+    CHECK(f->set_size(1) != 0);
+    CHECK(f->flush() != 0);
+    CHECK_EQ(read_all(v, "/Auto"), std::string("old"));
+    REQUIRE(put(v, "/Auto", "retry", false));
+    REQUIRE(v.commit() == 0);
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string("retry"));
+}
+
+NXTEST(replayed_route_does_not_leak_into_next_slot) {
+    TempDir t("replayroute");
+    Volume v(t.root("save"), true, false, 0);
+    const auto stage = t.p / "save" / "auto.tmp";
+    stdfs::create_directories(stage);
+    std::ofstream(stage / "Route") << "A original";
+    REQUIRE(put(v, "/auto.tmp/Route", "A pending", false));
+    // Block installation on both platforms by occupying the file path.
+    REQUIRE(stdfs::remove(stage / "Route"));
+    REQUIRE(stdfs::create_directory(stage / "Route"));
+    REQUIRE(v.commit(true) != 0);
+    CHECK(!v.prepare_slot_write());    // cannot reuse auto.tmp while A is pending
+    REQUIRE(stdfs::remove(stage / "Route"));
+    Volume::recover(t.root("save"));   // another mount finishes A
+    REQUIRE(v.prepare_slot_write());
+    REQUIRE(on_disk(stage / "Route") == "A pending");
+    // The slot hook prepares the same staging path from B.
+    stdfs::remove_all(stage);
+    stdfs::create_directories(stage);
+    std::ofstream(stage / "Route") << "B original";
+    REQUIRE(put(v, "/auto.tmp/Auto", "B next checkpoint"));
+    REQUIRE(v.commit(true) == 0);
+    CHECK_EQ(on_disk(stage / "Route"), std::string("B original"));
+}
+
+#ifdef _WIN32
+NXTEST(locked_pending_file_keeps_other_files_available) {
+    TempDir t("pendinglock");
+    Volume v(t.root("save"), true, false, 0);
+    first_save(v);
+    REQUIRE(put(v, "/Auto", "new", false));
+    Hold hold(beside(t, "work") / "Auto", 0);
+    REQUIRE(hold.ok());
+    REQUIRE(v.commit(true) != 0);
+    CHECK(v.ok());
+    CHECK_EQ(read_all(v, "/Global"), std::string("old global"));
+    hold.release();
+    REQUIRE(v.prepare_slot_write());  // this mount can also finish replay
+    REQUIRE(put(v, "/Global", "retry", false));
+    REQUIRE(v.commit(true) == 0);
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string("new"));
+    CHECK_EQ(on_disk(t.p / "save" / "Global"), std::string("retry"));
+}
+
+#endif
+
+NXTEST(torn_write_cannot_escape_by_renaming) {
+    TempDir t("tornrename");
+    Volume v(t.root("save"), true, false, 0);
+    first_save(v);
+    std::shared_ptr<VFile> f;
+    REQUIRE(v.open_file("/Auto", kModeWrite | kModeAppend, &f) == 0);
+    REQUIRE(f->write(0, "abc", 3) == 0);
+    // The next byte would exceed the maximum signed file size.
+    REQUIRE(f->write(INT64_MAX, "x", 1) != 0);
+    f.reset();
+    REQUIRE(v.rename_file("/Auto", "/Other") == 0);
+    REQUIRE(put(v, "/Auto", "valid"));
+    CHECK(v.commit(true) != 0);
+    CHECK(!stdfs::exists(t.p / "save" / "Other"));
+    CHECK_EQ(on_disk(t.p / "save" / "Auto"), std::string(64, 'a'));
+}
+
 #ifdef _WIN32
 // One file of a save fails half way and the next one works, so the game commits: nothing of that save is committed, the player is told
 // once, and the save after it works, though the half written file could not be deleted yet.

@@ -270,10 +270,12 @@ bool get_path(const Request& req, size_t n, std::string* out, uint32_t* err) {
 // every other file system.
 std::atomic<SavePathHook> g_save_path_hook{nullptr};
 std::atomic<SaveCommitHook> g_save_commit_hook{nullptr};
-bool slot_path(const std::string& sr, std::string* path, SaveAccess access) {
+bool slot_path(Volume& volume, const std::string& sr, std::string* path, SaveAccess access) {
     if (sr.empty()) return true;
     const SavePathHook hook = g_save_path_hook.load();
-    return !hook || hook(sr, path, access);
+    if (!hook) return true;
+    if (access != SaveAccess::Read && !volume.prepare_slot_write()) return false;
+    return hook(sr, path, access);
 }
 
 #define PATH_ACCESS(var, n, access)                                    \
@@ -281,7 +283,7 @@ bool slot_path(const std::string& sr, std::string* path, SaveAccess access) {
     {                                                                   \
         uint32_t perr = 0;                                              \
         if (!get_path(req, n, &var, &perr)) return perr;                \
-        if (!slot_path(sr, &var, access)) return fs::rc::kGenericFailure; \
+        if (!slot_path(*v, sr, &var, access)) return fs::rc::kGenericFailure; \
     }
 #define PATH_OR_FAIL(var, n, write) PATH_ACCESS(var, n, (write) ? SaveAccess::Write : SaveAccess::Read)
 

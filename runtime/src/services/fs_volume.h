@@ -77,6 +77,7 @@ public:
     // A slot publisher needs the definitive result before it releases its target.
     // Other saves can retry a blocked marker rename at unmount if nothing changed.
     uint32_t commit(bool publish_slot = false);
+    bool prepare_slot_write();  // finish replay before a save hook reuses a staging folder
     // Journalled volumes: hands the uncommitted changes below folder `from` ("/001": files written, files and folders deleted) to folder
     // `to` ("/002"), so the next commit applies them there; `from` is left as it was at the last commit. Pending changes below `to` are
     // dropped first. For a save path hook that moves the game's save to another folder of the save data while the game is writing it
