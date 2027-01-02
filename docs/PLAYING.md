@@ -67,6 +67,8 @@ To open the **Windows launcher window** on Linux, run `ObeliskChamber-launcher.e
 arguments. If WebView2 is missing, the launcher downloads Microsoft's x64 runtime (about 417 MiB), verifies it,
 then extracts it inside your Proton prefix. Allow 1.5 GiB of free space for the first start. You can cancel
 and open the launcher again to retry. Reuse the same prefix to avoid another download.
+The Windows package includes the tools for GameBanana, Trinity and launcher updates. You can use these
+features without installing Windows `curl.exe` or `tar.exe` in your prefix.
 
 On graphical starts, the Windows launcher checks for a tested WebView2 update at most once a week.
 It downloads the runtime from Microsoft in the background. The next start tries the new version

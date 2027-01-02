@@ -226,6 +226,7 @@ $zipPy = Fetch "https://www.python.org/ftp/python/$PythonVersion/python-$PythonV
 $py = Join-Path $pkg 'tools\python'
 [IO.Compression.ZipFile]::ExtractToDirectory($zipPy, $py)
 Put "$root\game-build\release\provision_webview2.py" 'tools\python\provision_webview2.py'
+Put "$root\game-build\release\proton_http.py" 'tools\python\proton_http.py'
 $pth = Get-ChildItem $py -Filter 'python*._pth' | Select-Object -First 1
 Add-Content $pth.FullName "Lib\site-packages"
 $whl = Join-Path $cache "wheels-$PythonVersion"

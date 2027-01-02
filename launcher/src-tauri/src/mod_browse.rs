@@ -20,8 +20,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::http::Get;
 use crate::mod_install::{self, Preview, Remote};
-use crate::update::{sha256_file, system_tool};
+use crate::update::sha256_file;
 
 pub const GAMEBANANA_GAME_ID: u64 = 26274;
 const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
@@ -148,14 +149,6 @@ struct RegistryFile {
     added_at: u64,
 }
 
-/// curl for the browser: HTTPS only, redirects included, this launcher's User-Agent.
-fn curl() -> std::process::Command {
-    let mut c = std::process::Command::new(system_tool(if cfg!(windows) { "curl.exe" } else { "curl" }));
-    c.args(["--fail", "--location", "--max-redirs", "5", "--proto", "=https", "--proto-redir", "=https", "--silent", "--show-error", "--user-agent", AGENT]);
-    crate::setup::quiet(&mut c);
-    c
-}
-
 fn ensure_https(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if trimmed.starts_with("https://") {
@@ -177,12 +170,10 @@ fn url_encode_query(s: &str) -> String {
     out
 }
 
-fn curl_get_text(url: &str, timeout_secs: u32) -> Result<String, String> {
+fn get_text(url: &str, timeout_secs: u32) -> Result<String, String> {
     ensure_https(url)?;
-    let mut cmd = curl();
-    cmd.args(["--globoff", "--max-time", &timeout_secs.to_string(), "--connect-timeout", "10", "--max-filesize", &MAX_TEXT_BYTES.to_string(), url]);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let out = cmd.output().map_err(|e| format!("Could not run curl: {e}"))?;
+    let out = Get { timeout: timeout_secs, max_bytes: MAX_TEXT_BYTES, ..Default::default() }
+        .command(AGENT, url, None).output().map_err(|e| format!("Could not start request: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if err.is_empty() { format!("Request failed ({})", out.status) } else { err });
@@ -362,7 +353,7 @@ fn fetch_gamebanana_page(page: u32, sort: &str, query: &str) -> Result<(Vec<Brow
         )
     };
 
-    let text = curl_get_text(&url, 15)?;
+    let text = get_text(&url, 15)?;
     let root: Value = serde_json::from_str(&text).map_err(|e| format!("Invalid GameBanana response: {e}"))?;
     let records = root.get("_aRecords").and_then(Value::as_array).cloned().unwrap_or_default();
     let is_complete = root.get("_aMetadata").and_then(|m| m.get("_bIsComplete")).and_then(Value::as_bool).unwrap_or(true);
@@ -374,7 +365,7 @@ fn fetch_registry_mods(url: &str) -> Result<Vec<RegistryMod>, String> {
     if url.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let text = match curl_get_text(url, 10) {
+    let text = match get_text(url, 10) {
         Ok(t) => t,
         Err(e) if e.contains("404") => return Ok(Vec::new()), // repo/index not published yet: degrade quietly
         Err(e) => return Err(e),
@@ -547,7 +538,7 @@ pub fn fetch_mod_detail(registry: &str, source: &str, id: &str) -> Result<Browse
         return Err(format!("Invalid GameBanana mod ID: {id}"));
     }
     let url = format!("https://gamebanana.com/apiv11/Mod/{id}/ProfilePage");
-    let text = curl_get_text(&url, 15)?;
+    let text = get_text(&url, 15)?;
     let r: Value = serde_json::from_str(&text).map_err(|e| format!("Invalid GameBanana profile response: {e}"))?;
     let mut item = parse_gb_record(&r).ok_or_else(|| "Could not parse GameBanana mod details.".to_string())?;
     let description =
@@ -607,10 +598,9 @@ fn download_thumb_best_effort(url: &str, dir: &Path) -> Option<PathBuf> {
         .filter(|e| matches!(e.as_str(), "jpg" | "jpeg" | "png" | "webp"))
         .unwrap_or_else(|| "jpg".into());
     let dest = dir.join(format!("thumb.{ext}"));
-    let mut cmd = curl();
-    cmd.args(["--globoff", "--max-time", "12", "--max-filesize", &MAX_THUMB_DOWNLOAD_BYTES.to_string(), "-o"]);
-    cmd.arg(&dest).arg(url);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut cmd = Get { timeout: 12, max_bytes: MAX_THUMB_DOWNLOAD_BYTES, ..Default::default() }
+        .command(AGENT, url, Some(&dest));
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
     if cmd.status().is_ok_and(|s| s.success()) && fs::metadata(&dest).is_ok_and(|m| m.len() > 0 && m.len() <= MAX_THUMB_DOWNLOAD_BYTES) {
         Some(dest)
     } else {
@@ -681,21 +671,9 @@ where
     let dl_dir = make_private_download_dir()?;
     let archive_path = dl_dir.join(format!("download.{ext}"));
 
-    let mut cmd = curl();
-    cmd.args([
-        "--globoff",
-        "--connect-timeout",
-        "15",
-        "--speed-limit",
-        "1024",
-        "--speed-time",
-        "30",
-        "--max-filesize",
-        &MAX_ARCHIVE_DOWNLOAD_BYTES.to_string(),
-        "-o",
-    ]);
-    cmd.arg(&archive_path).arg(&file.url);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut cmd = Get { stall: 30, max_bytes: MAX_ARCHIVE_DOWNLOAD_BYTES, ..Default::default() }
+        .command(AGENT, &file.url, Some(&archive_path));
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -705,7 +683,7 @@ where
         }
     };
 
-    // Drain stderr on a background thread (capped at 8 KiB) so curl can never deadlock on a full pipe.
+    // Drain stderr on a background thread (capped at 8 KiB) so the downloader can't block on a full pipe.
     let stderr_handle = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
             use std::io::Read;

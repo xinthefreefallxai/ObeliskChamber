@@ -66,19 +66,23 @@ impl State {
     }
 
     pub fn confirm(&mut self, root: &Path, running: &str) -> Result<(), String> {
-        if self.active == running {
-            return Ok(());
+        if self.active != running {
+            self.previous = std::mem::replace(&mut self.active, running.into());
+            self.failed.clear();
+            self.save(root)?;
         }
-        let obsolete = std::mem::take(&mut self.previous);
-        self.previous = std::mem::replace(&mut self.active, running.into());
-        self.failed.clear();
-        self.save(root)?;
-        if !obsolete.is_empty()
-            && obsolete != self.active
-            && obsolete != self.previous
-            && complete(&root.join(&obsolete))
-        {
-            let _ = fs::remove_dir_all(root.join(obsolete));
+        // A trial that never reached ready() may have left a full runtime behind.
+        // After a successful boot keep the failure record, but reclaim its files.
+        // Retry locked directories on later starts, under the prefix lease.
+        let Ok(entries) = fs::read_dir(root) else { return Ok(()) };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            if version(&name).is_none() || name == self.active || name == self.previous || name == self.pending {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|t| t.is_dir()) && complete(&entry.path()) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
         Ok(())
     }
@@ -101,10 +105,8 @@ mod tests {
         assert!(s.accepts(NEW));
     }
 
-    #[test]
-    fn unconfirmed_trials_and_damaged_installs_revert() {
-        let root = std::env::temp_dir().join(format!("oc-runtime-trial-{}", std::process::id()));
-        for v in [OLD, NEW] {
+    fn populate(root: &Path, versions: &[&str]) {
+        for v in versions {
             let dir = root.join(v);
             fs::create_dir_all(&dir).unwrap();
             for name in ["msedgewebview2.exe", "msedge.dll", "icudtl.dat"] {
@@ -112,6 +114,37 @@ mod tests {
             }
             fs::write(dir.join("complete.json"), br#"{"msedgewebview2.exe":1,"msedge.dll":1,"icudtl.dat":1}"#).unwrap();
         }
+    }
+
+    #[test]
+    fn failed_then_successful_trial_reclaims_only_unused_runtimes() {
+        let root = std::env::temp_dir().join(format!("oc-runtime-prune-{}", std::process::id()));
+        let third = "160.0.2.1";
+        populate(&root, &[OLD, NEW, "personal"]);
+        fs::create_dir_all(root.join("1.2.3.4")).unwrap();
+        let mut s = State { active: OLD.into(), pending: NEW.into(), ..Default::default() };
+        assert_eq!(s.select(&root).unwrap().unwrap(), NEW);
+        let mut s = State::load(&root);
+        assert_eq!(s.select(&root).unwrap().unwrap(), OLD);
+        s.confirm(&root, OLD).unwrap();
+        assert!(!root.join(NEW).exists());
+        assert!(!s.accepts(NEW));
+        populate(&root, &[third, NEW]); // a leftover from a previous install
+        s.pending = third.into();
+        s.confirm(&root, OLD).unwrap();
+        assert_eq!(s.select(&root).unwrap().unwrap(), third);
+        s.confirm(&root, third).unwrap();
+        assert!(!root.join(NEW).exists());
+        for kept in [OLD, third, "personal", "1.2.3.4"] {
+            assert!(root.join(kept).is_dir());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unconfirmed_trials_and_damaged_installs_revert() {
+        let root = std::env::temp_dir().join(format!("oc-runtime-trial-{}", std::process::id()));
+        populate(&root, &[OLD, NEW]);
         let mut s = State { active: OLD.into(), pending: NEW.into(), ..Default::default() };
         assert_eq!(s.select(&root).unwrap().unwrap(), NEW);
         let mut restarted = State::load(&root);

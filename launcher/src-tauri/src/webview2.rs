@@ -23,7 +23,7 @@ use std::sync::{Mutex, OnceLock};
 
 const OVERRIDE: &str = "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER";
 
-fn wine() -> bool {
+pub(crate) fn wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     // SAFETY: both strings are terminated. Only inspect the already loaded ntdll.
     unsafe {

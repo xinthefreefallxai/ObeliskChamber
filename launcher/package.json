@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test tests/buttons.mjs tests/mod-update.mjs tests/scene-settings.mjs tests/settings.mjs",
+    "test": "node --test tests/buttons.mjs tests/mod-update.mjs tests/scene-settings.mjs tests/settings.mjs tests/setup.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

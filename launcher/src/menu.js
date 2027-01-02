@@ -54,9 +54,10 @@ function focus(el) {
 }
 
 /** Puts the focus where it was (or on the first stop) when a redraw dropped it. */
-export function restoreFocus(prefer) {
+export function restoreFocus(prefer, directional = false) {
   const active = document.activeElement;
-  if (active && active !== document.body && document.contains(active) && (scopeOf(active) || active.closest('#foot'))) return;
+  // A redraw must preserve Tab focus in the footer. An arrow or D-pad press returns to the page.
+  if (active && active !== document.body && document.contains(active) && (scopeOf(active) || (!directional && active.closest('#foot')))) return;
   if (!dialog().hidden) return void focus(stops(dialog())[0]);
   const order = prefer === 'nav' || (onTitle() && prefer !== 'view') ? ['nav', 'view'] : ['view', 'nav'];
   for (const name of order) {
@@ -72,7 +73,7 @@ export function restoreFocus(prefer) {
 function moveVertical(dir) {
   const el = document.activeElement;
   const scope = scopeOf(el);
-  if (!scope) return restoreFocus();
+  if (!scope) return restoreFocus(undefined, true);
   if (el.classList.contains('mod-long')) {
     const remaining = dir < 0 ? el.scrollTop : el.scrollHeight - el.clientHeight - el.scrollTop;
     if (remaining > 1) {
@@ -97,7 +98,7 @@ function moveVertical(dir) {
 function moveHorizontal(dir) {
   const el = document.activeElement;
   const scope = scopeOf(el);
-  if (!scope) return restoreFocus();
+  if (!scope) return restoreFocus(undefined, true);
   if (el.getAttribute('role') === 'tab') return turnTab(dir);
   if (el.classList.contains('category') && dir > 0) {
     const current = view().querySelector('.category[aria-current=true]');

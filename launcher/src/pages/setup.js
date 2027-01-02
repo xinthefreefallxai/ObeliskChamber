@@ -156,7 +156,7 @@ export async function render(el, ctx) {
 
   function draw(advance = false) {
     const opened = [...el.querySelectorAll('details[open]')].map(d => d.id);
-    const ok = report && report.chosen;
+    const ok = !importError && report?.chosen;
     if (!ov.repo_ok) {
       el.innerHTML = `<div class="page"><div class="hero"><h1>${esc(t('setup.title'))}</h1></div>
         <div class="banner danger">${icon('circle-x')}<div>${esc(t('setup.repoMissing'))}</div></div>
@@ -204,7 +204,7 @@ export async function render(el, ctx) {
         ${report && report.versions && report.versions.length > 1 ? `<div class="card"><h2>${icon('layers')}${esc(t('setup.versionTitle'))}</h2>
           <div class="row"><select id="game-build">${report.versions.map(([id, v], i) => `<option value="${esc(id)}" ${report.chosen && report.chosen.build === id ? 'selected' : ''}>${esc(t(i === 0 ? 'setup.versionNewest' : 'setup.versionItem', { version: v }))}</option>`).join('')}</select></div>
           <p class="faint">${esc(t('setup.versionHint'))}</p></div>` : ''}
-        ${importError ? `<div class="banner danger">${esc(importError)}</div>` : ''}
+        ${importError ? `<div class="banner danger" id="import-error" role="alert" tabindex="-1">${esc(importError)}</div>` : ''}
         ${importError || report?.candidates.some((c) => c.patch) || base ? `<div class="card"><h2>${icon('folder')}${esc(t('setup.baseTitle'))}</h2>
           <div class="row"><input type="text" id="base" spellcheck="false" placeholder="${esc(t('setup.basePlaceholder'))}" value="${esc(base)}" />
           <button class="btn" id="browse-base">${icon('folder-open')}${esc(t('common.browse'))}</button></div>
@@ -234,6 +234,7 @@ export async function render(el, ctx) {
     drawLog();
     const input = el.querySelector('#path');
     const check = async () => {
+      importError = '';
       path = input.value.trim();
       report = path ? await api('validate_dump', scanArgs()).catch((e) => ({ errors: [errText(e)], candidates: [], chosen: null })) : null;
       draw(true);
@@ -275,12 +276,15 @@ export async function render(el, ctx) {
         if (unpacked.base) base = unpacked.base;
         path = unpacked.path;
         if (unpacked.backup) backup = t('setup.unpackBackup', { path: unpacked.backup, files: unpacked.extras.join(', ') || '—' });
-        report = await api('validate_dump', scanArgs());
+        // Import can replace nup_dump in place, even when the saved path is unchanged.
+        await refresh();
       } catch (e) {
+        report = null;
         importError = errText(e);
       }
       nupBusy = false;
-      draw(true);
+      draw(!importError);
+      if (importError) el.querySelector('#import-error')?.focus();
     });
     el.querySelector('#use').addEventListener('click', async () => {
       try {

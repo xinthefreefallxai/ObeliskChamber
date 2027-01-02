@@ -122,6 +122,13 @@ includes `tools/python/provision_webview2.py`. On first use the launcher downloa
 WebView2 runtime under `%LOCALAPPDATA%\ObeliskChamber\WebView2\<version>`. A second launch with the same
 prefix should work offline. Native Windows, explicit runtime overrides and existing registered runtimes skip provisioning.
 
+To test online features in a prefix without `curl.exe` or `tar.exe`, build the Windows test executable with
+`cargo test --locked --no-run` in `launcher/src-tauri`. Copy the reported test executable beside the packaged
+launcher as `check.exe`. From the extracted package directory, run
+`umu-run "$PWD/check.exe" --ignored --exact update::tests::proton_online_services`.
+This reads a GameBanana listing and mod details, installs a verified Trinity release in a temporary folder,
+and downloads, verifies and unpacks the latest Windows release there. It does not start the game or replace the launcher.
+
 ### Updating WebView2 for Proton
 
 The Windows launcher embeds the signed `launcher/src-tauri/webview2.json` as a fallback.

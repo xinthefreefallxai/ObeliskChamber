@@ -8,6 +8,7 @@ mod diag;
 mod diskspace;
 mod dump;
 mod handheld;
+mod http;
 mod ini;
 mod layout;
 mod locale;
@@ -518,7 +519,7 @@ async fn import_nup(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path: 
     let res = tauri::async_runtime::spawn_blocking(move || {
         let _lease = lease;
         let mut last = 0u64;
-        nup::extract(
+        let imported = nup::extract(
             &cfg,
             &src,
             &out,
@@ -529,7 +530,10 @@ async fn import_nup(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path: 
                 }
             },
             &|| false,
-        )
+        )?;
+        // A replacement can change ExeFS without changing the saved path or build ID.
+        setup::forget_build_check();
+        Ok::<_, String>(imported)
     })
     .await
     .map_err(|e| e.to_string())??;
