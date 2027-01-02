@@ -183,6 +183,7 @@ async function boot() {
   drawShell();
   // first run: no game files chosen yet
   go(cfg.dump_dir ? 'play' : 'setup', { firstRun: !cfg.dump_dir });
+  if (window.__TAURI_INTERNALS__?.metadata) api('launcher_ready').catch(console.warn);
   // the game's own menu art, when asked for: read in the background, the drawn look stays until (and unless) it is ready
   if (cfg.game_art && cfg.dump_dir) applyGameArt((name) => api('read_game_layout', { name })).catch((e) => console.warn('game art:', errText(e)));
   if (!nativeLinux && !cfg.skip_update_check) checkNow(); // quietly: a failure only shows on the About page

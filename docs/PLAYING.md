@@ -49,8 +49,36 @@ moves them to the `-131072` folders once. Don't go back to a 0.4.x release after
 
 Download `ObeliskChamber-<version>-linux-x64.tar.gz` instead, extract it and run `ObeliskChamber-launcher.AppImage`; the steps are the same. The
 game runs through Proton: Play needs Steam with a Proton installed, [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) (`umu-run`) or Wine, or
-press **Add to Steam** on the Play page and start it from Steam (also in the Steam Deck's Game Mode). After an update, if the launcher says
+open **Play > Installation details > Add to Steam** and start it from Steam (also in the Steam Deck's Game Mode). After an update, if the launcher says
 Set up has to run again, run it (Desktop Mode on a Deck) before playing from Steam.
+
+#### Windows package through Proton
+
+When using the **Windows** build in RecompLauncher on Linux, choose your own decrypted `.nup` or the folder
+that directly contains `exefs/` and `romfs/` (for example, `updates/131072/`). RecompLauncher runs the Windows
+launcher's setup and play commands through Proton. Keep the dump accessible in the same location after setup.
+Use a separate install folder for each build so their settings, generated files and saves stay separate.
+
+RecompLauncher's setup and play commands skip the launcher window and need no WebView2 download.
+After setup, **Play** goes straight to the game for either supported update (131072 or 1.2.0).
+If setup reports missing Proton build files, extract the entire updated Windows zip, including `tools/build/proton/`.
+
+To open the **Windows launcher window** on Linux, run `ObeliskChamber-launcher.exe` through Proton without any
+arguments. If WebView2 is missing, the launcher downloads Microsoft's x64 runtime (about 417 MiB), verifies it,
+then extracts it inside your Proton prefix. Allow 1.5 GiB of free space for the first start. You can cancel
+and open the launcher again to retry. Reuse the same prefix to avoid another download.
+
+On graphical starts, the Windows launcher checks for a tested WebView2 update at most once a week.
+It downloads the runtime from Microsoft in the background. The next start tries the new version
+and keeps the previous one for recovery. If the window fails to load after an update, close it
+and reopen the launcher to return to the working version. Cached launches work offline.
+To stop background checks for both the launcher and WebView2, turn off **Check when the launcher starts**
+in **About**. An explicit runtime override is always managed by you.
+
+For offline setup, point `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` at the Windows path of an extracted
+[Microsoft WebView2 Fixed Version x64 runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/),
+for example `C:\OCWebView2`. That folder should contain `msedgewebview2.exe`. The Linux AppImage above also
+provides a graphical launcher without WebView2.
 
 #### The native Linux version (beta)
 

@@ -26,6 +26,8 @@ mod setup;
 mod steam;
 mod trinity;
 mod update;
+#[cfg(windows)]
+mod webview2;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -354,6 +356,13 @@ struct Overview {
     free_bytes: Option<u64>,
     /// A finished build whose ObeliskChamber.exe is gone: most often an antivirus quarantined it (EXE_GONE).
     exe_gone: bool,
+}
+
+// A window alone isn't enough to confirm a new runtime. Wait for the UI to boot.
+#[tauri::command]
+fn launcher_ready(_app: AppHandle) {
+    #[cfg(windows)]
+    webview2::ready(|| !load_config(&_app).skip_update_check);
 }
 
 #[tauri::command]
@@ -1705,6 +1714,12 @@ fn main() {
         std::process::exit(prepare::play(&args));
     }
     wait_for_previous(&args);
+    // The GUI is the only entry point that needs WebView2. Provision it
+    // before Tauri or any worker threads can start creating windows.
+    #[cfg(windows)]
+    if !webview2::prepare() {
+        std::process::exit(1);
+    }
     tauri::Builder::default()
         // One launcher at a time: a second start brings this window forward and ends. Two windows would edit the same ini, saves and
         // mods folder, and each would take the other's mod installs in progress for leftovers (mod_install.rs clean_stale). First
@@ -1768,6 +1783,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            launcher_ready,
             get_config,
             make_bug_report,
             rebuild_game_code,

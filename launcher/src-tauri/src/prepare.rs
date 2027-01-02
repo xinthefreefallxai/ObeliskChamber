@@ -351,7 +351,7 @@ pub fn play(args: &[String]) -> i32 {
 /// Puts the game in a job object that ends it when this process ends (the job's last handle closes with it), as RecompLauncher's
 /// Stop ends only the program it started. Best effort: without the job the game keeps running as before.
 #[cfg(windows)]
-fn end_with_us(child: &std::process::Child) {
+pub(crate) fn end_with_us(child: &std::process::Child) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,

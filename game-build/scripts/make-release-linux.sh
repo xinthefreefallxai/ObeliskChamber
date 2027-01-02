@@ -88,7 +88,7 @@ unzip -q "$WIN_ZIP" -d "$STAGE/win"
 top=$(find "$STAGE/win" -mindepth 1 -maxdepth 1 -type d | head -1)
 [ -f "$top/fefw_rt.dll" ] && [ -f "$top/tools/build/sdk/fefw_rt.lib" ] || { echo "$WIN_ZIP is not a make-release.ps1 package" >&2; exit 1; }
 mv "$top" "$PKG"
-rm -rf "$STAGE/win" "$PKG/ObeliskChamber-launcher.exe" "$PKG/tools/python" "$PKG/tools/build/zig" "$PKG/tools/spirv_harness"
+rm -rf "$STAGE/win" "$PKG/ObeliskChamber-launcher.exe" "$PKG/tools/python" "$PKG/tools/build/zig" "$PKG/tools/build/proton" "$PKG/tools/spirv_harness"
 # recomplauncher.json from this checkout, at the top (a Windows zip made before may carry an older one): its prepare program lists the
 # AppImage after the .exe, and RecompLauncher runs the first one that exists, unpacking the AppImage into the game's folder and
 # starting its AppRun with APPDIR set and APPIMAGE unset (main.rs exe_dir, setup.rs appimage_fixes). Play is the same program with

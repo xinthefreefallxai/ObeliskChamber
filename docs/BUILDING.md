@@ -97,6 +97,61 @@ FSR 3 in a source build: put AMD's DLLs in `upscalers\fsr` next to `ObeliskChamb
 `PrebuiltSignedDLL` of tag v1.1.4 for frame generation. They are never committed, and the release package does not contain them: players add
 them themselves ([PLAYING.md](PLAYING.md#fsr-3-any-gpu)).
 
+## Running the Windows package through Proton
+
+The Windows release supports RecompLauncher's `--prepare` and `--play` commands under Proton. The Windows
+packager runs `game-build/scripts/prepare_proton.py` with the bundled Zig. This builds the Windows startup objects,
+runtime libraries and icon resource in a clean cache before packaging. It needs no dump. Under Wine the bundled
+Python uses Zig's Clang and LLD directly to avoid Zig's cache locking failure. The game and any mod DLLs are
+still compiled on the player's machine. Native Windows and the Linux packages keep using the usual Zig driver.
+
+To test with `umu-run`, extract the Windows zip to a new directory and run these commands there in Bash.
+Set `PROTONPATH` to your installed Proton directory. Keep the same prefix and dump path between runs.
+
+```bash
+export PROTONPATH="/path/to/GE-Proton"
+export WINEPREFIX="$HOME/.local/share/obelisk-test/pfx" GAMEID=umu-default
+dump="/absolute/path/to/updates/131072"  # contains exefs/ and romfs/
+launcher="$PWD/ObeliskChamber-launcher.exe"
+umu-run "$launcher" --prepare "--game=Z:$dump"
+umu-run "$launcher" --play
+```
+
+To test the Windows GUI, run `umu-run "$launcher"` without arguments in a fresh prefix. The Windows package
+includes `tools/python/provision_webview2.py`. On first use the launcher downloads and verifies the fixed
+WebView2 runtime under `%LOCALAPPDATA%\ObeliskChamber\WebView2\<version>`. A second launch with the same
+prefix should work offline. Native Windows, explicit runtime overrides and existing registered runtimes skip provisioning.
+
+### Updating WebView2 for Proton
+
+The Windows launcher embeds the signed `launcher/src-tauri/webview2.json` as a fallback.
+It checks the same file on this project's `master` branch on first setup and once a week on
+graphical startup. An approved runtime can reach existing installations without a new launcher release.
+The launcher verifies its ECDSA P-256 signature with `launcher/src-tauri/webview2.pub`. The bundled
+helper verifies the Microsoft CAB's size and SHA-256 before extraction. Keep the public key stable.
+
+1. Download [Microsoft's fixed x64 runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+   Test that build under Proton using `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` with the extracted files.
+2. In PowerShell 7.2 or newer on the signing computer, run
+   `./game-build/scripts/sign-webview2.ps1 -Cab <tested.cab> -Url <direct-Microsoft-CAB-URL>`.
+   The script checks the Microsoft signature and signs the version, URL, size and hash.
+   Use the matching URL for that CAB. A version must increase to trigger an upgrade.
+3. Run `cargo test --locked webview2` in `launcher/src-tauri` on Windows. Test clean setup, staging from
+   an earlier version, a second launch offline and recovery in an isolated prefix. Without the override,
+   `state.json` in the WebView2 cache shows the active, pending, previous and failed versions.
+4. Publish only the updated signed JSON to `master` for a runtime refresh. For the first rollout, ship
+   the launcher and Python helper together. Include the root `recomplauncher.json` in the release so
+   RecompLauncher sees `start.opens` set to `game` alongside `--play`.
+
+The signing key is protected by Windows DPAPI for the current user in
+`%LOCALAPPDATA%\ObeliskChamberSigning\webview2.dpapi`. Keep it outside the repository and release
+packages. Preserve the signing account and its DPAPI recovery material. Losing access requires shipping
+a new launcher with a replacement public key. `-Initialize` is only for the first setup of an independent
+signing identity and refuses to overwrite existing keys or a feed.
+
+Repeat `--prepare` with the same dump to check that setup reports **Already built**. The launcher writes
+`setup.log` beside the executable. This command-line path does not require the Windows launcher window.
+
 ## Linux package for Proton
 
 On Linux the game still runs as `ObeliskChamber.exe` through Proton or Wine; the launcher, the first-run build and the shader translator run
